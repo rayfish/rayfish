@@ -246,6 +246,55 @@ impl MemberList {
         None
     }
 
+    /// All members matching `id` by device identity or paired `user_identity`.
+    pub fn members_matching_identity(&self, id: EndpointId) -> Vec<&Member> {
+        self.members
+            .values()
+            .filter(|m| m.matches_identity(id))
+            .collect()
+    }
+
+    /// Resolve a selector by exact hostname or literal mesh IP / full identity
+    /// (excluding short identity prefixes). Returns `None` on ambiguous
+    /// hostnames or no match.
+    pub fn resolve_peer_exact(&self, selector: &str) -> Option<EndpointId> {
+        let hostname_matches: Vec<EndpointId> = self
+            .members
+            .values()
+            .filter(|member| member.hostname.as_deref() == Some(selector))
+            .map(|member| member.identity)
+            .collect();
+        match hostname_matches.as_slice() {
+            [identity] => return Some(*identity),
+            [] => {}
+            _ => return None,
+        }
+
+        self.resolve_peer_literal(selector)
+    }
+
+    /// Resolve a unique short identity prefix (device or paired user identity).
+    pub fn resolve_peer_prefix(&self, selector: &str) -> Option<EndpointId> {
+        if selector.is_empty() {
+            return None;
+        }
+        let prefix_matches: Vec<EndpointId> = self
+            .members
+            .values()
+            .filter(|member| {
+                member.identity.to_string().starts_with(selector)
+                    || member
+                        .user_identity
+                        .is_some_and(|identity| identity.to_string().starts_with(selector))
+            })
+            .map(|member| member.identity)
+            .collect();
+        match prefix_matches.as_slice() {
+            [identity] => Some(*identity),
+            _ => None,
+        }
+    }
+
     /// Resolve a user-facing peer selector within this roster. Hostnames are
     /// matched exactly; addresses and identities use the literal rules above;
     /// short identity prefixes must identify exactly one member.
@@ -266,21 +315,7 @@ impl MemberList {
             return Some(identity);
         }
 
-        let prefix_matches: Vec<EndpointId> = self
-            .members
-            .values()
-            .filter(|member| {
-                member.identity.to_string().starts_with(selector)
-                    || member
-                        .user_identity
-                        .is_some_and(|identity| identity.to_string().starts_with(selector))
-            })
-            .map(|member| member.identity)
-            .collect();
-        match prefix_matches.as_slice() {
-            [identity] => Some(*identity),
-            _ => None,
-        }
+        self.resolve_peer_prefix(selector)
     }
 
     pub fn len(&self) -> usize {

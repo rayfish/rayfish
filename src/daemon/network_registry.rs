@@ -316,6 +316,17 @@ pub(crate) struct NetworkRegistry {
     /// Signalled each time a network's record is confirmed published here, for
     /// a caller waiting until one is ([`Self::reauth_device_locked`]).
     pub(crate) records_published: tokio::sync::watch::Sender<()>,
+    /// Wakes [`Self::run_pending_admin_grants`] when `ray admin add` queues a
+    /// grant, a coordinator network finishes restoring with queued grants, or a
+    /// peer with a queued grant connects.
+    pub(crate) admin_grant_nudge: Arc<Notify>,
+    /// Fast-path set of peer device IDs that currently have at least one queued
+    /// admin grant in config. Checked in [`Self::register_peer_conn`] with zero
+    /// disk I/O so connecting peers with pending grants wake the worker at once.
+    pub(crate) pending_admin_peers: Arc<DashSet<EndpointId>>,
+    /// `(network, identity)` pairs currently undergoing admin grant delivery,
+    /// collapsing concurrent inline and background delivery attempts.
+    pub(crate) admin_grant_in_flight: Arc<DashSet<(String, EndpointId)>>,
 }
 
 /// One saved network the restore supervisor found missing from the live map,
@@ -330,7 +341,7 @@ pub(crate) struct MissingNetwork {
     pub coordinator_mode: Option<GroupMode>,
 }
 
-fn peer_selector_for_network<'a>(network: &str, selector: &'a str) -> Option<&'a str> {
+pub(crate) fn peer_selector_for_network<'a>(network: &str, selector: &'a str) -> Option<&'a str> {
     match selector.strip_suffix(&format!(".{network}.{}", crate::DNS_DOMAIN)) {
         Some(hostname) => Some(hostname),
         None => match selector.strip_suffix(&format!(".{}", crate::DNS_DOMAIN)) {
@@ -467,6 +478,9 @@ impl NetworkRegistry {
             notice_nudge: Arc::new(Notify::new()),
             revocation_lock: AsyncMutex::new(()),
             records_published: tokio::sync::watch::Sender::default(),
+            admin_grant_nudge: Arc::new(Notify::new()),
+            pending_admin_peers: Arc::new(DashSet::new()),
+            admin_grant_in_flight: Arc::new(DashSet::new()),
         }
     }
 
@@ -670,7 +684,11 @@ impl NetworkRegistry {
         self.route_map.sync_add(network, ipv6, peer_id);
         // The peer table selects the lowest shared TLS session ID, so both ends
         // keep the same physical connection regardless of who initiated it.
-        self.peers.add(ipv6, conn.clone(), peer_id, network)
+        let added = self.peers.add(ipv6, conn.clone(), peer_id, network);
+        if self.pending_admin_peers.contains(&peer_id) {
+            self.admin_grant_nudge.notify_one();
+        }
+        added
     }
 
     /// Record authenticated paths without blocking an async worker on fsync.
@@ -1437,6 +1455,7 @@ impl NetworkRegistry {
             // Own-device file offers are auto-accepted by default (identity-checked).
             auto_accept_files: true,
             admins: vec![],
+            pending_admins: vec![],
             direct,
             // The peer this direct link was minted for. Pins the co-coordinator
             // key grant in `admit_peer` to that one peer instead of to whoever
@@ -1743,8 +1762,9 @@ impl NetworkRegistry {
 
     /// Resolve a peer selector against one network's roster. Network-scoped
     /// commands use this so a repeated hostname on another network cannot pick
-    /// the wrong member. Accepts a hostname, qualified `.ray` name, mesh
-    /// address, short id, full device identity, or paired user identity.
+    /// the wrong member. Accepts a hostname, qualified `.ray` name, local
+    /// alias, mesh address, short id, full device identity, or paired user
+    /// identity.
     pub(crate) fn resolve_peer_in_network(
         &self,
         network: &str,
@@ -1755,13 +1775,37 @@ impl NetworkRegistry {
         if selector == "self" {
             return Some(self.transport.endpoint.id());
         }
+        if let Some(id) = handle
+            .state
+            .read()
+            .unwrap()
+            .group
+            .members
+            .resolve_peer_exact(selector)
+        {
+            return Some(id);
+        }
+        if let Some(aliased) = config::load_network(network)
+            .ok()
+            .flatten()
+            .and_then(|net| net.aliases.get(selector).cloned())
+            && let Some(id) = handle
+                .state
+                .read()
+                .unwrap()
+                .group
+                .members
+                .resolve_peer_literal(&aliased)
+        {
+            return Some(id);
+        }
         handle
             .state
             .read()
             .unwrap()
             .group
             .members
-            .resolve_peer_selector(selector)
+            .resolve_peer_prefix(selector)
     }
 
     /// Resolve `"self"` or a short / prefix endpoint id against every network's

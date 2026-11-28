@@ -1502,9 +1502,10 @@ pub(crate) async fn cmd_identityof(peer: &str, hostname: Option<&str>) -> Result
     })
 }
 
-/// Resolve a joined hostname to `(identity, paired)` on one network: self matches
-/// by device identity; a peer prefers its user identity when paired, else its
-/// device endpoint id. Shared by `ray identityof` and `ray alias set`.
+/// Resolve a joined hostname or local alias to `(identity, paired)` on one
+/// network: self matches by device identity; a peer prefers its user identity
+/// when paired, else its device endpoint id; local aliases resolve directly to
+/// their stored identity. Shared by `ray identityof` and `ray alias set`.
 pub(crate) fn resolve_host_identity(
     net: &ipc::NetworkStatus,
     self_id: &EndpointId,
@@ -1512,14 +1513,22 @@ pub(crate) fn resolve_host_identity(
 ) -> Option<(EndpointId, bool)> {
     if net.my_hostname.as_deref() == Some(hostname) {
         Some((*self_id, false))
+    } else if let Some(peer) = net
+        .peers
+        .iter()
+        .find(|p| p.hostname.as_deref() == Some(hostname))
+    {
+        Some(match peer.user_identity {
+            Some(u) => (u, true),
+            None => (peer.endpoint_id, false),
+        })
+    } else if let Some(aliased) = net.aliases.get(hostname)
+        && let Ok(id) = aliased.parse::<EndpointId>()
+    {
+        let paired = net.peers.iter().any(|p| p.user_identity == Some(id));
+        Some((id, paired))
     } else {
-        net.peers
-            .iter()
-            .find(|p| p.hostname.as_deref() == Some(hostname))
-            .map(|p| match p.user_identity {
-                Some(u) => (u, true),
-                None => (p.endpoint_id, false),
-            })
+        None
     }
 }
 
@@ -2106,6 +2115,33 @@ networks:
         let error =
             host_identity_matches(&networks, &self_id, "missing-host", Some("n")).unwrap_err();
         assert!(error.to_string().contains("not currently joined on 'n'"));
+    }
+
+    #[test]
+    fn identityof_resolves_local_aliases() {
+        let self_id = iroh::SecretKey::generate().public();
+        let user_id = iroh::SecretKey::generate().public();
+        let remote = peer("laptop", Some(user_id));
+        let mut n = net(Some("coord"), vec![remote]);
+        n.aliases.insert("alice".into(), user_id.to_string());
+        let offline_id = iroh::SecretKey::generate().public();
+        n.aliases.insert("offline".into(), offline_id.to_string());
+        // A real joined hostname takes precedence over an alias of the same name.
+        n.aliases.insert("laptop".into(), offline_id.to_string());
+
+        let networks = [n];
+        let matched = host_identity_matches(&networks, &self_id, "alice", None).unwrap();
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].identity, user_id);
+        assert!(matched[0].paired);
+
+        let scoped = host_identity_matches(&networks, &self_id, "offline", Some("n")).unwrap();
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].identity, offline_id);
+        assert!(!scoped[0].paired);
+
+        let host_wins = host_identity_matches(&networks, &self_id, "laptop", Some("n")).unwrap();
+        assert_eq!(host_wins[0].identity, user_id);
     }
 
     #[test]

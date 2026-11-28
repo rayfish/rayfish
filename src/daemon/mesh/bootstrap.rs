@@ -701,6 +701,7 @@ async fn build_daemon_inner(
     // embedder gets them too.
     tokio::spawn(Arc::clone(&registry).run_unpair_requests());
     tokio::spawn(Arc::clone(&registry).run_unpair_notices());
+    tokio::spawn(Arc::clone(&registry).run_pending_admin_grants());
 
     // Idle teardown is per-connection now: each `MeshConnection` closes itself when
     // it goes idle (see its run loop), gated on `on_demand` + the peer advertising

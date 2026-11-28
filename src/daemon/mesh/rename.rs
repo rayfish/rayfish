@@ -86,8 +86,8 @@ pub(crate) async fn drain_pending_rename(
         // A dial to this coordinator already in flight is shared, not repeated.
         match registry.connect_mesh_peer(m.identity).await {
             Ok(DialedPeer { conn, .. }) => {
-                if let Ok((mut send, _recv)) = conn.open_bi().await {
-                    let _ = control::send_msg(
+                if let Ok((mut send, mut recv)) = conn.open_bi().await {
+                    let sent = control::send_msg(
                         &mut send,
                         Some(net_pubkey),
                         &ControlMsg::MeshHello {
@@ -97,12 +97,24 @@ pub(crate) async fn drain_pending_rename(
                         },
                     )
                     .await;
-                    tracing::info!(
-                        network = %network_name,
-                        coordinator = %m.identity.fmt_short(),
-                        hostname = %pending,
-                        "re-sent pending rename to coordinator"
-                    );
+                    if sent.is_ok() {
+                        // Keep the connection alive until the coordinator reads
+                        // MeshHello and replies (Welcome / JoinPending / etc.):
+                        // dropping a freshly dialed, unregistered Connection
+                        // immediately after send_msg can close it before the
+                        // peer accepts the stream.
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(10),
+                            control::recv_msg(&mut recv),
+                        )
+                        .await;
+                        tracing::info!(
+                            network = %network_name,
+                            coordinator = %m.identity.fmt_short(),
+                            hostname = %pending,
+                            "re-sent pending rename to coordinator"
+                        );
+                    }
                 }
             }
             Err(e) => {

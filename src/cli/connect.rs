@@ -275,6 +275,10 @@ struct AdminOutput {
     id: String,
     #[serde(rename = "self")]
     self_node: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pending: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hostname: Option<String>,
 }
 
 impl DisplayOut for AdminsOutput {
@@ -285,15 +289,29 @@ impl DisplayOut for AdminsOutput {
             println!();
             let mut rows = Vec::new();
             for a in &self.0 {
-                let (glyph, tag) = if a.self_node {
-                    (style::dot_online(), style::marker("this device"))
+                let (plain_dot, glyph, plain_tag, tag) = if a.self_node {
+                    (
+                        "●",
+                        style::dot_online(),
+                        "·this device·",
+                        style::marker("this device"),
+                    )
+                } else if a.pending {
+                    (
+                        "○",
+                        style::dot_offline(),
+                        "·pending·",
+                        style::marker("pending"),
+                    )
                 } else {
-                    (style::dot_offline(), String::new())
+                    ("●", style::dot_idle(), "", String::new())
                 };
+                let name = a.hostname.as_deref().unwrap_or("");
                 rows.push(vec![
-                    layout::Cell::new("●", glyph),
+                    layout::Cell::new(plain_dot, glyph),
                     layout::Cell::new(a.id.clone(), style::value(&a.id)),
-                    layout::Cell::new(if a.self_node { "this device" } else { "" }, tag),
+                    layout::Cell::new(name, style::value(name)),
+                    layout::Cell::new(plain_tag, tag),
                 ]);
             }
             print!("{}", indent(&layout::columns(&rows, 2), 2));
@@ -446,6 +464,10 @@ pub(crate) async fn ipc_admin(network: &str, action: AdminAction) -> Result<()> 
             network: network.to_string(),
             identity,
         },
+        AdminAction::Cancel { identity } => ipc::IpcMessage::AdminCancel {
+            network: network.to_string(),
+            identity,
+        },
         AdminAction::List => ipc::IpcMessage::AdminList {
             network: network.to_string(),
         },
@@ -459,6 +481,8 @@ pub(crate) async fn ipc_admin(network: &str, action: AdminAction) -> Result<()> 
                     .map(|admin| AdminOutput {
                         id: admin.short_id,
                         self_node: admin.self_node,
+                        pending: admin.pending,
+                        hostname: admin.hostname,
                     })
                     .collect(),
             ))?;

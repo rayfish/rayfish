@@ -331,6 +331,12 @@ pub struct NetworkConfig {
     /// verifiable roster. Never published in the GroupBlob.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub admins: Vec<EndpointId>,
+    /// Identities queued to receive the per-network secret key as soon as a
+    /// live mesh connection to them is established (`ray admin add`). Persisted
+    /// across restarts and cleared once the peer confirms saving the key or is
+    /// no longer a member of the network.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_admins: Vec<EndpointId>,
     /// This is an auto-minted 2-peer "direct connection" network (`ray connect`),
     /// not a user-created mesh. Tagged so `ray status` can label it `[direct]`
     /// and suppress its (non-shareable) room id.
@@ -565,6 +571,7 @@ pub(crate) fn empty_network_config(name: &str) -> NetworkConfig {
         auto_accept_firewall: false,
         auto_accept_files: true,
         admins: vec![],
+        pending_admins: vec![],
         direct: false,
         direct_peer: None,
         ssh_allow: vec![],

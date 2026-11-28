@@ -451,13 +451,20 @@ pub enum IpcMessage {
         id: String,
     },
     /// Coordinator-only: grant the per-network secret key to a member, making it
-    /// a co-coordinator (can publish / suggest firewall rules).
+    /// a co-coordinator (can publish / suggest firewall rules). Queues for
+    /// delivery when the peer is not currently connected.
     AdminAdd {
         network: String,
         identity: String,
     },
+    /// Coordinator-only: cancel a queued admin grant that has not yet been
+    /// delivered.
+    AdminCancel {
+        network: String,
+        identity: String,
+    },
     /// List the identities this coordinator has granted the network key to
-    /// (plus itself). Open read.
+    /// (plus itself and any queued grants). Open read.
     AdminList {
         network: String,
     },
@@ -848,6 +855,12 @@ pub struct AdminInfo {
     pub short_id: String,
     /// `true` if this is the local node.
     pub self_node: bool,
+    /// `true` if the grant is queued and awaiting delivery on next connection.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
+    /// Roster hostname or local alias, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
 }
 
 /// One of this user's paired secondary devices (reply to `ListPairedDevices`),

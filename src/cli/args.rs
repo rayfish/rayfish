@@ -807,15 +807,22 @@ pub(crate) enum ControllerAction {
 
 #[derive(Subcommand)]
 pub(crate) enum AdminAction {
-    /// Grant the network key to a member
+    /// Grant the network key to a member (queues if offline)
     Add {
-        /// Member hostname, mesh IP, short id, or full identity
+        /// Member hostname, local alias, mesh IP, short id, or full identity
+        #[arg(add = complete::peers())]
+        identity: String,
+    },
+    /// Cancel a queued admin grant before it is delivered
+    #[command(visible_aliases = ["rm", "del"])]
+    Cancel {
+        /// Member hostname, local alias, mesh IP, short id, or full identity
         #[arg(add = complete::peers())]
         identity: String,
     },
     /// List this network's key-holders
     ///
-    /// The local node, plus every member granted the key.
+    /// The local node, plus every member granted or queued for the key.
     #[command(visible_alias = "ls")]
     List,
 }

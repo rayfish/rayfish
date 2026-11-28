@@ -405,6 +405,18 @@ fn peer_candidates(current: &OsStr, filter: PeerFilter) -> Vec<CompletionCandida
             Some((name, format!("{}, {}", peer.ipv6, peer.state)))
         })
         .collect();
+    if matches!(filter, PeerFilter::Any) {
+        for net in networks
+            .iter()
+            .filter(|net| named.is_none_or(|name| name == net.name))
+        {
+            for (alias, identity) in &net.aliases {
+                if !found.iter().any(|(name, _)| name == alias) {
+                    found.push((alias.clone(), format!("alias for {identity}")));
+                }
+            }
+        }
+    }
     // The same device is on the roster of every network it shares with us, and
     // a list that repeats a hostname three times is worse than useless.
     found.sort();

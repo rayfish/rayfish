@@ -1350,6 +1350,7 @@ mod persist_config_tests {
             auto_accept_firewall: true,
             auto_accept_files: true,
             admins: vec![],
+            pending_admins: vec![],
             direct: false,
             direct_peer: None,
             ssh_allow: vec![],

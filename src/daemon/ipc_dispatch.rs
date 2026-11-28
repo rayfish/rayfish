@@ -834,6 +834,9 @@ impl Daemon {
             IpcMessage::AdminAdd { network, identity } => {
                 self.registry.admin_add(&network, &identity).await
             }
+            IpcMessage::AdminCancel { network, identity } => {
+                self.registry.admin_cancel(&network, &identity)
+            }
             IpcMessage::AdminList { network } => self.registry.admin_list(&network),
             IpcMessage::Connect { peer, hostname } => reply(self.connect(&peer, hostname).await),
             IpcMessage::Connections => IpcMessage::PendingRequests {
