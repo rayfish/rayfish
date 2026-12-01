@@ -35,11 +35,10 @@ import xyz.rayfish.android.ui.userMessage
 
 @Composable
 fun NetworkDetailScreen(
-    detail: NetworkDetail,
-    orderedGroups: List<String> = emptyList(),
-    onBack: () -> Unit, onToast: (String) -> Unit,
+    detail: NetworkDetail, onBack: () -> Unit, onToast: (String) -> Unit,
     onChanged: () -> Unit, onLeft: () -> Unit,
     onOpenGeneralFirewall: () -> Unit = {},
+    orderedGroups: List<String> = emptyList(),
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
