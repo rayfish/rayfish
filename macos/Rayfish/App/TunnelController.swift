@@ -30,11 +30,14 @@ final class TunnelController: ObservableObject {
     @Published var firewallReturnToNetworks = false
     @Published private(set) var toastMessage: String?
 
-    private let fileHandoff = FileHandoff()
+    private let backend: any TunnelBackend
+    private let fileHandoff: FileHandoff
     private var deliveredFiles: [FileHandoff.Delivered]
     private var deliveryTask: Task<Void, Never>?
     /// The last status from the extension, before `FileHandoff.present`.
     private var providerStatus: ProviderStatus?
+
+    var supportsSystemServices: Bool { backend.supportsSystemServices }
 
     /// What the UI shows. Kept separate from `status` because assigning a
     /// `@Published` property inside its own `didSet` recurses until the
@@ -45,9 +48,13 @@ final class TunnelController: ObservableObject {
         get { presentedStatus }
         set {
             providerStatus = newValue
-            presentedStatus = FileHandoff.present(newValue, delivered: deliveredFiles, incoming: fileHandoff.incoming)
-            notifications.update(presentedStatus)
-            deliverReceivedFiles()
+            if backend.supportsSystemServices {
+                presentedStatus = FileHandoff.present(newValue, delivered: deliveredFiles, incoming: fileHandoff.incoming)
+                notifications.update(presentedStatus)
+                deliverReceivedFiles()
+            } else {
+                presentedStatus = newValue
+            }
         }
     }
     @Published private(set) var firewall: ProviderFirewallState?
@@ -81,8 +88,12 @@ final class TunnelController: ObservableObject {
         }
     }
 
-    init() {
-        deliveredFiles = fileHandoff.savedDelivered()
+    init(backend: (any TunnelBackend)? = nil,
+         fileHandoff: FileHandoff = FileHandoff()) {
+        let resolved = backend ?? ExtensionBackend()
+        self.backend = resolved
+        self.fileHandoff = fileHandoff
+        deliveredFiles = resolved.supportsSystemServices ? fileHandoff.savedDelivered() : []
     }
 
     deinit {
@@ -125,21 +136,28 @@ final class TunnelController: ObservableObject {
         guard !didStart else { return }
         didStart = true
         let started = DispatchTime.now().uptimeNanoseconds
-        startNetworkMonitoring()
-        Task { await notifications.requestAuthorization() }
+        if backend.supportsSystemServices {
+            startNetworkMonitoring()
+            Task { await notifications.requestAuthorization() }
+        }
         refreshLaunchAtLogin()
         RayfishLog.app.info("Starting Rayfish build \(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "unknown", privacy: .public)")
         do {
-            let manager = try await TunnelPreferences.load()
+            let current = try await backend.currentStatus()
             RayfishLog.startup("initial preferences loaded", since: started, logger: RayfishLog.app)
-            let needsImport = LegacyDaemon.isInstalled
+            let needsImport = backend.supportsSystemServices
+                && LegacyDaemon.isInstalled
                 && !UserDefaults.standard.bool(forKey: Self.migrationCompletedKey)
-            let reconnectAfterUpdate = UserDefaults.standard.bool(forKey: Self.reconnectAfterUpdateKey)
-            UserDefaults.standard.removeObject(forKey: Self.reconnectAfterUpdateKey)
-            wantsConnection = reconnectAfterUpdate || needsImport || launchAtLoginEnabled
-                || manager?.connection.status == .connected
-                || manager?.connection.status == .connecting
-                || manager?.connection.status == .reasserting
+            let reconnectAfterUpdate = backend.supportsSystemServices
+                && UserDefaults.standard.bool(forKey: Self.reconnectAfterUpdateKey)
+            if backend.supportsSystemServices {
+                UserDefaults.standard.removeObject(forKey: Self.reconnectAfterUpdateKey)
+            }
+            wantsConnection = backend.connectsOnStartup
+                || reconnectAfterUpdate || needsImport || launchAtLoginEnabled
+                || current == .connected
+                || current == .connecting
+                || current == .reasserting
             if wantsConnection {
                 // Activation replaces an older extension before using its command service.
                 await connect()
@@ -190,7 +208,7 @@ final class TunnelController: ObservableObject {
                 catch { return }
                 guard let self, self.wantsConnection, self.networkAvailable,
                       !self.isQuitting else { return }
-                let current = (try? await TunnelPreferences.load())?.connection.status ?? .disconnected
+                let current = (try? await self.backend.currentStatus()) ?? .disconnected
                 self.connectionStatus = current
                 if current == .connected || current == .connecting || current == .reasserting {
                     return
@@ -207,16 +225,16 @@ final class TunnelController: ObservableObject {
         isRefreshing = true
         defer { isRefreshing = false }
         do {
-            let manager = try await TunnelPreferences.load()
+            let current = try await backend.currentStatus()
             guard !isLoading, !isQuitting else { return }
-            connectionStatus = manager?.connection.status ?? .disconnected
+            connectionStatus = current
             guard isConnected else { status = nil; firewall = nil; clearMachines(); return }
-            let response = try await TunnelIPC.request(ProviderRequest(action: .status))
+            let response = try await backend.request(ProviderRequest(action: .status))
             guard !isLoading, !isQuitting else { return }
             status = response.status
             if let firewall = response.firewall { self.firewall = firewall }
-            if status?.needsTCPHelper == true { try SSHHelper.register() }
-            error = status?.needsTCPHelper == true ? SSHHelper.approvalMessage : nil
+            if backend.supportsSystemServices, status?.needsTCPHelper == true { try SSHHelper.register() }
+            error = (backend.supportsSystemServices && status?.needsTCPHelper == true) ? SSHHelper.approvalMessage : nil
             if Date().timeIntervalSince(lastMachinesRefresh) >= 30 { refreshMachines() }
         } catch {
             if !isLoading, !isQuitting { self.error = error.localizedDescription }
@@ -230,58 +248,38 @@ final class TunnelController: ObservableObject {
         RayfishLog.app.info("Starting VPN connection attempt")
         isLoading = true
         error = nil
-        activity = "Activating the Rayfish network extension..."
+        clearMachines()
         defer { isLoading = false; activity = nil }
         do {
-            let installer = SystemExtensionInstaller(identifier: TunnelPreferences.providerIdentifier)
-            installer.onNeedsUserApproval = { [weak self] in
-                self?.activity = "Enable Rayfish Tunnel in System Settings > General > Login Items & Extensions > Network Extensions to continue."
-            }
-            try await installer.install()
-            RayfishLog.startup("extension activated", since: started, logger: RayfishLog.app)
-            guard !isQuitting else { return }
-            activity = "Connecting..."
-            if let current = try await TunnelPreferences.load(),
-               current.connection.status == .connected || current.connection.status == .connecting
-                   || current.connection.status == .reasserting,
-               TunnelOwner.uid(in: (current.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration) != getuid() {
-                try await stopTunnel()
-                RayfishLog.startup("previous tunnel stopped", since: started, logger: RayfishLog.app)
-            }
-            let manager = try await TunnelPreferences.configured()
-            RayfishLog.startup("tunnel preferences configured", since: started, logger: RayfishLog.app)
-            guard !isQuitting else { return }
-            let monitor = TunnelConnectionMonitor(connection: manager.connection)
-            if manager.connection.status != .connected && manager.connection.status != .connecting
-                && manager.connection.status != .reasserting {
-                try manager.connection.startVPNTunnel()
-            }
-            RayfishLog.startup("waiting for VPN connection", since: started, logger: RayfishLog.app)
-            connectionStatus = .connecting
-            do {
-                try await monitor.wait(onStatus: { self.connectionStatus = $0 })
-            } catch TunnelIPCError.unavailable {
-                try await manager.connection.fetchLastDisconnectError()
-                throw TunnelIPCError.unavailable
-            }
+            try await backend.connect(
+                onActivity: { [weak self] in self?.activity = $0 },
+                onStatus: { [weak self] in self?.connectionStatus = $0 },
+                isQuitting: { [weak self] in self?.isQuitting ?? true }
+            )
             guard !isQuitting else { return }
             RayfishLog.startup("VPN connected", since: started, logger: RayfishLog.app)
-            let response = try await TunnelIPC.request(ProviderRequest(action: .status))
+            let response = try await backend.request(ProviderRequest(action: .status))
             RayfishLog.startup("initial status received", since: started, logger: RayfishLog.app)
             status = response.status
             if let firewall = response.firewall { self.firewall = firewall }
-            if status?.needsTCPHelper == true {
+            if backend.supportsSystemServices, status?.needsTCPHelper == true {
                 try SSHHelper.register(openSettings: true)
                 error = SSHHelper.approvalMessage
             }
             refreshMachines()
-            UserDefaults.standard.set(true, forKey: Self.migrationCompletedKey)
+            if backend.supportsSystemServices {
+                UserDefaults.standard.set(true, forKey: Self.migrationCompletedKey)
+            }
             RayfishLog.startup("connection ready", since: started, logger: RayfishLog.app)
         } catch {
             guard !isQuitting else { return }
             RayfishLog.startup("connection attempt failed", since: started, logger: RayfishLog.app)
             self.error = error.localizedDescription
-            connectionStatus = (try? await TunnelPreferences.load())?.connection.status ?? .disconnected
+            connectionStatus = (try? await backend.currentStatus()) ?? .disconnected
+            if connectionStatus == .disconnected || connectionStatus == .invalid {
+                status = nil
+                firewall = nil
+            }
             scheduleReconnect()
         }
     }
@@ -308,7 +306,7 @@ final class TunnelController: ObservableObject {
         RayfishLog.app.info("Disconnecting before quit")
         do {
             try await stopTunnel()
-            if forUpdate {
+            if forUpdate, backend.supportsSystemServices {
                 UserDefaults.standard.set(resumeConnection, forKey: Self.reconnectAfterUpdateKey)
             }
             pollingTask?.cancel()
@@ -324,22 +322,11 @@ final class TunnelController: ObservableObject {
 
     private func stopTunnel() async throws {
         clearMachines()
-        let started = DispatchTime.now().uptimeNanoseconds
-        guard let manager = try await TunnelPreferences.load() else { return }
-        RayfishLog.app.info("Requesting VPN disconnect")
-        manager.connection.stopVPNTunnel()
-        for _ in 0..<100 {
-            connectionStatus = manager.connection.status
-            if connectionStatus == .disconnected || connectionStatus == .invalid {
-                status = nil
-                firewall = nil
-                let elapsedMs = (DispatchTime.now().uptimeNanoseconds - started) / 1_000_000
-                RayfishLog.app.info("VPN disconnected in \(elapsedMs) ms")
-                return
-            }
-            try await Task.sleep(nanoseconds: 100_000_000)
+        try await backend.disconnect(onStatus: { [weak self] in self?.connectionStatus = $0 })
+        if connectionStatus == .disconnected || connectionStatus == .invalid {
+            status = nil
+            firewall = nil
         }
-        throw TunnelIPCError.timedOut
     }
 
     func create(name: String?, hostname: String?, group: String? = nil) async -> Bool {
@@ -443,7 +430,8 @@ final class TunnelController: ObservableObject {
         isRefreshingMachines = true
         machinesTask = Task { [weak self] in
             do {
-                let response = try await TunnelIPC.request(ProviderRequest(action: .machines))
+                guard let backend = self?.backend else { return }
+                let response = try await backend.request(ProviderRequest(action: .machines))
                 guard !Task.isCancelled, let self, self.isConnected else { return }
                 guard let machines = response.machines else { throw TunnelIPCError.noResponse }
                 self.machines = machines.sorted { $0.hostname.localizedStandardCompare($1.hostname) == .orderedAscending }
@@ -468,12 +456,12 @@ final class TunnelController: ObservableObject {
     }
 
     func setSetting(_ setting: ProviderSetting, enabled: Bool) async {
-        if setting == .ssh, enabled {
+        if backend.supportsSystemServices, setting == .ssh, enabled {
             do { try SSHHelper.register(openSettings: true) }
             catch { self.error = error.localizedDescription; return }
         }
         guard await perform(ProviderRequest(action: .setSetting, setting: setting, enabled: enabled)) != nil else { return }
-        if setting == .ssh, enabled { error = SSHHelper.approvalMessage }
+        if backend.supportsSystemServices, setting == .ssh, enabled { error = SSHHelper.approvalMessage }
     }
 
     func selectExitNode(network: String, peer: String?) async {
@@ -487,6 +475,11 @@ final class TunnelController: ObservableObject {
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
+        guard backend.supportsSystemServices else {
+            launchAtLoginEnabled = enabled
+            error = nil
+            return
+        }
         let service = SMAppService.mainApp
         do {
             if enabled {
@@ -506,6 +499,7 @@ final class TunnelController: ObservableObject {
     }
 
     private func refreshLaunchAtLogin() {
+        guard backend.supportsSystemServices else { return }
         let status = SMAppService.mainApp.status
         launchAtLoginEnabled = status == .enabled || status == .requiresApproval
     }
@@ -557,15 +551,17 @@ final class TunnelController: ObservableObject {
         guard !isLoading, !isQuitting, receivingFileIDs.insert(file.transferId).inserted else { return }
         defer { receivingFileIDs.remove(file.transferId) }
         error = nil
-        let staging = await fileHandoff.stagingDirectory(for: directory, replace: replace)
+        let destination = backend.supportsSystemServices
+            ? await fileHandoff.stagingDirectory(for: directory, replace: replace)
+            : directory
         do {
             // Returns once the receive starts; status polling shows its progress.
-            let response = try await TunnelIPC.request(ProviderRequest(action: .acceptFile, fileId: file.transferId,
-                                                                      directory: staging.path, uid: getuid(), gid: getgid()))
+            let response = try await backend.request(ProviderRequest(action: .acceptFile, fileId: file.transferId,
+                                                                     directory: destination.path, uid: getuid(), gid: getgid()))
             guard isConnected, !isQuitting else { return }
             status = response.status
         } catch TunnelIPCError.provider(let message) {
-            await fileHandoff.forget(staging)
+            if backend.supportsSystemServices { await fileHandoff.forget(destination) }
             self.error = message
         } catch {
             // A lost reply can leave a receive running with this destination.
@@ -661,7 +657,7 @@ final class TunnelController: ObservableObject {
         isLoading = true
         defer { isLoading = false }
         do {
-            let response = try await TunnelIPC.request(request)
+            let response = try await backend.request(request)
             status = response.status
             if let firewall = response.firewall { self.firewall = firewall }
             error = nil

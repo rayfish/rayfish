@@ -56,6 +56,25 @@ another user. `ray down` puts the daemon on standby without killing it.
 For cross-compiling and remote deploys during development, see the `justfile`
 (`just cross`, `just deploy <ip>`, `just deploy-dev <ip>`).
 
+## macOS GUI development
+
+The full macOS app (`just macos-dev`, `just macos-release-install`) embeds a
+NetworkExtension packet tunnel that requires Apple Development signing on the
+Rayfish team. Contributors working on the SwiftUI app can run an ad-hoc signed
+preview build with no Apple team, entitlements, or Rust compilation:
+
+```bash
+just macos-preview        # build and open RayfishPreview with an in-memory mock backend
+just macos-ui-test        # run menu, form, and TunnelController tests
+```
+
+`RayfishPreview` starts connected with sample networks, peers, invitations,
+firewall suggestions, and incoming files, and adds a short delay to slow actions
+like Join so spinners and error states (enter `invalid` or `fail...` as an
+invite code) can be verified locally. End-to-end tunnel changes (packet
+forwarding, `.ray` DNS, exit nodes, IPv4 bridge) still require a team-signed
+build.
+
 ## Code conventions
 
 `AGENTS.md` maps the crates and records build commands and project conventions.

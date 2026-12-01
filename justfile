@@ -85,10 +85,16 @@ macos-ipc-test:
     target/macos-tests/tunnel-ipc-tests
 
 # Test live menu updates and closing the dashboard without touching the VPN.
-macos-ui-test: macos-network-test
+macos-ui-test: macos-network-test macos-controller-test
     mkdir -p target/macos-tests
     xcrun swiftc -parse-as-library macos/Shared/ProviderMessage.swift macos/Rayfish/App/RayfishTheme.swift macos/Rayfish/App/PeerRow.swift macos/Rayfish/App/FirewallView.swift macos/Rayfish/App/RayfishMenu.swift macos/Rayfish/App/RayfishWindow.swift macos/Rayfish/App/ShellCommandInstaller.swift macos/Tests/AppUITests.swift -o target/macos-tests/app-ui-tests
     target/macos-tests/app-ui-tests
+
+# Exercise TunnelController and MockBackend flows without touching the VPN.
+macos-controller-test:
+    mkdir -p target/macos-tests
+    xcrun swiftc -parse-as-library macos/Shared/ProviderMessage.swift macos/Shared/ProviderReply.swift macos/Shared/TunnelIPC.swift macos/Shared/LegacyDaemon.swift macos/Rayfish/App/RayfishTheme.swift macos/Rayfish/App/RayfishNotifications.swift macos/Rayfish/App/FileHandoff.swift macos/Rayfish/App/SSHHelper.swift macos/Rayfish/App/SystemExtensionInstaller.swift macos/Rayfish/App/TunnelPreferences.swift macos/Rayfish/App/TunnelBackend.swift macos/Rayfish/App/TunnelController.swift macos/Rayfish/App/FirewallView.swift macos/Rayfish/App/NetworkSheet.swift macos/Preview/MockBackend.swift macos/Tests/TunnelControllerTests.swift -o target/macos-tests/tunnel-controller-tests
+    target/macos-tests/tunnel-controller-tests
 
 # Check network form validation and persistent errors without the installed VPN.
 macos-network-test:
@@ -107,6 +113,29 @@ macos-handoff-test:
     mkdir -p target/macos-tests
     xcrun swiftc -parse-as-library macos/Shared/ProviderMessage.swift macos/Rayfish/App/FileHandoff.swift macos/Tests/FileHandoffTests.swift -o target/macos-tests/handoff-tests
     target/macos-tests/handoff-tests
+
+# Build and open the ad-hoc preview app (mock backend; no Apple team or Rust build needed).
+macos-preview:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ "$(uname)" != Darwin ]]; then
+        echo "just macos-preview must run on macOS" >&2
+        exit 1
+    fi
+    arch=$(uname -m)
+    xcodebuild -quiet -project macos/Rayfish.xcodeproj -scheme RayfishPreview -configuration Debug \
+        -destination "platform=macOS,arch=$arch" ARCHS="$arch" ONLY_ACTIVE_ARCH=YES \
+        -derivedDataPath target/macos-preview build
+    if pgrep -x RayfishPreview >/dev/null; then
+        osascript -e 'tell application id "com.rayfish.app.preview" to quit' || true
+        for _ in {1..10}; do
+            pgrep -x RayfishPreview >/dev/null || break
+            sleep 0.2
+        done
+    fi
+    app=target/macos-preview/Build/Products/Debug/RayfishPreview.app
+    echo "Built $app"
+    open "$app"
 
 # Build a locally testable app with automatic Apple Development signing.
 macos-dev:

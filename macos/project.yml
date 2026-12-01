@@ -33,8 +33,8 @@ settings:
       ENABLE_HARDENED_RUNTIME: YES
       CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
       OTHER_CODE_SIGN_FLAGS: "--timestamp"
-targets:
-  Rayfish:
+targetTemplates:
+  RayfishAppBase:
     type: application
     platform: macOS
     sources:
@@ -46,10 +46,19 @@ targets:
       - path: Shared
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.rayfish.app
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        CODE_SIGN_ENTITLEMENTS: Rayfish/Rayfish.entitlements
         INFOPLIST_FILE: Rayfish/Info.plist
+    dependencies:
+      - package: Sparkle
+      - sdk: UserNotifications.framework
+targets:
+  Rayfish:
+    templates:
+      - RayfishAppBase
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.rayfish.app
+        CODE_SIGN_ENTITLEMENTS: Rayfish/Rayfish.entitlements
       configs:
         Debug:
           CODE_SIGN_ENTITLEMENTS: Rayfish/RayfishDevelopment.entitlements
@@ -58,8 +67,6 @@ targets:
         Release:
           PROVISIONING_PROFILE_SPECIFIER: "$(RAYFISH_APP_PROFILE)"
     dependencies:
-      - package: Sparkle
-      - sdk: UserNotifications.framework
       - target: RayfishTunnelExtension
         embed: true
     postBuildScripts:
@@ -76,6 +83,20 @@ targets:
           if [ "$CODE_SIGNING_ALLOWED" != "NO" ]; then
             codesign --force --options runtime --timestamp --sign "$EXPANDED_CODE_SIGN_IDENTITY" "$destination"
           fi
+  RayfishPreview:
+    templates:
+      - RayfishAppBase
+    sources:
+      - path: Preview
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.rayfish.app.preview
+        PRODUCT_NAME: RayfishPreview
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) RAYFISH_PREVIEW"
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGN_ENTITLEMENTS: ""
+        OTHER_CODE_SIGN_FLAGS: ""
   RayfishTunnelExtension:
     type: system-extension
     productName: com.rayfish.app.tunnel

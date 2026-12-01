@@ -36,7 +36,11 @@ final class RayfishAppDelegate: NSObject, NSApplicationDelegate, @preconcurrency
               feed.hasPrefix("https://") else { return nil }
         return SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: self, userDriverDelegate: nil)
     }()
+    #if RAYFISH_PREVIEW
+    private let controller = TunnelController(backend: MockBackend())
+    #else
     private let controller = TunnelController()
+    #endif
     private var mainWindow: RayfishWindow?
     private var statusMenu: RayfishMenu?
     private var isTerminating = false
@@ -69,7 +73,9 @@ final class RayfishAppDelegate: NSObject, NSApplicationDelegate, @preconcurrency
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         _ = updaterController
-        controller.notifications.install()
+        if controller.supportsSystemServices {
+            controller.notifications.install()
+        }
         controller.notifications.onOpen = { [weak self] page in
             self?.controller.page = page
             self?.openMainWindow()
