@@ -36,6 +36,9 @@ enum Telemetry {
             options.tracesSampleRate = 0
             options.enableAutoPerformanceTracing = false
             options.enableAppHangTracking = false
+            options.enableWatchdogTerminationTracking = false
+            options.enableAutoSessionTracking = false
+            options.enableAutoBreadcrumbTracking = false
             options.enableSwizzling = false
             options.initialScope = { scope in
                 scope.setTag(value: Preferences.installId, key: "install_id")
