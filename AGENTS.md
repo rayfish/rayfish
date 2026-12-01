@@ -23,8 +23,10 @@ just apk                # ray-mobile + Kotlin bindings + debug APK (cargo-ndk, J
 just android-check      # compile the Android target in a container, no NDK
 tests/e2e.sh <scenario> # shell, not cargo; see tests/e2e/README.md
 just macos-dev         # signed local Debug app; requires macOS and Xcode
+just macos-preview     # ad-hoc signed SwiftUI preview app (mock backend, no Apple team or Rust build)
 just macos-test        # legacy daemon detection and migration
 just macos-ipc-test    # provider message concurrency, send failures, and timeouts
+just macos-controller-test # TunnelController and MockBackend flows, no VPN
 just macos-ui-test     # live menu updates and hide-on-close behavior, no VPN
 ```
 

@@ -229,6 +229,13 @@ jobs:
           xcodebuild -quiet -project macos/Rayfish.xcodeproj
           -target RayfishTunnelExtension -configuration Debug
           ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO build
+
+      - name: Build preview app
+        run: >-
+          xcodebuild -quiet -project macos/Rayfish.xcodeproj
+          -scheme RayfishPreview -configuration Debug
+          -destination platform=macOS,arch=arm64
+          ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO build
       # The iOS half of ray-mobile is `#[cfg(target_os = "ios")]` code that no
       # host build compiles.
       - name: Check iOS core and bindings
