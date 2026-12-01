@@ -230,6 +230,14 @@ impl ConnectService {
         hostname: Option<String>,
     ) -> OpResult<ConnectOutcome> {
         let peer = self.resolve_connect_target(peer).map_err(OpError::msg)?;
+        // Without `--hostname` the recipient would only see a hex id. Use the
+        // name this machine already answers to, for the request and the join.
+        let hostname = hostname.or_else(|| {
+            config::load()
+                .ok()
+                .and_then(|c| c.default_hostname)
+                .or_else(crate::hostname::system_hostname)
+        });
         self.connection_errors.remove(&peer);
         if let Some(name) = self.registry.existing_direct_network_with(&peer) {
             return Ok(ConnectOutcome::Done(Done(format!(
