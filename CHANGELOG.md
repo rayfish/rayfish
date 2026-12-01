@@ -4,6 +4,29 @@ All notable changes to Rayfish are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.20] - 2026-12-01
+
+### Added
+
+- `ray admin <network> cancel <peer>` to cancel a queued admin grant before it is delivered.
+- Local network groups (folder-style organization) on this device: create, rename, delete, and list groups via `ray group`, assign or unassign networks (`ray group assign <network> <group>`, `ray group unassign <network>`, `ray create/join --group`), and browse collapsible folders across `ray status`, the web dashboard, Windows, macOS (window, menu bar, and firewall sidebar), iOS, and Android.
+- Networks and groups now record a local `created_at` timestamp and sort by creation order by default across the CLI and all UIs.
+- `ray ssh allow '*' <peer>` (and `ray ssh deny '*' <peer>`) to authorize mesh SSH across all shared networks, including before any network is joined.
+- `ray ssh allow <network> <identity>` now accepts a full peer identity before that peer has joined the network.
+
+### Changed
+
+- `ray admin <network> add <peer>` now queues grants durably when the peer is not currently connected and delivers them asynchronously once a connection is established. `ray admin <network> list` shows member hostnames/aliases and marks queued grants as pending.
+- Local aliases set with `ray alias` now resolve in `ray identityof`, `ray admin`, other network-scoped peer commands, and shell tab completion.
+
+### Fixed
+
+- Retried hostname renames (`drain_pending_rename`) now wait for the coordinator's stream reply before dropping a newly dialed connection so the rename is not cut off before the coordinator reads it.
+- Connection requests now show the requester's machine name instead of only a hex id, even when `ray connect` was run without `--hostname`.
+- Starting Rayfish no longer waits several seconds per network for the Mainline DHT when the discovery relay has already answered.
+- macOS: joining a network from an invitation or a code no longer fails with a timeout when the coordinator takes more than 10 seconds to admit you.
+- macOS: hovering over a peer row no longer changes its height.
+
 ## [0.5.19] - 2026-11-26
 
 ### Fixed
@@ -3430,6 +3453,7 @@ First public release.
 - **Optional transports / export**: `--features tor` (Tor transport) and
   `--features otel` (OTLP span export).
 
+[0.5.20]: https://github.com/rayfish/rayfish/releases/tag/v0.5.20
 [0.5.19]: https://github.com/rayfish/rayfish/releases/tag/v0.5.19
 [0.5.18]: https://github.com/rayfish/rayfish/releases/tag/v0.5.18
 [0.5.14]: https://github.com/rayfish/rayfish/compare/v0.5.13...v0.5.14
