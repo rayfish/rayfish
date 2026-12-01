@@ -513,6 +513,7 @@ private struct NetworksView: View {
     @State private var networkAction: NetworkAction?
     @State private var inviteCode: String?
     @State private var leavingNetwork: ProviderNetwork?
+    @State private var joiningInvitations: Set<String> = []
     @State private var renamingNetwork: ProviderNetwork?
     @State private var sendingInvite: ProviderNetwork?
     @State private var peerFirewallDraft: FirewallDraftRule?
@@ -892,11 +893,25 @@ private struct NetworksView: View {
                                     .lineLimit(1).truncationMode(.middle)
                             }
                             Spacer()
+                            let joining = joiningInvitations.contains(invitation.id)
                             Button("Decline and block", role: .destructive) { Task { await controller.declineInvitation(id: invitation.id) } }
                                 .buttonStyle(RayfishButtonStyle(kind: .danger, size: .compact))
                                 .help("Decline and block the sender. Unblock it in Settings.")
-                            Button("Join") { Task { await controller.acceptInvitation(id: invitation.id) } }
+                                .disabled(controller.isLoading)
+                            if joining {
+                                ProgressView().controlSize(.small).padding(.horizontal, 12)
+                                    .help("Joining \(invitation.network)")
+                            } else {
+                                Button("Join") {
+                                    joiningInvitations.insert(invitation.id)
+                                    Task {
+                                        await controller.acceptInvitation(id: invitation.id)
+                                        joiningInvitations.remove(invitation.id)
+                                    }
+                                }
                                 .buttonStyle(RayfishButtonStyle(kind: .primary, size: .compact))
+                                .disabled(controller.isLoading)
+                            }
                         }
                         .padding(14)
                     }
