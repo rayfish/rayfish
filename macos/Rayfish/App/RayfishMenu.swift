@@ -62,24 +62,39 @@ final class RayfishMenu: NSObject, NSMenuDelegate {
             items.append(copy)
             items.append(separator("address-end"))
             items.append(item("Networks"))
-            if status.networks.isEmpty { items.append(item("No networks yet")) }
-            for network in status.networks {
-                let entry = item("\(network.name) (\(network.peers.count) devices)", id: "network:\(network.name)")
-                entry.isEnabled = true
-                let peers = NSMenu()
-                peers.autoenablesItems = false
-                peers.addItem(item("\(network.hostname).\(network.name).ray", id: "hostname"))
-                peers.addItem(separator("hostname-end"))
-                for peer in network.peers {
-                    let entry = item("\(peer.hostname) (\(peer.state))", action: #selector(copyAddress(_:)), id: "peer:\(peer.ipv6)")
-                    entry.representedObject = peer.domain(in: network.name)
-                    entry.toolTip = "Copy \(peer.domain(in: network.name))"
-                    entry.image = NSImage(systemSymbolName: peer.state == "idle" ? "circle" : "circle.fill",
-                                          accessibilityDescription: peer.state)
-                    peers.addItem(entry)
+            let groups = status.orderedGroups
+            if status.networks.isEmpty && groups.isEmpty {
+                items.append(item("No networks yet"))
+            } else if groups.isEmpty {
+                for network in status.networks {
+                    items.append(networkMenuItem(network))
                 }
-                entry.submenu = peers
-                items.append(entry)
+            } else {
+                for groupName in groups {
+                    let members = status.networks.filter {
+                        $0.group?.caseInsensitiveCompare(groupName) == .orderedSame
+                    }
+                    let groupEntry = item("\(groupName) (\(members.count))", id: "group:\(groupName)")
+                    groupEntry.isEnabled = true
+                    let groupMenu = NSMenu()
+                    groupMenu.autoenablesItems = false
+                    if members.isEmpty {
+                        groupMenu.addItem(item("No networks", id: "group-empty:\(groupName)"))
+                    } else {
+                        for network in members {
+                            groupMenu.addItem(networkMenuItem(network))
+                        }
+                    }
+                    groupEntry.submenu = groupMenu
+                    items.append(groupEntry)
+                }
+                let ungrouped = status.networks.filter { $0.group == nil }
+                if !ungrouped.isEmpty {
+                    items.append(separator("groups-ungrouped-sep"))
+                    for network in ungrouped {
+                        items.append(networkMenuItem(network))
+                    }
+                }
             }
             items.append(separator("exit-start"))
             let exit = item("Exit Node", id: "exit-node")
@@ -157,6 +172,25 @@ final class RayfishMenu: NSObject, NSMenuDelegate {
                 menu.insertItem(current, at: index)
             }
         }
+    }
+
+    private func networkMenuItem(_ network: ProviderNetwork) -> NSMenuItem {
+        let entry = item("\(network.name) (\(network.peers.count) devices)", id: "network:\(network.name)")
+        entry.isEnabled = true
+        let peers = NSMenu()
+        peers.autoenablesItems = false
+        peers.addItem(item("\(network.hostname).\(network.name).ray", id: "hostname"))
+        peers.addItem(separator("hostname-end"))
+        for peer in network.peers {
+            let peerEntry = item("\(peer.hostname) (\(peer.state))", action: #selector(copyAddress(_:)), id: "peer:\(peer.ipv6)")
+            peerEntry.representedObject = peer.domain(in: network.name)
+            peerEntry.toolTip = "Copy \(peer.domain(in: network.name))"
+            peerEntry.image = NSImage(systemSymbolName: peer.state == "idle" ? "circle" : "circle.fill",
+                                      accessibilityDescription: peer.state)
+            peers.addItem(peerEntry)
+        }
+        entry.submenu = peers
+        return entry
     }
 
     private func separator(_ id: String) -> NSMenuItem {

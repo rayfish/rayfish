@@ -122,6 +122,17 @@ fn network_keys_keep_the_exact_wording_their_handlers_printed() {
         net_set_message(&net, "gaming", NetworkKey::EphemeralTtl),
         "ephemeral policy on 'gaming' disabled"
     );
+
+    net.group = Some("Company A".to_string());
+    assert_eq!(
+        net_set_message(&net, "gaming", NetworkKey::Group),
+        "network 'gaming' assigned to group 'Company A'"
+    );
+    net.group = None;
+    assert_eq!(
+        net_set_message(&net, "gaming", NetworkKey::Group),
+        "network 'gaming' removed from its group"
+    );
 }
 
 /// None of the live-effect keys may claim a restart is needed: the firewall

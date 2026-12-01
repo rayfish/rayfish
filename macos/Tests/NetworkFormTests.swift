@@ -24,12 +24,12 @@ final class TunnelController: ObservableObject {
         }
     }
 
-    func create(name: String?, hostname: String?) async -> Bool {
-        await perform(ProviderRequest(action: .create, name: name, hostname: hostname))
+    func create(name: String?, hostname: String?, group: String? = nil) async -> Bool {
+        await perform(ProviderRequest(action: .create, name: name, group: group, hostname: hostname))
     }
 
-    func join(code: String, hostname: String?) async -> Bool {
-        await perform(ProviderRequest(action: .join, code: code, hostname: hostname))
+    func join(code: String, hostname: String?, group: String? = nil) async -> Bool {
+        await perform(ProviderRequest(action: .join, group: group, code: code, hostname: hostname))
     }
 
     private func perform(_ request: ProviderRequest) async -> Bool {

@@ -489,6 +489,15 @@ impl Daemon {
             }
         }
 
+        statuses.sort_by_key(|n| config::network_sort_key(n.created_at, &n.name));
+        inactive_networks.sort_by_key(|n| {
+            config::network_sort_key(n.saved.as_ref().and_then(|s| s.created_at), &n.name)
+        });
+        let network_groups = saved
+            .as_ref()
+            .map(config::effective_network_groups)
+            .unwrap_or_default();
+
         NodeStatus {
             endpoint_id: self.transport.endpoint.id(),
             mdns_enabled: self.mdns.enabled(),
@@ -525,6 +534,7 @@ impl Daemon {
                 .into_iter()
                 .filter(|p| p.shared_network.is_none())
                 .collect(),
+            network_groups,
         }
     }
 
@@ -552,6 +562,8 @@ impl Daemon {
             .map(|n| n.aliases.clone())
             .unwrap_or_default();
         let ephemeral_ttl_secs = net_cfg.as_ref().and_then(|n| n.ephemeral_ttl_secs);
+        let group = net_cfg.as_ref().and_then(|n| n.group.clone());
+        let created_at = net_cfg.as_ref().and_then(|n| n.created_at);
         // Resolve a mesh address back to its `.ray` hostname via the DNS snapshot,
         // matching on the address derived from the member's identity.
         let lookup_hostname = |id: EndpointId| {
@@ -588,6 +600,8 @@ impl Daemon {
                         my_exit_node: None,
                         exit_offering: false,
                         incompatible: h.incompatible.clone(),
+                        group,
+                        created_at,
                     };
                 }
             };
@@ -702,6 +716,8 @@ impl Daemon {
             // it fails the ALPN gate, so the network is present but carries no
             // traffic, and status has to say so rather than render it healthy.
             incompatible: h.incompatible.clone(),
+            group,
+            created_at,
         }
     }
 
@@ -1498,6 +1514,8 @@ pub(crate) fn saved_network_status(
         my_exit_node: None,
         exit_offering: false,
         incompatible: None,
+        group: net.group.clone(),
+        created_at: net.created_at,
     }
 }
 

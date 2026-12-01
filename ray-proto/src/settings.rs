@@ -125,6 +125,7 @@ setting_keys! {
         AutoAcceptFirewall = "net.auto-accept-firewall", "install coordinator-suggested rules without review (on|off)";
         AutoAcceptFiles = "net.auto-accept-files", "auto-accept file offers from your own devices (on|off)";
         EphemeralTtl = "net.ephemeral-ttl", "coordinator: drop members offline longer than N seconds (>=3600, empty to disable)";
+        Group = "net.group", "local folder/group for organizing this network (empty to ungroup)";
     }
 }
 

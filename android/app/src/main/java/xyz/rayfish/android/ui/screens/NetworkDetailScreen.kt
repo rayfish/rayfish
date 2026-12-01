@@ -35,7 +35,9 @@ import xyz.rayfish.android.ui.userMessage
 
 @Composable
 fun NetworkDetailScreen(
-    detail: NetworkDetail, onBack: () -> Unit, onToast: (String) -> Unit,
+    detail: NetworkDetail,
+    orderedGroups: List<String> = emptyList(),
+    onBack: () -> Unit, onToast: (String) -> Unit,
     onChanged: () -> Unit, onLeft: () -> Unit,
     onOpenGeneralFirewall: () -> Unit = {},
 ) {
@@ -46,6 +48,7 @@ fun NetworkDetailScreen(
     var sendingInvite by rememberSaveable { mutableStateOf(false) }
     var editing by rememberSaveable { mutableStateOf(false) }
     var hostnameInput by rememberSaveable { mutableStateOf("") }
+    var movingGroup by rememberSaveable { mutableStateOf(false) }
     var firewall by remember { mutableStateOf<uniffi.ray_mobile.FirewallStateInfo?>(null) }
     var showAddRule by rememberSaveable { mutableStateOf(false) }
     var addRulePeerId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -79,6 +82,13 @@ fun NetworkDetailScreen(
                 TextButton(onClick = { hostnameInput = detail.hostname; editing = true }) {
                     val hostnameShown = detail.hostname.ifEmpty { stringResource(R.string.action_set) }
                     Text(stringResource(R.string.hostname_edit, hostnameShown), fontFamily = PlexMono, fontSize = 14.sp, color = Rf.Rose400)
+                }
+            }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(stringResource(R.string.label_group), fontFamily = Chakra, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = Rf.Heading)
+                TextButton(onClick = { movingGroup = true }) {
+                    val groupShown = detail.group?.takeIf { it.isNotBlank() } ?: stringResource(R.string.label_ungrouped)
+                    Text(stringResource(R.string.hostname_edit, groupShown), fontFamily = PlexMono, fontSize = 14.sp, color = Rf.Rose400)
                 }
             }
             val addr = detail.hostname.takeIf { it.isNotEmpty() }?.let { "$it.${detail.name}.ray" }
@@ -302,6 +312,42 @@ fun NetworkDetailScreen(
             onDismiss = { sendingInvite = false },
             onToast = onToast,
         ) { recipient -> NodeHolder.get(context).sendInvite(detail.name, recipient) }
+    }
+    if (movingGroup) {
+        MoveNetworkGroupSheet(
+            network = detail,
+            orderedGroups = orderedGroups,
+            onDismiss = { movingGroup = false },
+            onSelectGroup = { targetGroup ->
+                movingGroup = false
+                scope.launch {
+                    try {
+                        withContext(Dispatchers.IO) { NodeHolder.get(context).setNetworkGroup(detail.name, targetGroup) }
+                        onChanged()
+                        if (targetGroup == null) onToast(context.getString(R.string.toast_network_ungrouped, detail.name))
+                        else onToast(context.getString(R.string.toast_network_moved, detail.name, targetGroup))
+                    } catch (t: Throwable) {
+                        onToast(context.getString(R.string.error_failed, t.userMessage))
+                    }
+                }
+            },
+            onCreateAndMove = { newGroup ->
+                movingGroup = false
+                scope.launch {
+                    try {
+                        withContext(Dispatchers.IO) {
+                            val node = NodeHolder.get(context)
+                            node.createNetworkGroup(newGroup)
+                            node.setNetworkGroup(detail.name, newGroup)
+                        }
+                        onChanged()
+                        onToast(context.getString(R.string.toast_network_moved, detail.name, newGroup))
+                    } catch (t: Throwable) {
+                        onToast(context.getString(R.string.error_failed, t.userMessage))
+                    }
+                }
+            },
+        )
     }
     inviteCode?.let { code -> QrCodeSheet(stringResource(R.string.invite_sheet_title), code, context) { inviteCode = null } }
 }

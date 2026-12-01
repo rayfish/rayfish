@@ -15,7 +15,7 @@ use std::sync::RwLock;
 // Only the test-only `CONFIG_ENV_LOCK` holds one.
 #[cfg(test)]
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use iroh::{EndpointId, SecretKey};
@@ -418,6 +418,244 @@ fn remove_pending_join_in(dir: &Path, network_key: &str) -> Result<()> {
         Ok(())
     })?;
     Ok(())
+}
+
+/// Current wall-clock time as whole seconds since the Unix epoch.
+pub fn now_unix_secs() -> UnixTimestampSecs {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    UnixTimestampSecs::from_secs(secs)
+}
+
+/// Validate a local network group name: trimmed, non-empty, <= 64 chars, no
+/// control characters.
+pub fn validate_group_name(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    anyhow::ensure!(!trimmed.is_empty(), "group name cannot be empty");
+    anyhow::ensure!(
+        trimmed.chars().count() <= 64,
+        "group name must be at most 64 characters"
+    );
+    anyhow::ensure!(
+        !trimmed.chars().any(char::is_control),
+        "group name cannot contain control characters"
+    );
+    Ok(trimmed.to_string())
+}
+
+/// Default sort key for networks: creation timestamp ascending (legacy networks
+/// without `created_at` sort first as 0), then name ascending.
+pub fn network_sort_key(created_at: Option<UnixTimestampSecs>, name: &str) -> (u64, String) {
+    (
+        created_at.map(UnixTimestampSecs::as_secs).unwrap_or(0),
+        name.to_ascii_lowercase(),
+    )
+}
+
+/// Return all local network groups in display order: explicit groups from
+/// `settings.toml` sorted stably by `created_at` ascending, followed by any
+/// group name referenced only on a network config.
+pub fn effective_network_groups(cfg: &AppConfig) -> Vec<NetworkGroup> {
+    let mut groups = cfg.network_groups.clone();
+    groups.sort_by_key(|g| g.created_at);
+    let mut nets: Vec<&NetworkConfig> = cfg.networks.iter().collect();
+    nets.sort_by_key(|n| network_sort_key(n.created_at, &n.name));
+    for net in nets {
+        if let Some(group) = net.group.as_deref()
+            && !groups.iter().any(|g| g.name.eq_ignore_ascii_case(group))
+        {
+            groups.push(NetworkGroup {
+                name: group.to_string(),
+                created_at: UnixTimestampSecs::from_secs(0),
+            });
+        }
+    }
+    groups
+}
+
+/// Read all local network groups in display order.
+pub fn list_network_groups() -> Result<Vec<NetworkGroup>> {
+    let cfg = load()?;
+    Ok(effective_network_groups(&cfg))
+}
+
+/// Create a local network group in `settings.toml`, rejecting case-insensitive
+/// duplicates.
+pub fn create_network_group(raw_name: &str) -> Result<NetworkGroup> {
+    let name = validate_group_name(raw_name)?;
+    ensure_not_in_network_update()?;
+    let dir = config_dir()?;
+    let _guard = NETWORK_CONFIG_LOCK
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut cfg = load_in(&dir)?;
+    if let Some(existing) = cfg
+        .network_groups
+        .iter()
+        .find(|g| g.name.eq_ignore_ascii_case(&name))
+    {
+        anyhow::bail!("group '{}' already exists", existing.name);
+    }
+    if let Some(existing) = cfg
+        .networks
+        .iter()
+        .filter_map(|n| n.group.as_deref())
+        .find(|g| g.eq_ignore_ascii_case(&name))
+    {
+        anyhow::bail!("group '{existing}' already exists");
+    }
+    let group = NetworkGroup {
+        name,
+        created_at: now_unix_secs(),
+    };
+    cfg.network_groups.push(group.clone());
+    save_settings_in(&dir, &cfg)?;
+    Ok(group)
+}
+
+/// Rename a local network group and update every network assigned to it.
+pub fn rename_network_group(raw_old: &str, raw_new: &str) -> Result<NetworkGroup> {
+    let old_name = raw_old.trim();
+    anyhow::ensure!(!old_name.is_empty(), "group name cannot be empty");
+    let new_name = validate_group_name(raw_new)?;
+    ensure_not_in_network_update()?;
+    let dir = config_dir()?;
+    let _guard = NETWORK_CONFIG_LOCK
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut cfg = load_in(&dir)?;
+    let existing_idx = cfg
+        .network_groups
+        .iter()
+        .position(|g| g.name.eq_ignore_ascii_case(old_name));
+    let used_by_net = cfg.networks.iter().any(|n| {
+        n.group
+            .as_deref()
+            .is_some_and(|g| g.eq_ignore_ascii_case(old_name))
+    });
+    if existing_idx.is_none() && !used_by_net {
+        anyhow::bail!("group '{old_name}' not found");
+    }
+    let conflict = cfg
+        .network_groups
+        .iter()
+        .enumerate()
+        .find(|(i, g)| Some(*i) != existing_idx && g.name.eq_ignore_ascii_case(&new_name));
+    if let Some((_, other)) = conflict {
+        anyhow::bail!("group '{}' already exists", other.name);
+    }
+    if let Some(other) = cfg
+        .networks
+        .iter()
+        .filter_map(|n| n.group.as_deref())
+        .find(|g| !g.eq_ignore_ascii_case(old_name) && g.eq_ignore_ascii_case(&new_name))
+    {
+        anyhow::bail!("group '{other}' already exists");
+    }
+
+    let renamed = if let Some(idx) = existing_idx {
+        cfg.network_groups[idx].name = new_name.clone();
+        cfg.network_groups[idx].clone()
+    } else {
+        let group = NetworkGroup {
+            name: new_name.clone(),
+            created_at: now_unix_secs(),
+        };
+        cfg.network_groups.push(group.clone());
+        group
+    };
+    save_settings_in(&dir, &cfg)?;
+
+    for net in &mut cfg.networks {
+        if net
+            .group
+            .as_deref()
+            .is_some_and(|g| g.eq_ignore_ascii_case(old_name))
+        {
+            net.group = Some(new_name.clone());
+            save_network_unlocked(&dir, net)?;
+        }
+    }
+    Ok(renamed)
+}
+
+/// Delete a local network group and unassign any networks in it (keeping the
+/// networks themselves intact). Returns the number of unassigned networks.
+pub fn delete_network_group(raw_name: &str) -> Result<usize> {
+    let name = raw_name.trim();
+    anyhow::ensure!(!name.is_empty(), "group name cannot be empty");
+    ensure_not_in_network_update()?;
+    let dir = config_dir()?;
+    let _guard = NETWORK_CONFIG_LOCK
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut cfg = load_in(&dir)?;
+    let before = cfg.network_groups.len();
+    cfg.network_groups
+        .retain(|g| !g.name.eq_ignore_ascii_case(name));
+    let removed_entry = cfg.network_groups.len() != before;
+    let mut unassigned = 0usize;
+    for net in &mut cfg.networks {
+        if net
+            .group
+            .as_deref()
+            .is_some_and(|g| g.eq_ignore_ascii_case(name))
+        {
+            net.group = None;
+            save_network_unlocked(&dir, net)?;
+            unassigned += 1;
+        }
+    }
+    if !removed_entry && unassigned == 0 {
+        anyhow::bail!("group '{name}' not found");
+    }
+    if removed_entry {
+        save_settings_in(&dir, &cfg)?;
+    }
+    Ok(unassigned)
+}
+
+/// Assign a saved network to a local group (auto-creating the group if needed),
+/// or clear its group when `raw_group` is `None` or empty.
+pub fn assign_network_group(network: &str, raw_group: Option<&str>) -> Result<Option<String>> {
+    ensure_not_in_network_update()?;
+    let dir = config_dir()?;
+    let _guard = NETWORK_CONFIG_LOCK
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut cfg = load_in(&dir)?;
+    let Some(net_idx) = cfg.networks.iter().position(|n| n.name == network) else {
+        anyhow::bail!("network '{network}' not found");
+    };
+    let canonical = match raw_group.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let valid = validate_group_name(raw)?;
+            let canonical = if let Some(existing) = cfg
+                .network_groups
+                .iter()
+                .find(|g| g.name.eq_ignore_ascii_case(&valid))
+            {
+                existing.name.clone()
+            } else {
+                cfg.network_groups.push(NetworkGroup {
+                    name: valid.clone(),
+                    created_at: now_unix_secs(),
+                });
+                save_settings_in(&dir, &cfg)?;
+                valid
+            };
+            Some(canonical)
+        }
+        None => None,
+    };
+    let net = &mut cfg.networks[net_idx];
+    if net.group != canonical {
+        net.group = canonical.clone();
+        save_network_unlocked(&dir, net)?;
+    }
+    Ok(canonical)
 }
 
 /// Persist a single network to `networks/<name>.toml`. Direct full-record

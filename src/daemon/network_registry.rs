@@ -1467,6 +1467,8 @@ impl NetworkRegistry {
             ephemeral_ttl_secs: None,
             exit_allow: vec![],
             exit_node_use: None,
+            group: None,
+            created_at: Some(config::now_unix_secs()),
         })?;
         drop(revoking);
         let state = Arc::new(std::sync::RwLock::new(net_state));

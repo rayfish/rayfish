@@ -114,6 +114,24 @@ struct AppUITests {
         precondition(row("Connection Issue: Open Rayfish", in: menu)?.toolTip == "Test connection issue")
         print("PASS: peer updates preserve submenu and row identity")
 
+        controller.status!.networkGroups = [
+            ProviderNetworkGroup(name: "Personal", createdAt: 100),
+            ProviderNetworkGroup(name: "Company A", createdAt: 200),
+        ]
+        controller.status!.networks[0].group = "Company A"
+        controller.status!.networks.append(
+            ProviderNetwork(name: "ungrouped-net", hostname: "local-device", ipv6: "287::1", role: "member", peers: [])
+        )
+        drainTrackingUpdates()
+        let personalGroup = row("group:Personal", in: menu)!
+        let companyGroup = row("group:Company A", in: menu)!
+        precondition(menu.index(of: personalGroup) < menu.index(of: companyGroup))
+        precondition(personalGroup.title == "Personal (0)")
+        precondition(companyGroup.title == "Company A (1)")
+        precondition(row("network:testnet", in: companyGroup.submenu!) != nil)
+        precondition(row("network:ungrouped-net", in: menu) != nil)
+        print("PASS: grouped networks nest under ordered folder submenus")
+
         controller.status = nil
         controller.error = nil
         controller.connectionStatus = .disconnected

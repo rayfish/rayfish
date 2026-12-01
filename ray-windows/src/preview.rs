@@ -164,6 +164,8 @@ pub(crate) fn fixture(populated: bool) -> Snapshot {
             my_exit_node: None,
             exit_offering: false,
             incompatible: None,
+            group: None,
+            created_at: None,
         }]
     } else {
         Vec::new()
@@ -178,6 +180,7 @@ pub(crate) fn fixture(populated: bool) -> Snapshot {
             active: true,
             identity: None,
             networks,
+            network_groups: Vec::new(),
             inactive_networks: Vec::new(),
             pending_networks: Vec::new(),
             connection_errors: Vec::new(),

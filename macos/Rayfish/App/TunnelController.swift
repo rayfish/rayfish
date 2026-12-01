@@ -342,12 +342,80 @@ final class TunnelController: ObservableObject {
         throw TunnelIPCError.timedOut
     }
 
-    func create(name: String?, hostname: String?) async -> Bool {
-        await perform(ProviderRequest(action: .create, name: name, hostname: hostname)) != nil
+    func create(name: String?, hostname: String?, group: String? = nil) async -> Bool {
+        let before = Set(status?.networks.map(\.name) ?? [])
+        guard await perform(ProviderRequest(action: .create, name: name, hostname: hostname)) != nil else { return false }
+        if let group = group?.trimmingCharacters(in: .whitespacesAndNewlines), !group.isEmpty {
+            let createdName = name ?? status?.networks.first(where: { !before.contains($0.name) })?.name
+            if let createdName {
+                _ = await perform(ProviderRequest(action: .setNetworkGroup, group: group, network: createdName))
+            }
+        }
+        return true
     }
 
-    func join(code: String, hostname: String?) async -> Bool {
-        await perform(ProviderRequest(action: .join, code: code, hostname: hostname)) != nil
+    func join(code: String, hostname: String?, group: String? = nil) async -> Bool {
+        let before = Set(status?.networks.map(\.name) ?? [])
+        guard await perform(ProviderRequest(action: .join, code: code, hostname: hostname)) != nil else { return false }
+        if let group = group?.trimmingCharacters(in: .whitespacesAndNewlines), !group.isEmpty,
+           let joinedName = status?.networks.first(where: { !before.contains($0.name) })?.name {
+            _ = await perform(ProviderRequest(action: .setNetworkGroup, group: group, network: joinedName))
+        }
+        return true
+    }
+
+    func createNetworkGroup(name: String, networks: [String] = []) async -> Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        guard await perform(ProviderRequest(action: .createNetworkGroup, name: trimmed)) != nil else { return false }
+        for net in networks {
+            _ = await perform(ProviderRequest(action: .setNetworkGroup, group: trimmed, network: net))
+        }
+        showToast(networks.isEmpty ? "Created group \"\(trimmed)\"" : "Created \"\(trimmed)\" with \(networks.count) network\(networks.count == 1 ? "" : "s")")
+        return true
+    }
+
+    func renameNetworkGroup(name: String, newName: String) async -> Bool {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let ok = await perform(ProviderRequest(action: .renameNetworkGroup, name: name, newName: trimmed)) != nil
+        if ok { showToast("Renamed group to \"\(trimmed)\"") }
+        return ok
+    }
+
+    func deleteNetworkGroup(name: String) async {
+        if await perform(ProviderRequest(action: .deleteNetworkGroup, name: name)) != nil {
+            showToast("Deleted group \"\(name)\"")
+        }
+    }
+
+    func setNetworkGroup(network: String, group: String?) async {
+        let trimmed = group?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let target = (trimmed?.isEmpty == false) ? trimmed : nil
+        if await perform(ProviderRequest(action: .setNetworkGroup, group: target, network: network)) != nil {
+            if let target {
+                showToast("Moved \(network) to \(target)")
+            } else {
+                showToast("Removed \(network) from group")
+            }
+        }
+    }
+
+    func assignNetworksToGroup(group: String, selected: Set<String>) async {
+        let allNets = status?.networks ?? []
+        var changed = false
+        for net in allNets {
+            let wasIn = net.group?.caseInsensitiveCompare(group) == .orderedSame
+            let nowIn = selected.contains(net.name)
+            if nowIn && !wasIn {
+                _ = await perform(ProviderRequest(action: .setNetworkGroup, group: group, network: net.name))
+                changed = true
+            } else if !nowIn && wasIn {
+                _ = await perform(ProviderRequest(action: .setNetworkGroup, group: nil, network: net.name))
+                changed = true
+            }
+        }
+        if changed { showToast("Updated \"\(group)\"") }
     }
 
     func invite(network: String) async -> String? {

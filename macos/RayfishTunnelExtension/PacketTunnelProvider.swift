@@ -377,6 +377,26 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 throw ProviderError.missingNetworkName
             }
             try node.denyRequest(network: name, id: id)
+        case .createNetworkGroup:
+            guard let name = request.name, !name.isEmpty else {
+                throw ProviderError.missingSetting
+            }
+            try node.createNetworkGroup(name: name)
+        case .renameNetworkGroup:
+            guard let name = request.name, !name.isEmpty, let newName = request.newName, !newName.isEmpty else {
+                throw ProviderError.missingSetting
+            }
+            try node.renameNetworkGroup(name: name, newName: newName)
+        case .deleteNetworkGroup:
+            guard let name = request.name, !name.isEmpty else {
+                throw ProviderError.missingSetting
+            }
+            try node.deleteNetworkGroup(name: name)
+        case .setNetworkGroup:
+            guard let network = request.network ?? request.name, !network.isEmpty else {
+                throw ProviderError.missingNetworkName
+            }
+            try node.setNetworkGroup(network: network, group: request.group)
         }
         if firewall == nil {
             firewall = try? providerFirewall(node.firewallShow())
@@ -435,7 +455,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                         )
                     },
                     pendingSuggestions: Int(network.pendingSuggestions),
-                    autoAcceptFirewall: network.autoAcceptFirewall
+                    autoAcceptFirewall: network.autoAcceptFirewall,
+                    group: network.group
                 )
             },
             pendingRequests: status.requests.pendingRequests.map { request in
@@ -471,7 +492,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 ProviderInvitation(id: invitation.id, network: invitation.network, coordinator: invitation.coordinator)
             },
             exitNodes: status.exitNodes.map { ProviderExitNodeNetwork(network: $0.network, using: $0.using,
-                available: $0.available, refused: $0.refused, problem: $0.problem) }
+                available: $0.available, refused: $0.refused, problem: $0.problem) },
+            networkGroups: status.mesh.networkGroups.map { ProviderNetworkGroup(name: $0.name, createdAt: $0.createdAt) }
         )
     }
 

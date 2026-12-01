@@ -16,6 +16,7 @@ struct NetworkDetailView: View {
     @State private var hostnameInput = ""
     @State private var ruleSheet: RuleSheetContext?
     @State private var sending = false
+    @State private var movingGroup = false
 
     var body: some View {
         Group {
@@ -56,6 +57,14 @@ struct NetworkDetailView: View {
                         KeyValueRow(key: "Your address", value: domain) { model.copy(domain) }
                     }
                     KeyValueRow(key: "Role", value: network.isCoordinator ? "coordinator" : "member")
+                    HStack {
+                        Text("Group").font(Rf.semibold(14)).foregroundStyle(Rf.heading)
+                        Spacer()
+                        LinkButton("\(network.group ?? "Ungrouped") ✎") {
+                            movingGroup = true
+                        }
+                        .font(Rf.mono(14))
+                    }
                     switch network.state {
                     case .connecting: KeyValueRow(key: "Status", value: "connecting…")
                     case .notConnected: KeyValueRow(key: "Status", value: network.reason ?? "not connected")
@@ -112,6 +121,7 @@ struct NetworkDetailView: View {
             AddFirewallRuleSheet(initialNetwork: network.name, prefillPeer: context.peer) { firewall = $0 }
         }
         .sheet(isPresented: $sending) { SendFilesSheet(peers: network.peers) }
+        .sheet(isPresented: $movingGroup) { MoveNetworkGroupSheet(network: network) }
     }
 
     private func peers(_ network: NetworkDetail) -> some View {

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use anyhow::{Result, bail};
 use ray_proto::ipc::{
     ConnectionErrorInfo, FirewallRuleView, InactiveNetwork, IpcMessage, ManagedMachineInfo,
-    NetworkStatus, NodeStatus,
+    NetworkGroup, NetworkStatus, NodeStatus,
 };
 use ray_proto::{Action, NetworkKey};
 use serde_json::{Map, Value};
@@ -13,6 +13,7 @@ pub(crate) struct Status {
     pub active: bool,
     pub identity: Option<String>,
     pub networks: Vec<NetworkStatus>,
+    pub network_groups: Vec<NetworkGroup>,
     pub inactive_networks: Vec<InactiveNetwork>,
     pub connection_errors: Vec<ConnectionErrorInfo>,
     pub pending_networks: Vec<String>,
@@ -27,6 +28,7 @@ impl Status {
                 active,
                 identity,
                 networks,
+                network_groups,
                 inactive_networks,
                 connection_errors,
                 pending_networks,
@@ -37,6 +39,7 @@ impl Status {
                 active,
                 identity: identity.map(|identity| identity.to_string()),
                 networks,
+                network_groups,
                 inactive_networks,
                 connection_errors,
                 pending_networks,
@@ -57,6 +60,22 @@ impl Status {
                 .iter()
                 .filter_map(|network| network.saved.as_ref()),
         )
+    }
+
+    pub fn ordered_groups(&self) -> Vec<String> {
+        let mut list: Vec<String> = self
+            .network_groups
+            .iter()
+            .map(|group| group.name.clone())
+            .collect();
+        for net in self.visible_networks() {
+            if let Some(group) = net.group.as_deref()
+                && !list.iter().any(|g| g.eq_ignore_ascii_case(group))
+            {
+                list.push(group.to_string());
+            }
+        }
+        list
     }
 }
 
@@ -291,6 +310,7 @@ mod tests {
                 saved: Some(saved),
             }],
             lan_peers: Vec::new(),
+            network_groups: Vec::new(),
         })
     }
 

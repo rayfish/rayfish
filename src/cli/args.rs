@@ -57,6 +57,9 @@ pub(crate) enum Command {
         /// Route traffic through Tor (requires running Tor daemon with ControlPort 9051)
         #[arg(long)]
         tor: bool,
+        /// Assign the created network to a local group/folder
+        #[arg(long)]
+        group: Option<String>,
     },
     /// Join an existing network using its room id or an invite code
     Join {
@@ -85,6 +88,9 @@ pub(crate) enum Command {
         /// Run the join on an enrolled machine instead of this one.
         #[arg(long)]
         delegate: Option<ipc::ManagedMachineSelector>,
+        /// Assign the joined network to a local group/folder
+        #[arg(long)]
+        group: Option<String>,
     },
     /// Leave a network (remove from saved config)
     #[command(visible_alias = "rm")]
@@ -416,6 +422,17 @@ pub(crate) enum Command {
         network: String,
         #[command(subcommand)]
         action: AdminAction,
+        /// Emit machine-readable JSON instead of styled text
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// Organize networks into local groups on this device
+    ///
+    /// Groups act like folders for your own view in the CLI and UIs; they are
+    /// never shared with other peers.
+    Group {
+        #[command(subcommand)]
+        action: Option<GroupAction>,
         /// Emit machine-readable JSON instead of styled text
         #[arg(long, global = true)]
         json: bool,
@@ -825,6 +842,47 @@ pub(crate) enum AdminAction {
     /// The local node, plus every member granted or queued for the key.
     #[command(visible_alias = "ls")]
     List,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum GroupAction {
+    /// Create a local network group
+    Create {
+        /// Group name (e.g. "Company A")
+        name: String,
+    },
+    /// Rename a local network group
+    Rename {
+        /// Current group name
+        name: String,
+        /// New group name
+        new_name: String,
+    },
+    /// Delete a local network group
+    ///
+    /// Keeps every network in the group connected and marks them ungrouped.
+    #[command(visible_aliases = ["rm", "del"])]
+    Delete {
+        /// Group name to delete
+        name: String,
+    },
+    /// List local network groups in display order
+    #[command(visible_alias = "ls")]
+    List,
+    /// Assign a network to a local group (creating the group if needed)
+    Assign {
+        /// Network name
+        #[arg(add = complete::networks())]
+        network: String,
+        /// Group name
+        group: String,
+    },
+    /// Remove a network from its local group
+    Unassign {
+        /// Network name
+        #[arg(add = complete::networks())]
+        network: String,
+    },
 }
 
 #[derive(Subcommand)]

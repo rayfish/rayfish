@@ -817,9 +817,13 @@ internal interface IntegrityCheckingUniffiLib : Library {
 
     fun uniffi_ray_mobile_checksum_method_node_create(): Short
 
+    fun uniffi_ray_mobile_checksum_method_node_create_network_group(): Short
+
     fun uniffi_ray_mobile_checksum_method_node_decline_invitation(): Short
 
     fun uniffi_ray_mobile_checksum_method_node_default_hostname(): Short
+
+    fun uniffi_ray_mobile_checksum_method_node_delete_network_group(): Short
 
     fun uniffi_ray_mobile_checksum_method_node_deny_join_request(): Short
 
@@ -883,6 +887,8 @@ internal interface IntegrityCheckingUniffiLib : Library {
 
     fun uniffi_ray_mobile_checksum_method_node_reject_file_offer(): Short
 
+    fun uniffi_ray_mobile_checksum_method_node_rename_network_group(): Short
+
     fun uniffi_ray_mobile_checksum_method_node_restore_identity(): Short
 
     fun uniffi_ray_mobile_checksum_method_node_seed_default_hostname(): Short
@@ -900,6 +906,8 @@ internal interface IntegrityCheckingUniffiLib : Library {
     fun uniffi_ray_mobile_checksum_method_node_set_inbound_policy(): Short
 
     fun uniffi_ray_mobile_checksum_method_node_set_network_firewall_auto_accept(): Short
+
+    fun uniffi_ray_mobile_checksum_method_node_set_network_group(): Short
 
     fun uniffi_ray_mobile_checksum_method_node_set_quic_engine(): Short
 
@@ -1076,6 +1084,12 @@ internal interface UniffiLib : Library {
         uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
 
+    fun uniffi_ray_mobile_fn_method_node_create_network_group(
+        `ptr`: Pointer,
+        `name`: RustBuffer.ByValue,
+        uniffi_out_err: UniffiRustCallStatus,
+    ): Unit
+
     fun uniffi_ray_mobile_fn_method_node_decline_invitation(
         `ptr`: Pointer,
         `id`: RustBuffer.ByValue,
@@ -1086,6 +1100,12 @@ internal interface UniffiLib : Library {
         `ptr`: Pointer,
         uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
+
+    fun uniffi_ray_mobile_fn_method_node_delete_network_group(
+        `ptr`: Pointer,
+        `name`: RustBuffer.ByValue,
+        uniffi_out_err: UniffiRustCallStatus,
+    ): Unit
 
     fun uniffi_ray_mobile_fn_method_node_deny_join_request(
         `ptr`: Pointer,
@@ -1265,6 +1285,13 @@ internal interface UniffiLib : Library {
         uniffi_out_err: UniffiRustCallStatus,
     ): Unit
 
+    fun uniffi_ray_mobile_fn_method_node_rename_network_group(
+        `ptr`: Pointer,
+        `name`: RustBuffer.ByValue,
+        `newName`: RustBuffer.ByValue,
+        uniffi_out_err: UniffiRustCallStatus,
+    ): Unit
+
     fun uniffi_ray_mobile_fn_method_node_restore_identity(
         `ptr`: Pointer,
         `code`: RustBuffer.ByValue,
@@ -1322,6 +1349,13 @@ internal interface UniffiLib : Library {
         `ptr`: Pointer,
         `network`: RustBuffer.ByValue,
         `enabled`: Byte,
+        uniffi_out_err: UniffiRustCallStatus,
+    ): Unit
+
+    fun uniffi_ray_mobile_fn_method_node_set_network_group(
+        `ptr`: Pointer,
+        `network`: RustBuffer.ByValue,
+        `group`: RustBuffer.ByValue,
         uniffi_out_err: UniffiRustCallStatus,
     ): Unit
 
@@ -1666,10 +1700,16 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_ray_mobile_checksum_method_node_create() != 50208.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_ray_mobile_checksum_method_node_create_network_group() != 63349.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_ray_mobile_checksum_method_node_decline_invitation() != 24280.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_ray_mobile_checksum_method_node_default_hostname() != 59357.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_ray_mobile_checksum_method_node_delete_network_group() != 39377.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_ray_mobile_checksum_method_node_deny_join_request() != 27631.toShort()) {
@@ -1765,6 +1805,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_ray_mobile_checksum_method_node_reject_file_offer() != 10539.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_ray_mobile_checksum_method_node_rename_network_group() != 11868.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_ray_mobile_checksum_method_node_restore_identity() != 5366.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1790,6 +1833,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_ray_mobile_checksum_method_node_set_network_firewall_auto_accept() != 20565.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_ray_mobile_checksum_method_node_set_network_group() != 35482.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_ray_mobile_checksum_method_node_set_quic_engine() != 39138.toShort()) {
@@ -2583,6 +2629,11 @@ public interface NodeInterface {
      */
     fun `create`(`name`: kotlin.String?): NetworkInfo
 
+    /**
+     * Create a local network group/folder on this device.
+     */
+    fun `createNetworkGroup`(`name`: kotlin.String)
+
     fun `declineInvitation`(`id`: kotlin.String)
 
     /**
@@ -2590,6 +2641,11 @@ public interface NodeInterface {
      * auto-joins). Empty when unset. Config-only; safe before `start`.
      */
     fun `defaultHostname`(): kotlin.String
+
+    /**
+     * Delete a local network group/folder, leaving its networks ungrouped.
+     */
+    fun `deleteNetworkGroup`(`name`: kotlin.String)
 
     /**
      * Deny a pending join request on a network we coordinate.
@@ -2793,6 +2849,14 @@ public interface NodeInterface {
     fun `rejectFileOffer`(`id`: kotlin.ULong)
 
     /**
+     * Rename a local network group/folder and update every network assigned to it.
+     */
+    fun `renameNetworkGroup`(
+        `name`: kotlin.String,
+        `newName`: kotlin.String,
+    )
+
+    /**
      * Replace this device's identity with the one in `code`.
      *
      * Refuses in two cases the caller is expected to handle rather than force:
@@ -2873,6 +2937,15 @@ public interface NodeInterface {
     fun `setNetworkFirewallAutoAccept`(
         `network`: kotlin.String,
         `enabled`: kotlin.Boolean,
+    )
+
+    /**
+     * Assign a network to a local group (auto-creating it if needed), or clear
+     * its group when `group` is `None` or empty.
+     */
+    fun `setNetworkGroup`(
+        `network`: kotlin.String,
+        `group`: kotlin.String?,
     )
 
     /**
@@ -3234,6 +3307,17 @@ open class Node :
             },
         )
 
+    /**
+     * Create a local network group/folder on this device.
+     */
+    @Throws(RayException::class)
+    override fun `createNetworkGroup`(`name`: kotlin.String) =
+        callWithPointer {
+            uniffiRustCallWithError(RayException) { _status ->
+                UniffiLib.INSTANCE.uniffi_ray_mobile_fn_method_node_create_network_group(it, FfiConverterString.lower(`name`), _status)
+            }
+        }
+
     @Throws(RayException::class)
     override fun `declineInvitation`(`id`: kotlin.String) =
         callWithPointer {
@@ -3254,6 +3338,17 @@ open class Node :
                 }
             },
         )
+
+    /**
+     * Delete a local network group/folder, leaving its networks ungrouped.
+     */
+    @Throws(RayException::class)
+    override fun `deleteNetworkGroup`(`name`: kotlin.String) =
+        callWithPointer {
+            uniffiRustCallWithError(RayException) { _status ->
+                UniffiLib.INSTANCE.uniffi_ray_mobile_fn_method_node_delete_network_group(it, FfiConverterString.lower(`name`), _status)
+            }
+        }
 
     /**
      * Deny a pending join request on a network we coordinate.
@@ -3698,6 +3793,24 @@ open class Node :
         }
 
     /**
+     * Rename a local network group/folder and update every network assigned to it.
+     */
+    @Throws(RayException::class)
+    override fun `renameNetworkGroup`(
+        `name`: kotlin.String,
+        `newName`: kotlin.String,
+    ) = callWithPointer {
+        uniffiRustCallWithError(RayException) { _status ->
+            UniffiLib.INSTANCE.uniffi_ray_mobile_fn_method_node_rename_network_group(
+                it,
+                FfiConverterString.lower(`name`),
+                FfiConverterString.lower(`newName`),
+                _status,
+            )
+        }
+    }
+
+    /**
      * Replace this device's identity with the one in `code`.
      *
      * Refuses in two cases the caller is expected to handle rather than force:
@@ -3864,6 +3977,25 @@ open class Node :
                 it,
                 FfiConverterString.lower(`network`),
                 FfiConverterBoolean.lower(`enabled`),
+                _status,
+            )
+        }
+    }
+
+    /**
+     * Assign a network to a local group (auto-creating it if needed), or clear
+     * its group when `group` is `None` or empty.
+     */
+    @Throws(RayException::class)
+    override fun `setNetworkGroup`(
+        `network`: kotlin.String,
+        `group`: kotlin.String?,
+    ) = callWithPointer {
+        uniffiRustCallWithError(RayException) { _status ->
+            UniffiLib.INSTANCE.uniffi_ray_mobile_fn_method_node_set_network_group(
+                it,
+                FfiConverterString.lower(`network`),
+                FfiConverterOptionalString.lower(`group`),
                 _status,
             )
         }
@@ -4445,6 +4577,8 @@ data class NetworkDetail(
     var `reason`: kotlin.String?,
     var `pendingSuggestions`: kotlin.UInt = 0u,
     var `autoAcceptFirewall`: kotlin.Boolean = false,
+    var `group`: kotlin.String? = null,
+    var `createdAt`: kotlin.ULong? = null,
 ) {
     companion object
 }
@@ -4464,6 +4598,8 @@ public object FfiConverterTypeNetworkDetail : FfiConverterRustBuffer<NetworkDeta
             FfiConverterOptionalString.read(buf),
             FfiConverterUInt.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalULong.read(buf),
         )
 
     override fun allocationSize(value: NetworkDetail) =
@@ -4476,7 +4612,9 @@ public object FfiConverterTypeNetworkDetail : FfiConverterRustBuffer<NetworkDeta
                 FfiConverterTypeNetworkConnState.allocationSize(value.`state`) +
                 FfiConverterOptionalString.allocationSize(value.`reason`) +
                 FfiConverterUInt.allocationSize(value.`pendingSuggestions`) +
-                FfiConverterBoolean.allocationSize(value.`autoAcceptFirewall`)
+                FfiConverterBoolean.allocationSize(value.`autoAcceptFirewall`) +
+                FfiConverterOptionalString.allocationSize(value.`group`) +
+                FfiConverterOptionalULong.allocationSize(value.`createdAt`)
         )
 
     override fun write(
@@ -4492,6 +4630,8 @@ public object FfiConverterTypeNetworkDetail : FfiConverterRustBuffer<NetworkDeta
         FfiConverterOptionalString.write(value.`reason`, buf)
         FfiConverterUInt.write(value.`pendingSuggestions`, buf)
         FfiConverterBoolean.write(value.`autoAcceptFirewall`, buf)
+        FfiConverterOptionalString.write(value.`group`, buf)
+        FfiConverterOptionalULong.write(value.`createdAt`, buf)
     }
 }
 
@@ -4531,6 +4671,41 @@ public object FfiConverterTypeNetworkFirewallInfo : FfiConverterRustBuffer<Netwo
         FfiConverterString.write(value.`network`, buf)
         FfiConverterBoolean.write(value.`autoAccept`, buf)
         FfiConverterSequenceTypeFirewallRuleInfo.write(value.`pendingRules`, buf)
+    }
+}
+
+/**
+ * A local folder/group used to organize networks on this device.
+ */
+data class NetworkGroupInfo(
+    var `name`: kotlin.String,
+    var `createdAt`: kotlin.ULong,
+) {
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNetworkGroupInfo : FfiConverterRustBuffer<NetworkGroupInfo> {
+    override fun read(buf: ByteBuffer): NetworkGroupInfo =
+        NetworkGroupInfo(
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+        )
+
+    override fun allocationSize(value: NetworkGroupInfo) =
+        (
+            FfiConverterString.allocationSize(value.`name`) +
+                FfiConverterULong.allocationSize(value.`createdAt`)
+        )
+
+    override fun write(
+        value: NetworkGroupInfo,
+        buf: ByteBuffer,
+    ) {
+        FfiConverterString.write(value.`name`, buf)
+        FfiConverterULong.write(value.`createdAt`, buf)
     }
 }
 
@@ -4765,6 +4940,7 @@ data class Status(
      * endpoint. `None` while the node is stopped.
      */
     var `identity`: kotlin.String?,
+    var `networkGroups`: List<NetworkGroupInfo> = listOf(),
 ) {
     companion object
 }
@@ -4782,6 +4958,7 @@ public object FfiConverterTypeStatus : FfiConverterRustBuffer<Status> {
             FfiConverterSequenceTypeNetworkDetail.read(buf),
             FfiConverterSequenceString.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterSequenceTypeNetworkGroupInfo.read(buf),
         )
 
     override fun allocationSize(value: Status) =
@@ -4792,7 +4969,8 @@ public object FfiConverterTypeStatus : FfiConverterRustBuffer<Status> {
                 FfiConverterSequenceTypePeerInfo.allocationSize(value.`peers`) +
                 FfiConverterSequenceTypeNetworkDetail.allocationSize(value.`networks`) +
                 FfiConverterSequenceString.allocationSize(value.`pendingNetworks`) +
-                FfiConverterOptionalString.allocationSize(value.`identity`)
+                FfiConverterOptionalString.allocationSize(value.`identity`) +
+                FfiConverterSequenceTypeNetworkGroupInfo.allocationSize(value.`networkGroups`)
         )
 
     override fun write(
@@ -4806,6 +4984,7 @@ public object FfiConverterTypeStatus : FfiConverterRustBuffer<Status> {
         FfiConverterSequenceTypeNetworkDetail.write(value.`networks`, buf)
         FfiConverterSequenceString.write(value.`pendingNetworks`, buf)
         FfiConverterOptionalString.write(value.`identity`, buf)
+        FfiConverterSequenceTypeNetworkGroupInfo.write(value.`networkGroups`, buf)
     }
 }
 
@@ -5462,6 +5641,38 @@ public object FfiConverterTypeFileChangeListener : FfiConverterCallbackInterface
 /**
  * @suppress
  */
+public object FfiConverterOptionalULong : FfiConverterRustBuffer<kotlin.ULong?> {
+    override fun read(buf: ByteBuffer): kotlin.ULong? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterULong.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.ULong?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterULong.allocationSize(value)
+        }
+    }
+
+    override fun write(
+        value: kotlin.ULong?,
+        buf: ByteBuffer,
+    ) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterULong.write(value, buf)
+        }
+    }
+}
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalString : FfiConverterRustBuffer<kotlin.String?> {
     override fun read(buf: ByteBuffer): kotlin.String? {
         if (buf.get().toInt() == 0) {
@@ -5655,6 +5866,34 @@ public object FfiConverterSequenceTypeNetworkFirewallInfo : FfiConverterRustBuff
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeNetworkFirewallInfo.write(it, buf)
+        }
+    }
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeNetworkGroupInfo : FfiConverterRustBuffer<List<NetworkGroupInfo>> {
+    override fun read(buf: ByteBuffer): List<NetworkGroupInfo> {
+        val len = buf.getInt()
+        return List<NetworkGroupInfo>(len) {
+            FfiConverterTypeNetworkGroupInfo.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<NetworkGroupInfo>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeNetworkGroupInfo.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(
+        value: List<NetworkGroupInfo>,
+        buf: ByteBuffer,
+    ) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeNetworkGroupInfo.write(it, buf)
         }
     }
 }

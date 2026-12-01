@@ -414,6 +414,7 @@ mod tests {
                 saved: Some(saved),
             }],
             lan_peers: Vec::new(),
+            network_groups: Vec::new(),
         });
         let (client, server) = duplex(8192);
         let daemon = async move {

@@ -3,6 +3,7 @@
 //! DNS overrides.
 
 use super::*;
+pub use ray_proto::ipc::NetworkGroup;
 
 /// How Rayfish integrates its resolver with the host.
 ///
@@ -395,6 +396,14 @@ pub struct NetworkConfig {
     /// default-route install and forward-loop routing on `ray up`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_node_use: Option<String>,
+    /// Local folder/group name for organizing this network in UIs and CLI.
+    /// Stored on this device only, never shared over the mesh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Local creation/join timestamp on this device (Unix seconds), used to
+    /// sort networks by creation order by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<UnixTimestampSecs>,
 }
 
 /// One mesh-SSH authorization entry: a peer and the local unix users it may log
@@ -580,6 +589,8 @@ pub(crate) fn empty_network_config(name: &str) -> NetworkConfig {
         ephemeral_ttl_secs: None,
         exit_allow: vec![],
         exit_node_use: None,
+        group: None,
+        created_at: None,
     }
 }
 
@@ -896,6 +907,10 @@ pub struct AppConfig {
     /// Pending and reusable machine-enrollment credentials minted here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub enrollment_credentials: Vec<EnrollmentCredential>,
+    /// Local network groups/folders in creation order (stored on this device
+    /// only, never shared over the mesh).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_groups: Vec<NetworkGroup>,
 }
 
 impl Default for AppConfig {
@@ -938,6 +953,7 @@ impl Default for AppConfig {
             managed_machines: Vec::new(),
             forgotten_machines: Vec::new(),
             enrollment_credentials: Vec::new(),
+            network_groups: Vec::new(),
         }
     }
 }

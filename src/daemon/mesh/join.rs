@@ -386,6 +386,7 @@ fn persist_join_config(
         join_certificate_issuer,
         auto_accept_firewall,
         auto_accept_files,
+        created_at: Some(config::now_unix_secs()),
         ..Default::default()
     };
     let update = |net: &mut config::NetworkConfig| {
@@ -410,6 +411,9 @@ fn persist_join_config(
         if initial {
             net.auto_accept_firewall = auto_accept_firewall;
             net.auto_accept_files |= auto_accept_files;
+            if net.created_at.is_none() {
+                net.created_at = Some(config::now_unix_secs());
+            }
         }
         Ok(())
     };
@@ -1359,6 +1363,8 @@ mod persist_config_tests {
             ephemeral_ttl_secs: None,
             exit_allow: vec!["*".to_string()],
             exit_node_use: Some(exit_peer.clone()),
+            group: None,
+            created_at: None,
         })
         .unwrap();
 

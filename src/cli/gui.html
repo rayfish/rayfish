@@ -195,6 +195,67 @@
     }
     .net-menu-panel button:hover { background: rgba(255,255,255,.06); }
     .net-menu-panel .menu-sep { height: 1px; background: var(--line); margin: 3px 4px; }
+    .net-menu-panel .menu-label {
+      font: 10px var(--mono); color: var(--faint); letter-spacing: .08em;
+      text-transform: uppercase; padding: 5px 10px 2px;
+    }
+    .check-mark { width: 14px; display: inline-block; color: var(--rose); font-family: var(--mono); }
+    .group-section {
+      margin-bottom: 14px;
+      border: 1px solid var(--line);
+      border-radius: 11px;
+      background: rgba(20,20,24,.75);
+      transition: border-color .14s ease, background .14s ease;
+    }
+    .group-section.ungrouped { border-style: dashed; background: rgba(20,20,24,.35); }
+    .group-section.drag-over { border-color: var(--rose-strong); background: rgba(244,63,94,.07); }
+    .group-header {
+      display: flex; align-items: center; gap: 10px; padding: 11px 14px; flex-wrap: wrap;
+    }
+    .group-toggle {
+      border: 0; min-height: auto; padding: 2px 0; background: transparent;
+      color: var(--ink); font-size: 14.5px; font-weight: 600;
+      display: inline-flex; align-items: center; gap: 8px;
+    }
+    .group-toggle:hover { background: transparent; color: var(--rose); }
+    .group-section.ungrouped .group-toggle { color: var(--muted); }
+    .folder-icon {
+      width: 15px; height: 15px; display: inline-flex; align-items: center; justify-content: center;
+      color: var(--rose); flex: none;
+    }
+    .group-section.ungrouped .folder-icon { color: var(--faint); }
+    .group-meta {
+      font-family: var(--mono); font-size: 11.5px; color: var(--faint);
+      display: inline-flex; align-items: center; gap: 8px;
+    }
+    .group-actions { margin-left: auto; display: flex; align-items: center; gap: 6px; }
+    .group-body { padding: 2px 12px 12px; display: grid; gap: 10px; }
+    .group-body > .net-card { margin-bottom: 0; }
+    .group-empty {
+      border: 1px dashed var(--line-2); border-radius: 9px; padding: 13px 15px;
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      color: var(--muted); font-size: 13px; background: rgba(9,9,11,.35);
+    }
+    .drag-handle {
+      color: var(--faint); font-family: var(--mono); font-size: 12px;
+      cursor: grab; padding: 2px 3px; user-select: none; letter-spacing: -1px;
+    }
+    .net-card.dragging { opacity: .45; border-color: var(--rose-strong); }
+    .checklist {
+      max-height: 240px; overflow-y: auto; border: 1px solid var(--line);
+      border-radius: 9px; background: var(--deep);
+    }
+    .check-row {
+      display: flex; align-items: center; gap: 10px; padding: 8px 12px;
+      border-top: 1px solid var(--line); cursor: pointer; font-size: 13.5px; color: var(--ink);
+    }
+    .check-row:first-child { border-top: 0; }
+    .check-row:hover { background: rgba(255,255,255,.03); }
+    .check-row input[type="checkbox"] { width: 15px; min-height: auto; height: 15px; margin: 0; padding: 0; accent-color: var(--rose-strong); }
+    .check-row .cur-grp {
+      margin-left: auto; font-family: var(--mono); font-size: 11px; color: var(--faint);
+      background: rgba(255,255,255,.04); padding: 2px 7px; border-radius: 999px;
+    }
     .net-toggle {
       min-height: auto; padding: 0; border: 0; background: transparent;
       display: inline-flex; align-items: center; gap: 8px;
@@ -439,11 +500,12 @@
           <h2>Networks</h2>
           <div class="spacer"></div>
           <button id="collapseAllBtn" class="small subtle" hidden>Collapse all</button>
+          <button id="newGroupBtn" class="small">+ New group</button>
           <button id="joinBtn" class="small">Join with a code</button>
           <button id="createBtn" class="small primary">Create a network</button>
         </div>
         <div id="networkFilterWrap" class="filter-bar" hidden>
-          <input id="networkFilter" placeholder="Filter networks, peers, or IPv6 addresses..." autocomplete="off">
+          <input id="networkFilter" placeholder="Filter groups, networks, peers, or IPv6 addresses..." autocomplete="off">
         </div>
         <div id="networks"></div>
       </section>
@@ -599,6 +661,7 @@
       <p class="dlg-note">Only people you invite can join.</p>
       <label>Network name <span>(optional, generated if empty)</span><input id="createName" autocomplete="off"></label>
       <label>This machine's name in the network <span>(optional)</span><input id="createHost" autocomplete="off"></label>
+      <label>Group <span>(optional)</span><select id="createGroup"></select></label>
       <div class="dlg-actions">
         <button type="button" data-close>Cancel</button>
         <button class="primary" type="submit">Create</button>
@@ -612,9 +675,50 @@
       <p class="dlg-note">Paste the invite code you received.</p>
       <label>Invite code<textarea id="joinKey" required autocomplete="off"></textarea></label>
       <label>This machine's name in the network <span>(optional)</span><input id="joinHost" autocomplete="off"></label>
+      <label>Group <span>(optional)</span><select id="joinGroup"></select></label>
       <div class="dlg-actions">
         <button type="button" data-close>Cancel</button>
         <button class="primary" type="submit">Join</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="groupDlg">
+    <h3 id="groupDlgTitle">New group</h3>
+    <form id="groupForm" method="dialog">
+      <p class="dlg-note" id="groupDlgNote">Groups are stored only on this device to organize your networks.</p>
+      <label>Group name<input id="groupNameInput" required maxlength="64" placeholder="e.g. Company A, Work, Personal" autocomplete="off"></label>
+      <div id="groupAssignWrap">
+        <div class="dlg-note" style="margin-bottom:6px">Assign networks (optional)</div>
+        <div class="checklist" id="groupCreateChecklist"></div>
+      </div>
+      <div class="dlg-actions">
+        <button type="button" data-close>Cancel</button>
+        <button class="primary" id="groupSubmitBtn" type="submit">Create group</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="assignGroupDlg">
+    <h3 id="assignGroupTitle">Assign networks</h3>
+    <form id="assignGroupForm" method="dialog">
+      <p class="dlg-note">Checked networks belong to this group. Unchecking moves a network to Ungrouped.</p>
+      <div class="checklist" id="assignGroupChecklist"></div>
+      <div class="dlg-actions">
+        <button type="button" data-close>Cancel</button>
+        <button class="primary" type="submit">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="moveNetDlg">
+    <h3 id="moveNetTitle">Move network to new group</h3>
+    <form id="moveNetForm" method="dialog">
+      <p class="dlg-note">Create a new folder on this device and move this network into it.</p>
+      <label>New group name<input id="moveNetGroupInput" required maxlength="64" placeholder="e.g. Company A" autocomplete="off"></label>
+      <div class="dlg-actions">
+        <button type="button" data-close>Cancel</button>
+        <button class="primary" type="submit">Create &amp; move</button>
       </div>
     </form>
   </dialog>
@@ -687,6 +791,8 @@
     const templates = [
       "status", "netcheck", "ping <peer> -c 3", "invite <network> --reusable",
       "invite <network> list", "invite <network> revoke <id>", "ephemeral <network> 7d",
+      "group list", "group create <name>", "group rename <old> <new>", "group delete <name>",
+      "group assign <network> <group>", "group unassign <network>",
       "kick <network> <peer>", "hostname <network> <new-name>", "rename <network> <new-name>",
       "firewall show", "firewall add in allow -p tcp --port 22", "firewall remove <index>",
       "firewall reject on", "firewall off", "firewall pending <network>", "firewall accept <network>",
@@ -805,6 +911,13 @@
     let firewallScope = ""; // "" = General, else network name
     let fwReturnToNetworks = false;
     const collapsedNets = new Set();
+    const collapsedGroups = new Set();
+    const FOLDER_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`;
+    const INBOX_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 13h5l2 3h4l2-3h5"/></svg>`;
+    let draggingNet = null;
+    let groupDialogMode = { kind: "create", oldName: null };
+    let assignTargetGroup = "";
+    let moveTargetNet = "";
     let launchAtLoginAvailable = false;
     let launchAtLoginEnabled = false;
     let launchAtLoginPending = false;
@@ -881,8 +994,24 @@
       return isWildcard(rule.port) || rule.port === "0-65535" ? `${upper} · all ports` : `${upper} · port ${rule.port}`;
     }
 
+    function orderedGroups(data) {
+      const explicit = Array.isArray(data?.network_groups) ? data.network_groups : [];
+      const list = explicit.map(g => String(g.name || "")).filter(Boolean);
+      for (const n of (Array.isArray(data?.networks) ? data.networks : [])) {
+        if (n.group && !list.some(g => g.toLowerCase() === String(n.group).toLowerCase())) {
+          list.push(String(n.group));
+        }
+      }
+      return list;
+    }
+
+    function sameGroup(a, b) {
+      return !!a && !!b && String(a).toLowerCase() === String(b).toLowerCase();
+    }
+
     function render(data) {
       const nets = Array.isArray(data.networks) ? data.networks : [];
+      const groups = orderedGroups(data);
       const power = $("powerBtn");
       power.textContent = data.active ? "Disconnect" : "Connect";
       power.className = "small" + (data.active ? " on" : " primary");
@@ -893,21 +1022,27 @@
       const myIp = nets.find(n => n.my_ipv6)?.my_ipv6 || "";
       $("statusLine").innerHTML =
         (myIp ? `<span class="copyable" data-copy="${esc(myIp)}" title="Click to copy IPv6 address">${esc(myIp)}</span><span class="sep">·</span>` : "") +
-        `<span>${nets.length} network${nets.length === 1 ? "" : "s"}</span><span class="sep">·</span>` +
-        `<span>${activePeers > 0 ? `${activePeers} active of ${peerCount}` : peerCount} peer${peerCount === 1 ? "" : "s"}</span>`;
+        `<span>${nets.length} network${nets.length === 1 ? "" : "s"}</span>` +
+        (groups.length ? `<span class="sep">·</span><span>${groups.length} group${groups.length === 1 ? "" : "s"}</span>` : "") +
+        `<span class="sep">·</span><span>${activePeers > 0 ? `${activePeers} active of ${peerCount}` : peerCount} peer${peerCount === 1 ? "" : "s"}</span>`;
 
       const hasPendingSuggestions = nets.some(n => (n.pending_suggestions || 0) > 0);
       $("fwTabDot").hidden = !hasPendingSuggestions;
 
-      $("networkFilterWrap").hidden = nets.length < 2 && peerCount < 5;
+      $("networkFilterWrap").hidden = nets.length < 2 && peerCount < 5 && groups.length === 0;
       const filterQuery = $("networkFilter").value.trim().toLowerCase();
-      $("collapseAllBtn").hidden = nets.length < 2 || !!filterQuery;
-      const allCollapsed = nets.length > 0 && nets.every(n => collapsedNets.has(n.name));
+      const ungroupedNets = nets.filter(n => !n.group);
+      const groupKeys = [...groups, ...(ungroupedNets.length ? ["__ungrouped__"] : [])];
+      $("collapseAllBtn").hidden = (groups.length === 0 && nets.length < 2) || !!filterQuery;
+      const allCollapsed = groups.length > 0
+        ? groupKeys.length > 0 && groupKeys.every(k => collapsedGroups.has(k))
+        : nets.length > 0 && nets.every(n => collapsedNets.has(n.name));
       $("collapseAllBtn").textContent = allCollapsed ? "Expand all" : "Collapse all";
 
       const rules = Array.isArray(lastFirewall?.rules) ? lastFirewall.rules : [];
-      const filteredNets = nets.map(n => {
+      const matchNet = n => {
         if (!filterQuery) return { net: n, peers: n.peers || [] };
+        const groupMatches = String(n.group || "ungrouped").toLowerCase().includes(filterQuery);
         const netMatches = String(n.name).toLowerCase().includes(filterQuery) ||
           `${n.my_hostname || ""}.${n.name}.ray`.toLowerCase().includes(filterQuery);
         const matchingPeers = (n.peers || []).filter(p =>
@@ -915,18 +1050,12 @@
           String(p.ipv6 || "").toLowerCase().includes(filterQuery) ||
           `${p.hostname || ""}.${n.name}.ray`.toLowerCase().includes(filterQuery)
         );
-        if (netMatches) return { net: n, peers: matchingPeers.length ? matchingPeers : (n.peers || []) };
+        if (groupMatches || netMatches) return { net: n, peers: matchingPeers.length ? matchingPeers : (n.peers || []) };
         if (matchingPeers.length) return { net: n, peers: matchingPeers };
         return null;
-      }).filter(Boolean);
+      };
 
-      $("networks").innerHTML = !nets.length ? `<div class="card"><div class="empty">
-          <div class="big">No networks yet.</div>
-          <div>Create a private network or join one with an invite code.</div>
-        </div></div>` : (!filteredNets.length ? `<div class="card"><div class="empty">
-          <div class="big">No matching networks or peers.</div>
-          <div>Try a different network name, peer hostname, or IPv6 address.</div>
-        </div></div>` : filteredNets.map(({net: n, peers: visiblePeers}) => {
+      const renderCard = ({net: n, peers: visiblePeers}) => {
         const role = String(n.role || "member");
         const isCoord = role.toLowerCase() === "coordinator";
         const collapsed = !filterQuery && collapsedNets.has(n.name);
@@ -952,8 +1081,10 @@
           </div>`;
         }).join("");
         const myDomain = `${n.my_hostname || "?"}.${n.name}.ray`;
-        return `<div class="card net-card">
+        const hasGroups = groups.length > 0;
+        return `<div class="card net-card" ${hasGroups ? `draggable="true" data-drag-net="${esc(n.name)}"` : ""}>
           <div class="net-head">
+            ${hasGroups ? `<span class="drag-handle" title="Drag into a group">::</span>` : ""}
             <div>
               <div class="net-title">
                 <button type="button" class="net-toggle" data-toggle-net="${esc(n.name)}">
@@ -971,6 +1102,11 @@
               <details class="net-menu">
                 <summary class="small" aria-label="More actions">•••</summary>
                 <div class="net-menu-panel">
+                  <div class="menu-label">Move to group</div>
+                  ${groups.map(g => `<button type="button" data-assign-net="${esc(n.name)}" data-assign-group="${esc(g)}"><span class="check-mark">${sameGroup(n.group, g) ? "*" : ""}</span>${esc(g)}</button>`).join("")}
+                  ${n.group ? `<button type="button" data-unassign-net="${esc(n.name)}"><span class="check-mark"></span>Remove from group</button>` : ""}
+                  <button type="button" data-move-new-group="${esc(n.name)}"><span class="check-mark">+</span>New group...</button>
+                  <div class="menu-sep"></div>
                   <button type="button" data-rename="${esc(n.name)}" data-host="${esc(n.my_hostname || "")}">Rename this machine...</button>
                   <button type="button" data-copy="${esc((n.my_hostname || "") + "." + n.name + ".ray")}">Copy ${esc(myDomain)}</button>
                   ${n.my_ipv6 ? `<button type="button" data-copy="${esc(n.my_ipv6)}">Copy IPv6 address</button>` : ""}
@@ -982,7 +1118,83 @@
           </div>
           ${collapsed ? "" : (peerHtml || `<div class="peer-row"><span class="conn">Waiting for peers...</span></div>`)}
         </div>`;
-      }).join(""));
+      };
+
+      if (!nets.length && !groups.length) {
+        $("networks").innerHTML = `<div class="card"><div class="empty">
+          <div class="big">No networks yet.</div>
+          <div>Create a private network or join one with an invite code.</div>
+        </div></div>`;
+      } else if (!groups.length) {
+        const filteredNets = nets.map(matchNet).filter(Boolean);
+        $("networks").innerHTML = !filteredNets.length ? `<div class="card"><div class="empty">
+          <div class="big">No matching networks or peers.</div>
+          <div>Try a different network name, peer hostname, or IPv6 address.</div>
+        </div></div>` : filteredNets.map(renderCard).join("");
+      } else {
+        const sections = [];
+        for (const g of groups) {
+          const netsInGroup = nets.filter(n => sameGroup(n.group, g));
+          const groupMatches = filterQuery && g.toLowerCase().includes(filterQuery);
+          const visible = netsInGroup.map(matchNet).filter(Boolean);
+          if (filterQuery && !groupMatches && !visible.length) continue;
+          const isCollapsed = !filterQuery && collapsedGroups.has(g);
+          const active = netsInGroup.reduce((s, n) => s + (n.peers || []).filter(p => peerKind(p) !== "idle").length, 0);
+          const totalP = netsInGroup.reduce((s, n) => s + (n.peers || []).length, 0);
+          const pendingFw = netsInGroup.reduce((s, n) => s + (n.pending_suggestions || 0), 0);
+          sections.push(`<div class="group-section" data-drop-group="${esc(g)}">
+            <div class="group-header">
+              <button type="button" class="group-toggle" data-toggle-group="${esc(g)}">
+                <span class="chev">${isCollapsed ? "&gt;" : "v"}</span>
+                <span class="folder-icon">${FOLDER_SVG}</span>
+                <span>${esc(g)}</span>
+              </button>
+              <span class="group-meta">
+                <span>${netsInGroup.length} network${netsInGroup.length === 1 ? "" : "s"}</span>
+                ${totalP ? `<span>·</span><span>${active} active / ${totalP} peers</span>` : ""}
+                ${pendingFw && isCollapsed ? `<span class="badge warn">${pendingFw} pending fw</span>` : ""}
+              </span>
+              <span class="group-actions">
+                <button type="button" class="small subtle" data-open-assign="${esc(g)}">+ Assign</button>
+                <details class="net-menu">
+                  <summary class="small" aria-label="Group actions">•••</summary>
+                  <div class="net-menu-panel">
+                    <button type="button" data-open-assign="${esc(g)}">Assign networks...</button>
+                    <button type="button" data-rename-group="${esc(g)}">Rename group...</button>
+                    <div class="menu-sep"></div>
+                    <button type="button" class="danger" data-delete-group="${esc(g)}">Delete group...</button>
+                  </div>
+                </details>
+              </span>
+            </div>
+            ${isCollapsed ? "" : `<div class="group-body">
+              ${visible.length ? visible.map(renderCard).join("") : `<div class="group-empty">
+                <span>No networks in this group yet. Drag a network here or assign existing ones.</span>
+                <button type="button" class="small" data-open-assign="${esc(g)}">Assign networks</button>
+              </div>`}
+            </div>`}
+          </div>`);
+        }
+        const visibleUngrouped = ungroupedNets.map(matchNet).filter(Boolean);
+        if (visibleUngrouped.length || (!filterQuery && ungroupedNets.length)) {
+          const isCollapsed = !filterQuery && collapsedGroups.has("__ungrouped__");
+          sections.push(`<div class="group-section ungrouped" data-drop-group="">
+            <div class="group-header">
+              <button type="button" class="group-toggle" data-toggle-group="__ungrouped__">
+                <span class="chev">${isCollapsed ? "&gt;" : "v"}</span>
+                <span class="folder-icon">${INBOX_SVG}</span>
+                <span>Ungrouped</span>
+              </button>
+              <span class="group-meta">${ungroupedNets.length} network${ungroupedNets.length === 1 ? "" : "s"}</span>
+            </div>
+            ${isCollapsed ? "" : `<div class="group-body">${visibleUngrouped.map(renderCard).join("")}</div>`}
+          </div>`);
+        }
+        $("networks").innerHTML = sections.length ? sections.join("") : `<div class="card"><div class="empty">
+          <div class="big">No matching groups, networks, or peers.</div>
+          <div>Try a different group name, network name, peer hostname, or IPv6 address.</div>
+        </div></div>`;
+      }
 
       renderDevices(data);
       renderSettings(data);
@@ -1168,6 +1380,36 @@
       const indexed = (state.rules || []).map((rule, index) => ({ index, rule }));
       const generalRules = indexed.filter(it => isWildcard(it.rule.network) || !activeNames.has(it.rule.network));
 
+      const groups = orderedGroups(lastData);
+      const renderRailBtn = n => {
+        const cnt = indexed.filter(it => it.rule.network === n.name).length;
+        const pend = n.pending_suggestions || 0;
+        return `<button type="button" class="scope-btn${firewallScope === n.name ? " active" : ""}" data-fw-scope="${esc(n.name)}">
+          <span class="scope-main">
+            <span class="scope-title">${esc(n.name)}</span>
+            <span class="scope-sub">${(n.peers || []).length} peer${(n.peers || []).length === 1 ? "" : "s"}</span>
+          </span>
+          ${pend ? `<span class="tab-dot" title="Suggested rules waiting"></span>` : ""}
+          ${cnt ? `<span class="scope-count">${cnt}</span>` : ""}
+        </button>`;
+      };
+      let railNetsHtml = "";
+      if (!nets.length) {
+        railNetsHtml = `<div class="dlg-note" style="padding:4px 8px">Join a network to configure per-network rules.</div>`;
+      } else if (!groups.length) {
+        railNetsHtml = `<div class="fw-rail-label"><span>PER NETWORK</span><span>${nets.length}</span></div>` + nets.map(renderRailBtn).join("");
+      } else {
+        for (const g of groups) {
+          const inGroup = nets.filter(n => sameGroup(n.group, g));
+          if (!inGroup.length) continue;
+          railNetsHtml += `<div class="fw-rail-label"><span>${esc(g.toUpperCase())}</span><span>${inGroup.length}</span></div>` + inGroup.map(renderRailBtn).join("");
+        }
+        const ungrouped = nets.filter(n => !n.group);
+        if (ungrouped.length) {
+          railNetsHtml += `<div class="fw-rail-label"><span>UNGROUPED</span><span>${ungrouped.length}</span></div>` + ungrouped.map(renderRailBtn).join("");
+        }
+      }
+
       $("fwScopeRail").innerHTML = `
         <button type="button" class="scope-btn${!firewallScope ? " active" : ""}" data-fw-scope="">
           <span class="scope-main">
@@ -1177,19 +1419,7 @@
           ${generalRules.length ? `<span class="scope-count">${generalRules.length}</span>` : ""}
         </button>
         <div class="setting-divider"></div>
-        <div class="fw-rail-label"><span>PER NETWORK</span><span>${nets.length}</span></div>
-        ${nets.length ? nets.map(n => {
-          const cnt = indexed.filter(it => it.rule.network === n.name).length;
-          const pend = n.pending_suggestions || 0;
-          return `<button type="button" class="scope-btn${firewallScope === n.name ? " active" : ""}" data-fw-scope="${esc(n.name)}">
-            <span class="scope-main">
-              <span class="scope-title">${esc(n.name)}</span>
-              <span class="scope-sub">${(n.peers || []).length} peer${(n.peers || []).length === 1 ? "" : "s"}</span>
-            </span>
-            ${pend ? `<span class="tab-dot" title="Suggested rules waiting"></span>` : ""}
-            ${cnt ? `<span class="scope-count">${cnt}</span>` : ""}
-          </button>`;
-        }).join("") : `<div class="dlg-note" style="padding:4px 8px">Join a network to configure per-network rules.</div>`}
+        ${railNetsHtml}
       `;
 
       if (!firewallScope) {
@@ -1423,7 +1653,7 @@
           menu.open = false;
         }
       });
-      const t = ev.target.closest("[data-copy],[data-leave],[data-invite],[data-rename],[data-startup],[data-act],[data-run],[data-firewall-remove],[data-close],[data-open-fw],[data-fw-scope],[data-open-rule-dlg],[data-toggle-net],[data-preset],[data-auto-accept-net]");
+      const t = ev.target.closest("[data-copy],[data-leave],[data-invite],[data-rename],[data-startup],[data-act],[data-run],[data-firewall-remove],[data-close],[data-open-fw],[data-fw-scope],[data-open-rule-dlg],[data-toggle-net],[data-toggle-group],[data-assign-net],[data-unassign-net],[data-move-new-group],[data-open-assign],[data-rename-group],[data-delete-group],[data-preset],[data-auto-accept-net]");
       if (!t) {
         if (ev.target.id === "toggleFirewallDefault" && lastFirewall) {
           const next = lastFirewall.default_inbound === "deny" ? "allow" : "deny";
@@ -1445,6 +1675,35 @@
         if (collapsedNets.has(name)) collapsedNets.delete(name);
         else collapsedNets.add(name);
         if (lastData) render(lastData);
+      } else if (t.dataset.toggleGroup != null) {
+        const name = t.dataset.toggleGroup;
+        if (collapsedGroups.has(name)) collapsedGroups.delete(name);
+        else collapsedGroups.add(name);
+        if (lastData) render(lastData);
+      } else if (t.dataset.assignNet != null) {
+        const netName = t.dataset.assignNet;
+        const grp = t.dataset.assignGroup;
+        collapsedGroups.delete(grp);
+        act(["group", "assign", netName, grp], `Moved ${netName} to ${grp}`);
+      } else if (t.dataset.unassignNet != null) {
+        const netName = t.dataset.unassignNet;
+        act(["group", "unassign", netName], `Removed ${netName} from group`);
+      } else if (t.dataset.moveNewGroup != null) {
+        moveTargetNet = t.dataset.moveNewGroup;
+        $("moveNetTitle").textContent = `Move "${moveTargetNet}" to new group`;
+        $("moveNetGroupInput").value = "";
+        $("moveNetDlg").showModal();
+      } else if (t.dataset.openAssign != null) {
+        openAssignGroupDialog(t.dataset.openAssign);
+      } else if (t.dataset.renameGroup != null) {
+        openRenameGroupDialog(t.dataset.renameGroup);
+      } else if (t.dataset.deleteGroup != null) {
+        const grp = t.dataset.deleteGroup;
+        const count = (lastData?.networks || []).filter(n => sameGroup(n.group, grp)).length;
+        const detail = count ? ` Its ${count} network${count === 1 ? "" : "s"} will stay connected and become ungrouped.` : "";
+        if (confirm(`Delete group "${grp}"?${detail}`)) {
+          act(["group", "delete", grp], `Deleted group "${grp}"`);
+        }
       } else if (t.dataset.openFw != null) {
         openFirewallFor(t.dataset.openFw, true);
       } else if (t.dataset.fwScope != null) {
@@ -1513,11 +1772,107 @@
     };
     $("collapseAllBtn").onclick = () => {
       const nets = Array.isArray(lastData?.networks) ? lastData.networks : [];
-      const allCollapsed = nets.length > 0 && nets.every(n => collapsedNets.has(n.name));
-      if (allCollapsed) collapsedNets.clear();
-      else nets.forEach(n => collapsedNets.add(n.name));
+      const groups = orderedGroups(lastData);
+      if (groups.length > 0) {
+        const ungroupedExists = nets.some(n => !n.group);
+        const keys = [...groups, ...(ungroupedExists ? ["__ungrouped__"] : [])];
+        const allCollapsed = keys.length > 0 && keys.every(k => collapsedGroups.has(k));
+        if (allCollapsed) collapsedGroups.clear();
+        else keys.forEach(k => collapsedGroups.add(k));
+      } else {
+        const allCollapsed = nets.length > 0 && nets.every(n => collapsedNets.has(n.name));
+        if (allCollapsed) collapsedNets.clear();
+        else nets.forEach(n => collapsedNets.add(n.name));
+      }
       if (lastData) render(lastData);
     };
+
+    function populateGroupSelect(selectId) {
+      const groups = orderedGroups(lastData);
+      $(selectId).innerHTML = `<option value="">None (ungrouped)</option>` +
+        groups.map(g => `<option value="${esc(g)}">${esc(g)}</option>`).join("");
+    }
+    function openCreateGroupDialog() {
+      groupDialogMode = { kind: "create", oldName: null };
+      $("groupDlgTitle").textContent = "New group";
+      $("groupDlgNote").textContent = "Groups are stored only on this device to organize your networks.";
+      $("groupSubmitBtn").textContent = "Create group";
+      $("groupNameInput").value = "";
+      const nets = Array.isArray(lastData?.networks) ? lastData.networks : [];
+      $("groupAssignWrap").hidden = nets.length === 0;
+      $("groupCreateChecklist").innerHTML = nets.map(n => `
+        <label class="check-row">
+          <input type="checkbox" value="${esc(n.name)}">
+          <span>${esc(n.name)}</span>
+          <span class="cur-grp">${n.group ? `in ${esc(n.group)}` : "ungrouped"}</span>
+        </label>
+      `).join("");
+      $("groupDlg").showModal();
+    }
+    function openRenameGroupDialog(oldName) {
+      groupDialogMode = { kind: "rename", oldName };
+      $("groupDlgTitle").textContent = `Rename "${oldName}"`;
+      $("groupDlgNote").textContent = "Updates the folder name for all networks in this group.";
+      $("groupSubmitBtn").textContent = "Rename";
+      $("groupNameInput").value = oldName;
+      $("groupAssignWrap").hidden = true;
+      $("groupDlg").showModal();
+    }
+    function openAssignGroupDialog(groupName) {
+      assignTargetGroup = groupName;
+      $("assignGroupTitle").textContent = `Assign networks to "${groupName}"`;
+      const nets = Array.isArray(lastData?.networks) ? lastData.networks : [];
+      $("assignGroupChecklist").innerHTML = nets.length ? nets.map(n => {
+        const inThis = sameGroup(n.group, groupName);
+        const badge = inThis ? "in this group" : (n.group ? `in ${n.group}` : "ungrouped");
+        return `<label class="check-row">
+          <input type="checkbox" value="${esc(n.name)}" ${inThis ? "checked" : ""}>
+          <span>${esc(n.name)}</span>
+          <span class="cur-grp">${esc(badge)}</span>
+        </label>`;
+      }).join("") : `<div class="dlg-note" style="padding:12px">No networks yet.</div>`;
+      $("assignGroupDlg").showModal();
+    }
+
+    $("networks").addEventListener("dragstart", ev => {
+      const card = ev.target.closest("[data-drag-net]");
+      if (!card) return;
+      draggingNet = card.dataset.dragNet;
+      ev.dataTransfer.effectAllowed = "move";
+      ev.dataTransfer.setData("text/plain", draggingNet);
+      card.classList.add("dragging");
+    });
+    $("networks").addEventListener("dragend", ev => {
+      draggingNet = null;
+      ev.target.closest("[data-drag-net]")?.classList.remove("dragging");
+      document.querySelectorAll(".group-section.drag-over").forEach(el => el.classList.remove("drag-over"));
+    });
+    $("networks").addEventListener("dragover", ev => {
+      const sec = ev.target.closest("[data-drop-group]");
+      if (!sec) return;
+      ev.preventDefault();
+      ev.dataTransfer.dropEffect = "move";
+      sec.classList.add("drag-over");
+    });
+    $("networks").addEventListener("dragleave", ev => {
+      const sec = ev.target.closest("[data-drop-group]");
+      if (sec && !sec.contains(ev.relatedTarget)) sec.classList.remove("drag-over");
+    });
+    $("networks").addEventListener("drop", ev => {
+      const sec = ev.target.closest("[data-drop-group]");
+      if (!sec) return;
+      ev.preventDefault();
+      sec.classList.remove("drag-over");
+      const netName = draggingNet || ev.dataTransfer.getData("text/plain");
+      if (!netName) return;
+      const target = sec.dataset.dropGroup;
+      if (target) {
+        collapsedGroups.delete(target);
+        act(["group", "assign", netName, target], `Moved ${netName} to ${target}`);
+      } else {
+        act(["group", "unassign", netName], `Removed ${netName} from group`);
+      }
+    });
     $("networkFilter").addEventListener("input", () => { if (lastData) render(lastData); });
     $("peerFilter").addEventListener("input", () => { if (lastData) renderDevices(lastData); });
     $("peerActiveOnlyBtn").onclick = () => {
@@ -1540,8 +1895,9 @@
     }
     $("copyOutput").onclick = () => copyText(out.textContent).then(() => toast("Copied output"));
 
-    $("createBtn").onclick = () => $("createDlg").showModal();
-    $("joinBtn").onclick = () => $("joinDlg").showModal();
+    $("newGroupBtn").onclick = () => openCreateGroupDialog();
+    $("createBtn").onclick = () => { populateGroupSelect("createGroup"); $("createDlg").showModal(); };
+    $("joinBtn").onclick = () => { populateGroupSelect("joinGroup"); $("joinDlg").showModal(); };
     $("connectPeerBtn").onclick = () => $("connectDlg").showModal();
     $("copyIdentity").onclick = () => copyText($("identityId").textContent).then(() => toast("Copied identity"));
     $("refreshMachines").onclick = () => refresh();
@@ -1562,12 +1918,75 @@
       const args = ["create"];
       if ($("createName").value.trim()) args.push("--name", $("createName").value.trim());
       if ($("createHost").value.trim()) args.push("--hostname", $("createHost").value.trim());
+      if ($("createGroup").value.trim()) args.push("--group", $("createGroup").value.trim());
       act(args, "Network created");
     });
     $("joinForm").addEventListener("submit", () => {
       const args = ["join", $("joinKey").value.trim()];
       if ($("joinHost").value.trim()) args.push("--hostname", $("joinHost").value.trim());
+      if ($("joinGroup").value.trim()) args.push("--group", $("joinGroup").value.trim());
       act(args, "Network joined");
+    });
+    $("groupForm").addEventListener("submit", async ev => {
+      ev.preventDefault();
+      const name = $("groupNameInput").value.trim();
+      if (!name) return;
+      if (groupDialogMode.kind === "create") {
+        const selected = [...$("groupCreateChecklist").querySelectorAll("input:checked")].map(i => i.value);
+        const res = await call(["group", "create", name], false);
+        if (!res || !res.success) {
+          toast((res && (res.stderr || res.stdout) || "Could not create group").trim().split("\n")[0], true);
+          return;
+        }
+        for (const netName of selected) {
+          await call(["group", "assign", netName, name], false);
+        }
+        collapsedGroups.delete(name);
+        $("groupDlg").close();
+        toast(selected.length ? `Created "${name}" with ${selected.length} network${selected.length === 1 ? "" : "s"}` : `Created group "${name}"`);
+        await refresh();
+      } else {
+        const oldName = groupDialogMode.oldName;
+        const res = await call(["group", "rename", oldName, name], false);
+        if (!res || !res.success) {
+          toast((res && (res.stderr || res.stdout) || "Could not rename group").trim().split("\n")[0], true);
+          return;
+        }
+        if (collapsedGroups.has(oldName)) {
+          collapsedGroups.delete(oldName);
+          collapsedGroups.add(name);
+        }
+        $("groupDlg").close();
+        toast(`Renamed group to "${name}"`);
+        await refresh();
+      }
+    });
+    $("assignGroupForm").addEventListener("submit", async ev => {
+      ev.preventDefault();
+      const target = assignTargetGroup;
+      const checked = new Set([...$("assignGroupChecklist").querySelectorAll("input:checked")].map(i => i.value));
+      const nets = Array.isArray(lastData?.networks) ? lastData.networks : [];
+      for (const n of nets) {
+        const wasIn = sameGroup(n.group, target);
+        const nowIn = checked.has(n.name);
+        if (nowIn && !wasIn) {
+          await call(["group", "assign", n.name, target], false);
+        } else if (!nowIn && wasIn) {
+          await call(["group", "unassign", n.name], false);
+        }
+      }
+      collapsedGroups.delete(target);
+      $("assignGroupDlg").close();
+      toast(`Updated "${target}"`);
+      await refresh();
+    });
+    $("moveNetForm").addEventListener("submit", async ev => {
+      ev.preventDefault();
+      const grp = $("moveNetGroupInput").value.trim();
+      if (!grp || !moveTargetNet) return;
+      collapsedGroups.delete(grp);
+      $("moveNetDlg").close();
+      await act(["group", "assign", moveTargetNet, grp], `Moved ${moveTargetNet} to ${grp}`);
     });
     $("connectForm").addEventListener("submit", () => {
       const args = ["connect", $("connectId").value.trim()];

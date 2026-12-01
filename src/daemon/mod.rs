@@ -1398,6 +1398,59 @@ fn net_set_message(net: &NetworkConfig, network: &str, key: NetworkKey) -> Strin
             Some(s) => format!("ephemeral policy on '{network}' set to {s}s"),
             None => format!("ephemeral policy on '{network}' disabled"),
         },
+        NetworkKey::Group => match net.group.as_deref() {
+            Some(g) => format!("network '{network}' assigned to group '{g}'"),
+            None => format!("network '{network}' removed from its group"),
+        },
+    }
+}
+
+impl Daemon {
+    /// Create a local network group/folder.
+    pub fn create_network_group(&self, name: &str) -> OpResult<Done> {
+        let group = config::create_network_group(name).map_err(|e| OpError::msg(format!("{e}")))?;
+        Ok(Done(format!("group '{}' created", group.name)))
+    }
+
+    /// Rename a local network group/folder and update its assigned networks.
+    pub fn rename_network_group(&self, name: &str, new_name: &str) -> OpResult<Done> {
+        let group = config::rename_network_group(name, new_name)
+            .map_err(|e| OpError::msg(format!("{e}")))?;
+        Ok(Done(format!(
+            "group '{}' renamed to '{}'",
+            name.trim(),
+            group.name
+        )))
+    }
+
+    /// Delete a local network group/folder, leaving its networks ungrouped.
+    pub fn delete_network_group(&self, name: &str) -> OpResult<Done> {
+        let unassigned =
+            config::delete_network_group(name).map_err(|e| OpError::msg(format!("{e}")))?;
+        let trimmed = name.trim();
+        let message = match unassigned {
+            0 => format!("group '{trimmed}' deleted"),
+            1 => format!("group '{trimmed}' deleted (1 network ungrouped)"),
+            n => format!("group '{trimmed}' deleted ({n} networks ungrouped)"),
+        };
+        Ok(Done(message))
+    }
+
+    /// List local network groups in display order (sorted by `created_at`).
+    pub fn list_network_groups(&self) -> OpResult<Vec<ipc::NetworkGroup>> {
+        config::list_network_groups().map_err(|e| OpError::msg(format!("{e}")))
+    }
+
+    /// Assign a network to a local group (auto-creating the group if needed),
+    /// or remove it from its group when `group` is `None` or empty.
+    pub fn assign_network_group(&self, network: &str, group: Option<&str>) -> OpResult<Done> {
+        let assigned = config::assign_network_group(network, group)
+            .map_err(|e| OpError::msg(format!("{e}")))?;
+        let message = match assigned.as_deref() {
+            Some(g) => format!("network '{network}' assigned to group '{g}'"),
+            None => format!("network '{network}' removed from its group"),
+        };
+        Ok(Done(message))
     }
 }
 

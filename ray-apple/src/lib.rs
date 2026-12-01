@@ -86,10 +86,17 @@ pub struct NodeStatus {
 }
 
 #[derive(uniffi::Record)]
+pub struct NetworkGroup {
+    pub name: String,
+    pub created_at: u64,
+}
+
+#[derive(uniffi::Record)]
 pub struct NodeMeshStatus {
     pub active: bool,
     pub ipv6: String,
     pub networks: Vec<Network>,
+    pub network_groups: Vec<NetworkGroup>,
 }
 
 #[derive(uniffi::Record)]
@@ -252,6 +259,7 @@ pub struct Network {
     pub peers: Vec<Peer>,
     pub pending_suggestions: u32,
     pub auto_accept_firewall: bool,
+    pub group: Option<String>,
 }
 
 #[derive(uniffi::Record)]
@@ -422,6 +430,7 @@ impl Node {
             endpoint_id,
             active,
             networks,
+            network_groups,
             identity,
             mdns_enabled: mdns_active,
             ..
@@ -567,13 +576,22 @@ impl Node {
                         .collect(),
                     pending_suggestions,
                     auto_accept_firewall,
+                    group: network.group,
                 }
+            })
+            .collect();
+        let network_groups = network_groups
+            .into_iter()
+            .map(|group| NetworkGroup {
+                name: group.name,
+                created_at: group.created_at.as_secs(),
             })
             .collect();
         let mesh = NodeMeshStatus {
             active,
             ipv6,
             networks,
+            network_groups,
         };
         Ok(NodeStatus {
             mesh,
@@ -845,6 +863,31 @@ impl Node {
             NetworkKey::AutoAcceptFirewall,
             value,
         ))?;
+        Ok(())
+    }
+
+    pub fn create_network_group(&self, name: String) -> Result<(), AppleError> {
+        self.state()?.create_network_group(&name)?;
+        Ok(())
+    }
+
+    pub fn rename_network_group(&self, name: String, new_name: String) -> Result<(), AppleError> {
+        self.state()?.rename_network_group(&name, &new_name)?;
+        Ok(())
+    }
+
+    pub fn delete_network_group(&self, name: String) -> Result<(), AppleError> {
+        self.state()?.delete_network_group(&name)?;
+        Ok(())
+    }
+
+    pub fn set_network_group(
+        &self,
+        network: String,
+        group: Option<String>,
+    ) -> Result<(), AppleError> {
+        self.state()?
+            .assign_network_group(&network, group.as_deref())?;
         Ok(())
     }
 

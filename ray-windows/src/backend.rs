@@ -27,6 +27,7 @@ pub(crate) enum Work {
     Initialize,
     Refresh,
     Request(Box<IpcMessage>),
+    Batch(Vec<IpcMessage>),
     Console(Vec<String>),
     Startup(bool),
     Disconnect,
@@ -80,6 +81,13 @@ impl Worker {
                 let output = match work {
                     Work::Initialize | Work::Refresh => None,
                     Work::Request(request) => Some(client.run(*request, cancelled)),
+                    Work::Batch(requests) => Some((|| -> Result<String> {
+                        let mut last = String::new();
+                        for request in requests {
+                            last = client.run(request, cancelled)?;
+                        }
+                        Ok(last)
+                    })()),
                     Work::Console(args) => Some(run_ray(&ray, &args, cancelled)),
                     Work::Startup(enabled) => Some(set_startup(&app, enabled, cancelled)),
                     Work::Disconnect | Work::Quit => Some(client.run(IpcMessage::Down, cancelled)),

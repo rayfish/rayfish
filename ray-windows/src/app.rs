@@ -270,6 +270,7 @@ impl eframe::App for WindowsApp {
                 Action::Refresh => self.submit(Work::Initialize),
                 Action::Toggle => self.toggle(),
                 Action::Run(request) => self.submit(Work::Request(Box::new(request))),
+                Action::RunBatch(requests) => self.submit(Work::Batch(requests)),
                 Action::Join { request, hostname } => {
                     self.submit(Work::Request(Box::new(request))).map(|()| {
                         self.dashboard.begin_join(hostname);

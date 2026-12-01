@@ -21,6 +21,11 @@ enum Command: Codable, Equatable {
     case acceptFirewallSuggestions(network: String)
     case denyFirewallSuggestions(network: String)
     case setNetworkFirewallAutoAccept(network: String, enabled: Bool)
+    case createNetworkGroup(name: String, networks: [String])
+    case renameNetworkGroup(name: String, newName: String)
+    case deleteNetworkGroup(name: String)
+    case setNetworkGroup(network: String, group: String?)
+    case assignGroupNetworks(group: String, networks: [String])
     case approveConnect(id: String)
     case rejectConnect(id: String)
     case acceptJoin(network: String, id: String)
@@ -66,12 +71,24 @@ struct Snapshot: Codable, Equatable {
     var paired = false
     var quicEngine = QuicEngine.standalone
     var networks: [NetworkDetail] = []
+    var networkGroups: [NetworkGroupInfo] = []
     var pendingNetworks: [String] = []
     var offers: [FileOffer] = []
     var queued: [QueuedSend] = []
     var transfers: [Transfer] = []
     var connects: [PendingRequest] = []
     var joins: [JoinRequestModel] = []
+
+    var orderedGroups: [String] {
+        var list = networkGroups.map(\.name)
+        for net in networks {
+            if let group = net.group, !group.isEmpty,
+               !list.contains(where: { $0.caseInsensitiveCompare(group) == .orderedSame }) {
+                list.append(group)
+            }
+        }
+        return list
+    }
 }
 
 extension NetworkDetail: Identifiable {

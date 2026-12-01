@@ -380,4 +380,35 @@
         <item quantity="one">%d suggested</item>
         <item quantity="other">%d suggested</item>
     </plurals>
+    <string name="action_new_group">New group</string>
+    <string name="action_create_group">Create group</string>
+    <string name="action_rename">Rename</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_create_and_move">Create &amp; move</string>
+    <string name="label_group">Group</string>
+    <string name="label_ungrouped">Ungrouped</string>
+    <string name="menu_move_to_group">Move to group</string>
+    <string name="menu_assign_networks">Assign networks</string>
+    <string name="menu_rename_group">Rename group</string>
+    <string name="menu_delete_group">Delete group</string>
+    <string name="dialog_new_group">New group</string>
+    <string name="dialog_rename_group">Rename group</string>
+    <string name="dialog_assign_networks">Assign to %s</string>
+    <string name="dialog_move_network">Move %s to group</string>
+    <string name="dialog_delete_group_title">Delete group %s?</string>
+    <string name="dialog_delete_group_empty">This removes the empty group folder.</string>
+    <string name="dialog_delete_group_unassign">Networks in this group stay connected and move to Ungrouped.</string>
+    <string name="hint_group_name">Group name</string>
+    <string name="hint_new_group_name">New group name</string>
+    <string name="hint_filter_groups_networks">Filter groups, networks, or peers</string>
+    <string name="groups_empty_folder">No networks in this group yet.</string>
+    <string name="groups_assign_optional">Assign networks (optional)</string>
+    <string name="groups_no_networks_yet">No networks yet.</string>
+    <string name="groups_in_group">in %s</string>
+    <string name="toast_group_created">Created group %s</string>
+    <string name="toast_group_renamed">Renamed group to %s</string>
+    <string name="toast_group_deleted">Deleted group %s</string>
+    <string name="toast_group_updated">Updated group %s</string>
+    <string name="toast_network_moved">Moved %1$s to %2$s</string>
+    <string name="toast_network_ungrouped">Moved %s to Ungrouped</string>
 </resources>

@@ -351,6 +351,11 @@ RustBuffer uniffi_ray_mobile_fn_method_node_connect_peer(void*_Nonnull ptr, Rust
 RustBuffer uniffi_ray_mobile_fn_method_node_create(void*_Nonnull ptr, RustBuffer name, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RAY_MOBILE_FN_METHOD_NODE_CREATE_NETWORK_GROUP
+#define UNIFFI_FFIDEF_UNIFFI_RAY_MOBILE_FN_METHOD_NODE_CREATE_NETWORK_GROUP
+void uniffi_ray_mobile_fn_method_node_create_network_group(void*_Nonnull ptr, RustBuffer name, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RAY_MOBILE_FN_METHOD_NODE_DECLINE_INVITATION
 #define UNIFFI_FFIDEF_UNIFFI_RAY_MOBILE_FN_METHOD_NODE_DECLINE_INVITATION
 void uniffi_ray_mobile_fn_method_node_decline_invitation(void*_Nonnull ptr, RustBuffer id, RustCallStatus *_Nonnull out_status
@@ -359,6 +364,11 @@ void uniffi_ray_mobile_fn_method_node_decline_invitation(void*_Nonnull ptr, Rust
 #ifndef UNIFFI_FFIDEF_UNIFFI_RAY_MOBILE_FN_METHOD_NODE_DEFAULT_HOSTNAME
 #define UNIFFI_FFIDEF_UNIFFI_RAY_MOBILE_FN_METHOD_NODE_DEFAULT_HOSTNAME
 RustBuffer uniffi_ray_mobile_fn_method_node_default_hostname(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RAY_MOBILE_FN_METHOD_NODE_DELETE_NETWORK_GROUP
+#define UNIFFI_FFIDEF_UNIFFI_RAY_MOBILE_FN_METHOD_NODE_DELETE_NETWORK_GROUP
+void uniffi_ray_mobile_fn_method_node_delete_network_group(void*_Nonnull ptr, RustBuffer name, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RAY_MOBILE_FN_METHOD_NODE_DENY_JOIN_REQUEST
@@ -516,6 +526,11 @@ void uniffi_ray_mobile_fn_method_node_reject_connect_request(void*_Nonnull ptr, 
 void uniffi_ray_mobile_fn_method_node_reject_file_offer(void*_Nonnull ptr, uint64_t id, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RAY_MOBILE_FN_METHOD_NODE_RENAME_NETWORK_GROUP
+#define UNIFFI_FFIDEF_UNIFFI_RAY_MOBILE_FN_METHOD_NODE_RENAME_NETWORK_GROUP
+void uniffi_ray_mobile_fn_method_node_rename_network_group(void*_Nonnull ptr, RustBuffer name, RustBuffer new_name, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RAY_MOBILE_FN_METHOD_NODE_RESTORE_IDENTITY
 #define UNIFFI_FFIDEF_UNIFFI_RAY_MOBILE_FN_METHOD_NODE_RESTORE_IDENTITY
 RustBuffer uniffi_ray_mobile_fn_method_node_restore_identity(void*_Nonnull ptr, RustBuffer code, RustBuffer password, int8_t replace_existing, RustCallStatus *_Nonnull out_status
@@ -559,6 +574,11 @@ void uniffi_ray_mobile_fn_method_node_set_inbound_policy(void*_Nonnull ptr, Rust
 #ifndef UNIFFI_FFIDEF_UNIFFI_RAY_MOBILE_FN_METHOD_NODE_SET_NETWORK_FIREWALL_AUTO_ACCEPT
 #define UNIFFI_FFIDEF_UNIFFI_RAY_MOBILE_FN_METHOD_NODE_SET_NETWORK_FIREWALL_AUTO_ACCEPT
 void uniffi_ray_mobile_fn_method_node_set_network_firewall_auto_accept(void*_Nonnull ptr, RustBuffer network, int8_t enabled, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RAY_MOBILE_FN_METHOD_NODE_SET_NETWORK_GROUP
+#define UNIFFI_FFIDEF_UNIFFI_RAY_MOBILE_FN_METHOD_NODE_SET_NETWORK_GROUP
+void uniffi_ray_mobile_fn_method_node_set_network_group(void*_Nonnull ptr, RustBuffer network, RustBuffer group, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RAY_MOBILE_FN_METHOD_NODE_SET_QUIC_ENGINE
@@ -989,6 +1009,12 @@ uint16_t uniffi_ray_mobile_checksum_method_node_create(void
 
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RAY_MOBILE_CHECKSUM_METHOD_NODE_CREATE_NETWORK_GROUP
+#define UNIFFI_FFIDEF_UNIFFI_RAY_MOBILE_CHECKSUM_METHOD_NODE_CREATE_NETWORK_GROUP
+uint16_t uniffi_ray_mobile_checksum_method_node_create_network_group(void
+
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RAY_MOBILE_CHECKSUM_METHOD_NODE_DECLINE_INVITATION
 #define UNIFFI_FFIDEF_UNIFFI_RAY_MOBILE_CHECKSUM_METHOD_NODE_DECLINE_INVITATION
 uint16_t uniffi_ray_mobile_checksum_method_node_decline_invitation(void
@@ -998,6 +1024,12 @@ uint16_t uniffi_ray_mobile_checksum_method_node_decline_invitation(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_RAY_MOBILE_CHECKSUM_METHOD_NODE_DEFAULT_HOSTNAME
 #define UNIFFI_FFIDEF_UNIFFI_RAY_MOBILE_CHECKSUM_METHOD_NODE_DEFAULT_HOSTNAME
 uint16_t uniffi_ray_mobile_checksum_method_node_default_hostname(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RAY_MOBILE_CHECKSUM_METHOD_NODE_DELETE_NETWORK_GROUP
+#define UNIFFI_FFIDEF_UNIFFI_RAY_MOBILE_CHECKSUM_METHOD_NODE_DELETE_NETWORK_GROUP
+uint16_t uniffi_ray_mobile_checksum_method_node_delete_network_group(void
 
 );
 #endif
@@ -1187,6 +1219,12 @@ uint16_t uniffi_ray_mobile_checksum_method_node_reject_file_offer(void
 
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RAY_MOBILE_CHECKSUM_METHOD_NODE_RENAME_NETWORK_GROUP
+#define UNIFFI_FFIDEF_UNIFFI_RAY_MOBILE_CHECKSUM_METHOD_NODE_RENAME_NETWORK_GROUP
+uint16_t uniffi_ray_mobile_checksum_method_node_rename_network_group(void
+
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RAY_MOBILE_CHECKSUM_METHOD_NODE_RESTORE_IDENTITY
 #define UNIFFI_FFIDEF_UNIFFI_RAY_MOBILE_CHECKSUM_METHOD_NODE_RESTORE_IDENTITY
 uint16_t uniffi_ray_mobile_checksum_method_node_restore_identity(void
@@ -1238,6 +1276,12 @@ uint16_t uniffi_ray_mobile_checksum_method_node_set_inbound_policy(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_RAY_MOBILE_CHECKSUM_METHOD_NODE_SET_NETWORK_FIREWALL_AUTO_ACCEPT
 #define UNIFFI_FFIDEF_UNIFFI_RAY_MOBILE_CHECKSUM_METHOD_NODE_SET_NETWORK_FIREWALL_AUTO_ACCEPT
 uint16_t uniffi_ray_mobile_checksum_method_node_set_network_firewall_auto_accept(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RAY_MOBILE_CHECKSUM_METHOD_NODE_SET_NETWORK_GROUP
+#define UNIFFI_FFIDEF_UNIFFI_RAY_MOBILE_CHECKSUM_METHOD_NODE_SET_NETWORK_GROUP
+uint16_t uniffi_ray_mobile_checksum_method_node_set_network_group(void
 
 );
 #endif

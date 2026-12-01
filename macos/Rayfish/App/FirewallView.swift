@@ -355,22 +355,46 @@ struct FirewallPageView: View {
                     .padding(.horizontal, 6)
                     .padding(.vertical, 8)
             } else {
-                VStack(spacing: 3) {
-                    ForEach(filteredNetworks) { network in
-                        let count = FirewallModel.rules(forNetwork: network.name, in: controller.firewall).count
-                        let pending = max(
-                            network.pendingSuggestions,
-                            FirewallModel.pendingRules(forNetwork: network.name, in: controller.firewall).count
-                        )
-                        scopeButton(
-                            title: network.name,
-                            subtitle: "\(network.peers.count) peer\(network.peers.count == 1 ? "" : "s")",
-                            icon: "network",
-                            count: count,
-                            hasPending: pending > 0,
-                            isSelected: controller.firewallScope == .network(network.name)
-                        ) {
-                            controller.firewallScope = .network(network.name)
+                let groups = controller.status?.orderedGroups ?? []
+                if groups.isEmpty {
+                    VStack(spacing: 3) {
+                        ForEach(filteredNetworks) { network in
+                            firewallScopeRow(for: network)
+                        }
+                    }
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(groups, id: \.self) { groupName in
+                            let members = filteredNetworks.filter {
+                                $0.group?.caseInsensitiveCompare(groupName) == .orderedSame
+                            }
+                            if !members.isEmpty {
+                                Text(groupName.uppercased())
+                                    .font(RayfishTheme.mono(9.5))
+                                    .tracking(1.0)
+                                    .foregroundColor(RayfishTheme.faint)
+                                    .padding(.horizontal, 6)
+                                    .padding(.top, 4)
+                                VStack(spacing: 3) {
+                                    ForEach(members) { network in
+                                        firewallScopeRow(for: network)
+                                    }
+                                }
+                            }
+                        }
+                        let ungrouped = filteredNetworks.filter { $0.group == nil }
+                        if !ungrouped.isEmpty {
+                            Text("UNGROUPED")
+                                .font(RayfishTheme.mono(9.5))
+                                .tracking(1.0)
+                                .foregroundColor(RayfishTheme.faint)
+                                .padding(.horizontal, 6)
+                                .padding(.top, 4)
+                            VStack(spacing: 3) {
+                                ForEach(ungrouped) { network in
+                                    firewallScopeRow(for: network)
+                                }
+                            }
                         }
                     }
                 }
@@ -378,6 +402,25 @@ struct FirewallPageView: View {
         }
         .padding(12)
         .rayfishCard()
+    }
+
+    @ViewBuilder
+    private func firewallScopeRow(for network: ProviderNetwork) -> some View {
+        let count = FirewallModel.rules(forNetwork: network.name, in: controller.firewall).count
+        let pending = max(
+            network.pendingSuggestions,
+            FirewallModel.pendingRules(forNetwork: network.name, in: controller.firewall).count
+        )
+        scopeButton(
+            title: network.name,
+            subtitle: "\(network.peers.count) peer\(network.peers.count == 1 ? "" : "s")",
+            icon: "network",
+            count: count,
+            hasPending: pending > 0,
+            isSelected: controller.firewallScope == .network(network.name)
+        ) {
+            controller.firewallScope = .network(network.name)
+        }
     }
 
     private func scopeButton(

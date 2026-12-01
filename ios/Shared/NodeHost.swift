@@ -90,6 +90,28 @@ final class NodeHost: @unchecked Sendable {
         case .setNetworkFirewallAutoAccept(let network, let enabled):
             try node.setNetworkFirewallAutoAccept(network: network, enabled: enabled)
             return Reply(snapshot: snapshot(), firewall: try node.firewallShow())
+        case .createNetworkGroup(let name, let networks):
+            try node.createNetworkGroup(name: name)
+            for net in networks {
+                try node.setNetworkGroup(network: net, group: name)
+            }
+        case .renameNetworkGroup(let name, let newName):
+            try node.renameNetworkGroup(name: name, newName: newName)
+        case .deleteNetworkGroup(let name):
+            try node.deleteNetworkGroup(name: name)
+        case .setNetworkGroup(let network, let group):
+            try node.setNetworkGroup(network: network, group: group)
+        case .assignGroupNetworks(let group, let selected):
+            let selectedSet = Set(selected)
+            for net in node.status().networks {
+                let wasIn = net.group?.caseInsensitiveCompare(group) == .orderedSame
+                let nowIn = selectedSet.contains(net.name)
+                if nowIn && !wasIn {
+                    try node.setNetworkGroup(network: net.name, group: group)
+                } else if !nowIn && wasIn {
+                    try node.setNetworkGroup(network: net.name, group: nil)
+                }
+            }
         case .approveConnect(let id):
             try node.approveConnectRequest(shortId: id)
         case .rejectConnect(let id):
@@ -138,6 +160,7 @@ final class NodeHost: @unchecked Sendable {
             paired: node.isPaired(),
             quicEngine: (try? node.quicEngine()) ?? .standalone,
             networks: status.networks,
+            networkGroups: status.networkGroups,
             pendingNetworks: status.pendingNetworks
         )
         guard isStarted else { return snapshot }

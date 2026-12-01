@@ -273,6 +273,8 @@ struct StatusJson<'a> {
     identity: Option<String>,
     daemon_version: &'a str,
     networks: &'a [ipc::NetworkStatus],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    network_groups: Vec<ipc::NetworkGroup>,
     inactive_networks: &'a [ipc::InactiveNetwork],
     pending_networks: &'a [String],
     connection_errors: &'a [ipc::ConnectionErrorInfo],
@@ -358,12 +360,57 @@ impl DisplayOut for StatusOutput<'_> {
             println!("  {} {}", style::label("identity"), style::rose(identity));
         }
 
-        if networks.is_empty() {
+        if networks.is_empty() && self.json.network_groups.is_empty() {
             println!();
             println!("  {}", style::faint("no active networks"));
-        } else {
+        } else if self.json.network_groups.is_empty() {
             for net in networks {
                 print_network(net, with_ips);
+            }
+        } else {
+            for group in &self.json.network_groups {
+                let members: Vec<&ipc::NetworkStatus> = networks
+                    .iter()
+                    .filter(|n| {
+                        n.group
+                            .as_deref()
+                            .is_some_and(|g| g.eq_ignore_ascii_case(&group.name))
+                    })
+                    .collect();
+                println!();
+                println!(
+                    "  {}  {}",
+                    style::rose(&format!("[{}]", group.name)),
+                    style::faint(&format!(
+                        "{} {}",
+                        members.len(),
+                        pluralize(members.len(), "network")
+                    ))
+                );
+                if members.is_empty() {
+                    println!("    {}", style::faint("(empty)"));
+                } else {
+                    for net in members {
+                        print_network(net, with_ips);
+                    }
+                }
+            }
+            let ungrouped: Vec<&ipc::NetworkStatus> =
+                networks.iter().filter(|n| n.group.is_none()).collect();
+            if !ungrouped.is_empty() {
+                println!();
+                println!(
+                    "  {}  {}",
+                    style::faint("[Ungrouped]"),
+                    style::faint(&format!(
+                        "{} {}",
+                        ungrouped.len(),
+                        pluralize(ungrouped.len(), "network")
+                    ))
+                );
+                for net in ungrouped {
+                    print_network(net, with_ips);
+                }
             }
         }
 
@@ -518,6 +565,7 @@ pub(crate) async fn ipc_status(show_machines: bool, with_ips: bool) -> Result<()
             pending_networks,
             connection_errors,
             lan_peers,
+            network_groups,
             ..
         }) => {
             let (controllers, managed_machines) = ipc_management_overview(show_machines).await;
@@ -540,6 +588,7 @@ pub(crate) async fn ipc_status(show_machines: bool, with_ips: bool) -> Result<()
                     identity: identity.map(|id| id.to_string()),
                     daemon_version: &daemon_version,
                     networks: &networks,
+                    network_groups,
                     inactive_networks: &inactive_networks,
                     pending_networks: &pending_networks,
                     connection_errors: &connection_errors,
@@ -1370,6 +1419,7 @@ mod grouping_tests {
             identity: None,
             daemon_version: "test",
             networks: &[],
+            network_groups: vec![],
             inactive_networks: &[],
             pending_networks: &pending,
             connection_errors: &[],
@@ -1456,6 +1506,8 @@ mod grouping_tests {
             my_exit_node: None,
             exit_offering: false,
             incompatible: None,
+            group: None,
+            created_at: None,
         }
     }
 

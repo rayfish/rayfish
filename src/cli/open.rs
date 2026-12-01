@@ -18,6 +18,7 @@ pub(crate) async fn cmd_open(uri: &str) -> Result<()> {
                 false,
                 JOIN_AUTO_ACCEPT_FIREWALL,
                 JOIN_AUTO_ACCEPT_FILES,
+                None,
             )
             .await
         }

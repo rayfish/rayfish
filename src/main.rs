@@ -150,6 +150,7 @@ fn json_requested(command: &Command) -> bool {
         | Command::Controller { json, .. }
         | Command::Identityof { json, .. }
         | Command::Alias { json, .. }
+        | Command::Group { json, .. }
         | Command::Config { json, .. } => *json,
         _ => false,
     }
@@ -243,13 +244,14 @@ async fn run() -> Result<()> {
             name,
             hostname,
             tor,
+            group,
         } => {
             let mode = if open {
                 GroupMode::Open
             } else {
                 GroupMode::Restricted
             };
-            ipc_create(mode, name, hostname, tor).await
+            ipc_create(mode, name, hostname, tor, group).await
         }
         Command::Join {
             network_key,
@@ -259,10 +261,11 @@ async fn run() -> Result<()> {
             auto_accept_firewall,
             no_auto_accept_files,
             delegate,
+            group,
         } => match delegate {
             Some(machine) => {
-                if tor || name.is_some() {
-                    anyhow::bail!("--delegate does not support --tor or --name")
+                if tor || name.is_some() || group.is_some() {
+                    anyhow::bail!("--delegate does not support --tor, --name, or --group")
                 }
                 let network = ipc::NetworkName::new(network_key);
                 let hostname = hostname.map(|value| value.parse()).transpose()?;
@@ -283,6 +286,7 @@ async fn run() -> Result<()> {
                     tor,
                     auto_accept_firewall,
                     !no_auto_accept_files,
+                    group,
                 )
                 .await
             }
@@ -416,6 +420,7 @@ async fn run() -> Result<()> {
         Command::Alias {
             network, action, ..
         } => cmd_alias(&network, action).await,
+        Command::Group { action, .. } => cmd_group(action.unwrap_or(GroupAction::List)).await,
         Command::Mdns { action, json: _ } => cmd_mdns(action).await,
         Command::Dns { action, json: _ } => cmd_dns(action).await,
         Command::AutoUpdate { state } => cmd_auto_update(&state).await,

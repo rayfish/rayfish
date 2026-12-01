@@ -1,6 +1,7 @@
 import AppKit
 import Sparkle
 import SwiftUI
+import UniformTypeIdentifiers
 
 @main
 struct RayfishApp: App {
@@ -400,6 +401,11 @@ private struct StatusStrip: View {
 
             Text("·").foregroundColor(RayfishTheme.border)
             Text("\(status.networks.count) network\(status.networks.count == 1 ? "" : "s")")
+            let groupCount = status.orderedGroups.count
+            if groupCount > 0 {
+                Text("·").foregroundColor(RayfishTheme.border)
+                Text("\(groupCount) group\(groupCount == 1 ? "" : "s")")
+            }
             Text("·").foregroundColor(RayfishTheme.border)
             if activePeers > 0 {
                 Text("\(activePeers) active of \(totalPeers) peer\(totalPeers == 1 ? "" : "s")")
@@ -480,6 +486,22 @@ private struct ExitNodeMenu: View {
     }
 }
 
+private enum GroupEditRequest: Identifiable {
+    case create
+    case rename(String)
+    var id: String {
+        switch self {
+        case .create: return "create"
+        case let .rename(name): return "rename:\(name)"
+        }
+    }
+}
+
+private struct GroupTarget: Identifiable {
+    let name: String
+    var id: String { name }
+}
+
 private struct NetworksView: View {
     @ObservedObject var controller: TunnelController
     @State private var networkAction: NetworkAction?
@@ -488,84 +510,90 @@ private struct NetworksView: View {
     @State private var renamingNetwork: ProviderNetwork?
     @State private var sendingInvite: ProviderNetwork?
     @State private var peerFirewallDraft: FirewallDraftRule?
+    @State private var groupEdit: GroupEditRequest?
+    @State private var assigningGroup: GroupTarget?
+    @State private var movingToNewGroup: ProviderNetwork?
+    @State private var deletingGroup: GroupTarget?
     @State private var searchQuery = ""
     @State private var collapsedNetworks: Set<String> = []
+    @State private var collapsedGroups: Set<String> = []
+    @State private var dropTargetGroup: String? = nil
 
     private var networks: [ProviderNetwork] { controller.status?.networks ?? [] }
+    private var orderedGroups: [String] { controller.status?.orderedGroups ?? [] }
+    private var hasGroups: Bool { !orderedGroups.isEmpty }
     private var totalPeers: Int { networks.reduce(0) { $0 + $1.peers.count } }
     private var trimmedQuery: String { searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
 
-    private var displayedNetworks: [(network: ProviderNetwork, peers: [ProviderPeer])] {
-        guard !trimmedQuery.isEmpty else {
-            return networks.map { ($0, $0.peers) }
+    private func matchedPeers(for net: ProviderNetwork) -> [ProviderPeer]? {
+        guard !trimmedQuery.isEmpty else { return net.peers }
+        let groupMatches = (net.group ?? "ungrouped").lowercased().contains(trimmedQuery)
+        let netMatches = net.name.lowercased().contains(trimmedQuery)
+            || "\(net.hostname).\(net.name).ray".lowercased().contains(trimmedQuery)
+        let matchingPeers = net.peers.filter { peer in
+            peer.hostname.lowercased().contains(trimmedQuery)
+                || peer.ipv6.lowercased().contains(trimmedQuery)
+                || peer.domain(in: net.name).lowercased().contains(trimmedQuery)
         }
-        return networks.compactMap { net in
-            let netMatches = net.name.lowercased().contains(trimmedQuery)
-                || "\(net.hostname).\(net.name).ray".lowercased().contains(trimmedQuery)
-            let matchingPeers = net.peers.filter { peer in
-                peer.hostname.lowercased().contains(trimmedQuery)
-                    || peer.ipv6.lowercased().contains(trimmedQuery)
-                    || peer.domain(in: net.name).lowercased().contains(trimmedQuery)
-            }
-            if netMatches {
-                return (net, matchingPeers.isEmpty ? net.peers : matchingPeers)
-            }
-            if !matchingPeers.isEmpty {
-                return (net, matchingPeers)
-            }
-            return nil
+        if groupMatches || netMatches {
+            return matchingPeers.isEmpty ? net.peers : matchingPeers
+        }
+        return matchingPeers.isEmpty ? nil : matchingPeers
+    }
+
+    private var displayedNetworks: [(network: ProviderNetwork, peers: [ProviderPeer])] {
+        networks.compactMap { net in
+            matchedPeers(for: net).map { (net, $0) }
         }
     }
 
+    private var groupKeys: [String] {
+        var keys = orderedGroups
+        if networks.contains(where: { $0.group == nil }) {
+            keys.append("__ungrouped__")
+        }
+        return keys
+    }
+
     private var allCollapsed: Bool {
-        !networks.isEmpty && networks.allSatisfy { collapsedNetworks.contains($0.name) }
+        if hasGroups {
+            return !groupKeys.isEmpty && groupKeys.allSatisfy { collapsedGroups.contains($0) }
+        }
+        return !networks.isEmpty && networks.allSatisfy { collapsedNetworks.contains($0.name) }
+    }
+
+    private func sameGroup(_ a: String?, _ b: String) -> Bool {
+        guard let a else { return false }
+        return a.caseInsensitiveCompare(b) == .orderedSame
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             attentionSection
             toolbar
-            if let status = controller.status, !status.networks.isEmpty {
-                if displayedNetworks.isEmpty {
-                    EmptyState(
-                        title: "No matching networks or peers.",
-                        description: "Try a different network name, peer hostname, or IPv6 address."
-                    )
+            if let status = controller.status, (!status.networks.isEmpty || !orderedGroups.isEmpty) {
+                if !hasGroups {
+                    if displayedNetworks.isEmpty {
+                        EmptyState(
+                            title: "No matching networks or peers.",
+                            description: "Try a different network name, peer hostname, or IPv6 address."
+                        )
+                    } else {
+                        ForEach(displayedNetworks, id: \.network.id) { entry in
+                            networkCardView(entry.network, peers: entry.peers)
+                        }
+                    }
                 } else {
-                    ForEach(displayedNetworks, id: \.network.id) { entry in
-                        let net = entry.network
-                        let ruleCount = FirewallModel.rules(forNetwork: net.name, in: controller.firewall).count
-                        let pendingFw = max(
-                            net.pendingSuggestions,
-                            FirewallModel.pendingRules(forNetwork: net.name, in: controller.firewall).count
+                    let visibleSections = buildGroupSections()
+                    if visibleSections.isEmpty {
+                        EmptyState(
+                            title: "No matching groups, networks, or peers.",
+                            description: "Try a different group name, network name, peer hostname, or IPv6 address."
                         )
-                        NetworkCard(
-                            network: net,
-                            visiblePeers: entry.peers,
-                            isCollapsed: trimmedQuery.isEmpty && collapsedNetworks.contains(net.name),
-                            firewallRuleCount: ruleCount,
-                            pendingFirewallCount: pendingFw,
-                            toggleCollapsed: {
-                                if collapsedNetworks.contains(net.name) {
-                                    collapsedNetworks.remove(net.name)
-                                } else {
-                                    collapsedNetworks.insert(net.name)
-                                }
-                            },
-                            openFirewall: { controller.openFirewall(for: net.name) },
-                            invite: { Task { inviteCode = await controller.invite(network: net.name) } },
-                            sendInvite: { sendingInvite = net },
-                            leave: { leavingNetwork = net },
-                            rename: { renamingNetwork = net },
-                            copyText: { value, label in controller.copyToClipboard(value, label: label) },
-                            addPeerFirewallRule: { peer in
-                                peerFirewallDraft = FirewallDraftRule(
-                                    network: net.name,
-                                    peer: peer.identity ?? peer.ipv6,
-                                    lockNetwork: true
-                                )
-                            }
-                        )
+                    } else {
+                        ForEach(visibleSections) { section in
+                            groupSectionView(section)
+                        }
                     }
                 }
             } else if controller.status == nil {
@@ -591,10 +619,250 @@ private struct NetworksView: View {
                 leavingNetwork = nil
             }
         } message: { Text("This Mac will lose access to the network until it joins again.") }
+        .confirmationDialog("Delete \"\(deletingGroup?.name ?? "group")\"?",
+                            isPresented: Binding(get: { deletingGroup != nil }, set: { if !$0 { deletingGroup = nil } })) {
+            Button("Delete group", role: .destructive) {
+                if let target = deletingGroup {
+                    Task { await controller.deleteNetworkGroup(name: target.name) }
+                }
+                deletingGroup = nil
+            }
+        } message: {
+            let count = deletingGroup.map { target in
+                networks.filter { sameGroup($0.group, target.name) }.count
+            } ?? 0
+            Text(count > 0
+                 ? "Its \(count) network\(count == 1 ? "" : "s") will stay connected and move to Ungrouped."
+                 : "This empty group will be removed.")
+        }
         .sheet(item: $renamingNetwork) { network in RenameHostSheet(controller: controller, network: network) }
         .sheet(item: $sendingInvite) { network in SendInviteSheet(controller: controller, network: network) }
         .sheet(item: $networkAction) { action in NetworkSheet(controller: controller, action: action) }
         .sheet(item: $peerFirewallDraft) { draft in AddFirewallRuleSheet(controller: controller, draft: draft) }
+        .sheet(item: $groupEdit) { request in GroupEditSheet(controller: controller, mode: request) }
+        .sheet(item: $assigningGroup) { target in GroupAssignSheet(controller: controller, groupName: target.name) }
+        .sheet(item: $movingToNewGroup) { network in MoveNetworkToNewGroupSheet(controller: controller, network: network) }
+    }
+
+    private struct GroupSection: Identifiable {
+        let key: String
+        let title: String
+        let isUngrouped: Bool
+        let allNetworks: [ProviderNetwork]
+        let visibleEntries: [(network: ProviderNetwork, peers: [ProviderPeer])]
+        var id: String { key }
+    }
+
+    private func buildGroupSections() -> [GroupSection] {
+        var sections: [GroupSection] = []
+        for groupName in orderedGroups {
+            let inGroup = networks.filter { sameGroup($0.group, groupName) }
+            let groupMatches = !trimmedQuery.isEmpty && groupName.lowercased().contains(trimmedQuery)
+            let visible: [(ProviderNetwork, [ProviderPeer])] = inGroup.compactMap { net in
+                if groupMatches {
+                    return (net, matchedPeers(for: net) ?? net.peers)
+                }
+                return matchedPeers(for: net).map { (net, $0) }
+            }
+            if !trimmedQuery.isEmpty && !groupMatches && visible.isEmpty { continue }
+            sections.append(GroupSection(
+                key: groupName,
+                title: groupName,
+                isUngrouped: false,
+                allNetworks: inGroup,
+                visibleEntries: visible
+            ))
+        }
+        let ungrouped = networks.filter { $0.group == nil }
+        let visibleUngrouped = ungrouped.compactMap { net in
+            matchedPeers(for: net).map { (net, $0) }
+        }
+        if !visibleUngrouped.isEmpty || (trimmedQuery.isEmpty && !ungrouped.isEmpty) {
+            sections.append(GroupSection(
+                key: "__ungrouped__",
+                title: "Ungrouped",
+                isUngrouped: true,
+                allNetworks: ungrouped,
+                visibleEntries: visibleUngrouped
+            ))
+        }
+        return sections
+    }
+
+    @ViewBuilder
+    private func groupSectionView(_ section: GroupSection) -> some View {
+        let isCollapsed = trimmedQuery.isEmpty && collapsedGroups.contains(section.key)
+        let activePeers = section.allNetworks.reduce(0) { count, net in
+            count + net.peers.filter { $0.state == "direct" || $0.state == "relay" }.count
+        }
+        let groupTotalPeers = section.allNetworks.reduce(0) { $0 + $1.peers.count }
+        let pendingFw = section.allNetworks.reduce(0) { total, net in
+            total + max(net.pendingSuggestions, FirewallModel.pendingRules(forNetwork: net.name, in: controller.firewall).count)
+        }
+        let isDropTarget = dropTargetGroup == section.key
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Button {
+                    if collapsedGroups.contains(section.key) {
+                        collapsedGroups.remove(section.key)
+                    } else {
+                        collapsedGroups.insert(section.key)
+                    }
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(RayfishTheme.faint)
+                            .frame(width: 12)
+                        Image(systemName: section.isUngrouped ? "tray" : "folder")
+                            .font(.system(size: 13))
+                            .foregroundColor(section.isUngrouped ? RayfishTheme.faint : RayfishTheme.rose)
+                        Text(section.title)
+                            .font(RayfishTheme.heading(15))
+                            .foregroundColor(section.isUngrouped ? RayfishTheme.muted : RayfishTheme.ink)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Text("\(section.allNetworks.count) network\(section.allNetworks.count == 1 ? "" : "s")")
+                    .font(RayfishTheme.mono(11))
+                    .foregroundColor(RayfishTheme.faint)
+                if groupTotalPeers > 0 {
+                    Text("·").foregroundColor(RayfishTheme.border)
+                    Text("\(activePeers) active / \(groupTotalPeers) peers")
+                        .font(RayfishTheme.mono(11))
+                        .foregroundColor(RayfishTheme.faint)
+                }
+                if pendingFw > 0 && isCollapsed {
+                    RayfishBadge(text: "\(pendingFw) PENDING FW", tone: .warning)
+                }
+
+                Spacer()
+
+                if !section.isUngrouped {
+                    Button("+ Assign") { assigningGroup = GroupTarget(name: section.title) }
+                        .buttonStyle(RayfishButtonStyle(kind: .subtle, size: .compact))
+                        .disabled(controller.isLoading)
+
+                    Menu {
+                        Button("Assign networks...") { assigningGroup = GroupTarget(name: section.title) }
+                        Button("Rename group...") { groupEdit = .rename(section.title) }
+                        Divider()
+                        Button("Delete group...", role: .destructive) { deletingGroup = GroupTarget(name: section.title) }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 12, weight: .semibold))
+                            .frame(width: 14, height: 18)
+                    }
+                    .menuIndicator(.hidden)
+                    .frame(width: 28, height: 26)
+                    .disabled(controller.isLoading)
+                }
+            }
+
+            if !isCollapsed {
+                if section.visibleEntries.isEmpty {
+                    HStack {
+                        Text("No networks in this group yet. Drag a network here or assign existing ones.")
+                            .font(RayfishTheme.text(13))
+                            .foregroundColor(RayfishTheme.muted)
+                        Spacer()
+                        Button("Assign networks") { assigningGroup = GroupTarget(name: section.title) }
+                            .buttonStyle(RayfishButtonStyle(kind: .secondary, size: .compact))
+                            .disabled(controller.isLoading)
+                    }
+                    .padding(14)
+                    .background(RayfishTheme.deep.opacity(0.45))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(RayfishTheme.border, style: StrokeStyle(lineWidth: 1, dash: [4, 4])))
+                } else {
+                    VStack(spacing: 10) {
+                        ForEach(section.visibleEntries, id: \.network.id) { entry in
+                            networkCardView(entry.network, peers: entry.peers)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .background(isDropTarget ? RayfishTheme.accent.opacity(0.08) : RayfishTheme.panel.opacity(section.isUngrouped ? 0.25 : 0.48))
+        .clipShape(RoundedRectangle(cornerRadius: 11))
+        .overlay(
+            RoundedRectangle(cornerRadius: 11)
+                .stroke(
+                    isDropTarget ? RayfishTheme.accent : RayfishTheme.line,
+                    style: section.isUngrouped ? StrokeStyle(lineWidth: 1, dash: [5, 4]) : StrokeStyle(lineWidth: 1)
+                )
+        )
+        .onDrop(of: [.plainText], isTargeted: Binding(
+            get: { dropTargetGroup == section.key },
+            set: { targeted in
+                if targeted { dropTargetGroup = section.key }
+                else if dropTargetGroup == section.key { dropTargetGroup = nil }
+            }
+        )) { providers in
+            guard let provider = providers.first(where: { $0.canLoadObject(ofClass: NSString.self) }) else {
+                return false
+            }
+            _ = provider.loadObject(ofClass: NSString.self) { object, _ in
+                guard let netName = object as? String, !netName.isEmpty else { return }
+                let targetGroup: String? = section.isUngrouped ? nil : section.title
+                Task { @MainActor in
+                    if let targetGroup { collapsedGroups.remove(targetGroup) }
+                    await controller.setNetworkGroup(network: netName, group: targetGroup)
+                }
+            }
+            return true
+        }
+    }
+
+    @ViewBuilder
+    private func networkCardView(_ net: ProviderNetwork, peers: [ProviderPeer]) -> some View {
+        let ruleCount = FirewallModel.rules(forNetwork: net.name, in: controller.firewall).count
+        let pendingFw = max(
+            net.pendingSuggestions,
+            FirewallModel.pendingRules(forNetwork: net.name, in: controller.firewall).count
+        )
+        let card = NetworkCard(
+            network: net,
+            visiblePeers: peers,
+            isCollapsed: trimmedQuery.isEmpty && collapsedNetworks.contains(net.name),
+            groups: orderedGroups,
+            firewallRuleCount: ruleCount,
+            pendingFirewallCount: pendingFw,
+            toggleCollapsed: {
+                if collapsedNetworks.contains(net.name) {
+                    collapsedNetworks.remove(net.name)
+                } else {
+                    collapsedNetworks.insert(net.name)
+                }
+            },
+            openFirewall: { controller.openFirewall(for: net.name) },
+            invite: { Task { inviteCode = await controller.invite(network: net.name) } },
+            sendInvite: { sendingInvite = net },
+            leave: { leavingNetwork = net },
+            rename: { renamingNetwork = net },
+            moveToGroup: { target in
+                if let target { collapsedGroups.remove(target) }
+                Task { await controller.setNetworkGroup(network: net.name, group: target) }
+            },
+            moveToNewGroup: { movingToNewGroup = net },
+            copyText: { value, label in controller.copyToClipboard(value, label: label) },
+            addPeerFirewallRule: { peer in
+                peerFirewallDraft = FirewallDraftRule(
+                    network: net.name,
+                    peer: peer.identity ?? peer.ipv6,
+                    lockNetwork: true
+                )
+            }
+        )
+        if hasGroups {
+            card.onDrag { NSItemProvider(object: net.name as NSString) }
+        } else {
+            card
+        }
     }
 
     @ViewBuilder
@@ -678,24 +946,33 @@ private struct NetworksView: View {
             HStack(spacing: 8) {
                 Text("Networks").font(RayfishTheme.heading()).foregroundColor(RayfishTheme.ink)
                 Spacer()
-                if networks.count >= 2 && trimmedQuery.isEmpty {
+                if (hasGroups || networks.count >= 2) && trimmedQuery.isEmpty {
                     Button(allCollapsed ? "Expand all" : "Collapse all") {
-                        if allCollapsed {
-                            collapsedNetworks.removeAll()
+                        if hasGroups {
+                            if allCollapsed {
+                                collapsedGroups.removeAll()
+                            } else {
+                                collapsedGroups = Set(groupKeys)
+                            }
                         } else {
-                            collapsedNetworks = Set(networks.map(\.name))
+                            if allCollapsed {
+                                collapsedNetworks.removeAll()
+                            } else {
+                                collapsedNetworks = Set(networks.map(\.name))
+                            }
                         }
                     }
                     .buttonStyle(RayfishButtonStyle(kind: .subtle, size: .compact))
                 }
+                Button("+ New group") { groupEdit = .create }
                 Button("Join with a code") { networkAction = .join }
                 Button("Create a network") { networkAction = .create }
                     .buttonStyle(RayfishButtonStyle(kind: .primary))
             }
             .disabled(controller.isLoading)
 
-            if networks.count >= 2 || totalPeers >= 5 {
-                RayfishSearchField(prompt: "Filter networks, peers, or IPv6 addresses...", text: $searchQuery)
+            if networks.count >= 2 || totalPeers >= 5 || hasGroups {
+                RayfishSearchField(prompt: "Filter groups, networks, peers, or IPv6 addresses...", text: $searchQuery)
             }
         }
     }
@@ -705,6 +982,7 @@ private struct NetworkCard: View {
     let network: ProviderNetwork
     let visiblePeers: [ProviderPeer]
     let isCollapsed: Bool
+    let groups: [String]
     let firewallRuleCount: Int
     let pendingFirewallCount: Int
     let toggleCollapsed: () -> Void
@@ -713,6 +991,8 @@ private struct NetworkCard: View {
     let sendInvite: () -> Void
     let leave: () -> Void
     let rename: () -> Void
+    let moveToGroup: (String?) -> Void
+    let moveToNewGroup: () -> Void
     let copyText: (String, String) -> Void
     let addPeerFirewallRule: (ProviderPeer) -> Void
     @State private var domainHovered = false
@@ -807,6 +1087,26 @@ private struct NetworkCard: View {
                     }
 
                     Menu {
+                        Menu("Move to group") {
+                            ForEach(groups, id: \.self) { groupName in
+                                let isCurrent = network.group?.caseInsensitiveCompare(groupName) == .orderedSame
+                                Button {
+                                    moveToGroup(groupName)
+                                } label: {
+                                    if isCurrent {
+                                        Label(groupName, systemImage: "checkmark")
+                                    } else {
+                                        Text(groupName)
+                                    }
+                                }
+                            }
+                            if network.group != nil {
+                                Button("Remove from group") { moveToGroup(nil) }
+                            }
+                            Divider()
+                            Button("New group...", action: moveToNewGroup)
+                        }
+                        Divider()
                         Button("Rename this Mac...", action: rename)
                         Button("Copy \(myDomain)") {
                             copyText(myDomain, "Copied \(myDomain)")
@@ -1423,5 +1723,215 @@ private struct RenameHostSheet: View {
                 }.buttonStyle(RayfishButtonStyle(kind: .primary)).disabled(hostname.isEmpty || controller.isLoading)
             }
         }.rayfishSheet().frame(width: 420)
+    }
+}
+
+private struct GroupEditSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var controller: TunnelController
+    let mode: GroupEditRequest
+    @State private var name: String
+    @State private var selectedNetworks: Set<String> = []
+
+    init(controller: TunnelController, mode: GroupEditRequest) {
+        self.controller = controller
+        self.mode = mode
+        switch mode {
+        case .create:
+            _name = State(initialValue: "")
+        case let .rename(existing):
+            _name = State(initialValue: existing)
+        }
+    }
+
+    private var isRename: Bool {
+        if case .rename = mode { return true }
+        return false
+    }
+
+    private var trimmed: String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(isRename ? "Rename group" : "New group").font(RayfishTheme.heading(18))
+            Text(isRename
+                 ? "Updates the folder name for all networks in this group."
+                 : "Groups are stored only on this Mac to organize your networks.")
+                .foregroundColor(RayfishTheme.muted)
+            TextField("e.g. Company A, Work, Personal", text: $name)
+            if !isRename, let nets = controller.status?.networks, !nets.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("ASSIGN NETWORKS (OPTIONAL)")
+                        .font(RayfishTheme.mono(10))
+                        .tracking(1.1)
+                        .foregroundColor(RayfishTheme.faint)
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            ForEach(nets) { net in
+                                let isOn = Binding(
+                                    get: { selectedNetworks.contains(net.name) },
+                                    set: { checked in
+                                        if checked { selectedNetworks.insert(net.name) }
+                                        else { selectedNetworks.remove(net.name) }
+                                    }
+                                )
+                                Toggle(isOn: isOn) {
+                                    HStack {
+                                        Text(net.name).foregroundColor(RayfishTheme.ink)
+                                        Spacer()
+                                        Text(net.group.map { "in \($0)" } ?? "ungrouped")
+                                            .font(RayfishTheme.mono(11))
+                                            .foregroundColor(RayfishTheme.faint)
+                                    }
+                                }
+                                .toggleStyle(.checkbox)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                Rectangle().fill(RayfishTheme.line).frame(height: 1)
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 200)
+                    .background(RayfishTheme.deep)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(RayfishTheme.border))
+                }
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button(isRename ? "Rename" : "Create group") {
+                    Task {
+                        let ok: Bool
+                        switch mode {
+                        case .create:
+                            ok = await controller.createNetworkGroup(name: trimmed, networks: Array(selectedNetworks))
+                        case let .rename(old):
+                            ok = await controller.renameNetworkGroup(name: old, newName: trimmed)
+                        }
+                        if ok { dismiss() }
+                    }
+                }
+                .buttonStyle(RayfishButtonStyle(kind: .primary))
+                .disabled(trimmed.isEmpty || controller.isLoading)
+            }
+        }
+        .rayfishSheet()
+        .frame(width: 440)
+    }
+}
+
+private struct GroupAssignSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var controller: TunnelController
+    let groupName: String
+    @State private var selectedNetworks: Set<String>
+
+    init(controller: TunnelController, groupName: String) {
+        self.controller = controller
+        self.groupName = groupName
+        let current = (controller.status?.networks ?? [])
+            .filter { $0.group?.caseInsensitiveCompare(groupName) == .orderedSame }
+            .map(\.name)
+        _selectedNetworks = State(initialValue: Set(current))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Assign networks to \"\(groupName)\"").font(RayfishTheme.heading(18))
+            Text("Checked networks belong to this group. Unchecking moves a network to Ungrouped.")
+                .foregroundColor(RayfishTheme.muted)
+            let nets = controller.status?.networks ?? []
+            if nets.isEmpty {
+                Text("No networks yet.").foregroundColor(RayfishTheme.faint)
+            } else {
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(nets) { net in
+                            let isOn = Binding(
+                                get: { selectedNetworks.contains(net.name) },
+                                set: { checked in
+                                    if checked { selectedNetworks.insert(net.name) }
+                                    else { selectedNetworks.remove(net.name) }
+                                }
+                            )
+                            let tag: String = {
+                                if let g = net.group {
+                                    return g.caseInsensitiveCompare(groupName) == .orderedSame ? "in this group" : "in \(g)"
+                                }
+                                return "ungrouped"
+                            }()
+                            Toggle(isOn: isOn) {
+                                HStack {
+                                    Text(net.name).foregroundColor(RayfishTheme.ink)
+                                    Spacer()
+                                    Text(tag)
+                                        .font(RayfishTheme.mono(11))
+                                        .foregroundColor(RayfishTheme.faint)
+                                }
+                            }
+                            .toggleStyle(.checkbox)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            Rectangle().fill(RayfishTheme.line).frame(height: 1)
+                        }
+                    }
+                }
+                .frame(maxHeight: 240)
+                .background(RayfishTheme.deep)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(RayfishTheme.border))
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Save") {
+                    Task {
+                        await controller.assignNetworksToGroup(group: groupName, selected: selectedNetworks)
+                        dismiss()
+                    }
+                }
+                .buttonStyle(RayfishButtonStyle(kind: .primary))
+                .disabled(controller.isLoading)
+            }
+        }
+        .rayfishSheet()
+        .frame(width: 440)
+    }
+}
+
+private struct MoveNetworkToNewGroupSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var controller: TunnelController
+    let network: ProviderNetwork
+    @State private var groupName = ""
+
+    private var trimmed: String {
+        groupName.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Move \"\(network.name)\" to new group").font(RayfishTheme.heading(18))
+            Text("Create a new folder on this Mac and move this network into it.")
+                .foregroundColor(RayfishTheme.muted)
+            TextField("e.g. Company A, Work, Personal", text: $groupName)
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Create & move") {
+                    Task {
+                        await controller.setNetworkGroup(network: network.name, group: trimmed)
+                        if controller.error == nil { dismiss() }
+                    }
+                }
+                .buttonStyle(RayfishButtonStyle(kind: .primary))
+                .disabled(trimmed.isEmpty || controller.isLoading)
+            }
+        }
+        .rayfishSheet()
+        .frame(width: 420)
     }
 }

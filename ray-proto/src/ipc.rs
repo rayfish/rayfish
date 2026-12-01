@@ -254,6 +254,26 @@ pub enum IpcMessage {
     AliasListResponse {
         aliases: BTreeMap<String, String>,
     },
+    /// Create a local network group/folder (`ray group create`). Mutating.
+    GroupCreate {
+        name: String,
+    },
+    /// Rename a local network group/folder (`ray group rename`). Mutating.
+    GroupRename {
+        name: String,
+        new_name: String,
+    },
+    /// Delete a local network group/folder (`ray group delete`), leaving its
+    /// networks ungrouped. Mutating.
+    GroupDelete {
+        name: String,
+    },
+    /// List local network groups in display order (`ray group list`). Open read.
+    GroupList,
+    /// Response to `GroupList`.
+    GroupListResponse {
+        groups: Vec<NetworkGroup>,
+    },
     SendFile {
         path: String,
         peer: String,
@@ -951,7 +971,7 @@ pub enum ManagedMachineState {
 }
 
 /// Whole seconds since the Unix epoch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct UnixTimestampSecs(u64);
 
@@ -1449,6 +1469,18 @@ pub struct NodeStatus {
     /// when mDNS is off. `ray mdns scan` lists the full set.
     #[serde(default)]
     pub lan_peers: Vec<LanPeerInfo>,
+    /// Local network groups/folders in display order (sorted by `created_at`
+    /// by default). Local to this device only, never shared over the mesh.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_groups: Vec<NetworkGroup>,
+}
+
+/// A local folder/group used to organize networks on this device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkGroup {
+    pub name: String,
+    #[serde(default)]
+    pub created_at: UnixTimestampSecs,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1495,6 +1527,13 @@ pub struct NetworkStatus {
     /// `ray status` marks it incompatible instead of showing it as healthy.
     #[serde(default)]
     pub incompatible: Option<MeshVersionMismatch>,
+    /// Local folder/group this network is assigned to on this device, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Local creation/join timestamp on this device, used to order networks by
+    /// creation time by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<UnixTimestampSecs>,
 }
 
 #[derive(
@@ -2883,6 +2922,8 @@ mod tests {
                 my_exit_node: None,
                 exit_offering: false,
                 incompatible: None,
+                group: Some("Company A".to_string()),
+                created_at: Some(UnixTimestampSecs::from_secs(1_700_000_000)),
             }],
             packets_rx: 0,
             packets_tx: 0,
@@ -2902,6 +2943,10 @@ mod tests {
                 addrs: vec!["192.168.1.31:57012".to_string()],
                 last_seen_secs: 4,
                 shared_network: None,
+            }],
+            network_groups: vec![NetworkGroup {
+                name: "Company A".to_string(),
+                created_at: UnixTimestampSecs::from_secs(1_700_000_000),
             }],
         });
         // The IPC codec uses `to_vec_named`; positional encoding can't survive

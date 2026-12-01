@@ -316,6 +316,11 @@ RustBuffer uniffi_ray_apple_fn_method_node_create_invite(void*_Nonnull ptr, Rust
 void uniffi_ray_apple_fn_method_node_create_network(void*_Nonnull ptr, RustBuffer name, RustBuffer hostname, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_FN_METHOD_NODE_CREATE_NETWORK_GROUP
+#define UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_FN_METHOD_NODE_CREATE_NETWORK_GROUP
+void uniffi_ray_apple_fn_method_node_create_network_group(void*_Nonnull ptr, RustBuffer name, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_FN_METHOD_NODE_DEACTIVATE
 #define UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_FN_METHOD_NODE_DEACTIVATE
 void uniffi_ray_apple_fn_method_node_deactivate(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
@@ -324,6 +329,11 @@ void uniffi_ray_apple_fn_method_node_deactivate(void*_Nonnull ptr, RustCallStatu
 #ifndef UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_FN_METHOD_NODE_DECLINE_INVITATION
 #define UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_FN_METHOD_NODE_DECLINE_INVITATION
 void uniffi_ray_apple_fn_method_node_decline_invitation(void*_Nonnull ptr, RustBuffer id, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_FN_METHOD_NODE_DELETE_NETWORK_GROUP
+#define UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_FN_METHOD_NODE_DELETE_NETWORK_GROUP
+void uniffi_ray_apple_fn_method_node_delete_network_group(void*_Nonnull ptr, RustBuffer name, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_FN_METHOD_NODE_DENY_REQUEST
@@ -421,6 +431,11 @@ void uniffi_ray_apple_fn_method_node_reject_connection(void*_Nonnull ptr, RustBu
 void uniffi_ray_apple_fn_method_node_reject_file(void*_Nonnull ptr, uint64_t id, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_FN_METHOD_NODE_RENAME_NETWORK_GROUP
+#define UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_FN_METHOD_NODE_RENAME_NETWORK_GROUP
+void uniffi_ray_apple_fn_method_node_rename_network_group(void*_Nonnull ptr, RustBuffer name, RustBuffer new_name, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_FN_METHOD_NODE_SELECT_EXIT_NODE
 #define UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_FN_METHOD_NODE_SELECT_EXIT_NODE
 void uniffi_ray_apple_fn_method_node_select_exit_node(void*_Nonnull ptr, RustBuffer network, RustBuffer peer, RustCallStatus *_Nonnull out_status
@@ -449,6 +464,11 @@ void uniffi_ray_apple_fn_method_node_set_inbound_policy(void*_Nonnull ptr, RustB
 #ifndef UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_FN_METHOD_NODE_SET_NETWORK_FIREWALL_AUTO_ACCEPT
 #define UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_FN_METHOD_NODE_SET_NETWORK_FIREWALL_AUTO_ACCEPT
 void uniffi_ray_apple_fn_method_node_set_network_firewall_auto_accept(void*_Nonnull ptr, RustBuffer network, int8_t enabled, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_FN_METHOD_NODE_SET_NETWORK_GROUP
+#define UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_FN_METHOD_NODE_SET_NETWORK_GROUP
+void uniffi_ray_apple_fn_method_node_set_network_group(void*_Nonnull ptr, RustBuffer network, RustBuffer group, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_FN_METHOD_NODE_SET_SETTING
@@ -821,6 +841,12 @@ uint16_t uniffi_ray_apple_checksum_method_node_create_network(void
 
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_CHECKSUM_METHOD_NODE_CREATE_NETWORK_GROUP
+#define UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_CHECKSUM_METHOD_NODE_CREATE_NETWORK_GROUP
+uint16_t uniffi_ray_apple_checksum_method_node_create_network_group(void
+
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_CHECKSUM_METHOD_NODE_DEACTIVATE
 #define UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_CHECKSUM_METHOD_NODE_DEACTIVATE
 uint16_t uniffi_ray_apple_checksum_method_node_deactivate(void
@@ -830,6 +856,12 @@ uint16_t uniffi_ray_apple_checksum_method_node_deactivate(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_CHECKSUM_METHOD_NODE_DECLINE_INVITATION
 #define UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_CHECKSUM_METHOD_NODE_DECLINE_INVITATION
 uint16_t uniffi_ray_apple_checksum_method_node_decline_invitation(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_CHECKSUM_METHOD_NODE_DELETE_NETWORK_GROUP
+#define UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_CHECKSUM_METHOD_NODE_DELETE_NETWORK_GROUP
+uint16_t uniffi_ray_apple_checksum_method_node_delete_network_group(void
 
 );
 #endif
@@ -947,6 +979,12 @@ uint16_t uniffi_ray_apple_checksum_method_node_reject_file(void
 
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_CHECKSUM_METHOD_NODE_RENAME_NETWORK_GROUP
+#define UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_CHECKSUM_METHOD_NODE_RENAME_NETWORK_GROUP
+uint16_t uniffi_ray_apple_checksum_method_node_rename_network_group(void
+
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_CHECKSUM_METHOD_NODE_SELECT_EXIT_NODE
 #define UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_CHECKSUM_METHOD_NODE_SELECT_EXIT_NODE
 uint16_t uniffi_ray_apple_checksum_method_node_select_exit_node(void
@@ -980,6 +1018,12 @@ uint16_t uniffi_ray_apple_checksum_method_node_set_inbound_policy(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_CHECKSUM_METHOD_NODE_SET_NETWORK_FIREWALL_AUTO_ACCEPT
 #define UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_CHECKSUM_METHOD_NODE_SET_NETWORK_FIREWALL_AUTO_ACCEPT
 uint16_t uniffi_ray_apple_checksum_method_node_set_network_firewall_auto_accept(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_CHECKSUM_METHOD_NODE_SET_NETWORK_GROUP
+#define UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_CHECKSUM_METHOD_NODE_SET_NETWORK_GROUP
+uint16_t uniffi_ray_apple_checksum_method_node_set_network_group(void
 
 );
 #endif

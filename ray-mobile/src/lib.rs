@@ -238,6 +238,13 @@ pub enum NetworkConnState {
     NotConnected,
 }
 
+/// A local folder/group used to organize networks on this device.
+#[derive(uniffi::Record)]
+pub struct NetworkGroupInfo {
+    pub name: String,
+    pub created_at: u64,
+}
+
 /// One network this node belongs to, with its peers.
 #[derive(uniffi::Record)]
 pub struct NetworkDetail {
@@ -254,6 +261,10 @@ pub struct NetworkDetail {
     pub pending_suggestions: u32,
     #[uniffi(default = false)]
     pub auto_accept_firewall: bool,
+    #[uniffi(default = None)]
+    pub group: Option<String>,
+    #[uniffi(default = None)]
+    pub created_at: Option<u64>,
 }
 
 /// Packet forwarding engine, applied when the node next starts.
@@ -293,6 +304,8 @@ pub struct Status {
     /// The user identity peers connect to and invite: the primary device's
     /// endpoint. `None` while the node is stopped.
     pub identity: Option<String>,
+    #[uniffi(default = [])]
+    pub network_groups: Vec<NetworkGroupInfo>,
 }
 
 /// Which strangers may send connect requests and invitations.
@@ -611,6 +624,8 @@ fn inactive_network_detail(
             reason: net.reason.clone(),
             pending_suggestions: 0,
             auto_accept_firewall,
+            group: None,
+            created_at: None,
         };
     };
     NetworkDetail {
@@ -623,6 +638,8 @@ fn inactive_network_detail(
         reason: net.reason.clone(),
         pending_suggestions: u32::try_from(saved.pending_suggestions).unwrap_or(u32::MAX),
         auto_accept_firewall,
+        group: saved.group.clone(),
+        created_at: saved.created_at.map(|ts| ts.as_secs()),
     }
 }
 
@@ -643,9 +660,9 @@ fn merge_networks(
             network_auto_accept_firewall(settings, name),
         )
     }));
-    // Stable alphabetical order so the list does not shuffle between status
-    // refreshes with the core's iteration order.
-    live.sort_by_key(|n| n.name.to_lowercase());
+    // Stable creation-time order (legacy networks without `created_at` sort
+    // first by name) so the list does not shuffle between status refreshes.
+    live.sort_by_key(|n| (n.created_at.unwrap_or(0), n.name.to_lowercase()));
     live
 }
 
@@ -667,6 +684,7 @@ fn saved_networks_status() -> Status {
         networks: Vec::new(),
         pending_networks: Vec::new(),
         identity: None,
+        network_groups: Vec::new(),
     };
     let Ok(cfg) = config::load() else {
         return empty;
@@ -682,9 +700,16 @@ fn saved_networks_status() -> Status {
         }
         Ok(None) | Err(_) => return empty,
     };
-    // Same stable alphabetical order as the live snapshot below.
+    let network_groups = config::effective_network_groups(&cfg)
+        .into_iter()
+        .map(|g| NetworkGroupInfo {
+            name: g.name,
+            created_at: g.created_at.as_secs(),
+        })
+        .collect();
+    // Same stable creation-time order as the live snapshot below.
     let mut sorted = cfg.networks.clone();
-    sorted.sort_by_key(|n| n.name.to_lowercase());
+    sorted.sort_by_key(|n| config::network_sort_key(n.created_at, &n.name));
     let networks = sorted
         .iter()
         .map(|net| {
@@ -713,6 +738,8 @@ fn saved_networks_status() -> Status {
                 reason: None,
                 pending_suggestions: 0,
                 auto_accept_firewall: net.auto_accept_firewall,
+                group: net.group.clone(),
+                created_at: net.created_at.map(|ts| ts.as_secs()),
             }
         })
         .collect();
@@ -720,6 +747,7 @@ fn saved_networks_status() -> Status {
         node_id,
         ipv6: device_ipv6,
         networks,
+        network_groups,
         ..empty
     }
 }
@@ -1086,6 +1114,35 @@ impl Node {
             NetworkKey::AutoAcceptFirewall,
             value,
         ))?;
+        Ok(())
+    }
+
+    /// Create a local network group/folder on this device.
+    pub fn create_network_group(&self, name: String) -> Result<(), RayError> {
+        config::create_network_group(&name).map_err(RayError::network)?;
+        Ok(())
+    }
+
+    /// Rename a local network group/folder and update every network assigned to it.
+    pub fn rename_network_group(&self, name: String, new_name: String) -> Result<(), RayError> {
+        config::rename_network_group(&name, &new_name).map_err(RayError::network)?;
+        Ok(())
+    }
+
+    /// Delete a local network group/folder, leaving its networks ungrouped.
+    pub fn delete_network_group(&self, name: String) -> Result<(), RayError> {
+        config::delete_network_group(&name).map_err(RayError::network)?;
+        Ok(())
+    }
+
+    /// Assign a network to a local group (auto-creating it if needed), or clear
+    /// its group when `group` is `None` or empty.
+    pub fn set_network_group(
+        &self,
+        network: String,
+        group: Option<String>,
+    ) -> Result<(), RayError> {
+        config::assign_network_group(&network, group.as_deref()).map_err(RayError::network)?;
         Ok(())
     }
 
@@ -1668,6 +1725,7 @@ impl Node {
             endpoint_id,
             active,
             networks,
+            network_groups,
             pending_networks,
             inactive_networks,
             identity,
@@ -1695,6 +1753,8 @@ impl Node {
                 reason: None,
                 pending_suggestions: u32::try_from(n.pending_suggestions).unwrap_or(u32::MAX),
                 auto_accept_firewall: network_auto_accept_firewall(settings.as_ref(), &n.name),
+                group: n.group.clone(),
+                created_at: n.created_at.map(|ts| ts.as_secs()),
             });
         }
         // The node's own mesh address derives from its identity, so it needs no
@@ -1703,6 +1763,13 @@ impl Node {
         // `flat_peers` stays live-only on purpose: it is the set of peers we
         // hold connection state for, and an unregistered network has none.
         let detail = merge_networks(detail, &inactive_networks, &ipv6, settings.as_ref());
+        let network_groups = network_groups
+            .into_iter()
+            .map(|g| NetworkGroupInfo {
+                name: g.name,
+                created_at: g.created_at.as_secs(),
+            })
+            .collect();
 
         Status {
             running: active,
@@ -1712,6 +1779,7 @@ impl Node {
             networks: detail,
             pending_networks,
             identity: identity.map(|id| id.to_string()),
+            network_groups,
         }
     }
 
@@ -1985,6 +2053,8 @@ mod network_state_tests {
             my_exit_node: None,
             exit_offering: false,
             incompatible: None,
+            group: None,
+            created_at: None,
         }
     }
 
@@ -1999,6 +2069,8 @@ mod network_state_tests {
             reason: None,
             pending_suggestions: 0,
             auto_accept_firewall: false,
+            group: None,
+            created_at: None,
         }
     }
 
@@ -2096,6 +2168,33 @@ mod network_state_tests {
         assert_eq!(names, ["alpha", "bravo", "Mike", "zulu"]);
         assert_eq!(merged[1].state, NetworkConnState::Connected);
         assert_eq!(merged[3].state, NetworkConnState::Connecting);
+    }
+
+    #[test]
+    fn merged_networks_respect_created_at_order() {
+        let mut zulu = saved("zulu", vec![]);
+        zulu.created_at = Some(rayfish::ipc::UnixTimestampSecs::from_secs(100));
+        let mut alpha = saved("alpha", vec![]);
+        alpha.created_at = Some(rayfish::ipc::UnixTimestampSecs::from_secs(300));
+        let mut mike = live("mike");
+        mike.created_at = Some(200);
+        let legacy = live("legacy");
+
+        let inactive = [
+            InactiveNetwork {
+                name: "alpha".to_string(),
+                reason: None,
+                saved: Some(alpha),
+            },
+            InactiveNetwork {
+                name: "zulu".to_string(),
+                reason: None,
+                saved: Some(zulu),
+            },
+        ];
+        let merged = merge_networks(vec![mike, legacy], &inactive, "200::9", None);
+        let names: Vec<&str> = merged.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["legacy", "zulu", "mike", "alpha"]);
     }
 
     #[test]

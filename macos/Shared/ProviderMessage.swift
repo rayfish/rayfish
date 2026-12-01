@@ -37,10 +37,16 @@ struct ProviderRequest: Codable {
         case firewallDenySuggestions
         case setNetworkFirewallAutoAccept
         case selectExitNode
+        case createNetworkGroup
+        case renameNetworkGroup
+        case deleteNetworkGroup
+        case setNetworkGroup
     }
 
     var action: Action
     var name: String? = nil
+    var newName: String? = nil
+    var group: String? = nil
     var code: String? = nil
     var hostname: String? = nil
     var id: String? = nil
@@ -130,8 +136,29 @@ struct ProviderStatus: Codable, Equatable {
     var blocked: [String]? = nil
     var invitations: [ProviderInvitation]? = nil
     var exitNodes: [ProviderExitNodeNetwork] = []
+    var networkGroups: [ProviderNetworkGroup] = []
 
     var exitSelected: Bool { exitNodes.contains { $0.using != nil } }
+
+    /// Ordered group names from the daemon (`created_at` order), plus any group
+    /// referenced on a network that is not listed explicitly.
+    var orderedGroups: [String] {
+        var list = networkGroups.map(\.name)
+        for net in networks {
+            if let group = net.group, !group.isEmpty,
+               !list.contains(where: { $0.caseInsensitiveCompare(group) == .orderedSame }) {
+                list.append(group)
+            }
+        }
+        return list
+    }
+}
+
+struct ProviderNetworkGroup: Codable, Equatable, Identifiable {
+    var name: String
+    var createdAt: UInt64 = 0
+
+    var id: String { name }
 }
 
 struct ProviderExitNodeNetwork: Codable, Equatable {
@@ -216,6 +243,7 @@ struct ProviderNetwork: Codable, Equatable, Identifiable {
     var peers: [ProviderPeer]
     var pendingSuggestions: Int = 0
     var autoAcceptFirewall: Bool = false
+    var group: String? = nil
 
     var id: String { name }
 }

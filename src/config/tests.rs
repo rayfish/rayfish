@@ -212,6 +212,8 @@ fn test_serialize_roundtrip() {
                 ephemeral_ttl_secs: None,
                 exit_allow: vec![],
                 exit_node_use: None,
+                group: None,
+                created_at: None,
             },
             NetworkConfig {
                 name: "work".to_string(),
@@ -240,6 +242,8 @@ fn test_serialize_roundtrip() {
                 ephemeral_ttl_secs: None,
                 exit_allow: vec![],
                 exit_node_use: None,
+                group: None,
+                created_at: None,
             },
         ],
         ..Default::default()
@@ -289,6 +293,8 @@ fn test_upsert_new() {
         ephemeral_ttl_secs: None,
         exit_allow: vec![],
         exit_node_use: None,
+        group: None,
+        created_at: None,
     };
     upsert_network(&mut config, net);
     assert_eq!(config.networks.len(), 1);
@@ -326,6 +332,8 @@ fn test_upsert_replaces_existing() {
             ephemeral_ttl_secs: None,
             exit_allow: vec![],
             exit_node_use: None,
+            group: None,
+            created_at: None,
         }],
         ..Default::default()
     };
@@ -356,6 +364,8 @@ fn test_upsert_replaces_existing() {
         ephemeral_ttl_secs: None,
         exit_allow: vec![],
         exit_node_use: None,
+        group: None,
+        created_at: None,
     };
     upsert_network(&mut config, updated.clone());
     assert_eq!(config.networks.len(), 1);
@@ -393,6 +403,8 @@ fn test_remove_network() {
                 ephemeral_ttl_secs: None,
                 exit_allow: vec![],
                 exit_node_use: None,
+                group: None,
+                created_at: None,
             },
             NetworkConfig {
                 name: "remove-me".to_string(),
@@ -421,6 +433,8 @@ fn test_remove_network() {
                 ephemeral_ttl_secs: None,
                 exit_allow: vec![],
                 exit_node_use: None,
+                group: None,
+                created_at: None,
             },
         ],
         ..Default::default()
@@ -475,6 +489,8 @@ fn test_serialize_with_approved() {
             ephemeral_ttl_secs: None,
             exit_allow: vec![],
             exit_node_use: None,
+            group: None,
+            created_at: None,
         }],
         ..Default::default()
     };
@@ -516,6 +532,8 @@ fn test_serialize_with_network_key() {
             ephemeral_ttl_secs: None,
             exit_allow: vec![],
             exit_node_use: None,
+            group: None,
+            created_at: None,
         }],
         ..Default::default()
     };
@@ -624,6 +642,8 @@ fn net(name: &str) -> NetworkConfig {
         ephemeral_ttl_secs: None,
         exit_allow: vec![],
         exit_node_use: None,
+        group: None,
+        created_at: None,
     }
 }
 
@@ -1793,4 +1813,76 @@ fn settings_file_leaves_the_networks_to_their_own_files() {
     let parsed: AppConfig = toml::from_str(&text).expect("parse settings");
     assert!(parsed.networks.is_empty());
     assert_eq!(parsed.ssh_port, config.ssh_port);
+}
+
+#[test]
+fn network_groups_lifecycle_and_created_at_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    set_thread_config_dir(tmp.path().to_path_buf());
+
+    save_network(&empty_network_config("acme-prod")).unwrap();
+    save_network(&empty_network_config("acme-staging")).unwrap();
+    save_network(&empty_network_config("home-lab")).unwrap();
+
+    // Create groups, rejecting case-insensitive duplicates and empty names.
+    let work = create_network_group("Work").unwrap();
+    assert_eq!(work.name, "Work");
+    assert!(create_network_group("work").is_err());
+    assert!(create_network_group("   ").is_err());
+    assert!(create_network_group("bad\nname").is_err());
+
+    // Assign with different casing canonicalizes to the existing group.
+    let assigned = assign_network_group("acme-prod", Some("work")).unwrap();
+    assert_eq!(assigned.as_deref(), Some("Work"));
+    // Assign to a new group auto-creates it.
+    let personal = assign_network_group("home-lab", Some("Personal")).unwrap();
+    assert_eq!(personal.as_deref(), Some("Personal"));
+
+    // Rename updates settings and every assigned network.
+    let renamed = rename_network_group("work", "Company A").unwrap();
+    assert_eq!(renamed.name, "Company A");
+    assert_eq!(
+        load_network("acme-prod").unwrap().unwrap().group.as_deref(),
+        Some("Company A")
+    );
+    assert_eq!(
+        load_network("home-lab").unwrap().unwrap().group.as_deref(),
+        Some("Personal")
+    );
+
+    // Explicit created_at ordering is respected (not alphabetical).
+    update_settings(|cfg| {
+        cfg.network_groups = vec![
+            NetworkGroup {
+                name: "Personal".to_string(),
+                created_at: UnixTimestampSecs::from_secs(200),
+            },
+            NetworkGroup {
+                name: "Company A".to_string(),
+                created_at: UnixTimestampSecs::from_secs(100),
+            },
+            NetworkGroup {
+                name: "Alpha Later".to_string(),
+                created_at: UnixTimestampSecs::from_secs(300),
+            },
+        ];
+        Ok(())
+    })
+    .unwrap();
+    let names: Vec<String> = list_network_groups()
+        .unwrap()
+        .into_iter()
+        .map(|g| g.name)
+        .collect();
+    assert_eq!(names, vec!["Company A", "Personal", "Alpha Later"]);
+
+    // Delete unassigns networks without deleting the networks themselves.
+    let unassigned = delete_network_group("Company A").unwrap();
+    assert_eq!(unassigned, 1);
+    assert!(load_network("acme-prod").unwrap().unwrap().group.is_none());
+    assert!(delete_network_group("Company A").is_err());
+
+    // Clear assignment directly.
+    assert!(assign_network_group("home-lab", None).unwrap().is_none());
+    assert!(load_network("home-lab").unwrap().unwrap().group.is_none());
 }

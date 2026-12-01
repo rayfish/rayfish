@@ -203,6 +203,7 @@ fun RayfishApp(initialLinkUri: String?, alreadyHandled: (String) -> Boolean, mar
                         )
                         d != null -> NetworkDetailScreen(
                             detail = d,
+                            orderedGroups = remember(status) { orderedGroupNames(status) },
                             onBack = { detailName = null }, onToast = ::toast, onChanged = model::refresh,
                             onLeft = { screenState.removeState("network:${d.name}"); detailName = null; model.refresh() },
                             onOpenGeneralFirewall = {

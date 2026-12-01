@@ -11,6 +11,7 @@ final class NetworkForm: ObservableObject {
     let action: NetworkAction
     @Published var input = "" { didSet { error = nil } }
     @Published var hostname = "" { didSet { error = nil } }
+    @Published var group = "" { didSet { error = nil } }
     @Published private(set) var error: String?
     @Published private(set) var isSubmitting = false
     @Published private(set) var isConnecting = false
@@ -61,12 +62,14 @@ final class NetworkForm: ObservableObject {
         }
 
         let requestedHostname = hostname.isEmpty ? nil : hostname
+        let requestedGroup = group.trimmingCharacters(in: .whitespacesAndNewlines)
+        let groupOpt = requestedGroup.isEmpty ? nil : requestedGroup
         let succeeded: Bool
         switch action {
         case .create:
-            succeeded = await controller.create(name: input.isEmpty ? nil : input, hostname: requestedHostname)
+            succeeded = await controller.create(name: input.isEmpty ? nil : input, hostname: requestedHostname, group: groupOpt)
         case .join:
-            succeeded = await controller.join(code: input, hostname: requestedHostname)
+            succeeded = await controller.join(code: input, hostname: requestedHostname, group: groupOpt)
         }
         if !succeeded {
             error = controller.error ?? "Could not \(action.rawValue.lowercased()) the network. Try again."
@@ -112,6 +115,22 @@ struct NetworkSheet: View {
                     .accessibilityLabel("This Mac's name (optional)")
                 nameHint(form.hostnameError, fallback: "Leave blank to use this Mac's default hostname.")
             }.disabled(isBusy)
+            let groups = controller.status?.orderedGroups ?? []
+            if !groups.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Group (optional)")
+                        .font(RayfishTheme.text(13))
+                        .foregroundColor(RayfishTheme.muted)
+                    Picker("Group", selection: $form.group) {
+                        Text("None (ungrouped)").tag("")
+                        ForEach(groups, id: \.self) { name in
+                            Text(name).tag(name)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                }.disabled(isBusy)
+            }
             if form.isConnecting, let activity = controller.activity {
                 Text(activity).foregroundColor(RayfishTheme.muted).font(RayfishTheme.text(13))
                     .fixedSize(horizontal: false, vertical: true)

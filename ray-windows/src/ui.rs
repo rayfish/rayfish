@@ -11,7 +11,8 @@ use eframe::egui::{
     Margin, RichText, ScrollArea, Stroke, TextureHandle, Ui, Vec2,
 };
 use ray_proto::ipc::{
-    FirewallRuleView, IpcMessage, NetworkRole, NetworkStatus, PeerState, PeerStatus,
+    FirewallRuleView, InactiveNetwork, IpcMessage, NetworkRole, NetworkStatus, PeerState,
+    PeerStatus,
 };
 use ray_proto::{Action as FirewallAction, FirewallKey, GlobalKey, NetworkKey, NodeKey};
 
@@ -77,6 +78,7 @@ pub(crate) enum Action {
     Refresh,
     Toggle,
     Run(IpcMessage),
+    RunBatch(Vec<IpcMessage>),
     Join {
         request: IpcMessage,
         hostname: String,
@@ -142,6 +144,20 @@ enum Dialog {
     },
     SshEditor(Box<SshEditor>),
     SshRemove(Box<SshRule>),
+    GroupEdit {
+        old_name: Option<String>,
+        name: String,
+        selected_networks: BTreeSet<String>,
+        focus: bool,
+    },
+    GroupAssign {
+        group: String,
+        selected_networks: BTreeSet<String>,
+    },
+    NetworkMove {
+        network: String,
+        new_group: String,
+    },
     Output,
 }
 
@@ -164,6 +180,7 @@ pub(crate) struct Dashboard {
     pub page: Page,
     pub firewall_scope: FirewallScope,
     pub collapsed_networks: BTreeSet<String>,
+    pub collapsed_groups: BTreeSet<String>,
     pub network_filter: String,
     pub device_filter: String,
     pub active_devices_only: bool,
@@ -281,6 +298,7 @@ impl Dashboard {
             page: Page::Networks,
             firewall_scope: FirewallScope::General,
             collapsed_networks: BTreeSet::new(),
+            collapsed_groups: BTreeSet::new(),
             network_filter: String::new(),
             device_filter: String::new(),
             active_devices_only: false,
@@ -667,6 +685,12 @@ impl Dashboard {
                     .sum()
             })
             .unwrap_or(0);
+        let ordered_groups = self
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.status.ordered_groups())
+            .unwrap_or_default();
+        let has_groups = !ordered_groups.is_empty();
         ui.horizontal(|ui| {
             ui.label(heading("Networks", 17.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -676,7 +700,38 @@ impl Dashboard {
                 if button(ui, "Join with a code", Kind::Secondary, !unavailable) {
                     dialog = Some(form(FormKind::Join, None, ""));
                 }
-                if visible_networks_count >= 2 {
+                if button(ui, "+ New group", Kind::Secondary, !unavailable) {
+                    dialog = Some(Dialog::GroupEdit {
+                        old_name: None,
+                        name: String::new(),
+                        selected_networks: BTreeSet::new(),
+                        focus: true,
+                    });
+                }
+                if has_groups {
+                    let ungrouped_exists = self.snapshot.as_ref().is_some_and(|snapshot| {
+                        snapshot
+                            .status
+                            .visible_networks()
+                            .any(|n| n.group.is_none())
+                    });
+                    let mut group_keys = ordered_groups.clone();
+                    if ungrouped_exists {
+                        group_keys.push("__ungrouped__".into());
+                    }
+                    if !self.collapsed_groups.is_empty()
+                        && button(ui, "Expand all", Kind::Secondary, true)
+                    {
+                        self.collapsed_groups.clear();
+                    }
+                    if group_keys
+                        .iter()
+                        .any(|k| !self.collapsed_groups.contains(k))
+                        && button(ui, "Collapse all", Kind::Secondary, true)
+                    {
+                        self.collapsed_groups = group_keys.into_iter().collect();
+                    }
+                } else if visible_networks_count >= 2 {
                     if !self.collapsed_networks.is_empty()
                         && button(ui, "Expand all", Kind::Secondary, true)
                     {
@@ -695,7 +750,11 @@ impl Dashboard {
                 }
             });
         });
-        if visible_networks_count >= 3 || total_peers >= 8 || !self.network_filter.is_empty() {
+        if visible_networks_count >= 3
+            || total_peers >= 8
+            || has_groups
+            || !self.network_filter.is_empty()
+        {
             ui.horizontal(|ui| {
                 let clear_width = if self.network_filter.is_empty() {
                     0.0
@@ -705,7 +764,7 @@ impl Dashboard {
                 ui.add_sized(
                     [(ui.available_width() - clear_width).max(120.0), 32.0],
                     egui::TextEdit::singleline(&mut self.network_filter)
-                        .hint_text("Filter networks, domains, or peers..."),
+                        .hint_text("Filter groups, networks, domains, or peers..."),
                 );
                 if !self.network_filter.is_empty() && button(ui, "Clear", Kind::Secondary, true) {
                     self.network_filter.clear();
@@ -741,6 +800,7 @@ impl Dashboard {
         }
         if networks.is_empty()
             && inactive.is_empty()
+            && !has_groups
             && self.joining.is_none()
             && self.status_error.is_none()
             && self
@@ -755,33 +815,28 @@ impl Dashboard {
             );
         }
         let filter_query = self.network_filter.trim().to_ascii_lowercase();
+        let all_entries: Vec<(&NetworkStatus, Option<&InactiveNetwork>)> = networks
+            .iter()
+            .map(|network| (network, None))
+            .chain(inactive.iter().filter_map(|inactive| {
+                inactive.saved.as_ref().map(|saved| (saved, Some(inactive)))
+            }))
+            .collect();
+        let status_error_present = self.status_error.is_some();
         let mut shown_networks = 0usize;
-        for (network, restoring) in
-            networks
-                .iter()
-                .map(|network| (network, None))
-                .chain(inactive.iter().filter_map(|inactive| {
-                    inactive.saved.as_ref().map(|saved| (saved, Some(inactive)))
-                }))
-        {
-            let network_matches =
-                filter_query.is_empty() || network_matches_filter(network, &filter_query);
-            let matching_peers: Vec<&PeerStatus> = network
-                .peers
-                .iter()
-                .filter(|peer| peer_matches_filter(peer, &network.name, &filter_query))
-                .collect();
-            if !filter_query.is_empty() && !network_matches && matching_peers.is_empty() {
-                continue;
-            }
-            shown_networks += 1;
-            let collapsed = self.collapsed_networks.contains(&network.name);
-            let peers_to_show: Vec<&PeerStatus> =
-                if filter_query.is_empty() || (network_matches && matching_peers.is_empty()) {
-                    network.peers.iter().collect()
-                } else {
-                    matching_peers
-                };
+        let mut shown_groups = 0usize;
+
+        let render_card = |ui: &mut Ui,
+                           network: &NetworkStatus,
+                           restoring: Option<&InactiveNetwork>,
+                           peers_to_show: Vec<&PeerStatus>,
+                           collapsed_networks: &mut BTreeSet<String>,
+                           firewall_scope: &mut FirewallScope,
+                           page: &mut Page,
+                           notice: &mut Option<String>,
+                           actions: &mut Vec<Action>,
+                           dialog: &mut Option<Dialog>| {
+            let collapsed = filter_query.is_empty() && collapsed_networks.contains(&network.name);
             ui.push_id(&network.name, |ui| {
                 card().inner_margin(0).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
@@ -836,7 +891,7 @@ impl Dashboard {
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if button(ui, "Leave", Kind::Danger, !unavailable) {
-                                    dialog = Some(Dialog::Confirm {
+                                    *dialog = Some(Dialog::Confirm {
                                         title: format!("Leave {}?", network.name),
                                         message: "This PC will lose access until it joins again."
                                             .into(),
@@ -845,13 +900,19 @@ impl Dashboard {
                                         })),
                                     });
                                 }
+                                if button(ui, "Group", Kind::Secondary, !unavailable) {
+                                    *dialog = Some(Dialog::NetworkMove {
+                                        network: network.name.clone(),
+                                        new_group: String::new(),
+                                    });
+                                }
                                 if restoring.is_some() {
                                     ui.label(mono("Reconnecting", 12.0).color(MUTED));
                                     ui.spinner();
                                     return;
                                 }
                                 if button(ui, "Rename", Kind::Secondary, !unavailable) {
-                                    dialog = Some(form(
+                                    *dialog = Some(form(
                                         FormKind::Rename,
                                         Some(network.name.clone()),
                                         network.my_hostname.as_deref().unwrap_or(""),
@@ -871,10 +932,9 @@ impl Dashboard {
                                     });
                                 }
                                 if button(ui, "Firewall rules", Kind::Secondary, !unavailable) {
-                                    self.firewall_scope =
-                                        FirewallScope::Network(network.name.clone());
-                                    self.page = Page::Firewall;
-                                    self.notice = None;
+                                    *firewall_scope = FirewallScope::Network(network.name.clone());
+                                    *page = Page::Firewall;
+                                    *notice = None;
                                 }
                                 if (visible_networks_count >= 2 || collapsed)
                                     && button(
@@ -885,9 +945,9 @@ impl Dashboard {
                                     )
                                 {
                                     if collapsed {
-                                        self.collapsed_networks.remove(&network.name);
+                                        collapsed_networks.remove(&network.name);
                                     } else {
-                                        self.collapsed_networks.insert(network.name.clone());
+                                        collapsed_networks.insert(network.name.clone());
                                     }
                                 }
                             });
@@ -912,8 +972,8 @@ impl Dashboard {
                                 ui,
                                 peer,
                                 network,
-                                restoring.is_some() || self.status_error.is_some(),
-                                &mut dialog,
+                                restoring.is_some() || status_error_present,
+                                dialog,
                                 !unavailable,
                             );
                         }
@@ -927,11 +987,341 @@ impl Dashboard {
                 });
             });
             ui.add_space(4.0);
+        };
+
+        if !has_groups {
+            for (network, restoring) in &all_entries {
+                let network_matches =
+                    filter_query.is_empty() || network_matches_filter(network, &filter_query);
+                let matching_peers: Vec<&PeerStatus> = network
+                    .peers
+                    .iter()
+                    .filter(|peer| peer_matches_filter(peer, &network.name, &filter_query))
+                    .collect();
+                if !filter_query.is_empty() && !network_matches && matching_peers.is_empty() {
+                    continue;
+                }
+                shown_networks += 1;
+                let peers_to_show: Vec<&PeerStatus> =
+                    if filter_query.is_empty() || (network_matches && matching_peers.is_empty()) {
+                        network.peers.iter().collect()
+                    } else {
+                        matching_peers
+                    };
+                render_card(
+                    ui,
+                    network,
+                    *restoring,
+                    peers_to_show,
+                    &mut self.collapsed_networks,
+                    &mut self.firewall_scope,
+                    &mut self.page,
+                    &mut self.notice,
+                    actions,
+                    &mut dialog,
+                );
+            }
+        } else {
+            for group_name in &ordered_groups {
+                let group_entries: Vec<(&NetworkStatus, Option<&InactiveNetwork>)> = all_entries
+                    .iter()
+                    .copied()
+                    .filter(|(net, _)| {
+                        net.group
+                            .as_deref()
+                            .is_some_and(|g| g.eq_ignore_ascii_case(group_name))
+                    })
+                    .collect();
+                let group_name_matches = !filter_query.is_empty()
+                    && group_name.to_ascii_lowercase().contains(&filter_query);
+                let visible_in_group: Vec<(
+                    &NetworkStatus,
+                    Option<&InactiveNetwork>,
+                    Vec<&PeerStatus>,
+                )> = group_entries
+                    .iter()
+                    .filter_map(|(net, restoring)| {
+                        if filter_query.is_empty() || group_name_matches {
+                            return Some((*net, *restoring, net.peers.iter().collect()));
+                        }
+                        let net_match = network_matches_filter(net, &filter_query);
+                        let peer_matches: Vec<&PeerStatus> = net
+                            .peers
+                            .iter()
+                            .filter(|p| peer_matches_filter(p, &net.name, &filter_query))
+                            .collect();
+                        if net_match {
+                            Some((
+                                *net,
+                                *restoring,
+                                if peer_matches.is_empty() {
+                                    net.peers.iter().collect()
+                                } else {
+                                    peer_matches
+                                },
+                            ))
+                        } else if !peer_matches.is_empty() {
+                            Some((*net, *restoring, peer_matches))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if !filter_query.is_empty() && !group_name_matches && visible_in_group.is_empty() {
+                    continue;
+                }
+                shown_groups += 1;
+                shown_networks += visible_in_group.len();
+                let is_collapsed =
+                    filter_query.is_empty() && self.collapsed_groups.contains(group_name);
+                let active_peers: usize = group_entries
+                    .iter()
+                    .map(|(n, _)| n.peers.iter().filter(|p| peer_is_active(p)).count())
+                    .sum();
+                let group_total_peers: usize =
+                    group_entries.iter().map(|(n, _)| n.peers.len()).sum();
+                ui.push_id(("group", group_name), |ui| {
+                    Frame::new()
+                        .fill(color(0x16161a))
+                        .stroke(Stroke::new(1.0_f32, LINE))
+                        .corner_radius(11)
+                        .inner_margin(12)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let label = format!(
+                                    "{}  {group_name}",
+                                    if is_collapsed { ">" } else { "v" }
+                                );
+                                if ui
+                                    .add(
+                                        egui::Button::new(heading(label, 15.0).color(INK))
+                                            .frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    if is_collapsed {
+                                        self.collapsed_groups.remove(group_name);
+                                    } else {
+                                        self.collapsed_groups.insert(group_name.clone());
+                                    }
+                                }
+                                let meta = if group_total_peers > 0 {
+                                    format!(
+                                        "{} {} · {active_peers} active / {group_total_peers} peers",
+                                        group_entries.len(),
+                                        if group_entries.len() == 1 {
+                                            "network"
+                                        } else {
+                                            "networks"
+                                        }
+                                    )
+                                } else {
+                                    format!(
+                                        "{} {}",
+                                        group_entries.len(),
+                                        if group_entries.len() == 1 {
+                                            "network"
+                                        } else {
+                                            "networks"
+                                        }
+                                    )
+                                };
+                                ui.label(mono(meta, 11.0).color(FAINT));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if button(ui, "Delete", Kind::Danger, !unavailable) {
+                                        let count = group_entries.len();
+                                        let msg = if count > 0 {
+                                            format!(
+                                                "Its {count} {} will stay connected and move to Ungrouped.",
+                                                if count == 1 { "network" } else { "networks" }
+                                            )
+                                        } else {
+                                            "This empty group will be removed.".into()
+                                        };
+                                        dialog = Some(Dialog::Confirm {
+                                            title: format!("Delete \"{group_name}\"?"),
+                                            message: msg,
+                                            request: Some(Box::new(IpcMessage::GroupDelete {
+                                                name: group_name.clone(),
+                                            })),
+                                        });
+                                    }
+                                    if button(ui, "Rename", Kind::Secondary, !unavailable) {
+                                        dialog = Some(Dialog::GroupEdit {
+                                            old_name: Some(group_name.clone()),
+                                            name: group_name.clone(),
+                                            selected_networks: BTreeSet::new(),
+                                            focus: true,
+                                        });
+                                    }
+                                    if button(ui, "+ Assign", Kind::Secondary, !unavailable) {
+                                        let selected_networks = group_entries
+                                            .iter()
+                                            .map(|(n, _)| n.name.clone())
+                                            .collect();
+                                        dialog = Some(Dialog::GroupAssign {
+                                            group: group_name.clone(),
+                                            selected_networks,
+                                        });
+                                    }
+                                });
+                            });
+                            if !is_collapsed {
+                                ui.add_space(6.0);
+                                if visible_in_group.is_empty() {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("No networks in this group yet.")
+                                                .color(MUTED),
+                                        );
+                                        if button(
+                                            ui,
+                                            "Assign networks",
+                                            Kind::Secondary,
+                                            !unavailable,
+                                        ) {
+                                            dialog = Some(Dialog::GroupAssign {
+                                                group: group_name.clone(),
+                                                selected_networks: BTreeSet::new(),
+                                            });
+                                        }
+                                    });
+                                } else {
+                                    for (net, restoring, peers_to_show) in visible_in_group {
+                                        render_card(
+                                            ui,
+                                            net,
+                                            restoring,
+                                            peers_to_show,
+                                            &mut self.collapsed_networks,
+                                            &mut self.firewall_scope,
+                                            &mut self.page,
+                                            &mut self.notice,
+                                            actions,
+                                            &mut dialog,
+                                        );
+                                    }
+                                }
+                            }
+                        });
+                });
+                ui.add_space(8.0);
+            }
+
+            let ungrouped_entries: Vec<(&NetworkStatus, Option<&InactiveNetwork>)> = all_entries
+                .iter()
+                .copied()
+                .filter(|(net, _)| net.group.is_none())
+                .collect();
+            let visible_ungrouped: Vec<(
+                &NetworkStatus,
+                Option<&InactiveNetwork>,
+                Vec<&PeerStatus>,
+            )> = ungrouped_entries
+                .iter()
+                .filter_map(|(net, restoring)| {
+                    if filter_query.is_empty() {
+                        return Some((*net, *restoring, net.peers.iter().collect()));
+                    }
+                    let net_match = network_matches_filter(net, &filter_query);
+                    let peer_matches: Vec<&PeerStatus> = net
+                        .peers
+                        .iter()
+                        .filter(|p| peer_matches_filter(p, &net.name, &filter_query))
+                        .collect();
+                    if net_match {
+                        Some((
+                            *net,
+                            *restoring,
+                            if peer_matches.is_empty() {
+                                net.peers.iter().collect()
+                            } else {
+                                peer_matches
+                            },
+                        ))
+                    } else if !peer_matches.is_empty() {
+                        Some((*net, *restoring, peer_matches))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !visible_ungrouped.is_empty()
+                || (filter_query.is_empty() && !ungrouped_entries.is_empty())
+            {
+                shown_groups += 1;
+                shown_networks += visible_ungrouped.len();
+                let is_collapsed =
+                    filter_query.is_empty() && self.collapsed_groups.contains("__ungrouped__");
+                Frame::new()
+                    .fill(color(0x141418))
+                    .stroke(Stroke::new(1.0_f32, LINE))
+                    .corner_radius(11)
+                    .inner_margin(12)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let label =
+                                format!("{}  Ungrouped", if is_collapsed { ">" } else { "v" });
+                            if ui
+                                .add(
+                                    egui::Button::new(heading(label, 14.5).color(MUTED))
+                                        .frame(false),
+                                )
+                                .clicked()
+                            {
+                                if is_collapsed {
+                                    self.collapsed_groups.remove("__ungrouped__");
+                                } else {
+                                    self.collapsed_groups.insert("__ungrouped__".into());
+                                }
+                            }
+                            ui.label(
+                                mono(
+                                    format!(
+                                        "{} {}",
+                                        ungrouped_entries.len(),
+                                        if ungrouped_entries.len() == 1 {
+                                            "network"
+                                        } else {
+                                            "networks"
+                                        }
+                                    ),
+                                    11.0,
+                                )
+                                .color(FAINT),
+                            );
+                        });
+                        if !is_collapsed {
+                            ui.add_space(6.0);
+                            for (net, restoring, peers_to_show) in visible_ungrouped {
+                                render_card(
+                                    ui,
+                                    net,
+                                    restoring,
+                                    peers_to_show,
+                                    &mut self.collapsed_networks,
+                                    &mut self.firewall_scope,
+                                    &mut self.page,
+                                    &mut self.notice,
+                                    actions,
+                                    &mut dialog,
+                                );
+                            }
+                        }
+                    });
+                ui.add_space(8.0);
+            }
         }
-        if !filter_query.is_empty() && shown_networks == 0 && visible_networks_count > 0 {
+        if !filter_query.is_empty()
+            && shown_networks == 0
+            && shown_groups == 0
+            && (visible_networks_count > 0 || has_groups)
+        {
             empty(
                 ui,
-                "No matching networks or peers.",
+                "No matching groups, networks, or peers.",
                 "Try a different search filter.",
             );
         }
@@ -2037,6 +2427,279 @@ impl Dashboard {
                             },
                         );
                     }
+                    Dialog::GroupEdit {
+                        old_name,
+                        name,
+                        selected_networks,
+                        focus,
+                    } => {
+                        let is_rename = old_name.is_some();
+                        ui.label(heading(
+                            if let Some(old) = old_name {
+                                format!("Rename \"{old}\"")
+                            } else {
+                                "New group".into()
+                            },
+                            18.0,
+                        ));
+                        ui.label(
+                            RichText::new(if is_rename {
+                                "Updates the folder name for all networks in this group."
+                            } else {
+                                "Groups are stored only on this PC to organize your networks."
+                            })
+                            .color(MUTED),
+                        );
+                        ui.add_space(6.0);
+                        let input = ui.add_sized(
+                            [ui.available_width(), 34.0],
+                            egui::TextEdit::singleline(name)
+                                .hint_text("e.g. Company A, Work, Personal")
+                                .char_limit(64)
+                                .margin(Vec2::new(11.0, 8.0)),
+                        );
+                        if *focus {
+                            input.request_focus();
+                            *focus = false;
+                        }
+                        if !is_rename
+                            && let Some(snap) = snapshot
+                            && snap.status.visible_networks().next().is_some()
+                        {
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new("Assign networks (optional)")
+                                    .size(13.0)
+                                    .color(MUTED),
+                            );
+                            ScrollArea::vertical()
+                                .id_salt("group-create-nets")
+                                .max_height(180.0)
+                                .show(ui, |ui| {
+                                    for net in snap.status.visible_networks() {
+                                        let mut checked = selected_networks.contains(&net.name);
+                                        let suffix = net
+                                            .group
+                                            .as_deref()
+                                            .map(|g| format!("  (in {g})"))
+                                            .unwrap_or_else(|| "  (ungrouped)".into());
+                                        if ui
+                                            .checkbox(&mut checked, format!("{}{suffix}", net.name))
+                                            .changed()
+                                        {
+                                            if checked {
+                                                selected_networks.insert(net.name.clone());
+                                            } else {
+                                                selected_networks.remove(&net.name);
+                                            }
+                                        }
+                                    }
+                                });
+                        }
+                        ui.add_space(10.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), 34.0),
+                            Layout::right_to_left(Align::Center),
+                            |ui| {
+                                let trimmed = name.trim().to_owned();
+                                if button(
+                                    ui,
+                                    if is_rename { "Rename" } else { "Create group" },
+                                    Kind::Primary,
+                                    !self.busy && !trimmed.is_empty(),
+                                ) {
+                                    if let Some(old) = old_name {
+                                        actions.push(Action::Run(IpcMessage::GroupRename {
+                                            name: old.clone(),
+                                            new_name: trimmed,
+                                        }));
+                                    } else {
+                                        let mut batch = vec![IpcMessage::GroupCreate {
+                                            name: trimmed.clone(),
+                                        }];
+                                        for net_name in selected_networks.iter() {
+                                            batch.push(IpcMessage::NetConfigSet {
+                                                network: net_name.clone(),
+                                                key: ray_proto::NetworkKey::Group,
+                                                value: trimmed.clone(),
+                                            });
+                                        }
+                                        self.collapsed_groups.remove(&trimmed);
+                                        actions.push(Action::RunBatch(batch));
+                                    }
+                                    close = true;
+                                }
+                                if button(ui, "Cancel", Kind::Secondary, !self.busy) {
+                                    close = true;
+                                }
+                            },
+                        );
+                    }
+                    Dialog::GroupAssign {
+                        group,
+                        selected_networks,
+                    } => {
+                        ui.label(heading(format!("Assign networks to \"{group}\""), 18.0));
+                        ui.label(
+                            RichText::new(
+                                "Checked networks belong to this group. Unchecking moves a network to Ungrouped.",
+                            )
+                            .color(MUTED),
+                        );
+                        ui.add_space(6.0);
+                        if let Some(snap) = snapshot {
+                            ScrollArea::vertical()
+                                .id_salt("group-assign-nets")
+                                .max_height(240.0)
+                                .show(ui, |ui| {
+                                    for net in snap.status.visible_networks() {
+                                        let mut checked = selected_networks.contains(&net.name);
+                                        let suffix = match net.group.as_deref() {
+                                            Some(g) if g.eq_ignore_ascii_case(group) => {
+                                                "  (in this group)".into()
+                                            }
+                                            Some(g) => format!("  (in {g})"),
+                                            None => "  (ungrouped)".into(),
+                                        };
+                                        if ui
+                                            .checkbox(&mut checked, format!("{}{suffix}", net.name))
+                                            .changed()
+                                        {
+                                            if checked {
+                                                selected_networks.insert(net.name.clone());
+                                            } else {
+                                                selected_networks.remove(&net.name);
+                                            }
+                                        }
+                                    }
+                                });
+                        }
+                        ui.add_space(10.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), 34.0),
+                            Layout::right_to_left(Align::Center),
+                            |ui| {
+                                if button(ui, "Save", Kind::Primary, !self.busy) {
+                                    if let Some(snap) = snapshot {
+                                        let mut batch = Vec::new();
+                                        for net in snap.status.visible_networks() {
+                                            let was_in = net
+                                                .group
+                                                .as_deref()
+                                                .is_some_and(|g| g.eq_ignore_ascii_case(group));
+                                            let now_in = selected_networks.contains(&net.name);
+                                            if now_in && !was_in {
+                                                batch.push(IpcMessage::NetConfigSet {
+                                                    network: net.name.clone(),
+                                                    key: ray_proto::NetworkKey::Group,
+                                                    value: group.clone(),
+                                                });
+                                            } else if !now_in && was_in {
+                                                batch.push(IpcMessage::NetConfigSet {
+                                                    network: net.name.clone(),
+                                                    key: ray_proto::NetworkKey::Group,
+                                                    value: String::new(),
+                                                });
+                                            }
+                                        }
+                                        if !batch.is_empty() {
+                                            self.collapsed_groups.remove(group);
+                                            actions.push(Action::RunBatch(batch));
+                                        }
+                                    }
+                                    close = true;
+                                }
+                                if button(ui, "Cancel", Kind::Secondary, !self.busy) {
+                                    close = true;
+                                }
+                            },
+                        );
+                    }
+                    Dialog::NetworkMove { network, new_group } => {
+                        ui.label(heading(format!("Move \"{network}\""), 18.0));
+                        ui.label(
+                            RichText::new("Choose a folder for this network on this PC.")
+                                .color(MUTED),
+                        );
+                        ui.add_space(6.0);
+                        if let Some(snap) = snapshot {
+                            let current = snap
+                                .status
+                                .visible_networks()
+                                .find(|n| n.name == *network)
+                                .and_then(|n| n.group.as_deref());
+                            if button(
+                                ui,
+                                if current.is_none() {
+                                    "* Ungrouped"
+                                } else {
+                                    "Ungrouped"
+                                },
+                                Kind::Secondary,
+                                !self.busy,
+                            ) {
+                                actions.push(Action::Run(IpcMessage::NetConfigSet {
+                                    network: network.clone(),
+                                    key: ray_proto::NetworkKey::Group,
+                                    value: String::new(),
+                                }));
+                                close = true;
+                            }
+                            for grp in snap.status.ordered_groups() {
+                                let label = if current
+                                    .is_some_and(|c| c.eq_ignore_ascii_case(&grp))
+                                {
+                                    format!("* {grp}")
+                                } else {
+                                    grp.clone()
+                                };
+                                if button(ui, &label, Kind::Secondary, !self.busy) {
+                                    self.collapsed_groups.remove(&grp);
+                                    actions.push(Action::Run(IpcMessage::NetConfigSet {
+                                        network: network.clone(),
+                                        key: ray_proto::NetworkKey::Group,
+                                        value: grp,
+                                    }));
+                                    close = true;
+                                }
+                            }
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.add_sized(
+                                [(ui.available_width() - 128.0).max(120.0), 34.0],
+                                egui::TextEdit::singleline(new_group)
+                                    .hint_text("Or create a new group...")
+                                    .char_limit(64)
+                                    .margin(Vec2::new(11.0, 8.0)),
+                            );
+                            let trimmed = new_group.trim().to_owned();
+                            if button(
+                                ui,
+                                "Create & move",
+                                Kind::Primary,
+                                !self.busy && !trimmed.is_empty(),
+                            ) {
+                                self.collapsed_groups.remove(&trimmed);
+                                actions.push(Action::Run(IpcMessage::NetConfigSet {
+                                    network: network.clone(),
+                                    key: ray_proto::NetworkKey::Group,
+                                    value: trimmed,
+                                }));
+                                close = true;
+                            }
+                        });
+                        ui.add_space(8.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), 34.0),
+                            Layout::right_to_left(Align::Center),
+                            |ui| {
+                                if button(ui, "Done", Kind::Secondary, true) {
+                                    close = true;
+                                }
+                            },
+                        );
+                    }
                     Dialog::Output => {
                         ui.label(heading(self.output_kind.title(), 18.0));
                         ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
@@ -2176,7 +2839,14 @@ fn network_matches_filter(network: &NetworkStatus, query: &str) -> bool {
         network.my_hostname.as_deref().unwrap_or("hostname"),
         network.name
     );
-    network.name.to_ascii_lowercase().contains(query) || domain.to_ascii_lowercase().contains(query)
+    network.name.to_ascii_lowercase().contains(query)
+        || domain.to_ascii_lowercase().contains(query)
+        || network
+            .group
+            .as_deref()
+            .unwrap_or("ungrouped")
+            .to_ascii_lowercase()
+            .contains(query)
 }
 
 fn peer_matches_filter(peer: &PeerStatus, network_name: &str, query: &str) -> bool {

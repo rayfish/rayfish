@@ -728,6 +728,11 @@ public protocol NodeProtocol: AnyObject, Sendable {
      */
     func create(name: String?) throws  -> NetworkInfo
 
+    /**
+     * Create a local network group/folder on this device.
+     */
+    func createNetworkGroup(name: String) throws
+
     func declineInvitation(id: String) throws
 
     /**
@@ -735,6 +740,11 @@ public protocol NodeProtocol: AnyObject, Sendable {
      * auto-joins). Empty when unset. Config-only; safe before `start`.
      */
     func defaultHostname()  -> String
+
+    /**
+     * Delete a local network group/folder, leaving its networks ungrouped.
+     */
+    func deleteNetworkGroup(name: String) throws
 
     /**
      * Deny a pending join request on a network we coordinate.
@@ -928,6 +938,11 @@ public protocol NodeProtocol: AnyObject, Sendable {
     func rejectFileOffer(id: UInt64) throws
 
     /**
+     * Rename a local network group/folder and update every network assigned to it.
+     */
+    func renameNetworkGroup(name: String, newName: String) throws
+
+    /**
      * Replace this device's identity with the one in `code`.
      *
      * Refuses in two cases the caller is expected to handle rather than force:
@@ -993,6 +1008,12 @@ public protocol NodeProtocol: AnyObject, Sendable {
      * Automatically apply coordinator-suggested firewall rules for `network`.
      */
     func setNetworkFirewallAutoAccept(network: String, enabled: Bool) throws
+
+    /**
+     * Assign a network to a local group (auto-creating it if needed), or clear
+     * its group when `group` is `None` or empty.
+     */
+    func setNetworkGroup(network: String, group: String?) throws
 
     /**
      * Save the engine selection. Restart the node to apply it.
@@ -1283,6 +1304,16 @@ open func create(name: String?)throws  -> NetworkInfo  {
 })
 }
 
+    /**
+     * Create a local network group/folder on this device.
+     */
+open func createNetworkGroup(name: String)throws   {try rustCallWithError(FfiConverterTypeRayError_lift) {
+    uniffi_ray_mobile_fn_method_node_create_network_group(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),$0
+    )
+}
+}
+
 open func declineInvitation(id: String)throws   {try rustCallWithError(FfiConverterTypeRayError_lift) {
     uniffi_ray_mobile_fn_method_node_decline_invitation(self.uniffiClonePointer(),
         FfiConverterString.lower(id),$0
@@ -1299,6 +1330,16 @@ open func defaultHostname() -> String  {
     uniffi_ray_mobile_fn_method_node_default_hostname(self.uniffiClonePointer(),$0
     )
 })
+}
+
+    /**
+     * Delete a local network group/folder, leaving its networks ungrouped.
+     */
+open func deleteNetworkGroup(name: String)throws   {try rustCallWithError(FfiConverterTypeRayError_lift) {
+    uniffi_ray_mobile_fn_method_node_delete_network_group(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),$0
+    )
+}
 }
 
     /**
@@ -1656,6 +1697,17 @@ open func rejectFileOffer(id: UInt64)throws   {try rustCallWithError(FfiConverte
 }
 
     /**
+     * Rename a local network group/folder and update every network assigned to it.
+     */
+open func renameNetworkGroup(name: String, newName: String)throws   {try rustCallWithError(FfiConverterTypeRayError_lift) {
+    uniffi_ray_mobile_fn_method_node_rename_network_group(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),
+        FfiConverterString.lower(newName),$0
+    )
+}
+}
+
+    /**
      * Replace this device's identity with the one in `code`.
      *
      * Refuses in two cases the caller is expected to handle rather than force:
@@ -1771,6 +1823,18 @@ open func setNetworkFirewallAutoAccept(network: String, enabled: Bool)throws   {
     uniffi_ray_mobile_fn_method_node_set_network_firewall_auto_accept(self.uniffiClonePointer(),
         FfiConverterString.lower(network),
         FfiConverterBool.lower(enabled),$0
+    )
+}
+}
+
+    /**
+     * Assign a network to a local group (auto-creating it if needed), or clear
+     * its group when `group` is `None` or empty.
+     */
+open func setNetworkGroup(network: String, group: String?)throws   {try rustCallWithError(FfiConverterTypeRayError_lift) {
+    uniffi_ray_mobile_fn_method_node_set_network_group(self.uniffiClonePointer(),
+        FfiConverterString.lower(network),
+        FfiConverterOptionString.lower(group),$0
     )
 }
 }
@@ -2743,6 +2807,8 @@ public struct NetworkDetail {
     public var reason: String?
     public var pendingSuggestions: UInt32
     public var autoAcceptFirewall: Bool
+    public var group: String?
+    public var createdAt: UInt64?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -2750,7 +2816,7 @@ public struct NetworkDetail {
         /**
          * The daemon's one-line reason for the last failed restore, when `state` is
          * [`NetworkConnState::NotConnected`] because of one. `None` otherwise.
-         */reason: String?, pendingSuggestions: UInt32 = UInt32(0), autoAcceptFirewall: Bool = false) {
+         */reason: String?, pendingSuggestions: UInt32 = UInt32(0), autoAcceptFirewall: Bool = false, group: String? = nil, createdAt: UInt64? = nil) {
         self.name = name
         self.ipv6 = ipv6
         self.hostname = hostname
@@ -2760,6 +2826,8 @@ public struct NetworkDetail {
         self.reason = reason
         self.pendingSuggestions = pendingSuggestions
         self.autoAcceptFirewall = autoAcceptFirewall
+        self.group = group
+        self.createdAt = createdAt
     }
 }
 
@@ -2797,6 +2865,12 @@ extension NetworkDetail: Equatable, Hashable {
         if lhs.autoAcceptFirewall != rhs.autoAcceptFirewall {
             return false
         }
+        if lhs.group != rhs.group {
+            return false
+        }
+        if lhs.createdAt != rhs.createdAt {
+            return false
+        }
         return true
     }
 
@@ -2810,6 +2884,8 @@ extension NetworkDetail: Equatable, Hashable {
         hasher.combine(reason)
         hasher.combine(pendingSuggestions)
         hasher.combine(autoAcceptFirewall)
+        hasher.combine(group)
+        hasher.combine(createdAt)
     }
 }
 
@@ -2832,7 +2908,9 @@ public struct FfiConverterTypeNetworkDetail: FfiConverterRustBuffer {
                 state: FfiConverterTypeNetworkConnState.read(from: &buf),
                 reason: FfiConverterOptionString.read(from: &buf),
                 pendingSuggestions: FfiConverterUInt32.read(from: &buf),
-                autoAcceptFirewall: FfiConverterBool.read(from: &buf)
+                autoAcceptFirewall: FfiConverterBool.read(from: &buf),
+                group: FfiConverterOptionString.read(from: &buf),
+                createdAt: FfiConverterOptionUInt64.read(from: &buf)
         )
     }
 
@@ -2846,6 +2924,8 @@ public struct FfiConverterTypeNetworkDetail: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.reason, into: &buf)
         FfiConverterUInt32.write(value.pendingSuggestions, into: &buf)
         FfiConverterBool.write(value.autoAcceptFirewall, into: &buf)
+        FfiConverterOptionString.write(value.group, into: &buf)
+        FfiConverterOptionUInt64.write(value.createdAt, into: &buf)
     }
 }
 
@@ -2945,6 +3025,81 @@ public func FfiConverterTypeNetworkFirewallInfo_lift(_ buf: RustBuffer) throws -
 #endif
 public func FfiConverterTypeNetworkFirewallInfo_lower(_ value: NetworkFirewallInfo) -> RustBuffer {
     return FfiConverterTypeNetworkFirewallInfo.lower(value)
+}
+
+
+/**
+ * A local folder/group used to organize networks on this device.
+ */
+public struct NetworkGroupInfo {
+    public var name: String
+    public var createdAt: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(name: String, createdAt: UInt64) {
+        self.name = name
+        self.createdAt = createdAt
+    }
+}
+
+#if compiler(>=6)
+extension NetworkGroupInfo: Sendable {}
+#endif
+
+
+extension NetworkGroupInfo: Equatable, Hashable {
+    public static func ==(lhs: NetworkGroupInfo, rhs: NetworkGroupInfo) -> Bool {
+        if lhs.name != rhs.name {
+            return false
+        }
+        if lhs.createdAt != rhs.createdAt {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(name)
+        hasher.combine(createdAt)
+    }
+}
+
+extension NetworkGroupInfo: Codable {}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNetworkGroupInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NetworkGroupInfo {
+        return
+            try NetworkGroupInfo(
+                name: FfiConverterString.read(from: &buf),
+                createdAt: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: NetworkGroupInfo, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterUInt64.write(value.createdAt, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNetworkGroupInfo_lift(_ buf: RustBuffer) throws -> NetworkGroupInfo {
+    return try FfiConverterTypeNetworkGroupInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNetworkGroupInfo_lower(_ value: NetworkGroupInfo) -> RustBuffer {
+    return FfiConverterTypeNetworkGroupInfo.lower(value)
 }
 
 
@@ -3417,6 +3572,7 @@ public struct Status {
      * endpoint. `None` while the node is stopped.
      */
     public var identity: String?
+    public var networkGroups: [NetworkGroupInfo]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -3424,7 +3580,7 @@ public struct Status {
         /**
          * The user identity peers connect to and invite: the primary device's
          * endpoint. `None` while the node is stopped.
-         */identity: String?) {
+         */identity: String?, networkGroups: [NetworkGroupInfo] = []) {
         self.running = running
         self.nodeId = nodeId
         self.ipv6 = ipv6
@@ -3432,6 +3588,7 @@ public struct Status {
         self.networks = networks
         self.pendingNetworks = pendingNetworks
         self.identity = identity
+        self.networkGroups = networkGroups
     }
 }
 
@@ -3463,6 +3620,9 @@ extension Status: Equatable, Hashable {
         if lhs.identity != rhs.identity {
             return false
         }
+        if lhs.networkGroups != rhs.networkGroups {
+            return false
+        }
         return true
     }
 
@@ -3474,6 +3634,7 @@ extension Status: Equatable, Hashable {
         hasher.combine(networks)
         hasher.combine(pendingNetworks)
         hasher.combine(identity)
+        hasher.combine(networkGroups)
     }
 }
 
@@ -3494,7 +3655,8 @@ public struct FfiConverterTypeStatus: FfiConverterRustBuffer {
                 peers: FfiConverterSequenceTypePeerInfo.read(from: &buf),
                 networks: FfiConverterSequenceTypeNetworkDetail.read(from: &buf),
                 pendingNetworks: FfiConverterSequenceString.read(from: &buf),
-                identity: FfiConverterOptionString.read(from: &buf)
+                identity: FfiConverterOptionString.read(from: &buf),
+                networkGroups: FfiConverterSequenceTypeNetworkGroupInfo.read(from: &buf)
         )
     }
 
@@ -3506,6 +3668,7 @@ public struct FfiConverterTypeStatus: FfiConverterRustBuffer {
         FfiConverterSequenceTypeNetworkDetail.write(value.networks, into: &buf)
         FfiConverterSequenceString.write(value.pendingNetworks, into: &buf)
         FfiConverterOptionString.write(value.identity, into: &buf)
+        FfiConverterSequenceTypeNetworkGroupInfo.write(value.networkGroups, into: &buf)
     }
 }
 
@@ -4520,6 +4683,30 @@ public func FfiConverterCallbackInterfaceFileChangeListener_lower(_ v: FileChang
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionUInt64: FfiConverterRustBuffer {
+    typealias SwiftType = UInt64?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterUInt64.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterUInt64.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
     typealias SwiftType = String?
 
@@ -4686,6 +4873,31 @@ fileprivate struct FfiConverterSequenceTypeNetworkFirewallInfo: FfiConverterRust
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeNetworkFirewallInfo.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeNetworkGroupInfo: FfiConverterRustBuffer {
+    typealias SwiftType = [NetworkGroupInfo]
+
+    public static func write(_ value: [NetworkGroupInfo], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeNetworkGroupInfo.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [NetworkGroupInfo] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [NetworkGroupInfo]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeNetworkGroupInfo.read(from: &buf))
         }
         return seq
     }
@@ -4882,10 +5094,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_ray_mobile_checksum_method_node_create() != 50208) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_ray_mobile_checksum_method_node_create_network_group() != 63349) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_ray_mobile_checksum_method_node_decline_invitation() != 24280) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ray_mobile_checksum_method_node_default_hostname() != 59357) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_ray_mobile_checksum_method_node_delete_network_group() != 39377) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ray_mobile_checksum_method_node_deny_join_request() != 27631) {
@@ -4981,6 +5199,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_ray_mobile_checksum_method_node_reject_file_offer() != 10539) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_ray_mobile_checksum_method_node_rename_network_group() != 11868) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_ray_mobile_checksum_method_node_restore_identity() != 5366) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -5006,6 +5227,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ray_mobile_checksum_method_node_set_network_firewall_auto_accept() != 20565) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_ray_mobile_checksum_method_node_set_network_group() != 35482) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ray_mobile_checksum_method_node_set_quic_engine() != 39138) {

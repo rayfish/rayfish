@@ -335,6 +335,14 @@ pub fn apply_network(cfg: &mut NetworkConfig, key: NetworkKey, value: &str) -> R
                 Some(secs)
             };
         }
+        NetworkKey::Group => {
+            let v = value.trim();
+            cfg.group = if v.is_empty() {
+                None
+            } else {
+                Some(super::validate_group_name(v)?)
+            };
+        }
     }
     Ok(())
 }
@@ -347,6 +355,7 @@ pub fn render_network(cfg: &NetworkConfig, key: NetworkKey) -> String {
             Some(s) => s.to_string(),
             None => String::new(),
         },
+        NetworkKey::Group => cfg.group.clone().unwrap_or_default(),
     }
 }
 

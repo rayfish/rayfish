@@ -10,6 +10,7 @@ pub(crate) async fn ipc_create(
     name: Option<String>,
     hostname: Option<String>,
     tor: bool,
+    group: Option<String>,
 ) -> Result<()> {
     let transport = if tor {
         Some(config::TransportMode::Tor)
@@ -29,6 +30,17 @@ pub(crate) async fn ipc_create(
             network_key,
             my_ipv6,
         } => {
+            if let Some(group_name) = group.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                && let ipc::IpcMessage::Error { message } =
+                    ipc_request(ipc::IpcMessage::NetConfigSet {
+                        network: name.clone(),
+                        key: NetworkKey::Group,
+                        value: group_name.to_string(),
+                    })
+                    .await?
+            {
+                print_error("could not assign group", &message, None);
+            }
             let key_str = network_key.to_string();
             let short = if key_str.len() > 12 {
                 format!("{}…{}", &key_str[..4], &key_str[key_str.len() - 4..])
@@ -69,6 +81,7 @@ pub(crate) async fn ipc_join(
     tor: bool,
     auto_accept_firewall: bool,
     auto_accept_files: bool,
+    group: Option<String>,
 ) -> Result<()> {
     let transport = if tor {
         Some(config::TransportMode::Tor)
@@ -106,6 +119,17 @@ pub(crate) async fn ipc_join(
             println!("{}", style::printable_lines(&message));
         }
         ipc::IpcMessage::Joined { name, my_ipv6 } => {
+            if let Some(group_name) = group.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                && let ipc::IpcMessage::Error { message } =
+                    ipc_request(ipc::IpcMessage::NetConfigSet {
+                        network: name.clone(),
+                        key: NetworkKey::Group,
+                        value: group_name.to_string(),
+                    })
+                    .await?
+            {
+                print_error("could not assign group", &message, None);
+            }
             let dns = format!("{name}.{DNS_DOMAIN}");
             println!();
             println!(

@@ -41,6 +41,7 @@ const ROOT: Groups = &[
             "leave",
             "nuke",
             "status",
+            "group",
             "rename",
             "hostname",
             "ephemeral",

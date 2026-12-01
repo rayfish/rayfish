@@ -31,6 +31,7 @@ impl Daemon {
                 | IpcMessage::Ping { .. }
                 | IpcMessage::Netcheck
                 | IpcMessage::AliasList { .. }
+                | IpcMessage::GroupList
                 | IpcMessage::ListPairedDevices
                 | IpcMessage::MachineEnrollmentList
                 | IpcMessage::ControllerList
@@ -427,6 +428,10 @@ impl Daemon {
         key: NetworkKey,
         value: &str,
     ) -> OpResult<Done> {
+        if key == NetworkKey::Group {
+            let group = (!value.trim().is_empty()).then_some(value);
+            return self.assign_network_group(network, group);
+        }
         let mut validation_error = None;
         let updated = config::update_network(network, |net| {
             settings::apply_network(net, key, value).inspect_err(|e| {
@@ -449,7 +454,7 @@ impl Daemon {
             }
             // The pruner re-reads the TTL each tick, so there is nothing to do
             // beyond the write.
-            NetworkKey::AutoAcceptFiles | NetworkKey::EphemeralTtl => {}
+            NetworkKey::AutoAcceptFiles | NetworkKey::EphemeralTtl | NetworkKey::Group => {}
         }
         Ok(Done(net_set_message(&net, network, key)))
     }
@@ -661,6 +666,14 @@ impl Daemon {
                 self.registry.remove_alias(&network, &alias)
             }
             IpcMessage::AliasList { network } => self.registry.list_aliases(&network),
+            IpcMessage::GroupCreate { name } => reply(self.create_network_group(&name)),
+            IpcMessage::GroupRename { name, new_name } => {
+                reply(self.rename_network_group(&name, &new_name))
+            }
+            IpcMessage::GroupDelete { name } => reply(self.delete_network_group(&name)),
+            IpcMessage::GroupList => reply_with(self.list_network_groups(), |groups| {
+                IpcMessage::GroupListResponse { groups }
+            }),
             IpcMessage::SendFile { path, peer } => reply(self.send_file(&path, &peer).await),
             IpcMessage::SendFileStaged {
                 path,

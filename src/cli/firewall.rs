@@ -1948,6 +1948,8 @@ networks:
             my_exit_node: None,
             exit_offering: false,
             incompatible: None,
+            group: None,
+            created_at: None,
         }
     }
 
