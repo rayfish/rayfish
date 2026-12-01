@@ -73,12 +73,13 @@ The existing **Release** workflow calls it for version tags and manual releases.
 The tag must match Cargo's version and point to the commit being
 built. Both architectures must pass signing checks and Apple notarization before
 their DMGs are attached to the existing release. Missing credentials or failed notarization
-fail the job; there is no unsigned fallback. Other platform release jobs remain
-independent.
+fail the job; there is no unsigned fallback. Other platform release jobs run in
+parallel, and the release becomes `Latest` only after every platform job finishes.
 
 To attach DMGs built from newer master to an existing release of the same version,
 run **macOS app release** on master with `release_tag` set and
-`release_from_master` enabled. The appcast embeds that version's CHANGELOG notes.
+`release_from_master` enabled, then run `gh release edit <tag> --latest` if the
+release is not `Latest` yet. The appcast embeds that version's CHANGELOG notes.
 
 Notarization first covers the app, then the final DMG. Tickets are stapled to both
 so installation does not depend on fetching the ticket from Apple. Users drag

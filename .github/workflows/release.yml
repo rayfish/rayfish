@@ -76,6 +76,10 @@ jobs:
             git push origin "refs/tags/$TAG"
           fi
 
+      # Keep `latest` on the previous release until `publish-release` confirms
+      # every binary and Sparkle appcast is attached; `action-gh-release`
+      # updates release metadata on asset uploads too, so every call passes
+      # `make_latest: false`.
       - name: Create release
         uses: softprops/action-gh-release@v2
         env:
@@ -86,6 +90,7 @@ jobs:
           body_path: ${{ runner.temp }}/release-notes.md
           draft: false
           prerelease: ${{ contains(steps.extract_version.outputs.tag, '-') }}
+          make_latest: false
 
   build:
     needs: create-release
@@ -162,6 +167,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tag_name: ${{ needs.create-release.outputs.tag }}
+          make_latest: false
           files: |
             ${{ matrix.name }}
             ${{ matrix.name }}.sha256
@@ -275,6 +281,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tag_name: ${{ needs.create-release.outputs.tag }}
+          make_latest: false
           files: |
             ${{ runner.temp }}/ray-windows-x86_64.msi
             ${{ runner.temp }}/ray-windows-x86_64.msi.sha256
@@ -322,6 +329,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tag_name: ${{ needs.create-release.outputs.tag }}
+          make_latest: false
           files: |
             ray-windows-aarch64.exe
             ray-windows-aarch64.exe.sha256
@@ -415,6 +423,21 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tag_name: ${{ needs.create-release.outputs.tag }}
+          make_latest: false
           files: |
             rayfish-android.apk
             rayfish-android.apk.sha256
+
+  publish-release:
+    needs: [create-release, build, macos-app, windows, windows-arm64, android]
+    if: ${{ !contains(needs.create-release.outputs.tag, '-') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Mark release as latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.create-release.outputs.tag }}
+        run: gh release edit "$RELEASE_TAG" --latest
