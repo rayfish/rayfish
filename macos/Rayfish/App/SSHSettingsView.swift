@@ -28,7 +28,8 @@ struct SSHSettingsView: View {
                     Rectangle().fill(RayfishTheme.line).frame(height: 1)
                     HStack {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("\(peerLabel(rule)) on \(rule.network)").foregroundColor(RayfishTheme.ink)
+                            let scope = rule.network == "*" ? "all networks" : rule.network
+                            Text("\(peerLabel(rule)) on \(scope)").foregroundColor(RayfishTheme.ink)
                             Text(rule.accounts).font(RayfishTheme.mono(11)).foregroundColor(RayfishTheme.muted)
                         }
                         Spacer()
@@ -40,11 +41,10 @@ struct SSHSettingsView: View {
                 }
             }
             Button("Add access rule") {
-                editing = ProviderSSHRule(network: controller.status?.networks.first?.name ?? "",
+                editing = ProviderSSHRule(network: controller.status?.networks.first?.name ?? "*",
                                           peer: "", users: [NSUserName()])
             }
             .buttonStyle(RayfishButtonStyle(kind: .secondary, size: .compact))
-            .disabled(controller.status?.networks.isEmpty != false)
             if controller.status == nil {
                 Text("Connect to manage SSH access.")
                     .font(RayfishTheme.text(13)).foregroundColor(RayfishTheme.faint)
@@ -70,8 +70,10 @@ struct SSHSettingsView: View {
 
     private func peerLabel(_ rule: ProviderSSHRule) -> String {
         if rule.peer == "*" { return "All peers" }
-        return controller.status?.networks.first { $0.name == rule.network }?.peers
-            .first { $0.identity == rule.peer }?.hostname ?? rule.peer
+        let networks = rule.network == "*"
+            ? (controller.status?.networks ?? [])
+            : (controller.status?.networks.filter { $0.name == rule.network } ?? [])
+        return networks.lazy.compactMap { $0.peers.first { $0.identity == rule.peer }?.hostname }.first ?? rule.peer
     }
 }
 
@@ -108,12 +110,13 @@ private struct SSHRuleEditor: View {
         VStack(alignment: .leading, spacing: 18) {
             Text(original.peer.isEmpty ? "Allow SSH access" : "Edit SSH access").font(RayfishTheme.heading(18))
             Picker("Network", selection: $network) {
+                Text("All networks").tag("*")
                 ForEach(controller.status?.networks ?? []) { network in Text(network.name).tag(network.name) }
             }.disabled(!original.peer.isEmpty)
             HStack {
                 TextField("Peer name, IP, identity, or * for all peers", text: $peer)
                 Menu("Choose peer") {
-                    Button("All peers on this network") { peer = "*" }
+                    Button(network == "*" ? "All peers on shared networks" : "All peers on this network") { peer = "*" }
                     ForEach(controller.status?.networks.first { $0.name == network }?.peers ?? []) { item in
                         Button(item.hostname) { peer = item.identity ?? item.ipv6 }
                     }

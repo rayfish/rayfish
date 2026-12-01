@@ -102,9 +102,19 @@ pub(super) fn resolve_user_policy_with_hostnames(
     networks: &[SmolStr],
     resolve_hostname: &dyn Fn(&str, &str) -> Option<EndpointId>,
 ) -> UserPolicy {
+    if networks.is_empty() {
+        return UserPolicy::default();
+    }
     let rules_by_network = authz.load();
     let identity = user.to_string();
     let mut policy = UserPolicy::default();
+    if let Some(rules) = rules_by_network.get("*") {
+        for rule in rules {
+            if rule.peer == "*" || rule.peer == identity {
+                policy.add(&rule.users);
+            }
+        }
+    }
     for network in networks {
         if let Some(rules) = rules_by_network.get(network.as_str()) {
             for rule in rules {
@@ -158,5 +168,64 @@ mod tests {
         });
         assert!(joined.permits("deploy", 1000));
         assert!(!joined.permits("root", 0));
+    }
+
+    #[test]
+    fn wildcard_network_requires_shared_membership_and_unions_accounts() {
+        let peer = SecretKey::generate().public();
+        let stranger = SecretKey::generate().public();
+        let authz = new_authz();
+        authz.store(Arc::new(HashMap::from([
+            (
+                "*".to_string(),
+                vec![crate::config::SshRule {
+                    peer: peer.to_string(),
+                    users: vec!["deploy".to_string()],
+                }],
+            ),
+            (
+                "infra".to_string(),
+                vec![crate::config::SshRule {
+                    peer: peer.to_string(),
+                    users: vec!["audit".to_string()],
+                }],
+            ),
+        ])));
+
+        let unshared = resolve_user_policy_with_hostnames(&authz, &peer, &[], &|_, _| None);
+        assert!(!unshared.authorized());
+
+        let direct = [SmolStr::new("direct-link")];
+        let on_direct = resolve_user_policy_with_hostnames(&authz, &peer, &direct, &|_, _| None);
+        assert!(on_direct.permits("deploy", 1000));
+        assert!(!on_direct.permits("audit", 1001));
+        assert!(!on_direct.permits("root", 0));
+
+        let infra = [SmolStr::new("infra")];
+        let on_infra = resolve_user_policy_with_hostnames(&authz, &peer, &infra, &|_, _| None);
+        assert!(on_infra.permits("deploy", 1000));
+        assert!(on_infra.permits("audit", 1001));
+
+        let other_peer =
+            resolve_user_policy_with_hostnames(&authz, &stranger, &infra, &|_, _| None);
+        assert!(!other_peer.authorized());
+    }
+
+    #[test]
+    fn wildcard_network_does_not_match_bare_hostnames() {
+        let peer = SecretKey::generate().public();
+        let authz = new_authz();
+        authz.store(Arc::new(HashMap::from([(
+            "*".to_string(),
+            vec![crate::config::SshRule {
+                peer: "laptop".to_string(),
+                users: vec!["*".to_string()],
+            }],
+        )])));
+        let networks = [SmolStr::new("open-net")];
+        let policy = resolve_user_policy_with_hostnames(&authz, &peer, &networks, &|_, host| {
+            (host == "laptop").then_some(peer)
+        });
+        assert!(!policy.authorized());
     }
 }

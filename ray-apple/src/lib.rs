@@ -488,16 +488,19 @@ impl Node {
             blocked: settings.blocked.iter().map(ToString::to_string).collect(),
             invitations: invitations(self.runtime.block_on(state.list_invitations())),
         };
-        let rules = settings
-            .networks
-            .iter()
-            .flat_map(|network| {
+        let global_rules = settings.ssh_allow.iter().map(|rule| SshRule {
+            network: "*".to_string(),
+            peer: rule.peer.clone(),
+            users: rule.users.clone(),
+        });
+        let rules = global_rules
+            .chain(settings.networks.iter().flat_map(|network| {
                 network.ssh_allow.iter().map(|rule| SshRule {
                     network: network.name.clone(),
                     peer: rule.peer.clone(),
                     users: rule.users.clone(),
                 })
-            })
+            }))
             .collect();
         let ssh = NodeSshStatus {
             enabled: settings.ssh_enabled,
@@ -1407,6 +1410,12 @@ mod tests {
                     node.set_setting(GlobalSetting::Ssh, true).unwrap();
                     assert!(node.status().unwrap().ssh.enabled);
                     node.set_setting(GlobalSetting::Ssh, false).unwrap();
+                    node.set_ssh_rule("*".into(), "*".into(), vec!["*".into()], true)
+                        .unwrap();
+                    assert_eq!(node.status().unwrap().ssh.rules[0].network, "*");
+                    node.set_ssh_rule("*".into(), "*".into(), Vec::new(), false)
+                        .unwrap();
+                    assert!(node.status().unwrap().ssh.rules.is_empty());
                     let mut network = config::NetworkConfig {
                         name: "ssh-test".into(),
                         ..Default::default()

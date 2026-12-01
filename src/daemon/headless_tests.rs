@@ -635,3 +635,85 @@ async fn attach_tun_is_self_healing_on_reattach_and_double_attach() {
 
     daemon.detach_tun();
 }
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ssh_preauthorization_persists_without_a_network_and_before_peer_joins() {
+    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let _env_guard = EnvVarGuard::set("RAYFISH_CONFIG_DIR", tmp.path());
+    let daemon = build_headless(false).await.unwrap();
+    let peer = SecretKey::from([51; 32]).public();
+
+    daemon
+        .firewall_ssh_allow("*", &peer.to_string(), vec!["*".into()], true)
+        .await
+        .expect("global identity pre-authorization without a network");
+    assert_eq!(
+        config::load().unwrap().ssh_allow,
+        vec![config::SshRule {
+            peer: peer.to_string(),
+            users: vec!["*".into()],
+        }]
+    );
+
+    daemon
+        .firewall_ssh_allow("*", "*", Vec::new(), true)
+        .await
+        .expect("global wildcard pre-authorization without a network");
+    match daemon.firewall_ssh_show() {
+        ray_proto::ipc::IpcMessage::FirewallSshState { networks, .. } => {
+            assert_eq!(networks.len(), 1);
+            assert_eq!(networks[0].0, "*");
+            assert_eq!(networks[0].1.len(), 2);
+        }
+        other => panic!("unexpected ssh show reply: {other:?}"),
+    }
+
+    #[cfg(feature = "desktop")]
+    {
+        let authz = daemon.ssh_authz.load();
+        assert_eq!(authz.get("*").map(Vec::len), Some(2));
+    }
+
+    let network = config::NetworkConfig {
+        name: "infra".into(),
+        ..Default::default()
+    };
+    config::save_network(&network).unwrap();
+    daemon
+        .firewall_ssh_allow("infra", &peer.to_string(), vec!["deploy".into()], true)
+        .await
+        .expect("per-network identity pre-authorization before peer joins");
+    assert_eq!(
+        config::load_network("infra").unwrap().unwrap().ssh_allow,
+        vec![config::SshRule {
+            peer: peer.to_string(),
+            users: vec!["deploy".into()],
+        }]
+    );
+
+    assert!(
+        daemon
+            .firewall_ssh_allow("missing", "*", Vec::new(), true)
+            .await
+            .is_err()
+    );
+    assert!(
+        daemon
+            .firewall_ssh_allow("*", "unknown-host", Vec::new(), true)
+            .await
+            .is_err()
+    );
+
+    daemon
+        .firewall_ssh_allow("*", "*", Vec::new(), false)
+        .await
+        .unwrap();
+    daemon
+        .firewall_ssh_allow("*", &peer.to_string(), Vec::new(), false)
+        .await
+        .unwrap();
+    assert!(config::load().unwrap().ssh_allow.is_empty());
+    daemon.shutdown_and_close().await;
+}

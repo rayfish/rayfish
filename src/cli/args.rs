@@ -1200,14 +1200,14 @@ pub(crate) enum SshAction {
     Off,
     /// Authorize a peer to SSH into this node
     ///
-    /// Per network. `peer` is a hostname, mesh IP, short id, or `*` (any peer on
-    /// the network).
+    /// Per network, or across all shared networks when `network` is `*`. `peer`
+    /// is a hostname, mesh IP, short id, full identity, or `*` (any peer).
     #[command(visible_alias = "ok")]
     Allow {
-        /// Network name
-        #[arg(add = complete::networks())]
+        /// Network name, or `*` for all shared networks
+        #[arg(add = complete::networks_or_any())]
         network: String,
-        /// Peer (hostname / mesh IP / short id) or `*`
+        /// Peer (hostname / mesh IP / short id / identity) or `*`
         #[arg(add = complete::peers_or_any())]
         peer: String,
         /// Local accounts this peer may log in as (comma-separated). Omit for
@@ -1215,21 +1215,23 @@ pub(crate) enum SshAction {
         #[arg(long = "user", short = 'u', value_delimiter = ',')]
         user: Vec<String>,
     },
-    /// Revoke a peer's SSH authorization on a network
+    /// Revoke a peer's SSH authorization
+    ///
+    /// Pass `*` as `network` to remove an all-networks rule.
     #[command(visible_aliases = ["rm", "del"])]
     Deny {
-        /// Network name
-        #[arg(add = complete::networks())]
+        /// Network name, or `*` for all shared networks
+        #[arg(add = complete::networks_or_any())]
         network: String,
-        /// Peer (hostname / mesh IP / short id) or `*`
+        /// Peer (hostname / mesh IP / short id / identity) or `*`
         #[arg(add = complete::peers_or_any())]
         peer: String,
     },
-    /// Show the server state and per-network allow lists
+    /// Show the server state and allow lists
     #[command(visible_aliases = ["ls", "list"])]
     Show {
-        /// Optional network to filter to
-        #[arg(add = complete::networks())]
+        /// Optional network to filter to (`*` for all-networks rules)
+        #[arg(add = complete::networks_or_any())]
         network: Option<String>,
     },
 }

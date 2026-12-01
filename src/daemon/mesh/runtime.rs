@@ -1178,6 +1178,9 @@ impl Daemon {
     pub(crate) fn rebuild_ssh_authz(&self) {
         let mut map = HashMap::new();
         if let Ok(cfg) = config::load() {
+            if !cfg.ssh_allow.is_empty() {
+                map.insert("*".to_string(), cfg.ssh_allow.clone());
+            }
             for n in &cfg.networks {
                 if !n.ssh_allow.is_empty() || !n.managed_ssh_allow.is_empty() {
                     let mut rules = n.ssh_allow.clone();

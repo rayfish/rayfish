@@ -84,6 +84,15 @@ pub(crate) fn networks() -> ArgValueCompleter {
     ArgValueCompleter::new(|current: &OsStr| candidates(prefixed(current, network_names())))
 }
 
+/// Network names, plus `*` for commands that apply across all shared networks.
+pub(crate) fn networks_or_any() -> ArgValueCompleter {
+    ArgValueCompleter::new(|current: &OsStr| {
+        let mut found = network_names();
+        found.push("*".to_string());
+        candidates(prefixed(current, found))
+    })
+}
+
 /// Peers, scoped to the network already named on the line when there is one.
 pub(crate) fn peers() -> ArgValueCompleter {
     ArgValueCompleter::new(|current: &OsStr| peer_candidates(current, PeerFilter::Any))

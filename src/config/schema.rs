@@ -782,9 +782,14 @@ pub struct AppConfig {
     pub endpoint_hints: Vec<EndpointHint>,
     /// Global toggle for the embedded mesh SSH server (`ray firewall ssh on`).
     /// When on, the daemon listens on each mesh IP's configured SSH port and admits peers
-    /// authorized in a network's local or managed SSH allow list. Off by default.
+    /// authorized in `ssh_allow` or a network's local or managed SSH allow list. Off by default.
     #[serde(default)]
     pub ssh_enabled: bool,
+    /// Peers authorized to SSH into this node across all shared networks
+    /// (`ray ssh allow '*' <peer>`). A peer must still share at least one
+    /// verified network with this node.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ssh_allow: Vec<SshRule>,
     /// Port peers use to reach the embedded SSH server over the mesh.
     #[serde(default = "default_ssh_port")]
     pub ssh_port: u16,
@@ -929,6 +934,7 @@ impl Default for AppConfig {
             quic_window_mib: QuicWindowMiB::default(),
             endpoint_hints: Vec::new(),
             ssh_enabled: false,
+            ssh_allow: Vec::new(),
             ssh_port: default_ssh_port(),
             v4_bridge: true,
             pf_passthrough: true,

@@ -102,6 +102,8 @@ fn nested_subcommands_complete_too() {
     }
     // Two levels down, the canonical name still completes from itself.
     assert!(complete(&["firewall", "ssh", "show"]).contains(&"show".to_string()));
+    assert!(complete(&["ssh", "allow", ""]).contains(&"*".to_string()));
+    assert!(complete(&["firewall", "ssh", "allow", ""]).contains(&"*".to_string()));
 }
 
 #[test]
