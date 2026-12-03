@@ -1116,72 +1116,66 @@ fn icmp6_pkt(src: Ipv6Addr, dst: Ipv6Addr, icmp_type: u8, id: u16) -> PacketInfo
     parse_packet_info(&p).unwrap()
 }
 
+/// Deny-inbound, allow-outbound, with the seeded allow-icmp rule removed.
+fn deny_inbound_fw() -> SharedFirewall {
+    SharedFirewall::new(config(Action::Deny, Action::Allow, vec![]))
+}
+
+/// The firewall plus two IPv4 mesh addresses for the ping tests.
+fn ping_setup() -> (SharedFirewall, Ipv4Addr, Ipv4Addr) {
+    (
+        deny_inbound_fw(),
+        Ipv4Addr::new(100, 64, 0, 2),
+        Ipv4Addr::new(100, 64, 0, 3),
+    )
+}
+
+/// Evaluate `packet` against `fw` as traffic with peer `test_id(1)`.
+fn eval(fw: &SharedFirewall, direction: Direction, packet: &PacketInfo) -> Action {
+    fw.evaluate_packet(direction, packet, &test_id(1), |_| false)
+}
+
 #[test]
 fn inbound_echo_request_not_masked_by_prior_outbound_ping() {
     // The conntrack ICMP leak: with the allow-icmp rule removed and a
     // deny-inbound default, a recent *outbound* ping to a peer must NOT let
     // that peer ping us back in. An inbound echo-request is always new
     // inbound traffic, never "return traffic", even with the same echo id.
-    // Seeded allow-icmp rule removed.
-    let fw = SharedFirewall::new(config(Action::Deny, Action::Allow, vec![]));
-    let me = Ipv4Addr::new(100, 64, 0, 2);
-    let peer = Ipv4Addr::new(100, 64, 0, 3);
-    let peer_id = test_id(1);
+    let (fw, me, peer) = ping_setup();
 
     // We ping the peer: outbound echo-request, allowed (default) + tracked.
     let out_req = icmp_pkt(me, peer, ECHO_REQUEST_V4, 0x1234);
-    assert_eq!(
-        fw.evaluate_packet(Direction::Out, &out_req, &peer_id, |_| false),
-        Action::Allow
-    );
+    assert_eq!(eval(&fw, Direction::Out, &out_req), Action::Allow);
 
     // Peer pings us: inbound echo-request (same echo id). Must be denied by
     // the default, not masked by the tracked outbound flow.
     let in_req = icmp_pkt(peer, me, ECHO_REQUEST_V4, 0x1234);
-    assert_eq!(
-        fw.evaluate_packet(Direction::In, &in_req, &peer_id, |_| false),
-        Action::Deny
-    );
+    assert_eq!(eval(&fw, Direction::In, &in_req), Action::Deny);
 }
 
 #[test]
 fn inbound_echo_reply_allowed_for_our_outbound_ping() {
     // The legitimate case the tracking exists for: under deny-inbound, the
     // reply to a ping *we* sent must come back in. Matched by echo id.
-    let fw = SharedFirewall::new(config(Action::Deny, Action::Allow, vec![]));
-    let me = Ipv4Addr::new(100, 64, 0, 2);
-    let peer = Ipv4Addr::new(100, 64, 0, 3);
-    let peer_id = test_id(1);
+    let (fw, me, peer) = ping_setup();
 
     let out_req = icmp_pkt(me, peer, ECHO_REQUEST_V4, 0x1234);
-    assert_eq!(
-        fw.evaluate_packet(Direction::Out, &out_req, &peer_id, |_| false),
-        Action::Allow
-    );
+    assert_eq!(eval(&fw, Direction::Out, &out_req), Action::Allow);
     // Inbound echo-reply with the matching id -> allowed return traffic.
     let in_reply = icmp_pkt(peer, me, ECHO_REPLY_V4, 0x1234);
-    assert_eq!(
-        fw.evaluate_packet(Direction::In, &in_reply, &peer_id, |_| false),
-        Action::Allow
-    );
+    assert_eq!(eval(&fw, Direction::In, &in_reply), Action::Allow);
 }
 
 #[test]
 fn inbound_echo_reply_for_unrelated_id_is_not_return_traffic() {
     // A reply whose echo id we never sent isn't return traffic for any flow
     // we initiated -> denied under deny-inbound (spoofed-reply hardening).
-    let fw = SharedFirewall::new(config(Action::Deny, Action::Allow, vec![]));
-    let me = Ipv4Addr::new(100, 64, 0, 2);
-    let peer = Ipv4Addr::new(100, 64, 0, 3);
-    let peer_id = test_id(1);
+    let (fw, me, peer) = ping_setup();
 
     let out_req = icmp_pkt(me, peer, ECHO_REQUEST_V4, 0x1111);
-    fw.evaluate_packet(Direction::Out, &out_req, &peer_id, |_| false);
+    eval(&fw, Direction::Out, &out_req);
     let in_reply = icmp_pkt(peer, me, ECHO_REPLY_V4, 0x2222);
-    assert_eq!(
-        fw.evaluate_packet(Direction::In, &in_reply, &peer_id, |_| false),
-        Action::Deny
-    );
+    assert_eq!(eval(&fw, Direction::In, &in_reply), Action::Deny);
 }
 
 #[test]
@@ -1189,49 +1183,30 @@ fn replying_to_a_ping_does_not_whitelist_the_pinger() {
     // Sending an outbound echo-*reply* (because someone pinged us) must NOT
     // create a flow that lets that peer's next echo-request in. Only
     // echo-requests we initiate are trackable.
-    let fw = SharedFirewall::new(config(Action::Deny, Action::Allow, vec![]));
-    let me = Ipv4Addr::new(100, 64, 0, 2);
-    let peer = Ipv4Addr::new(100, 64, 0, 3);
-    let peer_id = test_id(1);
+    let (fw, me, peer) = ping_setup();
 
     // We emit an outbound echo-reply (id chosen by the original requester).
     let out_reply = icmp_pkt(me, peer, ECHO_REPLY_V4, 0x1234);
-    assert_eq!(
-        fw.evaluate_packet(Direction::Out, &out_reply, &peer_id, |_| false),
-        Action::Allow
-    );
+    assert_eq!(eval(&fw, Direction::Out, &out_reply), Action::Allow);
     // The peer's subsequent unsolicited echo-request stays denied.
     let in_req = icmp_pkt(peer, me, ECHO_REQUEST_V4, 0x1234);
-    assert_eq!(
-        fw.evaluate_packet(Direction::In, &in_req, &peer_id, |_| false),
-        Action::Deny
-    );
+    assert_eq!(eval(&fw, Direction::In, &in_req), Action::Deny);
 }
 
 #[test]
 fn icmpv6_echo_request_not_masked_by_prior_outbound_ping() {
     // Same leak, ICMPv6 (types 128/129).
-    let fw = SharedFirewall::new(config(Action::Deny, Action::Allow, vec![]));
+    let fw = deny_inbound_fw();
     let me = Ipv6Addr::new(0x2, 0, 0, 0, 0, 0, 0, 2);
     let peer = Ipv6Addr::new(0x2, 0, 0, 0, 0, 0, 0, 3);
-    let peer_id = test_id(1);
 
     let out_req = icmp6_pkt(me, peer, ECHO_REQUEST_V6, 0x1234);
-    assert_eq!(
-        fw.evaluate_packet(Direction::Out, &out_req, &peer_id, |_| false),
-        Action::Allow
-    );
+    assert_eq!(eval(&fw, Direction::Out, &out_req), Action::Allow);
     let in_req = icmp6_pkt(peer, me, ECHO_REQUEST_V6, 0x1234);
-    assert_eq!(
-        fw.evaluate_packet(Direction::In, &in_req, &peer_id, |_| false),
-        Action::Deny
-    );
+    assert_eq!(eval(&fw, Direction::In, &in_req), Action::Deny);
     // The matching reply still gets in.
     let in_reply = icmp6_pkt(peer, me, ECHO_REPLY_V6, 0x1234);
-    assert_eq!(
-        fw.evaluate_packet(Direction::In, &in_reply, &peer_id, |_| false),
-        Action::Allow
-    );
+    assert_eq!(eval(&fw, Direction::In, &in_reply), Action::Allow);
 }
 
 // -- Suggested firewall materialization -----------------------------------
@@ -1335,15 +1310,17 @@ fn excluded_paired_device_matches_its_packet_identity() {
     );
 }
 
+/// Hostname resolver over a fixed set of `(hostname, identity)` pairs.
+fn resolver(known: &[(&'static str, EndpointId)]) -> impl Fn(&str) -> Option<EndpointId> + use<> {
+    let known = known.to_vec();
+    move |h| known.iter().find(|(name, _)| *name == h).map(|(_, id)| *id)
+}
+
 #[test]
 fn materialize_resolves_peer_hostnames_and_expands_comma_ports() {
     let me = test_id(1);
     let peer = test_id(2);
-    let resolve = |h: &str| match h {
-        "me" => Some(me),
-        "peer" => Some(peer),
-        _ => None,
-    };
+    let resolve = resolver(&[("me", me), ("peer", peer)]);
     let suggestions = suggest("me", &[("peer", "tcp:9000,tcp:8123")]);
     let rules = materialize_suggestions("prod", "me", &suggestions, &resolve);
     // Two allow rules (one per port), all inbound, network-scoped, origin prod.
@@ -1368,11 +1345,7 @@ fn materialize_resolves_peer_hostnames_and_expands_comma_ports() {
 fn materialize_allow_list_is_additive_no_catch_all() {
     let me = test_id(1);
     let peer = test_id(2);
-    let resolve = |h: &str| match h {
-        "me" => Some(me),
-        "peer" => Some(peer),
-        _ => None,
-    };
+    let resolve = resolver(&[("me", me), ("peer", peer)]);
     // An allow-list yields exactly its allow rules, no synthesized catch-all
     // deny. The node's own `default_inbound` already drops the rest.
     let suggestions = suggest("me", &[("peer", "tcp:9000")]);
@@ -1392,11 +1365,7 @@ fn materialize_deny_only_blacklist_no_catch_all() {
     // catch-all deny: the listed peer is blocked, the rest stays open.
     let me = test_id(1);
     let eve = test_id(3);
-    let resolve = |h: &str| match h {
-        "me" => Some(me),
-        "eve" => Some(eve),
-        _ => None,
-    };
+    let resolve = resolver(&[("me", me), ("eve", eve)]);
     let entry = HostSuggestions {
         denies: [("eve".to_string(), "any".to_string())].into(),
         ..Default::default()
@@ -1414,10 +1383,7 @@ fn materialize_deny_only_blacklist_no_catch_all() {
 #[test]
 fn materialize_no_allow_list_no_default_keeps_open() {
     let me = test_id(1);
-    let resolve = |h: &str| match h {
-        "me" => Some(me),
-        _ => None,
-    };
+    let resolve = resolver(&[("me", me)]);
     // Subject present but no allows and no default ⇒ no catch-all deny.
     let mut suggestions = SuggestedFirewall::new();
     suggestions.insert("me".to_string(), HostSuggestions::default());
@@ -1439,10 +1405,7 @@ fn materialize_skips_unresolved_peers() {
 #[test]
 fn materialize_no_rules_for_unknown_subject() {
     let me = test_id(1);
-    let resolve = |h: &str| match h {
-        "me" => Some(me),
-        _ => None,
-    };
+    let resolve = resolver(&[("me", me)]);
     // Suggestions target a different subject.
     let suggestions = suggest("other", &[("me", "tcp:9000")]);
     let rules = materialize_suggestions("prod", "me", &suggestions, &resolve);
@@ -1453,11 +1416,7 @@ fn materialize_no_rules_for_unknown_subject() {
 fn materialize_icmp_udp_and_wildcard_tokens() {
     let me = test_id(1);
     let peer = test_id(2);
-    let resolve = |h: &str| match h {
-        "me" => Some(me),
-        "peer" => Some(peer),
-        _ => None,
-    };
+    let resolve = resolver(&[("me", me), ("peer", peer)]);
     // One peer, mixed protocols in a single comma-list.
     let suggestions = suggest("me", &[("peer", "icmp,tcp:*,udp:53,any")]);
     let rules = materialize_suggestions("prod", "me", &suggestions, &resolve);
@@ -1482,10 +1441,7 @@ fn materialize_wildcard_subject_applies_to_any_host() {
     // A `*` subject targets every node, even one whose own hostname has no
     // dedicated entry. The Minecraft case: "everyone opens 6969 to anyone".
     let me = test_id(1);
-    let resolve = |h: &str| match h {
-        "me" => Some(me),
-        _ => None,
-    };
+    let resolve = resolver(&[("me", me)]);
     let mut suggestions = SuggestedFirewall::new();
     let mut entry = HostSuggestions::default();
     entry.allows.insert("*".to_string(), "tcp:6969".to_string());
@@ -1524,11 +1480,7 @@ fn materialize_merges_own_subject_and_wildcard() {
     // A node with its own subject AND a wildcard subject gets both rule sets.
     let me = test_id(1);
     let peer = test_id(2);
-    let resolve = |h: &str| match h {
-        "me" => Some(me),
-        "peer" => Some(peer),
-        _ => None,
-    };
+    let resolve = resolver(&[("me", me), ("peer", peer)]);
     let mut suggestions = suggest("me", &[("peer", "tcp:22")]);
     let mut wild = HostSuggestions::default();
     wild.allows.insert("*".to_string(), "tcp:6969".to_string());
