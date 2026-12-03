@@ -2281,10 +2281,7 @@ impl Dashboard {
                                 }
                             });
                         ui.add_space(10.0);
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(ui.available_width(), 34.0),
-                            Layout::right_to_left(Align::Center),
-                            |ui| {
+                        action_row(ui, |ui| {
                                 if button(
                                     ui,
                                     kind.submit_label(),
@@ -2307,8 +2304,7 @@ impl Dashboard {
                                     }
                                 }
                                 close = button(ui, "Cancel", Kind::Secondary, true);
-                            },
-                        );
+                        });
                     }
                     Dialog::Confirm {
                         title,
@@ -2318,10 +2314,7 @@ impl Dashboard {
                         ui.label(heading(title.as_str(), 18.0));
                         ui.label(RichText::new(message.as_str()).color(MUTED));
                         ui.add_space(14.0);
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(ui.available_width(), 34.0),
-                            Layout::right_to_left(Align::Center),
-                            |ui| {
+                        action_row(ui, |ui| {
                                 let enabled = !self.busy
                                     && (firewall_ready
                                         || request
@@ -2334,8 +2327,7 @@ impl Dashboard {
                                     close = true;
                                 }
                                 close |= button(ui, "Cancel", Kind::Secondary, !self.busy);
-                            },
-                        );
+                        });
                     }
                     Dialog::FirewallRemove { index, rule } => {
                         ui.label(heading("Remove firewall rule?", 18.0));
@@ -2361,10 +2353,7 @@ impl Dashboard {
                             );
                         }
                         ui.add_space(14.0);
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(ui.available_width(), 34.0),
-                            Layout::right_to_left(Align::Center),
-                            |ui| {
+                        action_row(ui, |ui| {
                                 if button(ui, "Confirm", Kind::Danger, firewall_ready && unchanged)
                                 {
                                     actions.push(Action::Run(IpcMessage::FirewallRemove {
@@ -2373,8 +2362,7 @@ impl Dashboard {
                                     close = true;
                                 }
                                 close |= button(ui, "Cancel", Kind::Secondary, !self.busy);
-                            },
-                        );
+                        });
                     }
                     Dialog::SshEditor(editor) => {
                         let result =
@@ -2406,10 +2394,7 @@ impl Dashboard {
                             );
                         }
                         ui.add_space(12.0);
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(ui.available_width(), 34.0),
-                            Layout::right_to_left(Align::Center),
-                            |ui| {
+                        action_row(ui, |ui| {
                                 if button(ui, "Remove access", Kind::Danger, ssh_ready && unchanged)
                                 {
                                     actions.push(Action::ShowResult {
@@ -2424,8 +2409,7 @@ impl Dashboard {
                                     close = true;
                                 }
                                 close |= button(ui, "Cancel", Kind::Secondary, !self.busy);
-                            },
-                        );
+                        });
                     }
                     Dialog::GroupEdit {
                         old_name,
@@ -2497,10 +2481,7 @@ impl Dashboard {
                                 });
                         }
                         ui.add_space(10.0);
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(ui.available_width(), 34.0),
-                            Layout::right_to_left(Align::Center),
-                            |ui| {
+                        action_row(ui, |ui| {
                                 let trimmed = name.trim().to_owned();
                                 if button(
                                     ui,
@@ -2532,8 +2513,7 @@ impl Dashboard {
                                 if button(ui, "Cancel", Kind::Secondary, !self.busy) {
                                     close = true;
                                 }
-                            },
-                        );
+                        });
                     }
                     Dialog::GroupAssign {
                         group,
@@ -2575,10 +2555,7 @@ impl Dashboard {
                                 });
                         }
                         ui.add_space(10.0);
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(ui.available_width(), 34.0),
-                            Layout::right_to_left(Align::Center),
-                            |ui| {
+                        action_row(ui, |ui| {
                                 if button(ui, "Save", Kind::Primary, !self.busy) {
                                     if let Some(snap) = snapshot {
                                         let mut batch = Vec::new();
@@ -2612,8 +2589,7 @@ impl Dashboard {
                                 if button(ui, "Cancel", Kind::Secondary, !self.busy) {
                                     close = true;
                                 }
-                            },
-                        );
+                        });
                     }
                     Dialog::NetworkMove { network, new_group } => {
                         ui.label(heading(format!("Move \"{network}\""), 18.0));
@@ -2690,15 +2666,11 @@ impl Dashboard {
                             }
                         });
                         ui.add_space(8.0);
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(ui.available_width(), 34.0),
-                            Layout::right_to_left(Align::Center),
-                            |ui| {
+                        action_row(ui, |ui| {
                                 if button(ui, "Done", Kind::Secondary, true) {
                                     close = true;
                                 }
-                            },
-                        );
+                        });
                     }
                     Dialog::Output => {
                         ui.label(heading(self.output_kind.title(), 18.0));
@@ -2706,16 +2678,12 @@ impl Dashboard {
                             ui.add(egui::Label::new(mono(&self.output, 12.0)).selectable(true));
                         });
                         ui.add_space(12.0);
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(ui.available_width(), 34.0),
-                            Layout::right_to_left(Align::Center),
-                            |ui| {
+                        action_row(ui, |ui| {
                                 close = button(ui, "Done", Kind::Secondary, true);
                                 if button(ui, "Copy", Kind::Primary, true) {
                                     ctx.copy_text(self.output.clone());
                                 }
-                            },
-                        );
+                        });
                     }
                 }
             });
@@ -2766,6 +2734,15 @@ enum Kind {
     Primary,
     Danger,
     Connected,
+}
+
+/// A full-width, 34 pt tall row of dialog buttons, laid out right to left.
+fn action_row(ui: &mut Ui, add_buttons: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), 34.0),
+        Layout::right_to_left(Align::Center),
+        add_buttons,
+    );
 }
 
 fn button(ui: &mut Ui, title: &str, kind: Kind, enabled: bool) -> bool {
@@ -3107,11 +3084,7 @@ mod tests {
             app.page = page;
             render(&mut app, &ctx);
             let labels = render(&mut app, &ctx);
-            assert!(
-                labels
-                    .iter()
-                    .any(|(text, _)| text == "Loading your networks")
-            );
+            assert!(shows(&labels, "Loading your networks"));
             assert!(
                 !labels
                     .iter()
@@ -3127,36 +3100,10 @@ mod tests {
         app.status_error = Some("Example service connection failed.".into());
         render(&mut app, &ctx);
         let labels = render(&mut app, &ctx);
-        assert!(
-            labels
-                .iter()
-                .any(|(text, _)| text == "Network status unavailable")
-        );
-        assert!(
-            labels
-                .iter()
-                .any(|(text, _)| text == "Example service connection failed.")
-        );
-        assert!(!labels.iter().any(|(text, _)| text == "No networks yet."));
-        let pos = labels.iter().find(|(text, _)| text == "Retry").unwrap().1 + Vec2::new(4.0, 8.0);
-        let mut actions = Vec::new();
-        for pressed in [true, false] {
-            let _paint = ctx.run(
-                egui::RawInput {
-                    events: vec![
-                        egui::Event::PointerMoved(pos),
-                        egui::Event::PointerButton {
-                            pos,
-                            button: egui::PointerButton::Primary,
-                            pressed,
-                            modifiers: Default::default(),
-                        },
-                    ],
-                    ..Default::default()
-                },
-                |ctx| actions.extend(app.draw(ctx)),
-            );
-        }
+        assert!(shows(&labels, "Network status unavailable"));
+        assert!(shows(&labels, "Example service connection failed."));
+        assert!(!shows(&labels, "No networks yet."));
+        let actions = click(&mut app, &ctx, "Retry");
         assert!(
             actions
                 .iter()
@@ -3172,7 +3119,7 @@ mod tests {
         app.status_error = Some("Example service connection failed.".into());
         render(&mut app, &ctx);
         let labels = render(&mut app, &ctx);
-        assert!(labels.iter().any(|(text, _)| text == "example"));
+        assert!(shows(&labels, "example"));
         assert!(
             labels
                 .iter()
@@ -3185,16 +3132,12 @@ mod tests {
         );
         app.page = Page::Settings;
         let labels = render(&mut app, &ctx);
-        assert!(!labels.iter().any(|(text, _)| text == "connected"));
+        assert!(!shows(&labels, "connected"));
         app.status_error = None;
         app.page = Page::Networks;
         let labels = render(&mut app, &ctx);
-        assert!(labels.iter().any(|(text, _)| text == "connected"));
-        assert!(
-            !labels
-                .iter()
-                .any(|(text, _)| text == "Network status unavailable")
-        );
+        assert!(shows(&labels, "connected"));
+        assert!(!shows(&labels, "Network status unavailable"));
     }
 
     #[test]
@@ -3206,19 +3149,19 @@ mod tests {
         app.snapshot = Some(Box::new(snapshot));
         render(&mut app, &ctx);
         let labels = render(&mut app, &ctx);
-        assert!(labels.iter().any(|(text, _)| text == "example"));
-        assert!(labels.iter().any(|(text, _)| text == "Awaiting approval"));
-        assert!(labels.iter().any(|(text, _)| text == "awaiting approval"));
-        assert!(!labels.iter().any(|(text, _)| text == "connected"));
-        assert!(!labels.iter().any(|(text, _)| text == "No networks yet."));
+        assert!(shows(&labels, "example"));
+        assert!(shows(&labels, "Awaiting approval"));
+        assert!(shows(&labels, "awaiting approval"));
+        assert!(!shows(&labels, "connected"));
+        assert!(!shows(&labels, "No networks yet."));
         app.page = Page::Settings;
         let labels = render(&mut app, &ctx);
-        assert!(labels.iter().any(|(text, _)| text == "awaiting approval"));
-        assert!(!labels.iter().any(|(text, _)| text == "connected"));
+        assert!(shows(&labels, "awaiting approval"));
+        assert!(!shows(&labels, "connected"));
         app.snapshot.as_mut().unwrap().status.networks =
             crate::preview::fixture(true).status.networks;
         let labels = render(&mut app, &ctx);
-        assert!(labels.iter().any(|(text, _)| text == "connected"));
+        assert!(shows(&labels, "connected"));
     }
 
     #[test]
@@ -3228,32 +3171,7 @@ mod tests {
         app.snapshot = Some(Box::new(crate::preview::fixture(false)));
         app.begin_join("workstation".into());
         app.busy = true;
-        render(&mut app, &ctx);
-        let labels = render(&mut app, &ctx);
-        let pos = labels
-            .iter()
-            .find(|(text, _)| text == "Disconnect")
-            .unwrap()
-            .1
-            + Vec2::new(4.0, 8.0);
-        let mut actions = Vec::new();
-        for pressed in [true, false] {
-            let _paint = ctx.run(
-                egui::RawInput {
-                    events: vec![
-                        egui::Event::PointerMoved(pos),
-                        egui::Event::PointerButton {
-                            pos,
-                            button: egui::PointerButton::Primary,
-                            pressed,
-                            modifiers: Default::default(),
-                        },
-                    ],
-                    ..Default::default()
-                },
-                |ctx| actions.extend(app.draw(ctx)),
-            );
-        }
+        let actions = click(&mut app, &ctx, "Disconnect");
         assert!(
             actions
                 .iter()
@@ -3272,14 +3190,14 @@ mod tests {
         assert!(app.dialog.is_none());
         render(&mut app, &ctx);
         let labels = render(&mut app, &ctx);
-        assert!(labels.iter().any(|(text, _)| text == "Joining"));
-        assert!(!labels.iter().any(|(text, _)| text == "No networks yet."));
+        assert!(shows(&labels, "Joining"));
+        assert!(!shows(&labels, "No networks yet."));
         app.snapshot = Some(Box::new(crate::preview::fixture(true)));
         app.command_finished(Ok("Joined example.".into()), None);
         app.busy = false;
         let labels = render(&mut app, &ctx);
-        assert!(!labels.iter().any(|(text, _)| text == "Joining"));
-        assert!(labels.iter().any(|(text, _)| text == "example"));
+        assert!(!shows(&labels, "Joining"));
+        assert!(shows(&labels, "example"));
     }
 
     #[test]
@@ -3292,11 +3210,7 @@ mod tests {
         assert!(app.joining.is_none());
         assert!(app.dialog.is_none());
         let labels = render(&mut app, &ctx);
-        assert!(
-            labels
-                .iter()
-                .any(|(text, _)| text == "Example invite expired.")
-        );
+        assert!(shows(&labels, "Example invite expired."));
     }
 
     #[test]
@@ -3317,7 +3231,7 @@ mod tests {
             "Any",
         ] {
             assert!(
-                labels.iter().any(|(text, _)| text == title),
+                shows(&labels, title),
                 "missing firewall column or scope: {title}"
             );
         }
@@ -3356,7 +3270,7 @@ mod tests {
         assert_eq!(app.page, Page::Firewall);
         assert_eq!(app.firewall_scope, FirewallScope::Network("example".into()));
         let labels = render(&mut app, &ctx);
-        assert!(labels.iter().any(|(text, _)| text == "Rules for example"));
+        assert!(shows(&labels, "Rules for example"));
         assert!(click(&mut app, &ctx, "Remove").is_empty());
         assert!(
             click(&mut app, &ctx, "Confirm")
@@ -3420,11 +3334,10 @@ mod tests {
             .swap(0, 1);
         assert!(click(&mut app, &ctx, "Confirm").is_empty());
         let labels = render(&mut app, &ctx);
-        assert!(
-            labels
-                .iter()
-                .any(|(text, _)| text == "Rules changed. Cancel and select the rule again.")
-        );
+        assert!(shows(
+            &labels,
+            "Rules changed. Cancel and select the rule again."
+        ));
     }
 
     #[test]
@@ -3481,7 +3394,7 @@ mod tests {
             },
         );
         let labels = render(&mut app, &ctx);
-        assert!(labels.iter().any(|(text, _)| text == "Mesh SSH"));
+        assert!(shows(&labels, "Mesh SSH"));
         assert!(
             labels
                 .iter()
@@ -3614,11 +3527,7 @@ mod tests {
         app.focus_ssh_settings();
         render(&mut app, &ctx);
         let labels = render(&mut app, &ctx);
-        assert!(
-            labels
-                .iter()
-                .any(|(text, _)| text == "SSH access unavailable")
-        );
+        assert!(shows(&labels, "SSH access unavailable"));
         assert!(
             !labels
                 .iter()
@@ -3701,6 +3610,10 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn shows(labels: &[(String, egui::Pos2)], text: &str) -> bool {
+        labels.iter().any(|(label, _)| label == text)
     }
 
     fn click(app: &mut Dashboard, ctx: &Context, label: &str) -> Vec<Action> {
@@ -3799,16 +3712,10 @@ mod tests {
         app.snapshot = Some(Box::new(snapshot));
         render(&mut app, &ctx);
         let labels = render(&mut app, &ctx);
-        assert!(
-            labels.iter().any(|(text, _)| text == "example"),
-            "saved network card is missing"
-        );
-        assert!(
-            labels.iter().any(|(text, _)| text == "workstation-1"),
-            "saved peer is missing"
-        );
-        assert!(labels.iter().any(|(text, _)| text == "6 peers"));
-        assert!(!labels.iter().any(|(text, _)| text == "No networks yet."));
+        assert!(shows(&labels, "example"), "saved network card is missing");
+        assert!(shows(&labels, "workstation-1"), "saved peer is missing");
+        assert!(shows(&labels, "6 peers"));
+        assert!(!shows(&labels, "No networks yet."));
     }
 
     #[test]
@@ -3897,13 +3804,9 @@ mod tests {
         app.page = Page::Firewall;
         app.firewall_scope = FirewallScope::Network("example".into());
         let labels = render(&mut app, &ctx);
-        assert!(
-            labels
-                .iter()
-                .any(|(text, _)| text == "workstation-1 (5866666666)")
-        );
-        assert!(labels.iter().any(|(text, _)| text == "Suggested"));
-        assert!(labels.iter().any(|(text, _)| text == "Managed by SSH"));
+        assert!(shows(&labels, "workstation-1 (5866666666)"));
+        assert!(shows(&labels, "Suggested"));
+        assert!(shows(&labels, "Managed by SSH"));
         assert_eq!(
             labels.iter().filter(|(text, _)| text == "Remove").count(),
             1
@@ -3939,7 +3842,7 @@ mod tests {
         app.snapshot = Some(Box::new(snapshot));
         app.page = Page::Firewall;
         let labels = render(&mut app, &ctx);
-        assert!(labels.iter().any(|(text, _)| text == "Enforcing"));
+        assert!(shows(&labels, "Enforcing"));
         let pause_actions = click(&mut app, &ctx, "Pause firewall");
         assert!(pause_actions.iter().any(|action| matches!(
             action,
@@ -3966,7 +3869,7 @@ mod tests {
             .unwrap()
             .disabled = true;
         let labels = render(&mut app, &ctx);
-        assert!(labels.iter().any(|(text, _)| text == "Paused"));
+        assert!(shows(&labels, "Paused"));
         assert!(
             labels
                 .iter()
@@ -3985,11 +3888,7 @@ mod tests {
         assert!(click(&mut app, &ctx, "Add rule").is_empty());
         assert!(click(&mut app, &ctx, "Block peer").is_empty());
         let labels = render(&mut app, &ctx);
-        assert!(
-            labels
-                .iter()
-                .any(|(text, _)| text == "Not used when protocol is Any.")
-        );
+        assert!(shows(&labels, "Not used when protocol is Any."));
         assert!(click(&mut app, &ctx, "Allow SSH").is_empty());
         let add_actions = click(&mut app, &ctx, "Add rule");
         assert!(add_actions.iter().any(|action| matches!(
@@ -4006,11 +3905,7 @@ mod tests {
 
         app.firewall_scope = FirewallScope::Network("example".into());
         let labels = render(&mut app, &ctx);
-        assert!(
-            labels
-                .iter()
-                .any(|(text, _)| text == "Suggested rules for example")
-        );
+        assert!(shows(&labels, "Suggested rules for example"));
         let accept_actions = click(&mut app, &ctx, "Accept suggestions");
         assert!(accept_actions.iter().any(|action| matches!(
             action,
@@ -4046,25 +3941,25 @@ mod tests {
         app.snapshot = Some(Box::new(snapshot));
 
         let labels = render(&mut app, &ctx);
-        assert!(labels.iter().any(|(text, _)| text == "Collapse all"));
-        assert!(labels.iter().any(|(text, _)| text == "workstation-1"));
+        assert!(shows(&labels, "Collapse all"));
+        assert!(shows(&labels, "workstation-1"));
 
         assert!(click(&mut app, &ctx, "Collapse all").is_empty());
         let labels = render(&mut app, &ctx);
-        assert!(!labels.iter().any(|(text, _)| text == "workstation-1"));
-        assert!(!labels.iter().any(|(text, _)| text == "second-host-1"));
-        assert!(labels.iter().any(|(text, _)| text == "second-example"));
-        assert!(labels.iter().any(|(text, _)| text == "Expand all"));
+        assert!(!shows(&labels, "workstation-1"));
+        assert!(!shows(&labels, "second-host-1"));
+        assert!(shows(&labels, "second-example"));
+        assert!(shows(&labels, "Expand all"));
 
         assert!(click(&mut app, &ctx, "Expand all").is_empty());
         let labels = render(&mut app, &ctx);
-        assert!(labels.iter().any(|(text, _)| text == "workstation-1"));
+        assert!(shows(&labels, "workstation-1"));
 
         app.network_filter = "second-host-2".into();
         let labels = render(&mut app, &ctx);
-        assert!(labels.iter().any(|(text, _)| text == "second-example"));
-        assert!(labels.iter().any(|(text, _)| text == "second-host-2"));
-        assert!(!labels.iter().any(|(text, _)| text == "workstation-1"));
+        assert!(shows(&labels, "second-example"));
+        assert!(shows(&labels, "second-host-2"));
+        assert!(!shows(&labels, "workstation-1"));
 
         assert!(click(&mut app, &ctx, "+ Rule").is_empty());
         let add_actions = click(&mut app, &ctx, "Add rule");
@@ -4082,14 +3977,10 @@ mod tests {
         app.page = Page::Devices;
         app.device_filter = "workstation-3".into();
         let labels = render(&mut app, &ctx);
-        assert!(labels.iter().any(|(text, _)| text == "workstation-3"));
-        assert!(!labels.iter().any(|(text, _)| text == "workstation-1"));
+        assert!(shows(&labels, "workstation-3"));
+        assert!(!shows(&labels, "workstation-1"));
         assert!(click(&mut app, &ctx, "Active only").is_empty());
         let labels = render(&mut app, &ctx);
-        assert!(
-            labels
-                .iter()
-                .any(|(text, _)| text == "No matching devices.")
-        );
+        assert!(shows(&labels, "No matching devices."));
     }
 }
