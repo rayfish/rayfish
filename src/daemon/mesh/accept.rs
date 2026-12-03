@@ -122,9 +122,24 @@ fn member_admits(device_cert: Option<&control::DeviceCert>, members: &MemberList
 /// interval while taking theirs costs whatever the older one said. `None` accepts
 /// anything: we have applied nothing yet, so there is no rollback to prevent.
 pub(crate) fn record_is_newer(record_ts: u64, floor: Option<u64>) -> bool {
-    match floor {
-        Some(seen) => record_ts > seen,
-        None => true,
+    floor.is_none_or(|seen| record_ts > seen)
+}
+
+/// Tell a joiner its request is parked (awaiting approval or durability).
+/// Best effort: the peer retries.
+async fn send_join_pending(send: &mut iroh::endpoint::SendStream, network_key: EndpointId) {
+    let _ = control::send_msg(send, Some(network_key), &ControlMsg::JoinPending).await;
+}
+
+/// Refuse a `MeshHello` with `reason`, logging when it cannot be delivered.
+async fn refuse_hello(
+    send: &mut iroh::endpoint::SendStream,
+    network_key: EndpointId,
+    reason: &str,
+) {
+    let reason = reason.to_string();
+    if let Err(error) = send_welcome(send, network_key, &ControlMsg::JoinDenied { reason }).await {
+        tracing::debug!(%error, "could not deliver hello refusal");
     }
 }
 
@@ -312,6 +327,16 @@ fn restore_displaced_member(
 }
 
 impl CoordinatorAcceptState {
+    /// Durably commit the current roster snapshot and notify the DHT publisher.
+    async fn commit_snapshot(&self) -> bool {
+        commit_current_snapshot(
+            &self.state,
+            &self.registry.transport.blob_store,
+            &self.dht_notify,
+        )
+        .await
+    }
+
     /// Dispatch one control frame arriving on a mesh connection this coordinator
     /// accepts. Returns the peer's mesh address once it is a registered member on this
     /// network (so the per-connection demux can announce our handle table to it),
@@ -405,7 +430,7 @@ impl CoordinatorAcceptState {
     async fn handle_join_request(
         &self,
         conn: &Connection,
-        send: iroh::endpoint::SendStream,
+        mut send: iroh::endpoint::SendStream,
         remote_id: EndpointId,
         invite_secret: Option<Vec<u8>>,
         hostname: Option<String>,
@@ -543,7 +568,6 @@ impl CoordinatorAcceptState {
                     }
                 };
                 if denied {
-                    let mut send = send;
                     let response = ControlMsg::JoinDenied {
                         reason: "operator denied the join request".to_string(),
                     };
@@ -567,10 +591,7 @@ impl CoordinatorAcceptState {
                     return None;
                 }
                 tracing::info!(peer = %remote_id.fmt_short(), "join queued for approval");
-                let mut send = send;
-                let _ =
-                    control::send_msg(&mut send, Some(self.net_pubkey()), &ControlMsg::JoinPending)
-                        .await;
+                send_join_pending(&mut send, self.net_pubkey()).await;
                 None
             }
         }
@@ -588,7 +609,7 @@ impl CoordinatorAcceptState {
     async fn handle_member_hello(
         &self,
         conn: &Connection,
-        send: iroh::endpoint::SendStream,
+        mut send: iroh::endpoint::SendStream,
         remote_id: EndpointId,
         hostname: Option<String>,
         device_cert: Option<control::DeviceCert>,
@@ -600,9 +621,7 @@ impl CoordinatorAcceptState {
             .unconfirmed_durable_hash
             .is_some()
         {
-            let mut send = send;
-            let _ = control::send_msg(&mut send, Some(self.net_pubkey()), &ControlMsg::JoinPending)
-                .await;
+            send_join_pending(&mut send, self.net_pubkey()).await;
             return None;
         }
         let grant_direct = config::load_network(&self.network_name)
@@ -647,13 +666,10 @@ impl CoordinatorAcceptState {
         };
         drop(commit_guard);
         let Some((peer_ip, (members, approved))) = stable_welcome else {
-            let mut send = send;
-            let _ = control::send_msg(&mut send, Some(self.net_pubkey()), &ControlMsg::JoinPending)
-                .await;
+            send_join_pending(&mut send, self.net_pubkey()).await;
             return None;
         };
 
-        let mut send = send;
         crate::spawn_path_logger(conn.clone(), remote_id.fmt_short().to_string());
         // Reply on the request stream before any further reconnect work. This is
         // the durable replay path for a direct peer that was admitted and marked
@@ -743,12 +759,7 @@ impl CoordinatorAcceptState {
 
         let Some(desired) = valid_claim(remote_id, hostname) else {
             if cert_changed {
-                commit_current_snapshot(
-                    &self.state,
-                    &self.registry.transport.blob_store,
-                    &self.dht_notify,
-                )
-                .await;
+                self.commit_snapshot().await;
                 drop(commit_guard);
                 broadcast_member_sync(&self.registry, self.net_pubkey(), &self.network_name, None)
                     .await;
@@ -779,12 +790,7 @@ impl CoordinatorAcceptState {
             }
         }
         if changed || cert_changed {
-            commit_current_snapshot(
-                &self.state,
-                &self.registry.transport.blob_store,
-                &self.dht_notify,
-            )
-            .await;
+            self.commit_snapshot().await;
         }
         drop(commit_guard);
 
@@ -992,11 +998,9 @@ impl CoordinatorAcceptState {
         // peer can claim another's name to take its suggested firewall rules.
         authoritative: bool,
     ) -> AdmissionResult {
-        let Admission {
-            peer_ip,
-            hostname: final_hostname,
-        } = match self.validate_admission(remote_id, hostname, authoritative) {
-            Ok(plan) => plan,
+        let peer_ip = derive_ipv6(&remote_id);
+        let final_hostname = match self.validate_admission(remote_id, hostname, authoritative) {
+            Ok(hostname) => hostname,
             Err(reason) => {
                 self.deny(conn, send, reason).await;
                 return AdmissionResult::Denied;
@@ -1042,9 +1046,7 @@ impl CoordinatorAcceptState {
                 return AdmissionResult::Denied;
             }
             AdmissionCommit::PendingDurability => {
-                let _ =
-                    control::send_msg(&mut send, Some(self.net_pubkey()), &ControlMsg::JoinPending)
-                        .await;
+                send_join_pending(&mut send, self.net_pubkey()).await;
                 return AdmissionResult::PendingDurability;
             }
         };
@@ -1168,12 +1170,7 @@ impl CoordinatorAcceptState {
             s.group.members.add(tentative_member.clone());
             (displaced_member, removed_approved, removed_pending)
         };
-        let committed = commit_current_snapshot(
-            &self.state,
-            &self.registry.transport.blob_store,
-            &self.dht_notify,
-        )
-        .await;
+        let committed = self.commit_snapshot().await;
         if !committed {
             {
                 let mut s = self.state.write().unwrap();
@@ -1191,12 +1188,7 @@ impl CoordinatorAcceptState {
                     s.refresh_snapshot();
                 }
             }
-            let rollback_durable = commit_current_snapshot(
-                &self.state,
-                &self.registry.transport.blob_store,
-                &self.dht_notify,
-            )
-            .await;
+            let rollback_durable = self.commit_snapshot().await;
             if rollback_durable {
                 return AdmissionCommit::Denied;
             }
@@ -1217,13 +1209,7 @@ impl CoordinatorAcceptState {
                         published: false,
                     });
             }
-            if !commit_current_snapshot(
-                &self.state,
-                &self.registry.transport.blob_store,
-                &self.dht_notify,
-            )
-            .await
-            {
+            if !self.commit_snapshot().await {
                 if let Some(notify) = &self.dht_notify {
                     notify.notify_one();
                 }
@@ -1290,25 +1276,13 @@ impl CoordinatorAcceptState {
         remote_id: EndpointId,
         hostname: Option<String>,
         authoritative: bool,
-    ) -> Result<Admission, String> {
-        let peer_ip = crate::membership::derive_ipv6(&remote_id);
-        let final_hostname = if let Some(desired) = hostname {
-            let taken = self.state.read().unwrap().taken_hostnames(remote_id);
-            let taken_refs: Vec<&str> = taken.iter().map(|s| s.as_str()).collect();
-            Some(crate::hostname::admission_hostname(
-                &desired,
-                &taken_refs,
-                authoritative,
-            )?)
-        } else {
-            None
+    ) -> Result<Option<String>, String> {
+        let Some(desired) = hostname else {
+            return Ok(None);
         };
-        // No collision check: the address is blake3 of the identity, so two
-        // different members cannot claim the same one.
-        Ok(Admission {
-            peer_ip,
-            hostname: final_hostname,
-        })
+        let taken = self.state.read().unwrap().taken_hostnames(remote_id);
+        let taken_refs: Vec<&str> = taken.iter().map(|s| s.as_str()).collect();
+        crate::hostname::admission_hostname(&desired, &taken_refs, authoritative).map(Some)
     }
 }
 
@@ -1357,14 +1331,6 @@ impl AdmissionResult {
     }
 }
 
-/// What a coordinator settled for a joiner it is about to seat.
-struct Admission {
-    /// Derived from the joiner's identity, not chosen here.
-    peer_ip: Ipv6Addr,
-    /// The name it ends up with, which is not always the one it asked for.
-    hostname: Option<String>,
-}
-
 pub(crate) struct MemberAcceptState {
     pub(crate) network_name: String,
     pub(crate) state: SharedNetworkState,
@@ -1395,13 +1361,12 @@ impl MemberAcceptState {
     pub(crate) async fn handle_frame(
         &self,
         conn: &Connection,
-        send: iroh::endpoint::SendStream,
+        mut send: iroh::endpoint::SendStream,
         peer_id: EndpointId,
         msg: ControlMsg,
     ) -> Option<Ipv6Addr> {
         match msg {
             ControlMsg::JoinRequest { .. } => {
-                let mut send = send;
                 if let Err(error) = control::send_msg(
                     &mut send,
                     Some(self.net_pubkey),
@@ -1605,7 +1570,7 @@ impl MemberAcceptState {
     async fn handle_mesh_hello(
         &self,
         conn: &Connection,
-        send: iroh::endpoint::SendStream,
+        mut send: iroh::endpoint::SendStream,
         transport_id: EndpointId,
         peer_identity: EndpointId,
         hostname: Option<String>,
@@ -1629,17 +1594,12 @@ impl MemberAcceptState {
         ) {
             HelloIdentity::Accept(binding) => binding,
             HelloIdentity::Reject => {
-                let mut send = send;
-                let reason = "invalid device certificate or identity claim".to_string();
-                if let Err(error) = send_welcome(
+                refuse_hello(
                     &mut send,
                     self.net_pubkey,
-                    &ControlMsg::JoinDenied { reason },
+                    "invalid device certificate or identity claim",
                 )
-                .await
-                {
-                    tracing::debug!(%error, "could not deliver hello refusal");
-                }
+                .await;
                 return None;
             }
         };
@@ -1678,18 +1638,12 @@ impl MemberAcceptState {
                 .register_peer_conn(conn, peer_identity, &self.network_name);
             return Some(derive_ipv6(&peer_identity));
         }
-        let mut send = send;
-        if let Err(error) = send_welcome(
+        refuse_hello(
             &mut send,
             self.net_pubkey,
-            &ControlMsg::JoinDenied {
-                reason: "peer is not a member of this network".to_string(),
-            },
+            "peer is not a member of this network",
         )
-        .await
-        {
-            tracing::debug!(%error, "could not deliver hello refusal");
-        }
+        .await;
         None
     }
 
@@ -1719,8 +1673,7 @@ impl MemberAcceptState {
             .await
         {
             drop(commit_guard);
-            let _ =
-                control::send_msg(&mut send, Some(self.net_pubkey), &ControlMsg::JoinPending).await;
+            send_join_pending(&mut send, self.net_pubkey).await;
             return None;
         }
         let (snap_bytes, member_ip) = {
@@ -1910,10 +1863,7 @@ impl AcceptHandler {
     /// roster shapes that do key a member by user identity, and it costs one map
     /// read.
     pub(crate) fn knows_sender(&self, peer_id: EndpointId) -> bool {
-        let (state, registry) = match self {
-            AcceptHandler::Coordinator(s) => (&s.state, &s.registry),
-            AcceptHandler::Member(s) => (&s.state, &s.registry),
-        };
+        let (state, registry) = self.parts();
         let user_id = registry.device_user_map.resolve(&peer_id);
         let s = state.read().unwrap();
         [peer_id, user_id]
@@ -1937,11 +1887,15 @@ impl AcceptHandler {
         }
     }
 
-    fn registry(&self) -> &Arc<NetworkRegistry> {
+    fn parts(&self) -> (&SharedNetworkState, &Arc<NetworkRegistry>) {
         match self {
-            AcceptHandler::Coordinator(s) => &s.registry,
-            AcceptHandler::Member(s) => &s.registry,
+            AcceptHandler::Coordinator(s) => (&s.state, &s.registry),
+            AcceptHandler::Member(s) => (&s.state, &s.registry),
         }
+    }
+
+    fn registry(&self) -> &Arc<NetworkRegistry> {
+        self.parts().1
     }
 
     /// Network-scoped messages both roles handle identically, dispatched here so
@@ -1995,17 +1949,14 @@ impl AcceptHandler {
     pub(crate) async fn handle_frame(
         &self,
         conn: &Connection,
-        send: iroh::endpoint::SendStream,
+        mut send: iroh::endpoint::SendStream,
         peer_id: EndpointId,
         msg: ControlMsg,
     ) -> Option<Ipv6Addr> {
         if self.handle_common(peer_id, &msg) {
             return None;
         }
-        let destroyed = match self {
-            Self::Coordinator(s) => s.state.read().map(|s| s.destroyed).unwrap_or(true),
-            Self::Member(s) => s.state.read().map(|s| s.destroyed).unwrap_or(true),
-        };
+        let destroyed = self.parts().0.read().map(|s| s.destroyed).unwrap_or(true);
         if destroyed {
             let reply = match msg {
                 ControlMsg::JoinRequest { .. } | ControlMsg::MeshHello { .. } => {
@@ -2020,7 +1971,6 @@ impl AcceptHandler {
                 _ => None,
             };
             if let Some(reply) = reply {
-                let mut send = send;
                 if let Err(error) =
                     control::send_msg(&mut send, Some(self.network_key()), &reply).await
                 {
@@ -2050,38 +2000,9 @@ struct MeshProtocol {
     management: Arc<ManagementService>,
 }
 
-#[derive(Clone)]
-struct FilesProtocol(Arc<FileService>);
-
-#[derive(Clone)]
-struct PairProtocol(Arc<FileService>);
-
-#[derive(Clone)]
-struct ConnectProtocol(Arc<ConnectService>);
-
-struct ManagementProtocol(Arc<ManagementService>);
-
 impl std::fmt::Debug for MeshProtocol {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("MeshProtocol")
-    }
-}
-
-impl std::fmt::Debug for FilesProtocol {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("FilesProtocol")
-    }
-}
-
-impl std::fmt::Debug for PairProtocol {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PairProtocol")
-    }
-}
-
-impl std::fmt::Debug for ConnectProtocol {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ConnectProtocol")
     }
 }
 
@@ -2094,39 +2015,33 @@ impl iroh::protocol::ProtocolHandler for MeshProtocol {
         Ok(())
     }
 }
-impl iroh::protocol::ProtocolHandler for FilesProtocol {
-    async fn accept(&self, conn: Connection) -> Result<(), iroh::protocol::AcceptError> {
-        self.0.accept_file_offer(conn).await;
-        Ok(())
-    }
+
+/// One iroh adapter: a newtype over a service whose `$method` takes the
+/// accepted connection and handles its own errors.
+macro_rules! service_protocol {
+    ($name:ident, $service:ty, $method:ident) => {
+        #[derive(Clone)]
+        struct $name(Arc<$service>);
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(stringify!($name))
+            }
+        }
+
+        impl iroh::protocol::ProtocolHandler for $name {
+            async fn accept(&self, conn: Connection) -> Result<(), iroh::protocol::AcceptError> {
+                self.0.$method(conn).await;
+                Ok(())
+            }
+        }
+    };
 }
 
-impl iroh::protocol::ProtocolHandler for PairProtocol {
-    async fn accept(&self, conn: Connection) -> Result<(), iroh::protocol::AcceptError> {
-        self.0.accept_pair_request(conn).await;
-        Ok(())
-    }
-}
-
-impl iroh::protocol::ProtocolHandler for ConnectProtocol {
-    async fn accept(&self, conn: Connection) -> Result<(), iroh::protocol::AcceptError> {
-        self.0.accept_connect_request(conn).await;
-        Ok(())
-    }
-}
-
-impl fmt::Debug for ManagementProtocol {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("ManagementProtocol")
-    }
-}
-
-impl iroh::protocol::ProtocolHandler for ManagementProtocol {
-    async fn accept(&self, conn: Connection) -> Result<(), iroh::protocol::AcceptError> {
-        self.0.accept_connection(conn).await;
-        Ok(())
-    }
-}
+service_protocol!(FilesProtocol, FileService, accept_file_offer);
+service_protocol!(PairProtocol, FileService, accept_pair_request);
+service_protocol!(ConnectProtocol, ConnectService, accept_connect_request);
+service_protocol!(ManagementProtocol, ManagementService, accept_connection);
 
 pub(crate) struct ProtocolRouter {
     blobs: Arc<BlobsProtocol>,
@@ -2185,40 +2100,31 @@ impl ProtocolRouter {
     /// hand-rolled accept loop. The returned `Router` aborts when dropped, so the
     /// caller must keep it alive (stashed on `Daemon`) and `shutdown()` it on exit.
     pub(crate) fn build_router(&self, endpoint: Endpoint) -> iroh::protocol::Router {
+        let files = || Arc::clone(&self.files);
+        let connect = || Arc::clone(&self.connect);
+        let management = || Arc::clone(&self.management);
         let mut builder = iroh::protocol::Router::builder(endpoint)
             .accept(iroh_blobs::protocol::ALPN, Arc::clone(&self.blobs))
-            .accept(
-                transport::FILES_ALPN,
-                FilesProtocol(Arc::clone(&self.files)),
-            )
-            .accept(daemon::PAIR_ALPN, PairProtocol(Arc::clone(&self.files)))
-            .accept(daemon::PAIR_V2_ALPN, PairProtocol(Arc::clone(&self.files)))
-            .accept(
-                transport::CONNECT_ALPN,
-                ConnectProtocol(Arc::clone(&self.connect)),
-            )
-            .accept(
-                transport::INVITE_ALPN,
-                ConnectProtocol(Arc::clone(&self.connect)),
-            )
-            .accept(
-                crate::management::ALPN,
-                ManagementProtocol(Arc::clone(&self.management)),
-            )
-            .accept(
-                crate::management::V2_ALPN,
-                ManagementProtocol(Arc::clone(&self.management)),
-            )
-            .accept(
-                crate::management::LEGACY_ALPN,
-                ManagementProtocol(Arc::clone(&self.management)),
-            );
+            .accept(transport::FILES_ALPN, FilesProtocol(files()));
+        for alpn in [daemon::PAIR_ALPN, daemon::PAIR_V2_ALPN] {
+            builder = builder.accept(alpn, PairProtocol(files()));
+        }
+        for alpn in [transport::CONNECT_ALPN, transport::INVITE_ALPN] {
+            builder = builder.accept(alpn, ConnectProtocol(connect()));
+        }
+        for alpn in [
+            crate::management::ALPN,
+            crate::management::V2_ALPN,
+            crate::management::LEGACY_ALPN,
+        ] {
+            builder = builder.accept(alpn, ManagementProtocol(management()));
+        }
         for alpn in transport::mesh_alpns() {
             builder = builder.accept(
                 alpn,
                 MeshProtocol {
                     connections: Arc::clone(&self.conn_mngr),
-                    management: Arc::clone(&self.management),
+                    management: management(),
                 },
             );
         }
