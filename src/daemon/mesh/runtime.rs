@@ -152,40 +152,21 @@ pub(crate) struct SavedMemberNetwork {
     pub(crate) cached_is_published: bool,
 }
 
-/// Whether the member-restore loop runs another attempt or is done.
-enum RestoreNext {
-    Retry,
-    Stop,
-}
-
-/// The membership a coordinator restores at startup from the authoritative,
-/// network-key-signed `GroupBlob`.
-struct RestoredRoster {
-    group: GroupBlob,
-    source_hash: blake3::Hash,
-    source_published: bool,
-}
-
 /// Turn a complete content-addressed blob into coordinator state, reconciling the
 /// one authority the blob cannot revoke: possession of the network secret key.
 /// Existing signed metadata is preserved; only the local key-holder role and its
 /// online timestamp are local facts refreshed at boot.
 fn materialize_coordinator_roster(
-    restored: RestoredGroupBlob,
+    mut restored: RestoredGroupBlob,
     local_identity: EndpointId,
     persisted_hostname: Option<String>,
-) -> RestoredRoster {
-    let RestoredGroupBlob {
-        blob: mut group,
-        hash: source_hash,
-        published: source_published,
-    } = restored;
-    match group.members.get_mut(&local_identity) {
+) -> RestoredGroupBlob {
+    match restored.blob.members.get_mut(&local_identity) {
         Some(local) => {
             local.is_coordinator = true;
             local.last_seen = None;
         }
-        None => group.members.add(Member {
+        None => restored.blob.members.add(Member {
             identity: local_identity,
             is_coordinator: true,
             hostname: persisted_hostname,
@@ -196,11 +177,7 @@ fn materialize_coordinator_roster(
             exit_families: ExitFamilies::Unknown,
         }),
     }
-    RestoredRoster {
-        group,
-        source_hash,
-        source_published,
-    }
+    restored
 }
 
 fn apply_coordinator_restore_to_config(
@@ -234,7 +211,7 @@ impl NetworkRegistry {
         name: &str,
         net_public_key: EndpointId,
         net_config: &config::NetworkConfig,
-    ) -> Result<RestoredRoster> {
+    ) -> Result<RestoredGroupBlob> {
         let persisted_peers: Vec<_> = net_config.members.iter().map(|m| m.identity).collect();
         let data = self
             .restore_roster_from_blob(
@@ -252,7 +229,7 @@ impl NetworkRegistry {
         );
         tracing::info!(
             network = %name,
-            members = restored.group.members.len(),
+            members = restored.blob.members.len(),
             "restored roster from complete group blob"
         );
         Ok(restored)
@@ -298,10 +275,10 @@ impl NetworkRegistry {
         // snapshot hashes identical to the published record, so the periodic
         // re-publish becomes a no-op instead of overwriting the roster with a
         // coordinator-only stub.
-        let RestoredRoster {
-            group,
-            source_hash,
-            source_published,
+        let RestoredGroupBlob {
+            blob: group,
+            hash: source_hash,
+            published: source_published,
         } = self
             .restore_member_roster(name, net_public_key, &net_config)
             .await?;
@@ -407,11 +384,8 @@ impl NetworkRegistry {
     #[tracing::instrument(skip(self), fields(net = name))]
     pub(crate) async fn nuke_network(self: &Arc<Self>, name: &str, force: bool) -> IpcMessage {
         let (is_coordinator, has_other_members, has_other_coordinators) = {
-            let handle = match self.networks.get(name) {
-                Some(h) => h,
-                None => {
-                    return ipc_err(format!("not in network '{name}'"));
-                }
+            let Some(handle) = self.networks.get(name) else {
+                return ipc_err(format!("not in network '{name}'"));
             };
             let state = handle.state.read().unwrap();
             let my_id = self.transport.endpoint.id();
@@ -433,13 +407,12 @@ impl NetworkRegistry {
         };
 
         if !is_coordinator {
-            return ipc_err("only the coordinator can nuke a network".to_string());
+            return ipc_err("only the coordinator can nuke a network");
         }
 
         if has_other_members && !force {
             return ipc_err(
-                "network has other members; use --force to leave, or destroy if the last coordinator"
-                    .to_string(),
+                "network has other members; use --force to leave, or destroy if the last coordinator",
             );
         }
 
@@ -460,7 +433,7 @@ impl NetworkRegistry {
             .get(name)
             .and_then(|h| h.state.read().ok()?.network_secret_key.clone());
         let Some(key) = key else {
-            return ipc_err("only a network key holder can nuke a network".to_string());
+            return ipc_err("only a network key holder can nuke a network");
         };
         let result = async {
             let packet = dht::destruction::encode(&key)?;
@@ -547,22 +520,17 @@ impl NetworkRegistry {
         peer: &str,
         confirm: bool,
     ) -> IpcMessage {
-        let (state, dht_notify, has_key, mode) = match self.networks.get(network) {
-            Some(h) => {
-                let (has_key, mode) = {
-                    let s = h.state.read().unwrap();
-                    (s.network_secret_key.is_some(), s.mode)
-                };
-                (Arc::clone(&h.state), h.dht_notify.clone(), has_key, mode)
-            }
-            None => {
-                return ipc_err(format!("network '{network}' not found"));
-            }
+        let Some(h) = self.networks.get(network) else {
+            return ipc_err(format!("network '{network}' not found"));
         };
+        let (has_key, mode) = {
+            let s = h.state.read().unwrap();
+            (s.network_secret_key.is_some(), s.mode)
+        };
+        let (state, dht_notify) = (Arc::clone(&h.state), h.dht_notify.clone());
+        drop(h);
         if !has_key {
-            return ipc_err(
-                "only a coordinator (network key holder) can kick a member".to_string(),
-            );
+            return ipc_err("only a coordinator (network key holder) can kick a member");
         }
         if mode == GroupMode::Open {
             return ipc_err(format!(
@@ -573,11 +541,8 @@ impl NetworkRegistry {
 
         // Resolve within the named roster so the same hostname on another
         // network cannot select the wrong member.
-        let candidate = match self.resolve_peer_in_network(network, peer) {
-            Some(id) => id,
-            None => {
-                return ipc_err(format!("could not resolve peer '{peer}'"));
-            }
+        let Some(candidate) = self.resolve_peer_in_network(network, peer) else {
+            return ipc_err(format!("could not resolve peer '{peer}'"));
         };
         let candidate_user = self.device_user_map.resolve(&candidate);
         // Membership follows the user identity, so a kick removes the person and
@@ -589,15 +554,13 @@ impl NetworkRegistry {
         // pairing (a stale row from a reinstall) is still kickable by its own id.
         let (targets, is_coord, display) = {
             let s = state.read().unwrap();
-            match kick_targets(&s.group.members, candidate, candidate_user) {
-                Some(t) => t,
-                None => {
-                    return ipc_err(format!("'{peer}' is not a member of '{network}'"));
-                }
-            }
+            let Some(t) = kick_targets(&s.group.members, candidate, candidate_user) else {
+                return ipc_err(format!("'{peer}' is not a member of '{network}'"));
+            };
+            t
         };
         if targets.contains(&self.transport.endpoint.id()) {
-            return ipc_err("cannot kick yourself — use `ray leave` or `ray nuke`".to_string());
+            return ipc_err("cannot kick yourself — use `ray leave` or `ray nuke`");
         }
         if is_coord {
             return ipc_err(format!(
@@ -762,10 +725,10 @@ impl NetworkRegistry {
                 None => false,
             };
             if stuck {
-                match self.after_attempt(name, &mut delay, attempt).await {
-                    RestoreNext::Retry => continue,
-                    RestoreNext::Stop => return,
+                if self.after_attempt(name, &mut delay, attempt).await {
+                    continue;
                 }
+                return;
             }
             match self
                 .join_network_inner(
@@ -826,9 +789,8 @@ impl NetworkRegistry {
                 }
             }
 
-            match self.after_attempt(name, &mut delay, attempt).await {
-                RestoreNext::Retry => {}
-                RestoreNext::Stop => return,
+            if !self.after_attempt(name, &mut delay, attempt).await {
+                return;
             }
         }
     }
@@ -875,16 +837,17 @@ impl NetworkRegistry {
         self.networks.get(name).and_then(|h| h.incompatible.clone())
     }
 
-    /// Sleep out one restore backoff step, then say whether the loop goes on.
+    /// Sleep out one restore backoff step, then say whether the loop goes on
+    /// (`false` ends it).
     ///
     /// Every exit from the restore loop has to be greppable, otherwise a network
     /// that is saved but not live has no explanation anywhere. A registration
     /// flagged version-incompatible is not an exit: it holds the network open
     /// (and marked) in `ray status` while the loop waits for its coordinator to
     /// republish at a version this build speaks.
-    async fn after_attempt(&self, name: &str, delay: &mut Duration, attempt: u32) -> RestoreNext {
+    async fn after_attempt(&self, name: &str, delay: &mut Duration, attempt: u32) -> bool {
         tokio::select! {
-            _ = self.shutdown_token.cancelled() => return RestoreNext::Stop,
+            _ = self.shutdown_token.cancelled() => return false,
             _ = tokio::time::sleep(*delay) => {}
         }
         *delay = (*delay * 2).min(RESTORE_RETRY_MAX);
@@ -892,16 +855,16 @@ impl NetworkRegistry {
         if self.networks.contains_key(name) && self.incompatible_registration(name).is_none() {
             tracing::debug!(network = %name, attempt, "network registered by another path, ending restore");
             self.restore_errors.remove(name);
-            return RestoreNext::Stop;
+            return false;
         }
         if let Ok(cfg) = config::load()
             && !cfg.networks.iter().any(|n| n.name == name)
         {
             tracing::debug!(network = %name, "network no longer saved, giving up restore");
             self.restore_errors.remove(name);
-            return RestoreNext::Stop;
+            return false;
         }
-        RestoreNext::Retry
+        true
     }
 
     /// The mesh protocol version a network's signed record advertises. `Ok(None)`
@@ -2443,7 +2406,7 @@ mod coordinator_restore_tests {
         existing.exit_families = ExitFamilies::V6;
 
         let restored = materialize_coordinator_roster(restored(blob(vec![existing])), me, None);
-        let mine = restored.group.members.get(&me).unwrap();
+        let mine = restored.blob.members.get(&me).unwrap();
 
         assert!(mine.is_coordinator);
         assert_eq!(mine.hostname.as_deref(), Some("signed-host"));
@@ -2463,9 +2426,9 @@ mod coordinator_restore_tests {
             Some("local-host".to_string()),
         );
 
-        assert_eq!(restored.group.members.iter().len(), 2);
-        assert!(restored.group.members.get(&peer).is_some());
-        let mine = restored.group.members.get(&me).unwrap();
+        assert_eq!(restored.blob.members.iter().len(), 2);
+        assert!(restored.blob.members.get(&peer).is_some());
+        let mine = restored.blob.members.get(&me).unwrap();
         assert!(mine.is_coordinator);
         assert_eq!(mine.hostname.as_deref(), Some("local-host"));
     }
@@ -2488,11 +2451,11 @@ mod coordinator_restore_tests {
         let restored = materialize_coordinator_roster(restored(source), me, None);
 
         assert_eq!(
-            restored.group.approved.iter().collect::<Vec<_>>(),
+            restored.blob.approved.iter().collect::<Vec<_>>(),
             vec![&approved]
         );
-        assert_eq!(restored.group.reusable_keys.get(&key_hash), Some(&key));
-        assert_eq!(restored.group.nullifiers, BTreeSet::from([nullified]));
+        assert_eq!(restored.blob.reusable_keys.get(&key_hash), Some(&key));
+        assert_eq!(restored.blob.nullifiers, BTreeSet::from([nullified]));
     }
 
     #[test]
