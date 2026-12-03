@@ -144,8 +144,39 @@ impl Drop for OwnedSecurityDescriptor {
     }
 }
 
-fn wide(value: &OsStr) -> Vec<u16> {
+pub(crate) fn wide(value: &OsStr) -> Vec<u16> {
     value.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// `CreateFileW` on a NUL-terminated UTF-16 `path` (see [`wide`]), returning
+/// the handle as a `File` or the OS error.
+pub(crate) fn open_file(
+    path: &[u16],
+    access: u32,
+    share: u32,
+    attributes: *const SECURITY_ATTRIBUTES,
+    disposition: u32,
+    flags: u32,
+) -> std::io::Result<File> {
+    // SAFETY: `path` is NUL-terminated and outlives the call, `attributes` is
+    // null or points at a live `SECURITY_ATTRIBUTES`, and the template handle
+    // may be null.
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            access,
+            share,
+            attributes,
+            disposition,
+            flags,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `CreateFileW` just returned this handle and nothing else owns it.
+    Ok(unsafe { File::from_raw_handle(handle) })
 }
 
 /// Security descriptor for the IPC named pipe.
@@ -226,22 +257,15 @@ pub(crate) fn create_protected_new_file(path: &Path) -> Result<File> {
     )?;
     let mut descriptor = OwnedSecurityDescriptor::from_sddl(&protected_sddl(owner, false))?;
     let attrs = descriptor.attributes();
-    let handle = unsafe {
-        CreateFileW(
-            wide(path.as_os_str()).as_ptr(),
-            GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ,
-            &attrs,
-            CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-            std::ptr::null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("creating protected new file {}", path.display()));
-    }
-    let file = unsafe { File::from_raw_handle(handle) };
+    let file = open_file(
+        &wide(path.as_os_str()),
+        GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ,
+        &attrs,
+        CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+    )
+    .with_context(|| format!("creating protected new file {}", path.display()))?;
     verify_open_protected_file(&file, path)?;
     Ok(file)
 }
@@ -267,44 +291,30 @@ pub(crate) fn create_report_file(path: &Path, requester: Option<&str>) -> Result
     };
     let mut descriptor = OwnedSecurityDescriptor::from_sddl(&sddl)?;
     let attrs = descriptor.attributes();
-    let handle = unsafe {
-        CreateFileW(
-            wide(path.as_os_str()).as_ptr(),
-            GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ,
-            &attrs,
-            CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-            std::ptr::null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("creating diagnostics bundle {}", path.display()));
-    }
-    Ok(unsafe { File::from_raw_handle(handle) })
+    open_file(
+        &wide(path.as_os_str()),
+        GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ,
+        &attrs,
+        CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+    )
+    .with_context(|| format!("creating diagnostics bundle {}", path.display()))
 }
 
 /// Reopens a protected file without following a reparse point and keeps a
 /// non-delete-sharing handle alive across the privileged consumer operation.
 pub(crate) fn open_protected_file_no_follow(path: &Path) -> Result<File> {
     protect_path_with_owner_policy(path, false, false)?;
-    let handle = unsafe {
-        CreateFileW(
-            wide(path.as_os_str()).as_ptr(),
-            GENERIC_READ,
-            FILE_SHARE_READ,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-            std::ptr::null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("opening protected file {}", path.display()));
-    }
-    let file = unsafe { File::from_raw_handle(handle) };
+    let file = open_file(
+        &wide(path.as_os_str()),
+        GENERIC_READ,
+        FILE_SHARE_READ,
+        std::ptr::null(),
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+    )
+    .with_context(|| format!("opening protected file {}", path.display()))?;
     verify_open_protected_file(&file, path)?;
     Ok(file)
 }
@@ -320,27 +330,25 @@ pub(crate) fn lock_operator_file(path: &Path) -> Result<OperatorFileLock> {
             .context("creating the operator lock requires LocalSystem or elevated Administrator")?;
         let mut descriptor = OwnedSecurityDescriptor::from_sddl(&protected_sddl(owner, false))?;
         let attrs = descriptor.attributes();
-        let handle = unsafe {
-            CreateFileW(
-                wide(path.as_os_str()).as_ptr(),
-                GENERIC_READ | GENERIC_WRITE | READ_CONTROL | WRITE_DAC | WRITE_OWNER,
-                0,
-                &attrs,
-                OPEN_ALWAYS,
-                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-                std::ptr::null_mut(),
-            )
+        let error = match open_file(
+            &wide(path.as_os_str()),
+            GENERIC_READ | GENERIC_WRITE | READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+            0,
+            &attrs,
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+        ) {
+            Ok(file) => {
+                protect_open_handle(&file, path, false, true)?;
+                verify_open_protected_file(&file, path)?;
+                return Ok(OperatorFileLock { _file: file });
+            }
+            Err(error) => error,
         };
-        if handle != INVALID_HANDLE_VALUE {
-            let file = unsafe { File::from_raw_handle(handle) };
-            protect_open_handle(&file, path, false, true)?;
-            verify_open_protected_file(&file, path)?;
-            return Ok(OperatorFileLock { _file: file });
-        }
-        let error = unsafe { GetLastError() };
-        if error != ERROR_SHARING_VIOLATION || std::time::Instant::now() >= deadline {
-            return Err(std::io::Error::from_raw_os_error(error as i32))
-                .with_context(|| format!("locking {}", path.display()));
+        if error.raw_os_error() != Some(ERROR_SHARING_VIOLATION as i32)
+            || std::time::Instant::now() >= deadline
+        {
+            return Err(error).with_context(|| format!("locking {}", path.display()));
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
@@ -411,22 +419,15 @@ fn open_security_handle(path: &Path, directory: bool, allow_owner_change: bool) 
             0
         };
     let access = READ_CONTROL | WRITE_DAC | if allow_owner_change { WRITE_OWNER } else { 0 };
-    let handle = unsafe {
-        CreateFileW(
-            wide(path.as_os_str()).as_ptr(),
-            access,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            flags,
-            std::ptr::null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("opening {} for ACL repair", path.display()));
-    }
-    let file = unsafe { File::from_raw_handle(handle) };
+    let file = open_file(
+        &wide(path.as_os_str()),
+        access,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        std::ptr::null(),
+        OPEN_EXISTING,
+        flags,
+    )
+    .with_context(|| format!("opening {} for ACL repair", path.display()))?;
     let metadata = file
         .metadata()
         .with_context(|| format!("inspect {} during ACL repair", path.display()))?;

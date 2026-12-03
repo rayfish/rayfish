@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, c_void};
 use std::io::Error as IoError;
 use std::mem::{size_of, size_of_val, zeroed};
-use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::abort;
@@ -59,6 +58,7 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Shell::{LoadUserProfileW, PROFILEINFOW, UnloadUserProfile};
 
 use super::login::LoginInfo;
+use crate::windows_security::wide;
 
 const PIPE_BUFFER: u32 = 64 * 1024;
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -797,10 +797,6 @@ fn command_line(shell: &Path, command: Option<&str>, terminal: bool) -> Result<V
         "The SSH command exceeds the Windows command-line limit."
     );
     Ok(result)
-}
-
-fn wide(text: &OsStr) -> Vec<u16> {
-    text.encode_wide().chain(Some(0)).collect()
 }
 
 fn program_line(program: &Path) -> Result<Vec<u16>> {

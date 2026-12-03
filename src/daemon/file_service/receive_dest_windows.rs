@@ -37,11 +37,11 @@ use std::fs::File;
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::MetadataExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf, absolute};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree,
+    ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GENERIC_WRITE, LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
@@ -50,8 +50,8 @@ use windows_sys::Win32::Security::{
     SECURITY_ATTRIBUTES,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY,
-    FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    CREATE_NEW, CreateDirectoryW, DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_NAME_NORMALIZED,
     FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo,
@@ -65,7 +65,7 @@ use super::dest_name::{
 };
 use super::{Recipient, WindowsCaller};
 use crate::windows_identity::ClientToken;
-use crate::windows_security::OwnedSecurityDescriptor;
+use crate::windows_security::{OwnedSecurityDescriptor, open_file, wide};
 
 /// A received file being written under a temporary name: a second handle to
 /// it, kept to rename or delete it, and the directory it is in. Dropping it
@@ -318,26 +318,16 @@ fn open_dir_handle(path: &Path, no_follow: bool) -> io::Result<OpenDir> {
         flags |= FILE_FLAG_OPEN_REPARSE_POINT;
     }
     let wide = wide(path.as_os_str());
-    // SAFETY: `wide` is a NUL-terminated UTF-16 path that outlives the call;
-    // the null security attributes and template handle are allowed.
-    let handle = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            READ_CONTROL | FILE_READ_ATTRIBUTES,
-            // No FILE_SHARE_DELETE: while this handle is open the directory,
-            // and every one above it, keeps its name.
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            flags,
-            std::ptr::null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `CreateFileW` just returned this handle and nothing else owns it.
-    let handle = unsafe { File::from_raw_handle(handle) };
+    let handle = open_file(
+        &wide,
+        READ_CONTROL | FILE_READ_ATTRIBUTES,
+        // No FILE_SHARE_DELETE: while this handle is open the directory,
+        // and every one above it, keeps its name.
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        std::ptr::null(),
+        OPEN_EXISTING,
+        flags,
+    )?;
     let attributes = handle.metadata()?.file_attributes();
     if attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
         return Err(io::Error::new(
@@ -503,26 +493,17 @@ fn create_temp(dir: &OpenDir, name: &TempName, sid: Option<&str>) -> io::Result<
     let attributes = descriptor.as_mut().map(OwnedSecurityDescriptor::attributes);
     let path = dir.final_path.join(name.as_str());
     let wide = wide(path.as_os_str());
+    // The security attributes (when present) point at a descriptor
+    // `descriptor` keeps alive.
     let open = || {
-        // SAFETY: `wide` is a NUL-terminated path, the security attributes
-        // (when present) point at a descriptor `descriptor` keeps alive, and
-        // the template handle may be null.
-        let handle = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                GENERIC_WRITE | DELETE,
-                FILE_SHARE_READ,
-                attributes_ptr(attributes.as_ref()),
-                CREATE_NEW,
-                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-                std::ptr::null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `CreateFileW` just returned this handle and nothing else owns it.
-        Ok(unsafe { File::from_raw_handle(handle) })
+        open_file(
+            &wide,
+            GENERIC_WRITE | DELETE,
+            FILE_SHARE_READ,
+            attributes_ptr(attributes.as_ref()),
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+        )
     };
     let file = match open() {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -539,24 +520,14 @@ fn create_temp(dir: &OpenDir, name: &TempName, sid: Option<&str>) -> io::Result<
 /// and it is left alone. Opened without following a reparse point and
 /// deleted through that handle, so it is the entry itself that goes.
 fn remove_leftover(wide: &[u16], name: &TempName) -> io::Result<()> {
-    // SAFETY: `wide` is a NUL-terminated path that outlives the call; the
-    // null security attributes and template handle are allowed.
-    let handle = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            DELETE | FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT,
-            std::ptr::null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `CreateFileW` just returned this handle and nothing else owns it.
-    let file = unsafe { File::from_raw_handle(handle) };
+    let file = open_file(
+        wide,
+        DELETE | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ,
+        std::ptr::null(),
+        OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+    )?;
     let attributes = file.metadata()?.file_attributes();
     if attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
         return Err(io::Error::new(
@@ -646,10 +617,6 @@ fn mark_deleted(file: &File) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
-}
-
-fn wide(value: &OsStr) -> Vec<u16> {
-    value.encode_wide().chain(std::iter::once(0)).collect()
 }
 
 fn win32_error(code: u32) -> io::Error {
