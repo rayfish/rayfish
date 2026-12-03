@@ -225,11 +225,9 @@ pub(crate) fn install_panic_hook() {
             .unwrap_or("unnamed")
             .to_string();
         let message = info
-            .payload()
-            .downcast_ref::<&str>()
-            .map(|s| s.to_string())
-            .or_else(|| info.payload().downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "<non-string panic payload>".to_string());
+            .payload_as_str()
+            .unwrap_or("<non-string panic payload>")
+            .to_string();
 
         tracing::error!(
             location = %location,

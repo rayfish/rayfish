@@ -178,61 +178,55 @@ struct InviteCreatedOutput<'a> {
 
 impl DisplayOut for InviteCreatedOutput<'_> {
     fn print_human(&self) {
-        print_invite_created(self);
-    }
-}
-
-/// Render a freshly minted invite: id, join code, optional QR, TTL, and the
-/// reusable/single-use + hostname-binding notes.
-fn print_invite_created(invite: &InviteCreatedOutput<'_>) {
-    let InviteCreatedOutput {
-        code,
-        id,
-        expires_secs,
-        reusable: reusable_requested,
-        hostname: hostname_opt,
-        show_qr,
-    } = *invite;
-    println!();
-    println!(
-        "  {} {} {}",
-        style::check(),
-        style::value("invite"),
-        style::faint(id)
-    );
-    println!();
-    println!("  {}", style::bold(code));
-    println!();
-    if show_qr {
-        qr2term::print_qr(code).ok();
-    }
-    print_next(&[(&format!("ray join {code}"), "the holder runs this to join")]);
-    if !show_qr {
-        println!("  {}", style::faint("add --qr for a scannable QR code"));
-    }
-    println!();
-    let days = expires_secs / 86400;
-    let hours = (expires_secs % 86400) / 3600;
-    let ttl = if days > 0 {
-        format!("{days}d")
-    } else if hours > 0 {
-        format!("{hours}h")
-    } else {
-        format!("{}m", expires_secs / 60)
-    };
-    if reusable_requested {
-        println!("  reusable (multi-use), expires in {ttl}");
+        let InviteCreatedOutput {
+            code,
+            id,
+            expires_secs,
+            reusable: reusable_requested,
+            hostname: hostname_opt,
+            show_qr,
+        } = *self;
+        println!();
         println!(
-            "  servers join unattended with: {}",
-            style::faint(&format!(
-                "ray join {code} --hostname <h> --auto-accept-firewall"
-            ))
+            "  {} {} {}",
+            style::check(),
+            style::value("invite"),
+            style::faint(id)
         );
-    } else {
-        println!("  single-use, expires in {ttl}");
-    }
-    if let Some(h) = hostname_opt {
-        println!("  binds hostname: {}", style::bold(h));
+        println!();
+        println!("  {}", style::bold(code));
+        println!();
+        if show_qr {
+            qr2term::print_qr(code).ok();
+        }
+        print_next(&[(&format!("ray join {code}"), "the holder runs this to join")]);
+        if !show_qr {
+            println!("  {}", style::faint("add --qr for a scannable QR code"));
+        }
+        println!();
+        let days = expires_secs / 86400;
+        let hours = (expires_secs % 86400) / 3600;
+        let ttl = if days > 0 {
+            format!("{days}d")
+        } else if hours > 0 {
+            format!("{hours}h")
+        } else {
+            format!("{}m", expires_secs / 60)
+        };
+        if reusable_requested {
+            println!("  reusable (multi-use), expires in {ttl}");
+            println!(
+                "  servers join unattended with: {}",
+                style::faint(&format!(
+                    "ray join {code} --hostname <h> --auto-accept-firewall"
+                ))
+            );
+        } else {
+            println!("  single-use, expires in {ttl}");
+        }
+        if let Some(h) = hostname_opt {
+            println!("  binds hostname: {}", style::bold(h));
+        }
     }
 }
 

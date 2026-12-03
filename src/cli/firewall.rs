@@ -245,10 +245,7 @@ pub(crate) async fn ipc_firewall(action: FirewallAction) -> Result<()> {
         ipc::IpcMessage::Ok { message } => print_message(&message)?,
         ipc::IpcMessage::ConfigValues { rows } => {
             let enabled = rows.first().is_some_and(|(_, v)| {
-                matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "on" | "true" | "yes" | "1"
-                )
+                crate::config::settings::parse_bool(v, false).unwrap_or(false)
             });
             printout(&FirewallAutoAcceptOutput { enabled })?;
         }
