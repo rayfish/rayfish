@@ -310,38 +310,26 @@ struct StatusOutput<'a> {
 
 impl DisplayOut for StatusOutput<'_> {
     fn print_human(&self) {
-        if self.json.rootless {
+        let json = &self.json;
+        if json.rootless {
             println!("Rootless userspace instance");
         }
-        let endpoint_id = self.endpoint_id;
-        let mdns_enabled = self.json.mdns;
-        let auto_update = self.json.auto_update;
-        let active = self.json.active;
-        let identity = self.json.identity.as_deref();
-        let daemon_version = self.json.daemon_version;
-        let networks = self.json.networks;
-        let inactive_networks = self.json.inactive_networks;
-        let controllers = self.json.controllers;
-        let managed_machines = self.machines;
-        let lan_peers = self.nearby;
-        let pending_files = self.json.pending.files;
-        let pending_connects = self.json.pending.connects;
+        let networks = json.networks;
         let with_ips = self.with_ips;
-        let show_machines = self.show_machines;
         // Header: rayfish ● up    mDNS on    endpoint k7f2…9qx4
-        let state = if active {
+        let state = if json.active {
             format!("{} {}", style::dot_online(), style::value("up"))
         } else {
             format!("{} {}", style::dot_offline(), style::faint("standby"))
         };
-        let mdns = if mdns_enabled {
+        let mdns = if json.mdns {
             format!("{} {}", style::label("mDNS"), style::green("on"))
         } else {
             format!("{} {}", style::label("mDNS"), style::faint("off"))
         };
         // Only surface auto-update in the header when it is on (opt-in), so the
         // default line stays uncluttered.
-        let auto = if auto_update {
+        let auto = if json.auto_update {
             format!(
                 "      {} {}",
                 style::label("auto-update"),
@@ -358,24 +346,32 @@ impl DisplayOut for StatusOutput<'_> {
             mdns,
             auto,
             style::label("endpoint"),
-            style::value(&endpoint_id.fmt_short().to_string()),
+            style::value(&self.endpoint_id.fmt_short().to_string()),
         );
-        if !active {
+        if !json.active {
             println!("  {}", style::faint("run `ray up` to activate"));
         }
-        if let Some(identity) = identity {
+        if let Some(identity) = json.identity.as_deref() {
             println!("  {} {}", style::label("identity"), style::rose(identity));
         }
 
-        if networks.is_empty() && self.json.network_groups.is_empty() {
+        let group_header = |label: String, count: usize| {
+            println!();
+            println!(
+                "  {}  {}",
+                label,
+                style::faint(&format!("{count} {}", pluralize(count, "network")))
+            );
+        };
+        if networks.is_empty() && json.network_groups.is_empty() {
             println!();
             println!("  {}", style::faint("no active networks"));
-        } else if self.json.network_groups.is_empty() {
+        } else if json.network_groups.is_empty() {
             for net in networks {
                 print_network(net, with_ips);
             }
         } else {
-            for group in &self.json.network_groups {
+            for group in &json.network_groups {
                 let members: Vec<&ipc::NetworkStatus> = networks
                     .iter()
                     .filter(|n| {
@@ -384,16 +380,7 @@ impl DisplayOut for StatusOutput<'_> {
                             .is_some_and(|g| g.eq_ignore_ascii_case(&group.name))
                     })
                     .collect();
-                println!();
-                println!(
-                    "  {}  {}",
-                    style::rose(&format!("[{}]", group.name)),
-                    style::faint(&format!(
-                        "{} {}",
-                        members.len(),
-                        pluralize(members.len(), "network")
-                    ))
-                );
+                group_header(style::rose(&format!("[{}]", group.name)), members.len());
                 if members.is_empty() {
                     println!("    {}", style::faint("(empty)"));
                 } else {
@@ -405,16 +392,7 @@ impl DisplayOut for StatusOutput<'_> {
             let ungrouped: Vec<&ipc::NetworkStatus> =
                 networks.iter().filter(|n| n.group.is_none()).collect();
             if !ungrouped.is_empty() {
-                println!();
-                println!(
-                    "  {}  {}",
-                    style::faint("[Ungrouped]"),
-                    style::faint(&format!(
-                        "{} {}",
-                        ungrouped.len(),
-                        pluralize(ungrouped.len(), "network")
-                    ))
-                );
+                group_header(style::faint("[Ungrouped]"), ungrouped.len());
                 for net in ungrouped {
                     print_network(net, with_ips);
                 }
@@ -425,12 +403,12 @@ impl DisplayOut for StatusOutput<'_> {
         // daemon: reading config here resolves the *calling user's* config
         // directory, which is empty (and gets created) wherever the daemon's
         // is root-owned, so every failed restore rendered as no mention at all.
-        for net in inactive_networks {
+        for net in json.inactive_networks {
             println!();
             print!("{}", inactive_network_block(net, with_ips));
         }
 
-        for network in self.json.pending_networks {
+        for network in json.pending_networks {
             println!(
                 "\n  {}  {}",
                 style::rose(network),
@@ -438,7 +416,7 @@ impl DisplayOut for StatusOutput<'_> {
             );
         }
 
-        for error in self.json.connection_errors {
+        for error in json.connection_errors {
             println!(
                 "\n  {}: {}",
                 style::value(&error.peer.fmt_short().to_string()),
@@ -446,12 +424,12 @@ impl DisplayOut for StatusOutput<'_> {
             );
         }
 
-        print_nearby(lan_peers, with_ips);
+        print_nearby(self.nearby, with_ips);
 
-        if !controllers.is_empty() {
+        if !json.controllers.is_empty() {
             println!();
             println!("  {}", style::faint("controlled by:"));
-            for controller in controllers {
+            for controller in json.controllers {
                 let short_id = controller.identity.fmt_short().to_string();
                 println!(
                     "    {}  {}",
@@ -461,10 +439,10 @@ impl DisplayOut for StatusOutput<'_> {
             }
         }
 
-        if show_machines && !managed_machines.is_empty() {
+        if self.show_machines && !self.machines.is_empty() {
             println!();
             println!("  {}", style::faint("managed machines:"));
-            for machine in managed_machines {
+            for machine in self.machines {
                 let short_id = machine.identity.fmt_short().to_string();
                 let state = ManagedMachineStateOutput(machine.state);
                 println!(
@@ -476,13 +454,14 @@ impl DisplayOut for StatusOutput<'_> {
             }
         }
 
-        print_pending_summary(networks, pending_files, pending_connects);
+        print_pending_summary(networks, json.pending.files, json.pending.connects);
 
         // Daemon/CLI version skew: after a self-update the CLI binary is new
         // but the long-running daemon may still be the old one (e.g. its
         // restart failed). Empty `daemon_version` means the daemon predates
         // this field: say nothing rather than guess.
         let cli_version = env!("CARGO_PKG_VERSION");
+        let daemon_version = json.daemon_version;
         if !daemon_version.is_empty() && daemon_version != cli_version {
             println!();
             println!(
@@ -987,36 +966,24 @@ fn grouped_peer_rows(
             // The primary is itself a visible member: anchor the group on its own
             // row (carrying its ip/rtt) and hang the secondaries beneath it, so the
             // user is named once, not as a bare rollup header plus a flat row.
-            Some(primary) => {
-                rows.push(device_row(
-                    primary,
-                    peer_alias(primary, alias_by_identity),
-                    "",
-                    format,
-                ));
-                for (i, d) in secondaries.iter().enumerate() {
-                    let branch = if i + 1 == secondaries.len() {
-                        "   └─ "
-                    } else {
-                        "   ├─ "
-                    };
-                    rows.push(device_row(d, None, branch, format));
-                }
-            }
+            Some(primary) => rows.push(device_row(
+                primary,
+                peer_alias(primary, alias_by_identity),
+                "",
+                format,
+            )),
             // The primary is not visible here (e.g. it is us, filtered out of our
             // own status): fall back to a synthetic rollup header over the
             // secondaries.
-            None => {
-                rows.push(user_parent_row(net, uid, &secondaries, alias_by_identity));
-                for (i, d) in secondaries.iter().enumerate() {
-                    let branch = if i + 1 == secondaries.len() {
-                        "   └─ "
-                    } else {
-                        "   ├─ "
-                    };
-                    rows.push(device_row(d, None, branch, format));
-                }
-            }
+            None => rows.push(user_parent_row(net, uid, &secondaries, alias_by_identity)),
+        }
+        for (i, d) in secondaries.iter().enumerate() {
+            let branch = if i + 1 == secondaries.len() {
+                "   └─ "
+            } else {
+                "   ├─ "
+            };
+            rows.push(device_row(d, None, branch, format));
         }
     }
     rows
