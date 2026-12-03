@@ -88,18 +88,7 @@ final class MockBackend: TunnelBackend {
                 throw TunnelIPCError.provider("Network \"\(networkName)\" already exists.")
             }
             let host = nonEmpty(request.hostname) ?? "macbook-preview"
-            status.networks.append(ProviderNetwork(
-                name: networkName,
-                hostname: host,
-                ipv6: status.ipv6,
-                role: "coordinator",
-                peers: []
-            ))
-            firewall.networks.append(ProviderNetworkFirewall(
-                network: networkName,
-                autoAccept: false,
-                pendingRules: []
-            ))
+            addNetwork(name: networkName, hostname: host, role: "coordinator", peers: [])
 
         case .join:
             let code = request.code?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -110,27 +99,16 @@ final class MockBackend: TunnelBackend {
             let networkName = "joined-\(nextNetworkNumber)"
             nextNetworkNumber += 1
             let host = nonEmpty(request.hostname) ?? "macbook-preview"
-            status.networks.append(ProviderNetwork(
-                name: networkName,
-                hostname: host,
-                ipv6: status.ipv6,
-                role: "member",
-                peers: [
-                    ProviderPeer(
-                        hostname: "coordinator",
-                        ipv6: "242:10::\(nextNetworkNumber)",
-                        state: "direct",
-                        latencyMs: 14,
-                        isOwnDevice: false,
-                        identity: "coord-\(nextNetworkNumber)-preview-id"
-                    )
-                ]
-            ))
-            firewall.networks.append(ProviderNetworkFirewall(
-                network: networkName,
-                autoAccept: false,
-                pendingRules: []
-            ))
+            addNetwork(name: networkName, hostname: host, role: "member", peers: [
+                ProviderPeer(
+                    hostname: "coordinator",
+                    ipv6: "242:10::\(nextNetworkNumber)",
+                    state: "direct",
+                    latencyMs: 14,
+                    isOwnDevice: false,
+                    identity: "coord-\(nextNetworkNumber)-preview-id"
+                )
+            ])
 
         case .invite:
             let network = try required(request.name, "A network name is required.")
@@ -212,27 +190,16 @@ final class MockBackend: TunnelBackend {
             let id = try required(request.id, "An invitation ID is required.")
             if let index = status.invitations?.firstIndex(where: { $0.id == id }) {
                 let invitation = status.invitations!.remove(at: index)
-                status.networks.append(ProviderNetwork(
-                    name: invitation.network,
-                    hostname: "macbook-preview",
-                    ipv6: status.ipv6,
-                    role: "member",
-                    peers: [
-                        ProviderPeer(
-                            hostname: invitation.coordinator,
-                            ipv6: "242:30::1",
-                            state: "direct",
-                            latencyMs: 22,
-                            isOwnDevice: false,
-                            identity: invitation.coordinator
-                        )
-                    ]
-                ))
-                firewall.networks.append(ProviderNetworkFirewall(
-                    network: invitation.network,
-                    autoAccept: false,
-                    pendingRules: []
-                ))
+                addNetwork(name: invitation.network, hostname: "macbook-preview", role: "member", peers: [
+                    ProviderPeer(
+                        hostname: invitation.coordinator,
+                        ipv6: "242:30::1",
+                        state: "direct",
+                        latencyMs: 22,
+                        isOwnDevice: false,
+                        identity: invitation.coordinator
+                    )
+                ])
             }
 
         case .declineInvitation:
@@ -424,14 +391,7 @@ final class MockBackend: TunnelBackend {
             }
         }
 
-        return ProviderResponse(
-            success: true,
-            error: nil,
-            status: status,
-            inviteCode: inviteCode,
-            message: message,
-            firewall: firewall
-        )
+        return ProviderResponse(success: true, error: nil, status: status, inviteCode: inviteCode, message: message, firewall: firewall)
     }
 
     private func advanceTransfers() {
@@ -471,6 +431,11 @@ final class MockBackend: TunnelBackend {
         case .join, .connectPeer, .approveConnection, .acceptInvitation: true
         default: false
         }
+    }
+
+    private func addNetwork(name: String, hostname: String, role: String, peers: [ProviderPeer]) {
+        status.networks.append(ProviderNetwork(name: name, hostname: hostname, ipv6: status.ipv6, role: role, peers: peers))
+        firewall.networks.append(ProviderNetworkFirewall(network: name, autoAccept: false, pendingRules: []))
     }
 
     private static func initialStatus() -> ProviderStatus {
@@ -533,20 +498,11 @@ final class MockBackend: TunnelBackend {
                 )
             ],
             pendingRequests: [
-                ProviderJoinRequest(
-                    network: "home-lab",
-                    id: "req7a9c",
-                    hostname: "guest-laptop",
-                    waitingSecs: 18
-                )
+                ProviderJoinRequest(network: "home-lab", id: "req7a9c", hostname: "guest-laptop", waitingSecs: 18)
             ],
             identity: "preview7f3e2100aabbccddeeff00112233445566778899aabbccddeeff0011",
             connectionRequests: [
-                ProviderConnectionRequest(
-                    id: "conn42f",
-                    hostname: "alex-thinkpad",
-                    waitingSecs: 42
-                )
+                ProviderConnectionRequest(id: "conn42f", hostname: "alex-thinkpad", waitingSecs: 42)
             ],
             dnsEnabled: true,
             mdnsEnabled: true,
@@ -581,20 +537,10 @@ final class MockBackend: TunnelBackend {
             inboundPolicy: .known,
             blocked: [],
             invitations: [
-                ProviderInvitation(
-                    id: "inv-design-1",
-                    network: "design-team",
-                    coordinator: "sam-mac-studio"
-                )
+                ProviderInvitation(id: "inv-design-1", network: "design-team", coordinator: "sam-mac-studio")
             ],
             exitNodes: [
-                ProviderExitNodeNetwork(
-                    network: "home-lab",
-                    using: nil,
-                    available: ["nas-box"],
-                    refused: [],
-                    problem: nil
-                )
+                ProviderExitNodeNetwork(network: "home-lab", using: nil, available: ["nas-box"], refused: [], problem: nil)
             ]
         )
     }
@@ -606,21 +552,10 @@ final class MockBackend: TunnelBackend {
             reject: false,
             disabled: false,
             rules: [
-                ProviderFirewallRule(
-                    direction: "in",
-                    action: "allow",
-                    protocolName: "tcp",
-                    port: "22",
-                    peer: "nas-box",
-                    network: "home-lab"
-                )
+                ProviderFirewallRule(direction: "in", action: "allow", protocolName: "tcp", port: "22", peer: "nas-box", network: "home-lab")
             ],
             networks: [
-                ProviderNetworkFirewall(
-                    network: "home-lab",
-                    autoAccept: false,
-                    pendingRules: []
-                ),
+                ProviderNetworkFirewall(network: "home-lab", autoAccept: false, pendingRules: []),
                 ProviderNetworkFirewall(
                     network: "studio",
                     autoAccept: false,
@@ -642,20 +577,8 @@ final class MockBackend: TunnelBackend {
 
     private static func initialMachines() -> [ProviderMachine] {
         [
-            ProviderMachine(
-                identity: "nasbox7f3e2100aabbccdd",
-                hostname: "nas-box",
-                ipv6: "242:a1b2::2",
-                state: "online",
-                networks: ["home-lab"]
-            ),
-            ProviderMachine(
-                identity: "buildlnx98a41200ffee11",
-                hostname: "build-linux",
-                ipv6: "242:a1b2::3",
-                state: "online",
-                networks: ["home-lab"]
-            )
+            ProviderMachine(identity: "nasbox7f3e2100aabbccdd", hostname: "nas-box", ipv6: "242:a1b2::2", state: "online", networks: ["home-lab"]),
+            ProviderMachine(identity: "buildlnx98a41200ffee11", hostname: "build-linux", ipv6: "242:a1b2::3", state: "online", networks: ["home-lab"])
         ]
     }
 }
