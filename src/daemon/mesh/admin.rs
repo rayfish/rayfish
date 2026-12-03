@@ -56,10 +56,7 @@ fn display_name_for_peer(
 fn format_ambiguous_devices(members: &[&Member]) -> String {
     members
         .iter()
-        .map(|m| match m.hostname.as_deref() {
-            Some(host) => format!("{host} ({})", m.identity.fmt_short()),
-            None => m.identity.fmt_short().to_string(),
-        })
+        .map(|m| format_peer_label(m.hostname.as_deref(), m.identity))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -329,8 +326,7 @@ impl NetworkRegistry {
             Some(h) if h.state.read().unwrap().network_secret_key.is_some() => {}
             Some(_) => {
                 return ipc_err(
-                    "only a coordinator (network key holder) can cancel a queued admin grant"
-                        .to_string(),
+                    "only a coordinator (network key holder) can cancel a queued admin grant",
                 );
             }
             None => return ipc_err(format!("network '{network}' not active")),
@@ -354,21 +350,15 @@ impl NetworkRegistry {
                     .get(selector)
                     .and_then(|id| id.parse::<EndpointId>().ok());
                 let direct_id = selector.parse::<EndpointId>().ok().or(alias_id);
-                let matched: Vec<EndpointId> = if let Some(id) = direct_id {
-                    net_cfg
-                        .pending_admins
-                        .iter()
-                        .copied()
-                        .filter(|pending| *pending == id)
-                        .collect()
-                } else {
-                    net_cfg
-                        .pending_admins
-                        .iter()
-                        .copied()
-                        .filter(|pending| pending.to_string().starts_with(selector))
-                        .collect()
-                };
+                let matched: Vec<EndpointId> = net_cfg
+                    .pending_admins
+                    .iter()
+                    .copied()
+                    .filter(|pending| match direct_id {
+                        Some(id) => *pending == id,
+                        None => pending.to_string().starts_with(selector),
+                    })
+                    .collect();
                 match matched.as_slice() {
                     [id] => *id,
                     _ => return ipc_err(err),
@@ -764,9 +754,9 @@ impl NetworkRegistry {
         let (self_holds_key, roster) = match self.networks.get(network) {
             Some(h) => {
                 let s = h.state.read().unwrap();
-                (s.network_secret_key.is_some(), Some(s.roster()))
+                (s.network_secret_key.is_some(), s.roster())
             }
-            None => (false, None),
+            None => (false, MemberList::new()),
         };
         let net_cfg = config::load_network(network).ok().flatten();
         let aliases = net_cfg
@@ -774,13 +764,7 @@ impl NetworkRegistry {
             .map(|n| n.aliases.clone())
             .unwrap_or_default();
 
-        let name_for = |id: EndpointId| -> Option<String> {
-            if let Some(ref members) = roster {
-                display_name_for_peer(members, &aliases, id)
-            } else {
-                alias_for_member(&aliases, id, None)
-            }
-        };
+        let name_for = |id: EndpointId| display_name_for_peer(&roster, &aliases, id);
 
         if self_holds_key {
             let self_name =
@@ -823,10 +807,6 @@ impl NetworkRegistry {
         }
         IpcMessage::AdminListResponse { admins }
     }
-
-    // -----------------------------------------------------------------------
-    // Direct connections (ray connect)
-    // -----------------------------------------------------------------------
 }
 
 /// A grant succeeds only after its recipient durably saves the key.
