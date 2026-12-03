@@ -252,8 +252,6 @@ impl AddressLookup for WarmLookup {
 mod tests {
     use super::*;
     use iroh::SecretKey;
-    use std::ffi::OsString;
-    use tempfile::TempDir;
 
     fn peer(seed: u8) -> EndpointId {
         SecretKey::from_bytes(&[seed; 32]).public()
@@ -343,42 +341,9 @@ mod tests {
         assert!(lookup.resolve(peer(1)).is_none());
     }
 
-    struct TestConfig {
-        directory: TempDir,
-        previous: Option<OsString>,
-    }
-
-    impl TestConfig {
-        fn new() -> Self {
-            let directory = tempfile::tempdir().unwrap();
-            let previous = std::env::var_os("RAYFISH_CONFIG_DIR");
-            // SAFETY: callers hold CONFIG_ENV_LOCK until this guard is dropped.
-            unsafe { std::env::set_var("RAYFISH_CONFIG_DIR", directory.path()) };
-            Self {
-                directory,
-                previous,
-            }
-        }
-    }
-
-    impl Drop for TestConfig {
-        fn drop(&mut self) {
-            // SAFETY: callers still hold CONFIG_ENV_LOCK.
-            unsafe {
-                match &self.previous {
-                    Some(value) => std::env::set_var("RAYFISH_CONFIG_DIR", value),
-                    None => std::env::remove_var("RAYFISH_CONFIG_DIR"),
-                }
-            }
-        }
-    }
-
     #[test]
     fn persistence_and_live_lookup_share_limits_across_restart() {
-        let _lock = config::CONFIG_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _config = TestConfig::new();
+        let _config = config::TestConfigDir::new();
         let lookup = WarmLookup::default();
         let timestamp = now().unwrap();
         lookup
@@ -418,13 +383,10 @@ mod tests {
 
     #[test]
     fn failed_persistence_keeps_the_live_lookup_unchanged() {
-        let _lock = config::CONFIG_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let config = TestConfig::new();
+        let config = config::TestConfigDir::new();
         let fresh = hint(peer(1), 1000, now().unwrap().as_secs());
         let lookup = WarmLookup::from_hints(vec![fresh.clone()]).unwrap();
-        std::fs::write(config.directory.path().join("settings.toml"), "invalid = [").unwrap();
+        std::fs::write(config.dir.path().join("settings.toml"), "invalid = [").unwrap();
         assert!(
             lookup
                 .remember(peer(2), vec![hint(peer(2), 1001, 1).addr])
@@ -435,10 +397,7 @@ mod tests {
 
     #[test]
     fn forgetting_direct_hints_keeps_relays_and_other_peers_across_restart() {
-        let _lock = config::CONFIG_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _config = TestConfig::new();
+        let _config = config::TestConfigDir::new();
         let lookup = WarmLookup::default();
         let relay = TransportAddr::Relay("https://relay.example.com".parse().unwrap());
         lookup
@@ -465,17 +424,14 @@ mod tests {
 
     #[test]
     fn failed_persistence_still_forgets_live_direct_hints() {
-        let _lock = config::CONFIG_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let config = TestConfig::new();
+        let config = config::TestConfigDir::new();
         let timestamp = now().unwrap().as_secs();
         let direct = hint(peer(1), 1000, timestamp);
         let mut relay = direct.clone();
         relay.addr = TransportAddr::Relay("https://relay.example.com".parse().unwrap());
         let other = hint(peer(2), 1001, timestamp);
         let lookup = WarmLookup::from_hints(vec![direct, relay.clone(), other.clone()]).unwrap();
-        std::fs::write(config.directory.path().join("settings.toml"), "invalid = [").unwrap();
+        std::fs::write(config.dir.path().join("settings.toml"), "invalid = [").unwrap();
 
         assert!(lookup.forget_direct_hints(peer(1)).is_err());
         assert_eq!(lookup.snapshot(now().unwrap()), vec![relay, other]);
@@ -487,10 +443,7 @@ mod tests {
     fn failed_deletions_survive_later_updates() {
         use futures::StreamExt;
 
-        let _lock = config::CONFIG_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let config = TestConfig::new();
+        let config = config::TestConfigDir::new();
         let lookup = WarmLookup::default();
         let direct = hint(peer(1), 1000, 0).addr;
         let relay = TransportAddr::Relay("https://relay.example.com".parse().unwrap());
@@ -500,7 +453,7 @@ mod tests {
         lookup
             .remember(peer(2), vec![hint(peer(2), 1001, 0).addr])
             .unwrap();
-        let settings = config.directory.path().join("settings.toml");
+        let settings = config.dir.path().join("settings.toml");
         let saved = std::fs::read_to_string(&settings).unwrap();
         std::fs::write(&settings, "invalid = [").unwrap();
         assert!(lookup.forget_direct_hints(peer(1)).is_err());
@@ -535,10 +488,7 @@ mod tests {
 
     #[test]
     fn failed_deletion_survives_another_peers_deletion() {
-        let _lock = config::CONFIG_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let config = TestConfig::new();
+        let config = config::TestConfigDir::new();
         let lookup = WarmLookup::default();
         lookup
             .remember(peer(1), vec![hint(peer(1), 1000, 0).addr])
@@ -546,7 +496,7 @@ mod tests {
         lookup
             .remember(peer(2), vec![hint(peer(2), 1001, 0).addr])
             .unwrap();
-        let settings = config.directory.path().join("settings.toml");
+        let settings = config.dir.path().join("settings.toml");
         let saved = std::fs::read_to_string(&settings).unwrap();
         std::fs::write(&settings, "invalid = [").unwrap();
         assert!(lookup.forget_direct_hints(peer(1)).is_err());
@@ -582,10 +532,7 @@ mod tests {
             return;
         }
 
-        let _lock = config::CONFIG_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _config = TestConfig::new();
+        let _config = config::TestConfigDir::new();
         let timestamp = now().unwrap().as_secs();
         let expired = hint(peer(1), 1000, timestamp - MAX_AGE.as_secs());
         let fresh = hint(peer(1), 1001, timestamp);
@@ -617,27 +564,21 @@ mod tests {
 
     #[test]
     fn startup_still_rejects_invalid_settings() {
-        let _lock = config::CONFIG_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let config = TestConfig::new();
-        std::fs::write(config.directory.path().join("settings.toml"), "invalid = [").unwrap();
+        let config = config::TestConfigDir::new();
+        std::fs::write(config.dir.path().join("settings.toml"), "invalid = [").unwrap();
         assert!(load_for_startup().is_err());
     }
 
     #[test]
     fn recently_saved_paths_are_not_written_again() {
-        let _lock = config::CONFIG_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let config = TestConfig::new();
+        let config = config::TestConfigDir::new();
         let lookup = WarmLookup::default();
         let paths = vec![hint(peer(1), 1000, 0).addr, hint(peer(1), 1001, 0).addr];
         lookup.remember(peer(1), paths.clone()).unwrap();
         assert_eq!(config::load().unwrap().endpoint_hints.len(), 2);
 
         // Any further write would now fail to parse the settings file.
-        let settings = config.directory.path().join("settings.toml");
+        let settings = config.dir.path().join("settings.toml");
         std::fs::write(&settings, "invalid = [").unwrap();
         lookup.remember(peer(1), paths).unwrap();
         lookup
@@ -656,10 +597,7 @@ mod tests {
     async fn daemon_startup_prunes_expired_paths_across_restart() {
         use crate::daemon::build_headless;
 
-        let _lock = config::CONFIG_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _config = TestConfig::new();
+        let _config = config::TestConfigDir::new();
         let timestamp = now().unwrap().as_secs();
         let expired = hint(peer(1), 1000, timestamp - MAX_AGE.as_secs());
         let fresh = hint(peer(1), 1001, timestamp);

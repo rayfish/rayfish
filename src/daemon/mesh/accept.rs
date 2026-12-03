@@ -2347,14 +2347,8 @@ mod admission_rollback_tests {
 
     fn member(identity: EndpointId, hostname: &str) -> Member {
         Member {
-            identity,
-            is_coordinator: false,
             hostname: Some(hostname.to_string()),
-            user_identity: None,
-            device_cert: None,
-            last_seen: None,
-            exit_node: false,
-            exit_families: ExitFamilies::Unknown,
+            ..Member::for_test(identity)
         }
     }
 
@@ -2462,13 +2456,7 @@ mod record_freshness_tests {
 #[cfg(test)]
 mod stranger_policy_tests {
     use super::*;
-    use iroh::SecretKey;
-
-    fn eid(seed: u8) -> EndpointId {
-        let mut b = [0u8; 32];
-        b[0] = seed;
-        SecretKey::from(b).public()
-    }
+    use crate::membership::test_id as eid;
 
     /// The three ways a peer our roster does not list may legitimately speak.
     #[test]
@@ -2533,51 +2521,25 @@ mod stranger_policy_tests {
 #[cfg(test)]
 mod direct_grant_tests {
     use super::*;
-    use iroh::SecretKey;
-
-    fn eid(seed: u8) -> EndpointId {
-        let mut b = [0u8; 32];
-        b[0] = seed;
-        SecretKey::from(b).public()
-    }
+    use crate::membership::test_id as eid;
 
     fn state_with_members(ids: &[EndpointId]) -> SharedNetworkState {
         let mut list = MemberList::new();
         for (i, id) in ids.iter().enumerate() {
             list.add(Member {
-                identity: *id,
                 is_coordinator: i == 0,
-                hostname: None,
-                user_identity: None,
-                device_cert: None,
-                last_seen: None,
-                exit_node: false,
-                exit_families: ExitFamilies::Unknown,
+                ..Member::for_test(*id)
             });
         }
-        Arc::new(RwLock::new(NetworkState {
-            group: GroupBlob {
+        Arc::new(RwLock::new(NetworkState::for_test(
+            GroupBlob {
                 members: list,
-                approved: ApprovedList::new(),
-                suggested_firewall: SuggestedFirewall::default(),
                 name: Some("team-alex".to_string()),
-                reusable_keys: BTreeMap::new(),
-                nullifiers: BTreeSet::new(),
+                ..Default::default()
             },
-            snapshot: None,
-            snapshot_commit: Arc::new(AsyncMutex::new(())),
-            destroyed: false,
-            converged_hash: None,
-            unconfirmed_durable_hash: None,
-            network_secret_key: None,
-            network_public_key: eid(200),
-            network_name: Some("team-alex".to_string()),
-            mode: GroupMode::Restricted,
-            pending_suggestions: Vec::new(),
-            pending: HashMap::new(),
-            last_record_timestamp: None,
-            last_published_record: None,
-        }))
+            eid(200),
+            "team-alex",
+        )))
     }
 
     fn direct_net(peer: Option<EndpointId>) -> config::NetworkConfig {
@@ -2650,13 +2612,7 @@ mod direct_grant_tests {
 #[cfg(test)]
 mod hello_identity_tests {
     use super::*;
-    use iroh::SecretKey;
-
-    fn key(seed: u8) -> SecretKey {
-        let mut b = [0u8; 32];
-        b[0] = seed;
-        SecretKey::from(b)
-    }
+    use crate::membership::test_key as key;
 
     /// The regression this whole helper exists for. A peer claiming its own
     /// transport key used to skip cert verification entirely, and the very next
@@ -2760,12 +2716,7 @@ mod hello_identity_tests {
 #[cfg(test)]
 mod pending_cap_tests {
     use super::*;
-
-    fn eid(seed: u8) -> EndpointId {
-        let mut b = [0u8; 32];
-        b[0] = seed;
-        iroh::SecretKey::from(b).public()
-    }
+    use crate::membership::test_id as eid;
 
     fn pending_at(t: Instant) -> PendingJoin {
         PendingJoin {
@@ -2798,14 +2749,8 @@ mod pending_cap_tests {
         );
 
         members.add(Member {
-            identity: user_id,
-            is_coordinator: false,
             hostname: Some("laptop".to_string()),
-            user_identity: None,
-            device_cert: None,
-            last_seen: None,
-            exit_node: false,
-            exit_families: ExitFamilies::Unknown,
+            ..Member::for_test(user_id)
         });
         assert!(
             member_admits(Some(&cert), &members),

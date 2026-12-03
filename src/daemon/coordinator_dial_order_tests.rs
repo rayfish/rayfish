@@ -1,25 +1,13 @@
 use super::*;
-use crate::membership::{ExitFamilies, Member};
-
-fn test_id(seed: u8) -> EndpointId {
-    let mut key_bytes = [0u8; 32];
-    key_bytes[0] = seed;
-    let key = SecretKey::from(key_bytes);
-    key.public()
-}
+use crate::membership::Member;
+use crate::membership::test_id;
 
 #[test]
 fn dial_order_puts_minter_first_then_other_coordinators() {
     let (a, b, c, me) = (test_id(1), test_id(2), test_id(3), test_id(9));
     let mk = |id, coord| Member {
-        identity: id,
         is_coordinator: coord,
-        hostname: None,
-        user_identity: None,
-        device_cert: None,
-        last_seen: None,
-        exit_node: false,
-        exit_families: ExitFamilies::Unknown,
+        ..Member::for_test(id)
     };
     let members = MemberList::from(vec![mk(a, true), mk(b, true), mk(c, false), mk(me, true)]);
     // minter = b: b first, then the other coordinator a, never c (not coord), never me.
@@ -30,14 +18,8 @@ fn dial_order_puts_minter_first_then_other_coordinators() {
 fn dial_order_edge_cases() {
     let (a, b, me) = (test_id(1), test_id(2), test_id(9));
     let mk = |id, coord| Member {
-        identity: id,
         is_coordinator: coord,
-        hostname: None,
-        user_identity: None,
-        device_cert: None,
-        last_seen: None,
-        exit_node: false,
-        exit_families: ExitFamilies::Unknown,
+        ..Member::for_test(id)
     };
 
     // No coordinators in the roster ⇒ empty order (caller bails).
@@ -90,14 +72,8 @@ fn admin_grant_key_accepted_only_when_public_matches_network() {
 fn gossip_targets_are_coordinator_peers_only() {
     let (a, b, c) = (test_id(1), test_id(2), test_id(3));
     let mk = |id, coord| Member {
-        identity: id,
         is_coordinator: coord,
-        hostname: None,
-        user_identity: None,
-        device_cert: None,
-        last_seen: None,
-        exit_node: false,
-        exit_families: ExitFamilies::Unknown,
+        ..Member::for_test(id)
     };
     let members = MemberList::from(vec![mk(a, true), mk(b, false), mk(c, true)]);
     let me = a;
@@ -109,14 +85,8 @@ fn gossip_targets_are_coordinator_peers_only() {
 fn gossip_targets_empty_when_sole_coordinator() {
     let me = test_id(1);
     let mk = |id, coord| Member {
-        identity: id,
         is_coordinator: coord,
-        hostname: None,
-        user_identity: None,
-        device_cert: None,
-        last_seen: None,
-        exit_node: false,
-        exit_families: ExitFamilies::Unknown,
+        ..Member::for_test(id)
     };
     // Only members are us (coordinator) and a plain member: nobody to gossip to.
     let members = MemberList::from(vec![mk(me, true), mk(test_id(2), false)]);

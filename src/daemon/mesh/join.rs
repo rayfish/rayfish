@@ -839,8 +839,6 @@ mod mesh_hello_reply_tests {
     use iroh::endpoint::{SendStream, presets};
     use iroh_dns::pkarr::SignedPacket;
 
-    use crate::daemon::mesh::destruction::tests::ConfigDir;
-
     fn record_at(packet: &SignedPacket, key: &SecretKey, timestamp: u64) -> SignedPacket {
         let dns = &packet.as_bytes()[104..];
         let mut signable = format!("3:seqi{timestamp}e1:v{}:", dns.len()).into_bytes();
@@ -864,11 +862,8 @@ mod mesh_hello_reply_tests {
 
     #[allow(clippy::await_holding_lock)] // serializes the process-wide config override
     async fn signed_member_welcome_preserves_membership(initial: bool) {
-        let _lock = config::CONFIG_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let directory = tempfile::tempdir().unwrap();
-        let _env = ConfigDir::set(directory.path());
+        let _env = config::TestConfigDir::new();
+        let _directory = &_env.dir;
         let daemon = build_headless(false).await.unwrap();
         let server = Endpoint::builder(presets::N0)
             .alpns(vec![transport::mesh_alpn()])
@@ -895,22 +890,14 @@ mod mesh_hello_reply_tests {
         let key = SecretKey::generate();
         let me = daemon.transport.endpoint.id();
         let coordinator = Member {
-            identity: server.id(),
             is_coordinator: true,
             hostname: Some("coordinator".into()),
-            user_identity: None,
-            device_cert: None,
-            last_seen: None,
-            exit_node: false,
-            exit_families: ExitFamilies::Unknown,
+            ..Member::for_test(server.id())
         };
         let fallback = crate::membership::GroupBlob {
             members: MemberList::from(vec![coordinator.clone()]),
-            approved: ApprovedList::new(),
-            suggested_firewall: SuggestedFirewall::default(),
             name: Some("test-network".into()),
-            reusable_keys: BTreeMap::new(),
-            nullifiers: BTreeSet::new(),
+            ..Default::default()
         };
         let mut admitted = fallback.clone();
         admitted.members.add(Member {
@@ -1239,27 +1226,15 @@ mod mesh_hello_reply_tests {
 #[cfg(test)]
 mod persist_config_tests {
     use super::*;
-    use crate::config::{self, CONFIG_ENV_LOCK, MemberEntry, NetworkConfig};
+    use crate::config::{self, MemberEntry, NetworkConfig};
     use crate::membership::Member;
+    use crate::membership::test_id as id;
     use iroh::SecretKey;
-    use std::collections::BTreeMap;
-
-    fn id(seed: u8) -> EndpointId {
-        let mut b = [0u8; 32];
-        b[0] = seed;
-        SecretKey::from(b).public()
-    }
 
     fn member(seed: u8, coordinator: bool) -> Member {
         Member {
-            identity: id(seed),
             is_coordinator: coordinator,
-            hostname: None,
-            user_identity: None,
-            device_cert: None,
-            last_seen: None,
-            exit_node: false,
-            exit_families: ExitFamilies::Unknown,
+            ..Member::for_test(id(seed))
         }
     }
 
@@ -1319,10 +1294,8 @@ mod persist_config_tests {
     /// silently withdrew the gateway's offer and dropped the client's selection.
     #[test]
     fn reconnect_preserves_local_exit_node_policy() {
-        let _lock = CONFIG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let tmp = tempfile::tempdir().unwrap();
-        let prev = std::env::var_os("RAYFISH_CONFIG_DIR");
-        unsafe { std::env::set_var("RAYFISH_CONFIG_DIR", tmp.path()) };
+        let env = config::TestConfigDir::new();
+        let _tmp = &env.dir;
 
         let net_pubkey = id(1);
         let me = id(2);
@@ -1334,7 +1307,6 @@ mod persist_config_tests {
         let cached_hash = blake3::hash(b"complete signed roster");
         config::save_network(&NetworkConfig {
             name: "homelab".to_string(),
-            group_mode: GroupMode::Restricted,
             my_hostname: Some("new-name".to_string()),
             pending_hostname: Some("new-name".to_string()),
             members: vec![MemberEntry {
@@ -1342,29 +1314,15 @@ mod persist_config_tests {
                 is_coordinator: false,
                 hostname: Some("umbrel".to_string()),
             }],
-            approved: vec![],
             network_secret_key: Some(admin_key.clone()),
             network_public_key: Some(net_pubkey),
-            join_certificate_issuer: None,
-            independent_paired_devices: vec![],
             last_group_hash: Some(cached_hash),
             last_group_hash_published: true,
-            last_record_timestamp: None,
-            transport: None,
             auto_accept_firewall: true,
             auto_accept_files: true,
-            admins: vec![],
-            pending_admins: vec![],
-            direct: false,
-            direct_peer: None,
-            ssh_allow: vec![],
-            managed_ssh_allow: vec![],
-            aliases: BTreeMap::new(),
-            ephemeral_ttl_secs: None,
             exit_allow: vec!["*".to_string()],
             exit_node_use: Some(exit_peer.clone()),
-            group: None,
-            created_at: None,
+            ..Default::default()
         })
         .unwrap();
 
@@ -1472,21 +1430,12 @@ mod persist_config_tests {
                 .join_certificate_issuer,
             Some(primary)
         );
-
-        unsafe {
-            match prev {
-                Some(v) => std::env::set_var("RAYFISH_CONFIG_DIR", v),
-                None => std::env::remove_var("RAYFISH_CONFIG_DIR"),
-            }
-        }
     }
 
     #[test]
     fn reconnect_does_not_recreate_a_deleted_network_config() {
-        let _lock = CONFIG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let tmp = tempfile::tempdir().unwrap();
-        let prev = std::env::var_os("RAYFISH_CONFIG_DIR");
-        unsafe { std::env::set_var("RAYFISH_CONFIG_DIR", tmp.path()) };
+        let env = config::TestConfigDir::new();
+        let _tmp = &env.dir;
 
         let net_pubkey = id(1);
         let me = id(2);
@@ -1505,12 +1454,5 @@ mod persist_config_tests {
 
         assert!(result.is_err());
         assert!(config::load_network("homelab").unwrap().is_none());
-
-        unsafe {
-            match prev {
-                Some(v) => std::env::set_var("RAYFISH_CONFIG_DIR", v),
-                None => std::env::remove_var("RAYFISH_CONFIG_DIR"),
-            }
-        }
     }
 }

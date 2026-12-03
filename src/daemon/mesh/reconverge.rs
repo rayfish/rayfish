@@ -969,41 +969,21 @@ mod reconverge_tests {
 
     fn member(identity: EndpointId, is_coordinator: bool) -> Member {
         Member {
-            identity,
             is_coordinator,
-            hostname: None,
-            user_identity: None,
-            device_cert: None,
-            last_seen: None,
-            exit_node: false,
-            exit_families: ExitFamilies::Unknown,
+            ..Member::for_test(identity)
         }
     }
 
     fn state_with_members(members: Vec<Member>) -> SharedNetworkState {
-        Arc::new(RwLock::new(NetworkState {
-            group: GroupBlob {
+        Arc::new(RwLock::new(NetworkState::for_test(
+            GroupBlob {
                 members: MemberList::from(members),
-                approved: ApprovedList::new(),
-                suggested_firewall: SuggestedFirewall::default(),
                 name: Some("test-network".to_string()),
-                reusable_keys: BTreeMap::new(),
-                nullifiers: BTreeSet::new(),
+                ..Default::default()
             },
-            snapshot: None,
-            snapshot_commit: Arc::new(AsyncMutex::new(())),
-            destroyed: false,
-            converged_hash: None,
-            unconfirmed_durable_hash: None,
-            network_secret_key: None,
-            network_public_key: SecretKey::generate().public(),
-            network_name: Some("test-network".to_string()),
-            mode: GroupMode::Restricted,
-            pending_suggestions: Vec::new(),
-            pending: HashMap::new(),
-            last_record_timestamp: None,
-            last_published_record: None,
-        }))
+            SecretKey::generate().public(),
+            "test-network",
+        )))
     }
 
     async fn connected_pair() -> (Endpoint, Endpoint, Connection, Connection) {

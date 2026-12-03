@@ -169,6 +169,37 @@ impl Member {
     }
 }
 
+/// A deterministic identity whose first key byte is `seed`, the rest zero.
+#[cfg(test)]
+pub(crate) fn test_id(seed: u8) -> EndpointId {
+    test_key(seed).public()
+}
+
+/// The secret key behind [`test_id`].
+#[cfg(test)]
+pub(crate) fn test_key(seed: u8) -> iroh::SecretKey {
+    let mut bytes = [0u8; 32];
+    bytes[0] = seed;
+    iroh::SecretKey::from(bytes)
+}
+
+#[cfg(test)]
+impl Member {
+    /// A non-coordinator member with every optional field unset.
+    pub(crate) fn for_test(identity: EndpointId) -> Self {
+        Self {
+            identity,
+            is_coordinator: false,
+            hostname: None,
+            user_identity: None,
+            device_cert: None,
+            last_seen: None,
+            exit_node: false,
+            exit_families: ExitFamilies::Unknown,
+        }
+    }
+}
+
 /// Controls who can approve new members joining the network.
 ///
 /// Defined in `ray-proto` (shared with GUI frontends); re-exported here so
@@ -388,6 +419,19 @@ pub struct ApprovedEntry {
     pub device_cert: Option<DeviceCert>,
 }
 
+#[cfg(test)]
+impl ApprovedEntry {
+    /// An approved entry with every optional field unset.
+    pub(crate) fn for_test(identity: EndpointId) -> Self {
+        Self {
+            identity,
+            hostname: None,
+            user_identity: None,
+            device_cert: None,
+        }
+    }
+}
+
 /// Pre-approved peers that the coordinator has broadcast but that haven't
 /// connected yet. Any peer holding this list can welcome them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -529,6 +573,7 @@ pub struct ReusableKey {
 /// Contains all state a joiner needs: members, the approved list, the
 /// coordinator-suggested firewall rules, and any reusable join keys.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(Default))]
 pub struct GroupBlob {
     pub members: MemberList,
     pub approved: ApprovedList,
@@ -696,13 +741,6 @@ mod tests {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
 
-    fn test_id(seed: u8) -> EndpointId {
-        let mut key_bytes = [0u8; 32];
-        key_bytes[0] = seed;
-        let key = iroh::SecretKey::from(key_bytes);
-        key.public()
-    }
-
     #[test]
     fn overlay_ip_covers_mesh_ranges_only() {
         // The CGNAT range is not ours any more: it belongs to whatever other
@@ -780,16 +818,7 @@ mod tests {
     fn test_member_list_add_and_lookup() {
         let id = test_id(1);
         let mut list = MemberList::new();
-        let member = Member {
-            identity: id,
-            is_coordinator: false,
-            hostname: None,
-            user_identity: None,
-            device_cert: None,
-            last_seen: None,
-            exit_node: false,
-            exit_families: ExitFamilies::Unknown,
-        };
+        let member = Member::for_test(id);
         list.add(member.clone());
         assert!(list.is_member(&id));
         assert!(!list.is_member(&test_id(2)));
@@ -799,25 +828,10 @@ mod tests {
     fn test_member_list_same_identity_updates() {
         let id = test_id(1);
         let mut list = MemberList::new();
+        list.add(Member::for_test(id));
         list.add(Member {
-            identity: id,
-            is_coordinator: false,
-            hostname: None,
-            user_identity: None,
-            device_cert: None,
-            last_seen: None,
-            exit_node: false,
-            exit_families: ExitFamilies::Unknown,
-        });
-        list.add(Member {
-            identity: id,
             is_coordinator: true,
-            hostname: None,
-            user_identity: None,
-            device_cert: None,
-            last_seen: None,
-            exit_node: false,
-            exit_families: ExitFamilies::Unknown,
+            ..Member::for_test(id)
         });
         assert!(list.get(&id).unwrap().is_coordinator);
     }
@@ -826,16 +840,7 @@ mod tests {
     fn test_member_list_remove() {
         let id = test_id(1);
         let mut list = MemberList::new();
-        list.add(Member {
-            identity: id,
-            is_coordinator: false,
-            hostname: None,
-            user_identity: None,
-            device_cert: None,
-            last_seen: None,
-            exit_node: false,
-            exit_families: ExitFamilies::Unknown,
-        });
+        list.add(Member::for_test(id));
         let removed = list.remove(&id);
         assert!(removed.is_some());
         assert!(!list.is_member(&id));
@@ -846,25 +851,10 @@ mod tests {
     fn test_member_list_all() {
         let mut list = MemberList::new();
         list.add(Member {
-            identity: test_id(1),
             is_coordinator: true,
-            hostname: None,
-            user_identity: None,
-            device_cert: None,
-            last_seen: None,
-            exit_node: false,
-            exit_families: ExitFamilies::Unknown,
+            ..Member::for_test(test_id(1))
         });
-        list.add(Member {
-            identity: test_id(2),
-            is_coordinator: false,
-            hostname: None,
-            user_identity: None,
-            device_cert: None,
-            last_seen: None,
-            exit_node: false,
-            exit_families: ExitFamilies::Unknown,
-        });
+        list.add(Member::for_test(test_id(2)));
         assert_eq!(list.iter().len(), 2);
     }
 
@@ -872,12 +862,7 @@ mod tests {
     fn test_approved_list_add_and_check() {
         let id = test_id(1);
         let mut list = ApprovedList::new();
-        let entry = ApprovedEntry {
-            identity: id,
-            hostname: None,
-            user_identity: None,
-            device_cert: None,
-        };
+        let entry = ApprovedEntry::for_test(id);
         list.approve(entry);
         assert!(list.is_approved(&id));
         assert!(!list.is_approved(&test_id(2)));
@@ -887,18 +872,8 @@ mod tests {
     fn test_approved_list_same_identity_is_idempotent() {
         let id = test_id(1);
         let mut approved = ApprovedList::new();
-        approved.approve(ApprovedEntry {
-            identity: id,
-            hostname: None,
-            user_identity: None,
-            device_cert: None,
-        });
-        approved.approve(ApprovedEntry {
-            identity: id,
-            hostname: None,
-            user_identity: None,
-            device_cert: None,
-        });
+        approved.approve(ApprovedEntry::for_test(id));
+        approved.approve(ApprovedEntry::for_test(id));
         assert_eq!(approved.iter().len(), 1);
     }
 
@@ -906,12 +881,7 @@ mod tests {
     fn test_approved_list_remove() {
         let id = test_id(1);
         let mut approved = ApprovedList::new();
-        approved.approve(ApprovedEntry {
-            identity: id,
-            hostname: None,
-            user_identity: None,
-            device_cert: None,
-        });
+        approved.approve(ApprovedEntry::for_test(id));
         let removed = approved.remove(&id);
         assert!(removed.is_some());
         assert!(!approved.is_approved(&id));
@@ -920,18 +890,8 @@ mod tests {
     #[test]
     fn test_approved_list_from_vec() {
         let entries = vec![
-            ApprovedEntry {
-                identity: test_id(1),
-                hostname: None,
-                user_identity: None,
-                device_cert: None,
-            },
-            ApprovedEntry {
-                identity: test_id(2),
-                hostname: None,
-                user_identity: None,
-                device_cert: None,
-            },
+            ApprovedEntry::for_test(test_id(1)),
+            ApprovedEntry::for_test(test_id(2)),
         ];
         let list = ApprovedList::from(entries);
         assert!(list.is_approved(&test_id(1)));
@@ -945,16 +905,7 @@ mod tests {
         let mut list = MemberList::new();
         for &seed in seeds {
             let id = test_id(seed);
-            list.add(Member {
-                identity: id,
-                is_coordinator: false,
-                hostname: None,
-                user_identity: None,
-                device_cert: None,
-                last_seen: None,
-                exit_node: false,
-                exit_families: ExitFamilies::Unknown,
-            });
+            list.add(Member::for_test(id));
         }
         list
     }
@@ -969,10 +920,8 @@ mod tests {
         let mut approved = ApprovedList::new();
         for &seed in seeds.iter().rev() {
             approved.approve(ApprovedEntry {
-                identity: test_id(seed.wrapping_add(1)),
                 hostname: Some(format!("host-{seed}")),
-                user_identity: None,
-                device_cert: None,
+                ..ApprovedEntry::for_test(test_id(seed.wrapping_add(1)))
             });
         }
         let mut sorted_members: Vec<Member> = members.iter().cloned().collect();
@@ -1002,10 +951,8 @@ mod tests {
             canonical_group_bytes(&GroupBlob {
                 members: members.clone(),
                 approved: approved.clone(),
-                suggested_firewall: SuggestedFirewall::default(),
                 name: Some("lab".into()),
-                reusable_keys: BTreeMap::new(),
-                nullifiers: BTreeSet::new()
+                ..Default::default()
             }),
             string_sorted
         );
@@ -1018,14 +965,9 @@ mod tests {
         let ip = derive_ipv6(&device);
         let mut list = MemberList::new();
         list.add(Member {
-            identity: device,
-            is_coordinator: false,
             hostname: Some("alice-laptop".to_string()),
             user_identity: Some(user),
-            device_cert: None,
-            last_seen: None,
-            exit_node: false,
-            exit_families: ExitFamilies::Unknown,
+            ..Member::for_test(device)
         });
 
         // Mesh IPv6 literal -> the member's device id.
@@ -1048,14 +990,8 @@ mod tests {
         let mut list = MemberList::new();
         for (identity, hostname) in [(alice, "alice"), (bob, "bob")] {
             list.add(Member {
-                identity,
-                is_coordinator: false,
                 hostname: Some(hostname.to_string()),
-                user_identity: None,
-                device_cert: None,
-                last_seen: None,
-                exit_node: false,
-                exit_families: ExitFamilies::Unknown,
+                ..Member::for_test(identity)
             });
         }
 
@@ -1076,17 +1012,13 @@ mod tests {
             members: members.clone(),
             approved: approved.clone(),
             suggested_firewall: ray_proto::SuggestedFirewall::default(),
-            name: None,
-            reusable_keys: BTreeMap::new(),
-            nullifiers: BTreeSet::new(),
+            ..Default::default()
         });
         let b = canonical_group_bytes(&GroupBlob {
             members: members.clone(),
             approved: approved.clone(),
             suggested_firewall: ray_proto::SuggestedFirewall::default(),
-            name: None,
-            reusable_keys: BTreeMap::new(),
-            nullifiers: BTreeSet::new(),
+            ..Default::default()
         });
         assert_eq!(a, b);
     }
@@ -1101,17 +1033,13 @@ mod tests {
                 members: m1.clone(),
                 approved: approved.clone(),
                 suggested_firewall: ray_proto::SuggestedFirewall::default(),
-                name: None,
-                reusable_keys: BTreeMap::new(),
-                nullifiers: BTreeSet::new()
+                ..Default::default()
             }),
             canonical_group_bytes(&GroupBlob {
                 members: m2.clone(),
                 approved: approved.clone(),
                 suggested_firewall: ray_proto::SuggestedFirewall::default(),
-                name: None,
-                reusable_keys: BTreeMap::new(),
-                nullifiers: BTreeSet::new()
+                ..Default::default()
             }),
         );
     }
@@ -1124,18 +1052,14 @@ mod tests {
             members: members.clone(),
             approved: approved.clone(),
             suggested_firewall: ray_proto::SuggestedFirewall::default(),
-            name: None,
-            reusable_keys: BTreeMap::new(),
-            nullifiers: BTreeSet::new(),
+            ..Default::default()
         });
         let members2 = make_member_list(&[1, 2, 3]);
         let h2 = group_blob_hash(&GroupBlob {
             members: members2.clone(),
             approved: approved.clone(),
             suggested_firewall: ray_proto::SuggestedFirewall::default(),
-            name: None,
-            reusable_keys: BTreeMap::new(),
-            nullifiers: BTreeSet::new(),
+            ..Default::default()
         });
         assert_ne!(h1, h2);
     }
@@ -1145,20 +1069,13 @@ mod tests {
         let members = make_member_list(&[1, 2]);
         let mut approved = ApprovedList::new();
         let id3 = test_id(3);
-        approved.approve(ApprovedEntry {
-            identity: id3,
-            hostname: None,
-            user_identity: None,
-            device_cert: None,
-        });
+        approved.approve(ApprovedEntry::for_test(id3));
 
         let bytes = canonical_group_bytes(&GroupBlob {
             members: members.clone(),
             approved: approved.clone(),
             suggested_firewall: ray_proto::SuggestedFirewall::default(),
-            name: None,
-            reusable_keys: BTreeMap::new(),
-            nullifiers: BTreeSet::new(),
+            ..Default::default()
         });
         let data = decode_group_blob(&bytes).unwrap();
         assert_eq!(data.members.len(), 2);
@@ -1173,17 +1090,13 @@ mod tests {
             members: members.clone(),
             approved: approved.clone(),
             suggested_firewall: ray_proto::SuggestedFirewall::default(),
-            name: None,
-            reusable_keys: BTreeMap::new(),
-            nullifiers: BTreeSet::new(),
+            ..Default::default()
         });
         let hash = group_blob_hash(&GroupBlob {
             members: members.clone(),
             approved: approved.clone(),
             suggested_firewall: ray_proto::SuggestedFirewall::default(),
-            name: None,
-            reusable_keys: BTreeMap::new(),
-            nullifiers: BTreeSet::new(),
+            ..Default::default()
         });
         let data = verify_group_blob(&bytes, &hash).unwrap();
         assert_eq!(data.members.len(), 2);
@@ -1218,9 +1131,7 @@ mod tests {
             members: members.clone(),
             approved: approved.clone(),
             suggested_firewall: ray_proto::SuggestedFirewall::default(),
-            name: None,
-            reusable_keys: BTreeMap::new(),
-            nullifiers: BTreeSet::new(),
+            ..Default::default()
         });
         let bad_hash = blake3::hash(b"wrong data");
         let result = verify_group_blob(&bytes, &bad_hash);
@@ -1233,14 +1144,8 @@ mod tests {
         let id = test_id(7);
         let mut members = MemberList::new();
         members.add(Member {
-            identity: id,
-            is_coordinator: false,
-            hostname: None,
-            user_identity: None,
-            device_cert: None,
             last_seen: Some(12345),
-            exit_node: false,
-            exit_families: ExitFamilies::Unknown,
+            ..Member::for_test(id)
         });
         let approved = ApprovedList::new();
         let sf = ray_proto::SuggestedFirewall::default();
@@ -1248,17 +1153,13 @@ mod tests {
             members: members.clone(),
             approved: approved.clone(),
             suggested_firewall: sf.clone(),
-            name: None,
-            reusable_keys: BTreeMap::new(),
-            nullifiers: BTreeSet::new(),
+            ..Default::default()
         });
         let hash = group_blob_hash(&GroupBlob {
             members: members.clone(),
             approved: approved.clone(),
             suggested_firewall: sf.clone(),
-            name: None,
-            reusable_keys: BTreeMap::new(),
-            nullifiers: BTreeSet::new(),
+            ..Default::default()
         });
         let data = verify_group_blob(&bytes, &hash).unwrap();
         assert_eq!(data.members.iter().next().unwrap().last_seen, Some(12345));
@@ -1271,34 +1172,21 @@ mod tests {
         // decode to None with no mass eviction on upgrade.
         let id = test_id(8);
         let mut members = MemberList::new();
-        members.add(Member {
-            identity: id,
-            is_coordinator: false,
-            hostname: None,
-            user_identity: None,
-            device_cert: None,
-            last_seen: None,
-            exit_node: false,
-            exit_families: ExitFamilies::Unknown,
-        });
+        members.add(Member::for_test(id));
         let approved = ApprovedList::new();
         let sf = ray_proto::SuggestedFirewall::default();
         let bytes = canonical_group_bytes(&GroupBlob {
             members: members.clone(),
             approved: approved.clone(),
             suggested_firewall: sf.clone(),
-            name: None,
-            reusable_keys: BTreeMap::new(),
-            nullifiers: BTreeSet::new(),
+            ..Default::default()
         });
         assert!(!String::from_utf8_lossy(&bytes).contains("last_seen"));
         let hash = group_blob_hash(&GroupBlob {
             members: members.clone(),
             approved: approved.clone(),
             suggested_firewall: sf.clone(),
-            name: None,
-            reusable_keys: BTreeMap::new(),
-            nullifiers: BTreeSet::new(),
+            ..Default::default()
         });
         let data = verify_group_blob(&bytes, &hash).unwrap();
         assert_eq!(data.members.iter().next().unwrap().last_seen, None);
@@ -1320,17 +1208,13 @@ mod tests {
             members: members.clone(),
             approved: approved.clone(),
             suggested_firewall: sf.clone(),
-            name: None,
-            reusable_keys: BTreeMap::new(),
-            nullifiers: BTreeSet::new(),
+            ..Default::default()
         });
         let b = canonical_group_bytes(&GroupBlob {
             members: members.clone(),
             approved: approved.clone(),
             suggested_firewall: sf.clone(),
-            name: None,
-            reusable_keys: BTreeMap::new(),
-            nullifiers: BTreeSet::new(),
+            ..Default::default()
         });
         assert_eq!(a, b);
 
@@ -1339,17 +1223,13 @@ mod tests {
             members: members.clone(),
             approved: approved.clone(),
             suggested_firewall: SuggestedFirewall::new(),
-            name: None,
-            reusable_keys: BTreeMap::new(),
-            nullifiers: BTreeSet::new(),
+            ..Default::default()
         });
         let h_sf = group_blob_hash(&GroupBlob {
             members: members.clone(),
             approved: approved.clone(),
             suggested_firewall: sf.clone(),
-            name: None,
-            reusable_keys: BTreeMap::new(),
-            nullifiers: BTreeSet::new(),
+            ..Default::default()
         });
         assert_ne!(h_empty, h_sf);
     }
@@ -1378,11 +1258,8 @@ mod tests {
 
         let bytes = canonical_group_bytes(&GroupBlob {
             members: members.clone(),
-            approved: ApprovedList::new(),
             suggested_firewall: sf.clone(),
-            name: None,
-            reusable_keys: BTreeMap::new(),
-            nullifiers: BTreeSet::new(),
+            ..Default::default()
         });
         let blob = decode_group_blob(&bytes).expect("blob decodes");
         assert_eq!(blob.suggested_firewall.get("*"), Some(&hs));

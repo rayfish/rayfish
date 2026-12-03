@@ -1,10 +1,5 @@
 use super::*;
-
-fn id(seed: u8) -> EndpointId {
-    let mut bytes = [0; 32];
-    bytes[0] = seed;
-    SecretKey::from(bytes).public()
-}
+use crate::membership::test_id as id;
 
 #[test]
 fn resolves_exact_name_or_unambiguous_identity_prefix() {

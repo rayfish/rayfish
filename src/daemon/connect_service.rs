@@ -794,13 +794,7 @@ impl ConnectService {
 #[cfg(test)]
 mod pending_connect_cap_tests {
     use super::*;
-    use iroh::SecretKey;
-
-    fn eid(seed: u8) -> EndpointId {
-        let mut b = [0u8; 32];
-        b[0] = seed;
-        SecretKey::from(b).public()
-    }
+    use crate::membership::test_id as eid;
 
     fn queued_at(id: EndpointId, t: Instant) -> PendingConnect {
         PendingConnect {

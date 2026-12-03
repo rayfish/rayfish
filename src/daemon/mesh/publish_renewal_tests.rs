@@ -13,7 +13,6 @@ use tokio::{
 use url::Url;
 
 use super::*;
-use crate::daemon::mesh::destruction::tests::ConfigDir;
 
 enum CanonicalReply {
     Record(SignedPacket),
@@ -164,40 +163,23 @@ async fn serve(
 
 fn member(identity: EndpointId, coordinator: bool) -> Member {
     Member {
-        identity,
         is_coordinator: coordinator,
-        hostname: None,
-        user_identity: None,
-        device_cert: None,
-        last_seen: None,
-        exit_node: false,
-        exit_families: ExitFamilies::Unknown,
+        ..Member::for_test(identity)
     }
 }
 
 fn network_state(key: &SecretKey, members: Vec<Member>) -> SharedNetworkState {
     let mut state = NetworkState {
-        group: GroupBlob {
-            members: MemberList::from(members),
-            approved: ApprovedList::new(),
-            suggested_firewall: SuggestedFirewall::default(),
-            name: Some("test".into()),
-            reusable_keys: BTreeMap::new(),
-            nullifiers: BTreeSet::new(),
-        },
-        snapshot: None,
-        snapshot_commit: Arc::new(AsyncMutex::new(())),
-        destroyed: false,
-        converged_hash: None,
-        unconfirmed_durable_hash: None,
         network_secret_key: Some(key.clone()),
-        network_public_key: key.public(),
-        network_name: Some("test".into()),
-        mode: GroupMode::Restricted,
-        last_record_timestamp: None,
-        last_published_record: None,
-        pending_suggestions: Vec::new(),
-        pending: HashMap::new(),
+        ..NetworkState::for_test(
+            GroupBlob {
+                members: MemberList::from(members),
+                name: Some("test".into()),
+                ..Default::default()
+            },
+            key.public(),
+            "test",
+        )
     };
     state.refresh_snapshot();
     Arc::new(RwLock::new(state))
@@ -213,11 +195,8 @@ enum Scenario {
 
 #[allow(clippy::await_holding_lock)] // serializes the process-wide config override
 async fn renewal_scenario(scenario: Scenario) {
-    let _lock = config::CONFIG_ENV_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let directory = tempfile::tempdir().unwrap();
-    let _env = ConfigDir::set(directory.path());
+    let _env = config::TestConfigDir::new();
+    let _directory = &_env.dir;
     let key = SecretKey::generate();
     let mut relay = TestRelay::start(key.public()).await;
     relay.configure();

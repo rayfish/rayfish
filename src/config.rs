@@ -1023,5 +1023,54 @@ pub fn remove_network(config: &mut AppConfig, name: &str) -> bool {
 #[cfg(test)]
 pub(crate) static CONFIG_ENV_LOCK: Mutex<()> = Mutex::new(());
 
+/// Holds [`CONFIG_ENV_LOCK`] and points `RAYFISH_CONFIG_DIR` at a fresh temp
+/// dir, restoring the previous value on drop, even if the test panics.
+///
+/// `Drop::drop` runs before the fields are dropped, so the environment is
+/// restored before the lock is released.
+#[cfg(test)]
+pub(crate) struct TestConfigDir {
+    previous: Option<std::ffi::OsString>,
+    pub(crate) dir: tempfile::TempDir,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl TestConfigDir {
+    pub(crate) fn new() -> Self {
+        let lock = CONFIG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("RAYFISH_CONFIG_DIR");
+        // SAFETY: the process-wide lock is held until after the drop restores it.
+        unsafe { std::env::set_var("RAYFISH_CONFIG_DIR", dir.path()) };
+        Self {
+            previous,
+            dir,
+            _lock: lock,
+        }
+    }
+
+    /// Switch to another fresh directory while keeping the lock, as a node
+    /// restarting with different on-disk state.
+    pub(crate) fn switch_to_fresh_dir(&mut self) {
+        self.dir = tempfile::tempdir().unwrap();
+        // SAFETY: the process-wide lock is still held.
+        unsafe { std::env::set_var("RAYFISH_CONFIG_DIR", self.dir.path()) };
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestConfigDir {
+    fn drop(&mut self) {
+        // SAFETY: the process-wide lock is still held.
+        unsafe {
+            match &self.previous {
+                Some(value) => std::env::set_var("RAYFISH_CONFIG_DIR", value),
+                None => std::env::remove_var("RAYFISH_CONFIG_DIR"),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

@@ -512,12 +512,7 @@ impl InviteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn test_id(seed: u8) -> EndpointId {
-        let mut key_bytes = [0u8; 32];
-        key_bytes[0] = seed;
-        iroh::SecretKey::from(key_bytes).public()
-    }
+    use crate::membership::test_id;
 
     fn temp_store() -> (InviteStore, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();

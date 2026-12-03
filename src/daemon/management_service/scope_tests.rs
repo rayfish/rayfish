@@ -3,7 +3,7 @@
 //! and on v1, which old controllers still speak.
 
 use super::compatibility_tests::{V1Action, V1Message, exchange_v1};
-use super::recovery_tests::{TestConfig, exchange, peer};
+use super::recovery_tests::{exchange, peer, test_config};
 use super::*;
 
 /// Install a live network on the machine whose signed roster holds `members`.
@@ -12,39 +12,19 @@ fn hold_network(daemon: &Daemon, name: &str, members: &[(EndpointId, bool)]) {
     let mut list = MemberList::new();
     for &(identity, is_coordinator) in members {
         list.add(Member {
-            identity,
             is_coordinator,
-            hostname: None,
-            user_identity: None,
-            device_cert: None,
-            last_seen: None,
-            exit_node: false,
-            exit_families: ExitFamilies::Unknown,
+            ..Member::for_test(identity)
         });
     }
-    let mut state = NetworkState {
-        group: GroupBlob {
+    let mut state = NetworkState::for_test(
+        GroupBlob {
             members: list,
-            approved: ApprovedList::new(),
-            suggested_firewall: SuggestedFirewall::default(),
             name: Some(name.to_string()),
-            reusable_keys: BTreeMap::new(),
-            nullifiers: BTreeSet::new(),
+            ..Default::default()
         },
-        snapshot: None,
-        snapshot_commit: Arc::new(AsyncMutex::new(())),
-        destroyed: false,
-        converged_hash: None,
-        unconfirmed_durable_hash: None,
-        network_secret_key: None,
-        network_public_key: network_key,
-        network_name: Some(name.to_string()),
-        mode: GroupMode::Restricted,
-        pending_suggestions: Vec::new(),
-        pending: HashMap::new(),
-        last_record_timestamp: None,
-        last_published_record: None,
-    };
+        network_key,
+        name,
+    );
     state.refresh_snapshot();
     daemon.registry.networks.insert(
         name.to_string(),
@@ -90,11 +70,8 @@ fn leave(name: &str) -> ManagementAction {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn controller_can_only_leave_networks_it_coordinates() {
-    let _lock = config::CONFIG_ENV_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let remote = peer(&SecretKey::generate()).await;
-    let _config = TestConfig::new(&remote);
+    let _config = test_config(&remote);
     let daemon = build_headless(true).await.unwrap();
     let server = &daemon.transport.endpoint;
     authorize(remote.id());
@@ -159,11 +136,8 @@ async fn controller_can_only_leave_networks_it_coordinates() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn controller_cannot_join_a_machine_with_a_foreign_invite() {
-    let _lock = config::CONFIG_ENV_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let remote = peer(&SecretKey::generate()).await;
-    let _config = TestConfig::new(&remote);
+    let _config = test_config(&remote);
     let daemon = build_headless(true).await.unwrap();
     let server = &daemon.transport.endpoint;
     authorize(remote.id());
@@ -229,14 +203,8 @@ fn roster(members: &[(EndpointId, bool)]) -> MemberList {
     let mut list = MemberList::new();
     for &(identity, is_coordinator) in members {
         list.add(Member {
-            identity,
             is_coordinator,
-            hostname: None,
-            user_identity: None,
-            device_cert: None,
-            last_seen: None,
-            exit_node: false,
-            exit_families: ExitFamilies::Unknown,
+            ..Member::for_test(identity)
         });
     }
     list

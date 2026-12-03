@@ -456,6 +456,7 @@ fn oldest_live_outgoing(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::membership::test_id as peer;
 
     #[test]
     fn subscriptions_observe_receive_progress_and_completion_without_polling() {
@@ -530,16 +531,9 @@ mod tests {
         assert_eq!(failed.state, TransferState::Failed);
         assert_eq!(failed.error.as_deref(), Some("gave up"));
     }
-    use iroh::SecretKey;
 
     fn hash(byte: u8) -> Hash {
         Hash::from_bytes([byte; 32])
-    }
-
-    fn peer(seed: u8) -> EndpointId {
-        let mut key_bytes = [0u8; 32];
-        key_bytes[0] = seed;
-        SecretKey::from(key_bytes).public()
     }
 
     /// Finished transfers are pruned as new ones arrive, not only when

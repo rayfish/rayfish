@@ -6,53 +6,29 @@ use super::*;
 use crate::endpoint_hints::{self, EndpointHint};
 use iroh::RelayMode;
 use iroh::endpoint::presets;
-use std::ffi::OsString;
-use tempfile::TempDir;
 
-pub(super) struct TestConfig {
-    _directory: TempDir,
-    previous: Option<OsString>,
-}
-
-impl TestConfig {
-    pub(super) fn new(peer: &Endpoint) -> Self {
-        let directory = tempfile::tempdir().unwrap();
-        let previous = std::env::var_os("RAYFISH_CONFIG_DIR");
-        // Callers hold CONFIG_ENV_LOCK for the full daemon lifetime.
-        unsafe { std::env::set_var("RAYFISH_CONFIG_DIR", directory.path()) };
-        config::update_settings(|settings| {
-            settings.mdns_enabled = false;
-            settings.dns_mode = config::DnsMode::Off;
-            settings.default_hostname = Some("managed-test".to_string());
-            settings.endpoint_hints = peer
-                .addr()
-                .addrs
-                .into_iter()
-                .map(|addr| EndpointHint {
-                    peer: peer.id(),
-                    addr,
-                    last_success: endpoint_hints::now().unwrap(),
-                })
-                .collect();
-            Ok(())
-        })
-        .unwrap();
-        Self {
-            _directory: directory,
-            previous,
-        }
-    }
-}
-
-impl Drop for TestConfig {
-    fn drop(&mut self) {
-        unsafe {
-            match &self.previous {
-                Some(value) => std::env::set_var("RAYFISH_CONFIG_DIR", value),
-                None => std::env::remove_var("RAYFISH_CONFIG_DIR"),
-            }
-        }
-    }
+/// A temp config dir holding the settings every management test starts from,
+/// with `peer` as the only endpoint hint.
+pub(super) fn test_config(peer: &Endpoint) -> config::TestConfigDir {
+    let env = config::TestConfigDir::new();
+    config::update_settings(|settings| {
+        settings.mdns_enabled = false;
+        settings.dns_mode = config::DnsMode::Off;
+        settings.default_hostname = Some("managed-test".to_string());
+        settings.endpoint_hints = peer
+            .addr()
+            .addrs
+            .into_iter()
+            .map(|addr| EndpointHint {
+                peer: peer.id(),
+                addr,
+                last_success: endpoint_hints::now().unwrap(),
+            })
+            .collect();
+        Ok(())
+    })
+    .unwrap();
+    env
 }
 
 pub(super) async fn peer(key: &SecretKey) -> Endpoint {
@@ -109,11 +85,8 @@ async fn receive_hello(peer: &Endpoint, machine: EndpointId) {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn enrollment_receipt_recovers_lost_inventory_but_not_forgotten_inventory() {
-    let _lock = config::CONFIG_ENV_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let remote = peer(&SecretKey::generate()).await;
-    let _config = TestConfig::new(&remote);
+    let _config = test_config(&remote);
     let daemon = build_headless(true).await.unwrap();
     assert!(
         Daemon::check_authorized(
@@ -228,12 +201,9 @@ async fn enrollment_receipt_recovers_lost_inventory_but_not_forgotten_inventory(
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn legacy_confirmation_announces_on_receipt_reconnect_and_restart() {
-    let _lock = config::CONFIG_ENV_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let controller_key = SecretKey::generate();
     let remote = peer(&controller_key).await;
-    let _config = TestConfig::new(&remote);
+    let _config = test_config(&remote);
     let daemon = build_headless(true).await.unwrap();
     let machine = daemon.transport.endpoint.id();
     let receipt = EnrollmentReceipt::issue(&controller_key, machine, now());
@@ -304,12 +274,9 @@ async fn legacy_confirmation_announces_on_receipt_reconnect_and_restart() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn enrollment_persists_only_a_valid_receipt_and_announces_it() {
-    let _lock = config::CONFIG_ENV_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let controller_key = SecretKey::generate();
     let remote = peer(&controller_key).await;
-    let _config = TestConfig::new(&remote);
+    let _config = test_config(&remote);
     let daemon = build_headless(true).await.unwrap();
     let machine = daemon.transport.endpoint.id();
     let secret = EnrollmentSecret::generate();

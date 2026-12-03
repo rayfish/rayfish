@@ -1,69 +1,17 @@
 //! How a network comes to be live and who owns what runs for it: pending-join
 //! retries, the restore sweep racing a fresh join, warm resume, promotion.
 
-use std::ffi::OsString;
-
 use super::*;
 
-/// Points the daemon's config directory at a fresh temporary one, holding the
-/// process-wide config lock, until dropped.
-struct ConfigDir {
-    _lock: std::sync::MutexGuard<'static, ()>,
-    _dir: tempfile::TempDir,
-    previous: Option<OsString>,
-}
-
-impl ConfigDir {
-    fn new() -> Self {
-        let lock = config::CONFIG_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir = tempfile::tempdir().unwrap();
-        let previous = std::env::var_os("RAYFISH_CONFIG_DIR");
-        unsafe { std::env::set_var("RAYFISH_CONFIG_DIR", dir.path()) };
-        Self {
-            _lock: lock,
-            _dir: dir,
-            previous,
-        }
-    }
-}
-
-impl Drop for ConfigDir {
-    fn drop(&mut self) {
-        unsafe {
-            match &self.previous {
-                Some(value) => std::env::set_var("RAYFISH_CONFIG_DIR", value),
-                None => std::env::remove_var("RAYFISH_CONFIG_DIR"),
-            }
-        }
-    }
-}
-
 fn empty_state(net_pubkey: EndpointId, name: &str) -> SharedNetworkState {
-    let mut state = NetworkState {
-        group: GroupBlob {
-            members: MemberList::new(),
-            approved: ApprovedList::new(),
-            suggested_firewall: SuggestedFirewall::default(),
+    let mut state = NetworkState::for_test(
+        GroupBlob {
             name: Some(name.to_string()),
-            reusable_keys: BTreeMap::new(),
-            nullifiers: BTreeSet::new(),
+            ..Default::default()
         },
-        snapshot: None,
-        snapshot_commit: Arc::new(AsyncMutex::new(())),
-        destroyed: false,
-        converged_hash: None,
-        unconfirmed_durable_hash: None,
-        network_secret_key: None,
-        network_public_key: net_pubkey,
-        network_name: Some(name.to_string()),
-        mode: GroupMode::Restricted,
-        pending_suggestions: Vec::new(),
-        pending: HashMap::new(),
-        last_record_timestamp: None,
-        last_published_record: None,
-    };
+        net_pubkey,
+        name,
+    );
     state.refresh_snapshot();
     Arc::new(std::sync::RwLock::new(state))
 }
@@ -94,7 +42,7 @@ fn hold_live(registry: &NetworkRegistry, name: &str, net_pubkey: EndpointId) -> 
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn startup_drops_a_pending_join_for_a_live_network() {
-    let _config = ConfigDir::new();
+    let _config = config::TestConfigDir::new();
     let daemon = build_headless(false).await.unwrap();
     let key = SecretKey::generate().public();
     config::add_pending_join(config::PendingJoinEntry {
@@ -170,14 +118,9 @@ fn offline_discovery() {
 
 fn roster_row(identity: EndpointId, is_coordinator: bool, last_seen: Option<u64>) -> Member {
     Member {
-        identity,
         is_coordinator,
-        hostname: None,
-        user_identity: None,
-        device_cert: None,
         last_seen,
-        exit_node: false,
-        exit_families: ExitFamilies::Unknown,
+        ..Member::for_test(identity)
     }
 }
 
@@ -188,7 +131,7 @@ fn roster_row(identity: EndpointId, is_coordinator: bool, last_seen: Option<u64>
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn a_promoted_member_prunes_stale_members() {
-    let _config = ConfigDir::new();
+    let _config = config::TestConfigDir::new();
     offline_discovery();
     let daemon = build_headless(false).await.unwrap();
     let registry = Arc::clone(&daemon.registry);
@@ -252,7 +195,7 @@ fn retry_for(key: EndpointId) -> PendingJoinRetry {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn a_queued_join_has_one_retry_loop() {
-    let _config = ConfigDir::new();
+    let _config = config::TestConfigDir::new();
     offline_discovery();
     let daemon = build_headless(false).await.unwrap();
     let key = SecretKey::generate().public();
@@ -280,7 +223,7 @@ async fn a_queued_join_has_one_retry_loop() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn a_second_queued_join_is_told_a_retry_runs() {
-    let _config = ConfigDir::new();
+    let _config = config::TestConfigDir::new();
     offline_discovery();
     let daemon = build_headless(false).await.unwrap();
     let key = SecretKey::generate().public();
@@ -307,7 +250,7 @@ async fn a_second_queued_join_is_told_a_retry_runs() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn a_queued_join_stops_retrying_once_the_network_is_live() {
-    let _config = ConfigDir::new();
+    let _config = config::TestConfigDir::new();
     offline_discovery();
     let daemon = build_headless(false).await.unwrap();
     let key = SecretKey::generate().public();
@@ -349,7 +292,7 @@ async fn a_restore_refuses_a_network_live_under_another_name() {
 }
 
 async fn refuses_a_network_live_under_another_name(initial: bool) {
-    let _config = ConfigDir::new();
+    let _config = config::TestConfigDir::new();
     offline_discovery();
     let daemon = build_headless(false).await.unwrap();
     let key = SecretKey::generate().public();
@@ -382,7 +325,7 @@ async fn refuses_a_network_live_under_another_name(initial: bool) {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn a_join_waits_out_another_join_of_the_same_network() {
-    let _config = ConfigDir::new();
+    let _config = config::TestConfigDir::new();
     offline_discovery();
     let daemon = build_headless(false).await.unwrap();
     let key = SecretKey::generate().public();
@@ -432,7 +375,7 @@ fn member_handler(registry: &Arc<NetworkRegistry>, name: &str, key: EndpointId) 
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn an_abandoned_join_drops_only_what_no_live_network_owns() {
-    let _config = ConfigDir::new();
+    let _config = config::TestConfigDir::new();
     offline_discovery();
     let daemon = build_headless(false).await.unwrap();
     let registry = &daemon.registry;
@@ -473,11 +416,8 @@ async fn cache_member_network(
     }
     let bytes = crate::membership::canonical_group_bytes(&GroupBlob {
         members: members.clone(),
-        approved: ApprovedList::new(),
-        suggested_firewall: SuggestedFirewall::default(),
         name: Some(name.to_string()),
-        reusable_keys: BTreeMap::new(),
-        nullifiers: BTreeSet::new(),
+        ..Default::default()
     });
     let hash = blake3::hash(&bytes);
     registry
@@ -512,7 +452,7 @@ async fn cache_member_network(
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn a_fresh_join_waits_out_a_restore_of_the_same_name() {
-    let _config = ConfigDir::new();
+    let _config = config::TestConfigDir::new();
     offline_discovery();
     let daemon = build_headless(false).await.unwrap();
     let key = SecretKey::generate().public();
@@ -546,7 +486,7 @@ async fn a_fresh_join_waits_out_a_restore_of_the_same_name() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn a_warm_resume_never_replaces_a_live_network() {
-    let _config = ConfigDir::new();
+    let _config = config::TestConfigDir::new();
     offline_discovery();
     let daemon = build_headless(false).await.unwrap();
     let registry = Arc::clone(&daemon.registry);
@@ -573,7 +513,7 @@ async fn a_warm_resume_never_replaces_a_live_network() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn a_warm_resumed_member_reconverges_on_a_trigger() {
-    let _config = ConfigDir::new();
+    let _config = config::TestConfigDir::new();
     let mut lookups = watching_relay().await;
     let daemon = build_headless(false).await.unwrap();
     let registry = Arc::clone(&daemon.registry);
@@ -610,7 +550,7 @@ async fn a_warm_resumed_member_reconverges_on_a_trigger() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn a_warm_resume_releases_its_claim_while_the_record_is_unreadable() {
-    let _config = ConfigDir::new();
+    let _config = config::TestConfigDir::new();
     // Every lookup is a 404, so the version check keeps retrying.
     let mut lookups = watching_relay().await;
     let daemon = build_headless(false).await.unwrap();
@@ -644,7 +584,7 @@ async fn a_warm_resume_releases_its_claim_while_the_record_is_unreadable() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn a_warm_resume_records_an_incompatible_mesh_version() {
-    let _config = ConfigDir::new();
+    let _config = config::TestConfigDir::new();
     let relay = super::super::destruction::tests::Relay::start().await;
     config::update_settings(|cfg| {
         cfg.mdns_enabled = false;
@@ -733,7 +673,7 @@ fn member_install<'a>(
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn a_member_registered_from_the_blob_replaces_a_failed_handshakes_handler() {
-    let _config = ConfigDir::new();
+    let _config = config::TestConfigDir::new();
     offline_discovery();
     let daemon = build_headless(false).await.unwrap();
     let registry = &daemon.registry;
@@ -764,7 +704,7 @@ async fn a_member_registered_from_the_blob_replaces_a_failed_handshakes_handler(
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn a_losing_install_runs_nothing_on_its_state() {
-    let _config = ConfigDir::new();
+    let _config = config::TestConfigDir::new();
     offline_discovery();
     let daemon = build_headless(false).await.unwrap();
     let registry = &daemon.registry;
@@ -799,7 +739,7 @@ async fn a_losing_install_runs_nothing_on_its_state() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn an_install_gives_way_to_a_live_network() {
-    let _config = ConfigDir::new();
+    let _config = config::TestConfigDir::new();
     offline_discovery();
     let daemon = build_headless(false).await.unwrap();
     let registry = &daemon.registry;
@@ -841,7 +781,7 @@ async fn a_delegated_join_never_falls_through_to_another_coordinator() {
     use iroh::RelayMode;
     use iroh::endpoint::presets;
 
-    let _config = ConfigDir::new();
+    let _config = config::TestConfigDir::new();
     offline_discovery();
     let daemon = build_headless(false).await.unwrap();
     let bind = |alpn: Vec<u8>| {
@@ -884,11 +824,8 @@ async fn a_delegated_join_never_falls_through_to_another_coordinator() {
             roster_row(coordinator.id(), true, None),
             roster_row(controller.id(), false, None),
         ]),
-        approved: ApprovedList::new(),
-        suggested_firewall: SuggestedFirewall::default(),
         name: Some("box".into()),
-        reusable_keys: BTreeMap::new(),
-        nullifiers: BTreeSet::new(),
+        ..Default::default()
     };
     let net_pubkey = SecretKey::generate().public();
     let key_claim = daemon.registry.claim_network_key(net_pubkey).unwrap();
@@ -936,7 +873,7 @@ async fn a_delegated_join_never_falls_through_to_another_coordinator() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn a_second_install_of_a_live_key_is_refused() {
-    let _config = ConfigDir::new();
+    let _config = config::TestConfigDir::new();
     offline_discovery();
     let daemon = build_headless(false).await.unwrap();
     let registry = &daemon.registry;

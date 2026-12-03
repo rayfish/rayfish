@@ -1607,6 +1607,7 @@ impl NetworkRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::membership::test_id as id;
 
     /// A restore of a network we already belong to must not be undone by the
     /// version gate. The roster blob is not ALPN-gated, so the network still
@@ -1694,12 +1695,6 @@ mod tests {
         assert!(!mesh_version_is_speakable(Some(4), 7));
     }
 
-    fn id(seed: u8) -> EndpointId {
-        let mut bytes = [0u8; 32];
-        bytes[0] = seed;
-        SecretKey::from(bytes).public()
-    }
-
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn pending_join_reuses_a_shared_connection_and_reaches_both_coordinators() {
@@ -1716,26 +1711,10 @@ mod tests {
     async fn join_two_coordinators(deny: bool) {
         use iroh::RelayMode;
         use iroh::endpoint::presets;
-        use std::ffi::OsString;
+
         use tokio::time::timeout;
 
-        struct ConfigEnv(Option<OsString>);
-        impl Drop for ConfigEnv {
-            fn drop(&mut self) {
-                unsafe {
-                    match &self.0 {
-                        Some(value) => std::env::set_var("RAYFISH_CONFIG_DIR", value),
-                        None => std::env::remove_var("RAYFISH_CONFIG_DIR"),
-                    }
-                }
-            }
-        }
-        let _lock = config::CONFIG_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let directory = tempfile::tempdir().unwrap();
-        let _env = ConfigEnv(std::env::var_os("RAYFISH_CONFIG_DIR"));
-        unsafe { std::env::set_var("RAYFISH_CONFIG_DIR", directory.path()) };
+        let _env = config::TestConfigDir::new();
         let daemon = build_headless(false).await.unwrap();
         let alpn = transport::mesh_alpn();
         let mut members = Vec::new();
@@ -1762,14 +1741,8 @@ mod tests {
                 .add_endpoint_info(endpoint.addr());
             let endpoint_id = endpoint.id();
             members.push(Member {
-                identity: endpoint_id,
                 is_coordinator: true,
-                hostname: None,
-                user_identity: None,
-                device_cert: None,
-                last_seen: None,
-                exit_node: false,
-                exit_families: ExitFamilies::Unknown,
+                ..Member::for_test(endpoint_id)
             });
             servers.push(tokio::spawn(async move {
                 let connection = timeout(Duration::from_secs(15), async {
@@ -1812,10 +1785,8 @@ mod tests {
         let data = crate::membership::GroupBlob {
             members: members.into(),
             approved: Default::default(),
-            suggested_firewall: SuggestedFirewall::default(),
             name: Some("box".into()),
-            reusable_keys: BTreeMap::new(),
-            nullifiers: BTreeSet::new(),
+            ..Default::default()
         };
         let key_claim = daemon.registry.claim_network_key(id(90)).unwrap();
         let context = JoinContext {
@@ -2125,36 +2096,6 @@ mod tests {
         assert_eq!(target.peers, vec![peer]);
     }
 
-    /// Points the daemon's config directory at a fresh temporary one until
-    /// dropped. Hold `config::CONFIG_ENV_LOCK` while it lives.
-    struct TempConfigDir {
-        _dir: tempfile::TempDir,
-        previous: Option<std::ffi::OsString>,
-    }
-
-    impl TempConfigDir {
-        fn new() -> Self {
-            let dir = tempfile::tempdir().unwrap();
-            let previous = std::env::var_os("RAYFISH_CONFIG_DIR");
-            unsafe { std::env::set_var("RAYFISH_CONFIG_DIR", dir.path()) };
-            Self {
-                _dir: dir,
-                previous,
-            }
-        }
-    }
-
-    impl Drop for TempConfigDir {
-        fn drop(&mut self) {
-            unsafe {
-                match &self.previous {
-                    Some(value) => std::env::set_var("RAYFISH_CONFIG_DIR", value),
-                    None => std::env::remove_var("RAYFISH_CONFIG_DIR"),
-                }
-            }
-        }
-    }
-
     /// A saved network that is not active, as one whose restore has not landed.
     fn save_inactive_network(name: &str, key: &SecretKey) {
         config::save_network(&config::NetworkConfig {
@@ -2177,10 +2118,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn a_saved_network_keeps_its_name_while_inactive() {
-        let _lock = config::CONFIG_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _config = TempConfigDir::new();
+        let _config = config::TestConfigDir::new();
         let daemon = build_headless(false).await.unwrap();
         let saved = SecretKey::generate();
         save_inactive_network("home", &saved);
@@ -2227,10 +2165,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn a_picked_name_skips_names_other_networks_hold() {
-        let _lock = config::CONFIG_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _config = TempConfigDir::new();
+        let _config = config::TestConfigDir::new();
         let daemon = build_headless(false).await.unwrap();
         let (first, second) = (SecretKey::generate(), SecretKey::generate());
         save_inactive_network("gaming", &first);
@@ -2329,10 +2264,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn a_restore_sweep_skips_a_network_still_being_created() {
-        let _lock = config::CONFIG_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _config = TempConfigDir::new();
+        let _config = config::TestConfigDir::new();
         let (open_tx, open_rx) = tokio::sync::watch::channel(false);
         let relay = gated_relay(open_rx).await;
         config::update_settings(|cfg| {
@@ -2398,10 +2330,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn rename_refuses_names_it_cannot_take() {
-        let _lock = config::CONFIG_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _config = TempConfigDir::new();
+        let _config = config::TestConfigDir::new();
         let daemon = build_headless(false).await.unwrap();
         let (home, lab) = (SecretKey::generate(), SecretKey::generate());
         save_inactive_network("home", &home);
@@ -2431,10 +2360,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn create_saves_the_requested_transport() {
-        let _lock = config::CONFIG_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _config = TempConfigDir::new();
+        let _config = config::TestConfigDir::new();
         let daemon = build_headless(false).await.unwrap();
         let create = IpcMessage::Create {
             mode: GroupMode::Restricted,
@@ -2463,10 +2389,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn a_saved_transport_lands_on_the_created_network() {
-        let _lock = config::CONFIG_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _config = TempConfigDir::new();
+        let _config = config::TestConfigDir::new();
         config::save_network(&config::empty_network_config("onion")).unwrap();
         save_network_transport("onion", Some(&config::TransportMode::Tor)).unwrap();
         assert_eq!(

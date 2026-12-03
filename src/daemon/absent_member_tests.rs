@@ -1,23 +1,8 @@
 use super::*;
-use iroh::SecretKey;
-
-fn id(seed: u8) -> EndpointId {
-    let mut b = [0u8; 32];
-    b[0] = seed;
-    SecretKey::from(b).public()
-}
+use crate::membership::test_id as id;
 
 fn member(seed: u8) -> Member {
-    Member {
-        identity: id(seed),
-        is_coordinator: false,
-        hostname: None,
-        user_identity: None,
-        device_cert: None,
-        last_seen: None,
-        exit_node: false,
-        exit_families: ExitFamilies::Unknown,
-    }
+    Member::for_test(id(seed))
 }
 
 /// The whole point of the dial fallback: a member that holds no live

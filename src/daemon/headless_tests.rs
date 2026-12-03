@@ -10,42 +10,7 @@ use super::*;
 /// the builder awaits, matching the daemon binary's `#[tokio::main]` runtime.
 /// The `timeout` guard turns a future startup regression into a fast failure
 /// instead of a hung test.
-/// Process-wide lock serializing tests that mutate `RAYFISH_CONFIG_DIR` (or
-/// any other env var read by `config::config_dir()`), since lib tests share
-/// one process and run on parallel threads. Shared with `identity::tests`
-/// via `crate::config::CONFIG_ENV_LOCK` so neither module's tests observe a
-/// `RAYFISH_CONFIG_DIR` bled through from the other.
-use crate::config::CONFIG_ENV_LOCK as ENV_LOCK;
-
-/// RAII guard that restores a previous env var value (or removes it if it
-/// was unset) on drop, so the var is restored even if the test body panics.
-struct EnvVarGuard {
-    key: &'static str,
-    previous: Option<std::ffi::OsString>,
-}
-
-impl EnvVarGuard {
-    fn set(key: &'static str, value: &std::path::Path) -> Self {
-        let previous = std::env::var_os(key);
-        unsafe {
-            std::env::set_var(key, value);
-        }
-        Self { key, previous }
-    }
-}
-
-impl Drop for EnvVarGuard {
-    fn drop(&mut self) {
-        unsafe {
-            match &self.previous {
-                Some(v) => std::env::set_var(self.key, v),
-                None => std::env::remove_var(self.key),
-            }
-        }
-    }
-}
-
-// `ENV_LOCK` is a `Mutex<()>` used only to serialize whole tests against each
+// `CONFIG_ENV_LOCK` is a `Mutex<()>` used only to serialize whole tests against each
 // other; it guards no data mutated across the awaits, so holding it across
 // them is intentional (that is the point) and safe.
 #[allow(clippy::await_holding_lock)]
@@ -54,13 +19,8 @@ async fn build_headless_returns_usable_state_without_ipc_socket() {
     // Serialize against any other test that touches env vars read by
     // `config::config_dir()`, so no concurrent test observes a bled-through
     // `RAYFISH_CONFIG_DIR`.
-    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-
-    let tmp = tempfile::tempdir().unwrap();
-    // Isolate identity/config/blobs from the system config dir. The guard
-    // restores the previous value (or removes the var) on drop, including
-    // on panic, so this can't poison later tests.
-    let _env_guard = EnvVarGuard::set("RAYFISH_CONFIG_DIR", tmp.path());
+    let env = config::TestConfigDir::new();
+    let _tmp = &env.dir;
 
     let daemon = tokio::time::timeout(std::time::Duration::from_secs(30), build_headless(false))
         .await
@@ -77,9 +37,8 @@ async fn build_headless_returns_usable_state_without_ipc_socket() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn file_auto_accept_persists_exact_peers_without_a_network() {
-    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let tmp = tempfile::tempdir().unwrap();
-    let _env_guard = EnvVarGuard::set("RAYFISH_CONFIG_DIR", tmp.path());
+    let env = config::TestConfigDir::new();
+    let _tmp = &env.dir;
     let daemon = build_headless(false).await.unwrap();
     let first = SecretKey::from([41; 32]).public();
     let second = SecretKey::from([42; 32]).public();
@@ -135,9 +94,8 @@ async fn file_auto_accept_persists_exact_peers_without_a_network() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn embedder_config_set_blocks_unblocks_and_sets_inbound() {
-    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let tmp = tempfile::tempdir().unwrap();
-    let _env_guard = EnvVarGuard::set("RAYFISH_CONFIG_DIR", tmp.path());
+    let env = config::TestConfigDir::new();
+    let _tmp = &env.dir;
     let daemon = tokio::time::timeout(Duration::from_secs(30), build_headless(false))
         .await
         .expect("build_headless should not hang")
@@ -203,9 +161,8 @@ async fn embedder_config_set_blocks_unblocks_and_sets_inbound() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn net_config_apply_gates_on_the_network_existing_on_disk() {
-    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let tmp = tempfile::tempdir().unwrap();
-    let _env_guard = EnvVarGuard::set("RAYFISH_CONFIG_DIR", tmp.path());
+    let env = config::TestConfigDir::new();
+    let _tmp = &env.dir;
 
     let daemon = tokio::time::timeout(std::time::Duration::from_secs(30), build_headless(false))
         .await
@@ -247,9 +204,8 @@ async fn net_config_apply_gates_on_the_network_existing_on_disk() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn kicked_network_is_removed_from_saved_state() {
-    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let tmp = tempfile::tempdir().unwrap();
-    let _env_guard = EnvVarGuard::set("RAYFISH_CONFIG_DIR", tmp.path());
+    let env = config::TestConfigDir::new();
+    let _tmp = &env.dir;
 
     let daemon = tokio::time::timeout(std::time::Duration::from_secs(30), build_headless(false))
         .await
@@ -269,9 +225,8 @@ async fn kicked_network_is_removed_from_saved_state() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_and_close_frees_the_registry() {
-    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let tmp = tempfile::tempdir().unwrap();
-    let _env_guard = EnvVarGuard::set("RAYFISH_CONFIG_DIR", tmp.path());
+    let env = config::TestConfigDir::new();
+    let _tmp = &env.dir;
 
     let daemon = build_headless(false).await.unwrap();
     let registry = Arc::downgrade(&daemon.registry);
@@ -308,16 +263,15 @@ async fn shutdown_and_close_frees_the_registry() {
 /// (which is what drives `BlobsProtocol::shutdown` -> `Store::shutdown`) and
 /// then reopens the store immediately, with the daemon `Arc` still held.
 ///
-/// See `build_headless_returns_usable_state_without_ipc_socket`: `ENV_LOCK`
+/// See `build_headless_returns_usable_state_without_ipc_socket`: `CONFIG_ENV_LOCK`
 /// only serializes tests and guards no data across the awaits.
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_and_close_releases_the_blob_store_for_a_rebuild() {
-    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // One config dir throughout: sharing `blobs/blobs.db` is the whole point,
     // so a per-build tempdir would pass even with the bug.
-    let tmp = tempfile::tempdir().unwrap();
-    let _env_guard = EnvVarGuard::set("RAYFISH_CONFIG_DIR", tmp.path());
+    let env = config::TestConfigDir::new();
+    let _tmp = &env.dir;
 
     let first = tokio::time::timeout(Duration::from_secs(30), build_headless(false))
         .await
@@ -354,14 +308,13 @@ async fn shutdown_and_close_releases_the_blob_store_for_a_rebuild() {
         .expect("rebuilding after shutdown_and_close should succeed");
 }
 
-// See `build_headless_returns_usable_state_without_ipc_socket`: `ENV_LOCK`
+// See `build_headless_returns_usable_state_without_ipc_socket`: `CONFIG_ENV_LOCK`
 // only serializes tests and guards no data across the awaits.
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lan_peers_reach_status_and_the_scan_reply() {
-    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let tmp = tempfile::tempdir().unwrap();
-    let _env_guard = EnvVarGuard::set("RAYFISH_CONFIG_DIR", tmp.path());
+    let env = config::TestConfigDir::new();
+    let _tmp = &env.dir;
 
     let daemon = tokio::time::timeout(std::time::Duration::from_secs(30), build_headless(false))
         .await
@@ -458,9 +411,8 @@ async fn wait_for_len(sink: &Arc<Mutex<Vec<Vec<u8>>>>, want: usize) -> bool {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn external_tun_v4_bridge_follows_settings_and_tunnel_lifetime() {
-    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let tmp = tempfile::tempdir().expect("create config directory");
-    let _env_guard = EnvVarGuard::set("RAYFISH_CONFIG_DIR", tmp.path());
+    let env = config::TestConfigDir::new();
+    let _tmp = &env.dir;
     let daemon = tokio::time::timeout(Duration::from_secs(30), build_headless(false))
         .await
         .expect("headless startup must finish")
@@ -512,14 +464,13 @@ async fn external_tun_v4_bridge_follows_settings_and_tunnel_lifetime() {
 /// new writer (the VPN off/on toggle path), and a second `attach_tun`
 /// WITHOUT an intervening detach must stop the previous writer instead of
 /// leaking it (two live writers on two fds).
-// See `build_headless_returns_usable_state_without_ipc_socket`: `ENV_LOCK`
+// See `build_headless_returns_usable_state_without_ipc_socket`: `CONFIG_ENV_LOCK`
 // only serializes tests and guards no data across the awaits.
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn attach_tun_is_self_healing_on_reattach_and_double_attach() {
-    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let tmp = tempfile::tempdir().unwrap();
-    let _env_guard = EnvVarGuard::set("RAYFISH_CONFIG_DIR", tmp.path());
+    let env = config::TestConfigDir::new();
+    let _tmp = &env.dir;
 
     let daemon = tokio::time::timeout(std::time::Duration::from_secs(30), build_headless(false))
         .await
@@ -639,9 +590,8 @@ async fn attach_tun_is_self_healing_on_reattach_and_double_attach() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ssh_preauthorization_persists_without_a_network_and_before_peer_joins() {
-    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let tmp = tempfile::tempdir().unwrap();
-    let _env_guard = EnvVarGuard::set("RAYFISH_CONFIG_DIR", tmp.path());
+    let env = config::TestConfigDir::new();
+    let _tmp = &env.dir;
     let daemon = build_headless(false).await.unwrap();
     let peer = SecretKey::from([51; 32]).public();
 

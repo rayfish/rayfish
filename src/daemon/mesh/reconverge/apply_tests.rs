@@ -5,14 +5,12 @@
 //! through after the fetch. The coordinator tests run a second coordinator that
 //! serves its blob.
 
-use std::sync::MutexGuard;
-
 use iroh::SecretKey;
 use iroh::protocol::Router;
 use iroh_dns::pkarr::SignedPacket;
 
 use super::*;
-use crate::daemon::mesh::destruction::tests::{ConfigDir, Relay, create};
+use crate::daemon::mesh::destruction::tests::{Relay, create};
 
 pub(in crate::daemon::mesh) const NETWORK: &str = "home";
 
@@ -28,19 +26,13 @@ pub(in crate::daemon::mesh) struct MemberFixture {
     /// The network key, kept so a test can sign records for the network.
     pub(in crate::daemon::mesh) key: SecretKey,
     _relay: Relay,
-    _env: ConfigDir,
-    _dir: tempfile::TempDir,
-    _lock: MutexGuard<'static, ()>,
+    _env: config::TestConfigDir,
 }
 
 impl MemberFixture {
     #[allow(clippy::await_holding_lock)]
     pub(in crate::daemon::mesh) async fn start() -> Self {
-        let lock = config::CONFIG_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir = tempfile::tempdir().expect("temporary config directory");
-        let env = ConfigDir::set(dir.path());
+        let env = config::TestConfigDir::new();
         let relay = Relay::start().await;
         relay.configure();
         let daemon = build_headless(false).await.expect("headless daemon");
@@ -52,11 +44,8 @@ impl MemberFixture {
                 hostname: Some("test-node".to_string()),
                 ..laptop(me)
             }]),
-            approved: ApprovedList::new(),
-            suggested_firewall: SuggestedFirewall::default(),
             name: Some(NETWORK.to_string()),
-            reusable_keys: BTreeMap::new(),
-            nullifiers: BTreeSet::new(),
+            ..Default::default()
         });
         let hash = blake3::hash(&bytes);
         daemon
@@ -106,8 +95,6 @@ impl MemberFixture {
             key,
             _relay: relay,
             _env: env,
-            _dir: dir,
-            _lock: lock,
         }
     }
 
@@ -199,14 +186,8 @@ impl MemberFixture {
 
 fn laptop(identity: EndpointId) -> Member {
     Member {
-        identity,
-        is_coordinator: false,
         hostname: Some("laptop".to_string()),
-        user_identity: None,
-        device_cert: None,
-        last_seen: None,
-        exit_node: false,
-        exit_families: ExitFamilies::Unknown,
+        ..Member::for_test(identity)
     }
 }
 
@@ -440,22 +421,7 @@ async fn the_reconverge_worker_follows_a_later_pairing() {
         ..laptop(primary.public())
     });
     group.nullifiers.insert(device);
-    let mut held = NetworkState {
-        group,
-        snapshot: None,
-        snapshot_commit: Arc::new(AsyncMutex::new(())),
-        destroyed: false,
-        converged_hash: None,
-        unconfirmed_durable_hash: None,
-        network_secret_key: None,
-        network_public_key: key.public(),
-        network_name: Some(NETWORK.to_string()),
-        mode: GroupMode::Restricted,
-        pending_suggestions: Vec::new(),
-        pending: HashMap::new(),
-        last_record_timestamp: None,
-        last_published_record: None,
-    };
+    let mut held = NetworkState::for_test(group, key.public(), NETWORK);
     held.refresh_snapshot();
     let hash = held.converged_hash.expect("a refreshed state has a hash");
     let record = dht::encode_network_record(&key, &hash, &[]).expect("sign the record");
@@ -789,19 +755,13 @@ struct CoordinatorFixture {
     key: SecretKey,
     second: BlobServer,
     _relay: Relay,
-    _env: ConfigDir,
-    _dir: tempfile::TempDir,
-    _lock: MutexGuard<'static, ()>,
+    _env: config::TestConfigDir,
 }
 
 impl CoordinatorFixture {
     #[allow(clippy::await_holding_lock)]
     async fn start() -> Self {
-        let lock = config::CONFIG_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir = tempfile::tempdir().expect("temporary config directory");
-        let env = ConfigDir::set(dir.path());
+        let env = config::TestConfigDir::new();
         let relay = Relay::start().await;
         relay.configure();
         let daemon = build_headless(false).await.expect("headless daemon");
@@ -818,8 +778,6 @@ impl CoordinatorFixture {
             second,
             _relay: relay,
             _env: env,
-            _dir: dir,
-            _lock: lock,
         }
     }
 

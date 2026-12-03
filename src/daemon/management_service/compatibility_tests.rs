@@ -1,4 +1,4 @@
-use super::recovery_tests::{TestConfig, peer};
+use super::recovery_tests::{peer, test_config};
 use super::*;
 use crate::management::{ALPN, LEGACY_ALPN};
 use serde::{Deserialize, Serialize};
@@ -63,12 +63,9 @@ pub(super) async fn exchange_v1<M: Serialize>(
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn old_peers_can_enroll_and_manage_new_nodes_but_cannot_use_receipts_on_v1() {
-    let _lock = config::CONFIG_ENV_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let key = SecretKey::generate();
     let remote = peer(&key).await;
-    let _config = TestConfig::new(&remote);
+    let _config = test_config(&remote);
     let daemon = build_headless(true).await.unwrap();
     let server = &daemon.transport.endpoint;
     let preferred = connect_management(&remote, server.addr()).await.unwrap();
@@ -178,12 +175,9 @@ async fn old_peers_can_enroll_and_manage_new_nodes_but_cannot_use_receipts_on_v1
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn new_nodes_negotiate_v1_for_old_peers_without_claiming_receipt_support() {
-    let _lock = config::CONFIG_ENV_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let remote = peer(&SecretKey::generate()).await;
     remote.set_alpns(vec![LEGACY_ALPN.to_vec()]);
-    let _config = TestConfig::new(&remote);
+    let _config = test_config(&remote);
     let daemon = build_headless(true).await.unwrap();
     let secret = EnrollmentSecret::generate();
     let ticket = ipc::EnrollmentTicket::new(remote.addr(), secret.to_bytes());
@@ -293,11 +287,8 @@ async fn new_nodes_negotiate_v1_for_old_peers_without_claiming_receipt_support()
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn unsigned_v1_acknowledgement_is_not_accepted_on_v2() {
-    let _lock = config::CONFIG_ENV_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let remote = peer(&SecretKey::generate()).await;
-    let _config = TestConfig::new(&remote);
+    let _config = test_config(&remote);
     let daemon = build_headless(true).await.unwrap();
     let ticket = ipc::EnrollmentTicket::new(remote.addr(), EnrollmentSecret::generate().to_bytes());
     let unsigned_controller = async {

@@ -378,7 +378,7 @@ mod unsaved_snapshot_tests {
     use iroh::SecretKey;
 
     use super::*;
-    use crate::daemon::mesh::destruction::tests::{ConfigDir, Relay, create};
+    use crate::daemon::mesh::destruction::tests::{Relay, create};
 
     /// A coordinator change whose snapshot cannot be saved says so. A minted
     /// reusable key is taken back out and reported as an error, since its
@@ -388,11 +388,8 @@ mod unsaved_snapshot_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::await_holding_lock)]
     async fn a_failed_snapshot_commit_is_reported() {
-        let _lock = config::CONFIG_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir = tempfile::tempdir().unwrap();
-        let _env = ConfigDir::set(dir.path());
+        let _env = config::TestConfigDir::new();
+        let _dir = &_env.dir;
         let relay = Relay::start().await;
         relay.configure();
         let daemon = build_headless(false).await.unwrap();

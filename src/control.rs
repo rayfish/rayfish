@@ -700,26 +700,14 @@ pub fn decode_pairing_ticket(s: &str) -> Result<(EndpointId, [u8; 32])> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::membership::Member;
-
-    fn test_id(seed: u8) -> EndpointId {
-        let mut key_bytes = [0u8; 32];
-        key_bytes[0] = seed;
-        iroh::SecretKey::from(key_bytes).public()
-    }
+    use crate::membership::{Member, test_id, test_key};
 
     #[test]
     fn test_roundtrip_join_approved() {
         let msg = ControlMsg::JoinApproved {
             members: vec![Member {
-                identity: test_id(1),
                 is_coordinator: true,
-                hostname: None,
-                user_identity: None,
-                device_cert: None,
-                last_seen: None,
-                exit_node: false,
-                exit_families: ExitFamilies::Unknown,
+                ..Member::for_test(test_id(1))
             }]
             .into(),
         };
@@ -1064,23 +1052,11 @@ mod tests {
         use crate::membership::ApprovedEntry;
         let msg = ControlMsg::Welcome {
             members: vec![Member {
-                identity: test_id(1),
                 is_coordinator: true,
-                hostname: None,
-                user_identity: None,
-                device_cert: None,
-                last_seen: None,
-                exit_node: false,
-                exit_families: ExitFamilies::Unknown,
+                ..Member::for_test(test_id(1))
             }]
             .into(),
-            approved: vec![ApprovedEntry {
-                identity: test_id(2),
-                hostname: None,
-                user_identity: None,
-                device_cert: None,
-            }]
-            .into(),
+            approved: vec![ApprovedEntry::for_test(test_id(2))].into(),
             direct_key: Some([7u8; 32]),
             direct_record: Some(vec![1, 2, 3]),
             direct_record_published: true,
@@ -1126,12 +1102,6 @@ mod tests {
         if let ControlMsg::AdminGrant { secret_key, .. } = decoded.msg {
             assert_eq!(SecretKey::from(secret_key).public(), key.public());
         }
-    }
-
-    fn test_key(seed: u8) -> SecretKey {
-        let mut key_bytes = [0u8; 32];
-        key_bytes[0] = seed;
-        SecretKey::from(key_bytes)
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use super::*;
+use crate::membership::test_id;
 
 #[cfg(unix)]
 #[test]
@@ -82,7 +83,7 @@ fn blob_store_stays_put_when_it_cannot_move() {
 }
 use std::net::Ipv6Addr;
 
-use iroh::{EndpointAddr, EndpointId, TransportAddr};
+use iroh::{EndpointAddr, TransportAddr};
 
 /// `ray-mobile` used to publish its config directory by writing
 /// `RAYFISH_CONFIG_DIR`, which mutates the process environment and so is
@@ -122,12 +123,6 @@ fn an_empty_embedder_override_is_no_override() {
         resolve_override(Some(PathBuf::new()), Some(OsString::from("/srv/rayfish"))),
         Some(PathBuf::from("/srv/rayfish"))
     );
-}
-
-fn test_id(seed: u8) -> EndpointId {
-    let mut key_bytes = [0u8; 32];
-    key_bytes[0] = seed;
-    SecretKey::from(key_bytes).public()
 }
 
 /// A bare `ray config get` used to print a hand-kept list of five keys, so a
@@ -189,61 +184,13 @@ fn test_serialize_roundtrip() {
                         hostname: None,
                     },
                 ],
-                approved: vec![],
-                network_secret_key: None,
-                network_public_key: None,
-                join_certificate_issuer: None,
-                independent_paired_devices: vec![],
-                last_group_hash: None,
                 last_group_hash_published: true,
-                last_record_timestamp: None,
-                my_hostname: None,
-                pending_hostname: None,
-                transport: None,
-                auto_accept_firewall: false,
-                auto_accept_files: false,
-                admins: vec![],
-                pending_admins: vec![],
-                direct: false,
-                direct_peer: None,
-                ssh_allow: vec![],
-                managed_ssh_allow: vec![],
-                aliases: BTreeMap::new(),
-                ephemeral_ttl_secs: None,
-                exit_allow: vec![],
-                exit_node_use: None,
-                group: None,
-                created_at: None,
+                ..Default::default()
             },
             NetworkConfig {
                 name: "work".to_string(),
-                group_mode: GroupMode::Restricted,
-                members: vec![],
-                approved: vec![],
-                network_secret_key: None,
-                network_public_key: None,
-                join_certificate_issuer: None,
-                independent_paired_devices: vec![],
-                last_group_hash: None,
                 last_group_hash_published: true,
-                last_record_timestamp: None,
-                my_hostname: None,
-                pending_hostname: None,
-                transport: None,
-                auto_accept_firewall: false,
-                auto_accept_files: false,
-                admins: vec![],
-                pending_admins: vec![],
-                direct: false,
-                direct_peer: None,
-                ssh_allow: vec![],
-                managed_ssh_allow: vec![],
-                aliases: BTreeMap::new(),
-                ephemeral_ttl_secs: None,
-                exit_allow: vec![],
-                exit_node_use: None,
-                group: None,
-                created_at: None,
+                ..Default::default()
             },
         ],
         ..Default::default()
@@ -269,32 +216,8 @@ fn test_upsert_new() {
     let net = NetworkConfig {
         name: "test".to_string(),
         group_mode: GroupMode::Open,
-        members: vec![],
-        approved: vec![],
-        network_secret_key: None,
-        network_public_key: None,
-        join_certificate_issuer: None,
-        independent_paired_devices: vec![],
-        last_group_hash: None,
         last_group_hash_published: true,
-        last_record_timestamp: None,
-        my_hostname: None,
-        pending_hostname: None,
-        transport: None,
-        auto_accept_firewall: false,
-        auto_accept_files: false,
-        admins: vec![],
-        pending_admins: vec![],
-        direct: false,
-        direct_peer: None,
-        ssh_allow: vec![],
-        managed_ssh_allow: vec![],
-        aliases: BTreeMap::new(),
-        ephemeral_ttl_secs: None,
-        exit_allow: vec![],
-        exit_node_use: None,
-        group: None,
-        created_at: None,
+        ..Default::default()
     };
     upsert_network(&mut config, net);
     assert_eq!(config.networks.len(), 1);
@@ -307,65 +230,16 @@ fn test_upsert_replaces_existing() {
     let mut config = AppConfig {
         networks: vec![NetworkConfig {
             name: "test".to_string(),
-            group_mode: GroupMode::Restricted,
-            members: vec![],
-            approved: vec![],
-            network_secret_key: None,
-            network_public_key: None,
-            join_certificate_issuer: None,
-            independent_paired_devices: vec![],
-            last_group_hash: None,
             last_group_hash_published: true,
-            last_record_timestamp: None,
-            my_hostname: None,
-            pending_hostname: None,
-            transport: None,
-            auto_accept_firewall: false,
-            auto_accept_files: false,
-            admins: vec![],
-            pending_admins: vec![],
-            direct: false,
-            direct_peer: None,
-            ssh_allow: vec![],
-            managed_ssh_allow: vec![],
-            aliases: BTreeMap::new(),
-            ephemeral_ttl_secs: None,
-            exit_allow: vec![],
-            exit_node_use: None,
-            group: None,
-            created_at: None,
+            ..Default::default()
         }],
         ..Default::default()
     };
     let updated = NetworkConfig {
         name: "test".to_string(),
         group_mode: GroupMode::Open,
-        members: vec![],
-        approved: vec![],
-        network_secret_key: None,
-        network_public_key: None,
-        join_certificate_issuer: None,
-        independent_paired_devices: vec![],
-        last_group_hash: None,
         last_group_hash_published: true,
-        last_record_timestamp: None,
-        my_hostname: None,
-        pending_hostname: None,
-        transport: None,
-        auto_accept_firewall: false,
-        auto_accept_files: false,
-        admins: vec![],
-        pending_admins: vec![],
-        direct: false,
-        direct_peer: None,
-        ssh_allow: vec![],
-        managed_ssh_allow: vec![],
-        aliases: BTreeMap::new(),
-        ephemeral_ttl_secs: None,
-        exit_allow: vec![],
-        exit_node_use: None,
-        group: None,
-        created_at: None,
+        ..Default::default()
     };
     upsert_network(&mut config, updated.clone());
     assert_eq!(config.networks.len(), 1);
@@ -378,63 +252,13 @@ fn test_remove_network() {
         networks: vec![
             NetworkConfig {
                 name: "keep".to_string(),
-                group_mode: GroupMode::Restricted,
-                members: vec![],
-                approved: vec![],
-                network_secret_key: None,
-                network_public_key: None,
-                join_certificate_issuer: None,
-                independent_paired_devices: vec![],
-                last_group_hash: None,
                 last_group_hash_published: true,
-                last_record_timestamp: None,
-                my_hostname: None,
-                pending_hostname: None,
-                transport: None,
-                auto_accept_firewall: false,
-                auto_accept_files: false,
-                admins: vec![],
-                pending_admins: vec![],
-                direct: false,
-                direct_peer: None,
-                ssh_allow: vec![],
-                managed_ssh_allow: vec![],
-                aliases: BTreeMap::new(),
-                ephemeral_ttl_secs: None,
-                exit_allow: vec![],
-                exit_node_use: None,
-                group: None,
-                created_at: None,
+                ..Default::default()
             },
             NetworkConfig {
                 name: "remove-me".to_string(),
-                group_mode: GroupMode::Restricted,
-                members: vec![],
-                approved: vec![],
-                network_secret_key: None,
-                network_public_key: None,
-                join_certificate_issuer: None,
-                independent_paired_devices: vec![],
-                last_group_hash: None,
                 last_group_hash_published: true,
-                last_record_timestamp: None,
-                my_hostname: None,
-                pending_hostname: None,
-                transport: None,
-                auto_accept_firewall: false,
-                auto_accept_files: false,
-                admins: vec![],
-                pending_admins: vec![],
-                direct: false,
-                direct_peer: None,
-                ssh_allow: vec![],
-                managed_ssh_allow: vec![],
-                aliases: BTreeMap::new(),
-                ephemeral_ttl_secs: None,
-                exit_allow: vec![],
-                exit_node_use: None,
-                group: None,
-                created_at: None,
+                ..Default::default()
             },
         ],
         ..Default::default()
@@ -457,7 +281,6 @@ fn test_serialize_with_approved() {
     let config = AppConfig {
         networks: vec![NetworkConfig {
             name: "gaming".to_string(),
-            group_mode: GroupMode::Restricted,
             members: vec![MemberEntry {
                 identity: id1,
                 is_coordinator: true,
@@ -467,30 +290,8 @@ fn test_serialize_with_approved() {
                 identity: id2,
                 hostname: None,
             }],
-            network_secret_key: None,
-            network_public_key: None,
-            join_certificate_issuer: None,
-            independent_paired_devices: vec![],
-            last_group_hash: None,
             last_group_hash_published: true,
-            last_record_timestamp: None,
-            my_hostname: None,
-            pending_hostname: None,
-            transport: None,
-            auto_accept_firewall: false,
-            auto_accept_files: false,
-            admins: vec![],
-            pending_admins: vec![],
-            direct: false,
-            direct_peer: None,
-            ssh_allow: vec![],
-            managed_ssh_allow: vec![],
-            aliases: BTreeMap::new(),
-            ephemeral_ttl_secs: None,
-            exit_allow: vec![],
-            exit_node_use: None,
-            group: None,
-            created_at: None,
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -507,33 +308,10 @@ fn test_serialize_with_network_key() {
     let config = AppConfig {
         networks: vec![NetworkConfig {
             name: "gaming".to_string(),
-            group_mode: GroupMode::Restricted,
-            members: vec![],
-            approved: vec![],
             network_secret_key: Some(secret.clone()),
             network_public_key: Some(public),
-            join_certificate_issuer: None,
-            independent_paired_devices: vec![],
-            last_group_hash: None,
             last_group_hash_published: true,
-            last_record_timestamp: None,
-            my_hostname: None,
-            pending_hostname: None,
-            transport: None,
-            auto_accept_firewall: false,
-            auto_accept_files: false,
-            admins: vec![],
-            pending_admins: vec![],
-            direct: false,
-            direct_peer: None,
-            ssh_allow: vec![],
-            managed_ssh_allow: vec![],
-            aliases: BTreeMap::new(),
-            ephemeral_ttl_secs: None,
-            exit_allow: vec![],
-            exit_node_use: None,
-            group: None,
-            created_at: None,
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -617,33 +395,9 @@ fn last_record_timestamp_roundtrips_and_defaults_none() {
 fn net(name: &str) -> NetworkConfig {
     NetworkConfig {
         name: name.to_string(),
-        group_mode: GroupMode::Restricted,
-        my_hostname: None,
-        pending_hostname: None,
-        members: vec![],
-        approved: vec![],
         network_secret_key: Some(SecretKey::generate()),
-        network_public_key: None,
-        join_certificate_issuer: None,
-        independent_paired_devices: vec![],
-        last_group_hash: None,
         last_group_hash_published: true,
-        last_record_timestamp: None,
-        transport: None,
-        auto_accept_firewall: false,
-        auto_accept_files: false,
-        admins: vec![],
-        pending_admins: vec![],
-        direct: false,
-        direct_peer: None,
-        ssh_allow: vec![],
-        managed_ssh_allow: vec![],
-        aliases: BTreeMap::new(),
-        ephemeral_ttl_secs: None,
-        exit_allow: vec![],
-        exit_node_use: None,
-        group: None,
-        created_at: None,
+        ..Default::default()
     }
 }
 

@@ -937,13 +937,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::await_holding_lock)]
     async fn a_grant_is_recorded_when_the_snapshot_cannot_be_saved() {
-        use crate::daemon::mesh::destruction::tests::{ConfigDir, Relay, create};
+        use crate::daemon::mesh::destruction::tests::{Relay, create};
 
-        let _lock = config::CONFIG_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir = tempfile::tempdir().unwrap();
-        let _env = ConfigDir::set(dir.path());
+        let _env = config::TestConfigDir::new();
+        let _dir = &_env.dir;
         let relay = Relay::start().await;
         relay.configure();
         let daemon = build_headless(false).await.unwrap();
@@ -967,13 +964,10 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn admin_grant_waits_for_the_signed_roster_to_publish() {
-        use crate::daemon::mesh::destruction::tests::{ConfigDir, Relay, create};
+        use crate::daemon::mesh::destruction::tests::{Relay, create};
 
-        let _lock = config::CONFIG_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let dir = tempfile::tempdir().unwrap();
-        let _env = ConfigDir::set(dir.path());
+        let _env = config::TestConfigDir::new();
+        let _dir = &_env.dir;
         let relay = Relay::start().await;
         relay.configure();
         let daemon = build_headless(false).await.unwrap();
@@ -1056,13 +1050,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::await_holding_lock)]
     async fn admin_add_queues_offline_peer_by_alias_and_delivers_on_connect() {
-        use crate::daemon::mesh::destruction::tests::{ConfigDir, Relay, create};
+        use crate::daemon::mesh::destruction::tests::{Relay, create};
 
-        let _lock = config::CONFIG_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir = tempfile::tempdir().unwrap();
-        let _env = ConfigDir::set(dir.path());
+        let _env = config::TestConfigDir::new();
+        let _dir = &_env.dir;
         let relay = Relay::start().await;
         relay.configure();
         let daemon = build_headless(false).await.unwrap();
@@ -1269,13 +1260,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::await_holding_lock)]
     async fn admin_add_rejects_ambiguous_multi_device_alias_and_cancel_works() {
-        use crate::daemon::mesh::destruction::tests::{ConfigDir, Relay, create};
+        use crate::daemon::mesh::destruction::tests::{Relay, create};
 
-        let _lock = config::CONFIG_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir = tempfile::tempdir().unwrap();
-        let _env = ConfigDir::set(dir.path());
+        let _env = config::TestConfigDir::new();
+        let _dir = &_env.dir;
         let relay = Relay::start().await;
         relay.configure();
         let daemon = build_headless(false).await.unwrap();

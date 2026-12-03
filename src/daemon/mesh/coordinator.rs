@@ -846,14 +846,9 @@ mod prune_tests {
         key_bytes[0] = seed;
         let id = SecretKey::from(key_bytes).public();
         Member {
-            identity: id,
             is_coordinator,
-            hostname: None,
-            user_identity: None,
-            device_cert: None,
             last_seen,
-            exit_node: false,
-            exit_families: ExitFamilies::Unknown,
+            ..Member::for_test(id)
         }
     }
 
@@ -911,24 +906,12 @@ mod prune_tests {
 #[cfg(test)]
 mod sender_authority_tests {
     use super::*;
-    use std::collections::{BTreeMap, BTreeSet};
-
-    fn eid(seed: u8) -> EndpointId {
-        let mut b = [0u8; 32];
-        b[0] = seed;
-        SecretKey::from(b).public()
-    }
+    use crate::membership::test_id as eid;
 
     fn member(id: EndpointId, is_coordinator: bool) -> Member {
         Member {
-            identity: id,
             is_coordinator,
-            hostname: None,
-            user_identity: None,
-            device_cert: None,
-            last_seen: None,
-            exit_node: false,
-            exit_families: ExitFamilies::Unknown,
+            ..Member::for_test(id)
         }
     }
 
@@ -937,29 +920,15 @@ mod sender_authority_tests {
         for m in members {
             list.add(m);
         }
-        Arc::new(RwLock::new(NetworkState {
-            group: GroupBlob {
+        Arc::new(RwLock::new(NetworkState::for_test(
+            GroupBlob {
                 members: list,
-                approved: ApprovedList::new(),
-                suggested_firewall: SuggestedFirewall::default(),
                 name: Some("test-net".to_string()),
-                reusable_keys: BTreeMap::new(),
-                nullifiers: BTreeSet::new(),
+                ..Default::default()
             },
-            snapshot: None,
-            snapshot_commit: Arc::new(AsyncMutex::new(())),
-            destroyed: false,
-            converged_hash: None,
-            unconfirmed_durable_hash: None,
-            network_secret_key: None,
-            network_public_key: eid(200),
-            network_name: Some("test-net".to_string()),
-            mode: GroupMode::Restricted,
-            pending_suggestions: Vec::new(),
-            pending: HashMap::new(),
-            last_record_timestamp: None,
-            last_published_record: None,
-        }))
+            eid(200),
+            "test-net",
+        )))
     }
 
     #[test]

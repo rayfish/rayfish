@@ -901,34 +901,21 @@ mod renewal_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::CONFIG_ENV_LOCK;
 
     fn state_with_snapshot(hash: blake3::Hash) -> SharedNetworkState {
         Arc::new(RwLock::new(NetworkState {
-            group: GroupBlob {
-                members: MemberList::new(),
-                approved: ApprovedList::new(),
-                suggested_firewall: SuggestedFirewall::default(),
-                name: Some("test".to_string()),
-                reusable_keys: BTreeMap::new(),
-                nullifiers: BTreeSet::new(),
-            },
             snapshot: Some(GroupSnapshot {
                 hash,
                 msgpack_bytes: Vec::new(),
             }),
-            snapshot_commit: Arc::new(AsyncMutex::new(())),
-            destroyed: false,
-            converged_hash: None,
-            unconfirmed_durable_hash: None,
-            network_secret_key: None,
-            network_public_key: SecretKey::generate().public(),
-            network_name: Some("test".to_string()),
-            mode: GroupMode::Restricted,
-            last_record_timestamp: None,
-            last_published_record: None,
-            pending_suggestions: Vec::new(),
-            pending: HashMap::new(),
+            ..NetworkState::for_test(
+                GroupBlob {
+                    name: Some("test".to_string()),
+                    ..Default::default()
+                },
+                SecretKey::generate().public(),
+                "test",
+            )
         }))
     }
 
@@ -1054,11 +1041,9 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     #[allow(clippy::await_holding_lock)] // serializes this process-global env override
     async fn pointer_retry_recreates_a_locally_authored_blob_after_store_failure() {
-        let _lock = CONFIG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let config_dir = tempfile::tempdir().unwrap();
+        let env = config::TestConfigDir::new();
+        let _config_dir = &env.dir;
         let blobs_dir = tempfile::tempdir().unwrap();
-        let previous = std::env::var_os("RAYFISH_CONFIG_DIR");
-        unsafe { std::env::set_var("RAYFISH_CONFIG_DIR", config_dir.path()) };
 
         let bytes = b"authored complete group".to_vec();
         let hash = blake3::hash(&bytes);
@@ -1079,23 +1064,14 @@ mod tests {
         let net = config::load_network("test").unwrap().unwrap();
         assert_eq!(net.last_group_hash, Some(hash));
         assert!(!net.last_group_hash_published);
-
-        unsafe {
-            match previous {
-                Some(value) => std::env::set_var("RAYFISH_CONFIG_DIR", value),
-                None => std::env::remove_var("RAYFISH_CONFIG_DIR"),
-            }
-        }
     }
 
     #[tokio::test(flavor = "current_thread")]
     #[allow(clippy::await_holding_lock)] // serializes this process-global env override
     async fn published_provenance_is_bound_to_the_expected_generation() {
-        let _lock = CONFIG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let config_dir = tempfile::tempdir().unwrap();
+        let env = config::TestConfigDir::new();
+        let _config_dir = &env.dir;
         let blobs_dir = tempfile::tempdir().unwrap();
-        let previous = std::env::var_os("RAYFISH_CONFIG_DIR");
-        unsafe { std::env::set_var("RAYFISH_CONFIG_DIR", config_dir.path()) };
 
         let published = blake3::hash(b"published generation");
         let authored = blake3::hash(b"new authored generation");
@@ -1114,21 +1090,12 @@ mod tests {
         let net = config::load_network("test").unwrap().unwrap();
         assert_eq!(net.last_group_hash, Some(authored));
         assert!(!net.last_group_hash_published);
-
-        unsafe {
-            match previous {
-                Some(value) => std::env::set_var("RAYFISH_CONFIG_DIR", value),
-                None => std::env::remove_var("RAYFISH_CONFIG_DIR"),
-            }
-        }
     }
 
     #[test]
     fn superseded_snapshot_cannot_replace_the_newer_recovery_pointer() {
-        let _lock = CONFIG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let config_dir = tempfile::tempdir().unwrap();
-        let previous = std::env::var_os("RAYFISH_CONFIG_DIR");
-        unsafe { std::env::set_var("RAYFISH_CONFIG_DIR", config_dir.path()) };
+        let env = config::TestConfigDir::new();
+        let _config_dir = &env.dir;
 
         let old = blake3::hash(b"old snapshot");
         let current = blake3::hash(b"current snapshot");
@@ -1148,13 +1115,6 @@ mod tests {
                 .last_group_hash,
             Some(current)
         );
-
-        unsafe {
-            match previous {
-                Some(value) => std::env::set_var("RAYFISH_CONFIG_DIR", value),
-                None => std::env::remove_var("RAYFISH_CONFIG_DIR"),
-            }
-        }
     }
 
     #[tokio::test]
@@ -1200,11 +1160,9 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     #[allow(clippy::await_holding_lock)] // serializes this process-global env override
     async fn publication_requires_both_the_recovery_pointer_and_blob() {
-        let _lock = CONFIG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let config_dir = tempfile::tempdir().unwrap();
+        let env = config::TestConfigDir::new();
+        let _config_dir = &env.dir;
         let blobs_dir = tempfile::tempdir().unwrap();
-        let previous = std::env::var_os("RAYFISH_CONFIG_DIR");
-        unsafe { std::env::set_var("RAYFISH_CONFIG_DIR", config_dir.path()) };
 
         let store = FsStore::load(blobs_dir.path()).await.unwrap();
         let bytes = b"complete signed group";
@@ -1252,13 +1210,6 @@ mod tests {
         })
         .unwrap();
         assert!(!snapshot_is_publishable(&store, &state, "test", hash).await);
-
-        unsafe {
-            match previous {
-                Some(value) => std::env::set_var("RAYFISH_CONFIG_DIR", value),
-                None => std::env::remove_var("RAYFISH_CONFIG_DIR"),
-            }
-        }
     }
 
     /// A saved proof that cannot be read is a reason to ask the relay, not to
@@ -1267,11 +1218,10 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn an_unreadable_saved_proof_falls_back_to_the_relay() {
-        use super::super::destruction::tests::{ConfigDir, Relay};
+        use super::super::destruction::tests::Relay;
 
-        let _lock = CONFIG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = tempfile::tempdir().unwrap();
-        let _env = ConfigDir::set(dir.path());
+        let _env = config::TestConfigDir::new();
+        let dir = &_env.dir;
         let key = SecretKey::from([12; 32]);
         let saved = dir.path().join("destroyed-networks");
         std::fs::create_dir_all(&saved).unwrap();

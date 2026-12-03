@@ -2407,23 +2407,13 @@ fn peer_underlay_ips(conn: &Connection) -> Vec<IpAddr> {
 #[cfg(test)]
 mod coordinator_restore_tests {
     use super::*;
-
-    fn id(seed: u8) -> EndpointId {
-        let mut bytes = [0u8; 32];
-        bytes[0] = seed;
-        SecretKey::from(bytes).public()
-    }
+    use crate::membership::test_id as id;
 
     fn member(identity: EndpointId, coordinator: bool) -> Member {
         Member {
-            identity,
             is_coordinator: coordinator,
-            hostname: None,
-            user_identity: None,
-            device_cert: None,
             last_seen: Some(42),
-            exit_node: false,
-            exit_families: ExitFamilies::Unknown,
+            ..Member::for_test(identity)
         }
     }
 
@@ -2431,10 +2421,8 @@ mod coordinator_restore_tests {
         crate::membership::GroupBlob {
             members: members.into(),
             approved: Default::default(),
-            suggested_firewall: SuggestedFirewall::default(),
             name: Some("signed-name".to_string()),
-            reusable_keys: BTreeMap::new(),
-            nullifiers: BTreeSet::new(),
+            ..Default::default()
         }
     }
 
@@ -2489,10 +2477,8 @@ mod coordinator_restore_tests {
         let nullified = id(3);
         let (key_hash, key) = crate::membership::ReusableKey::from_secret(b"key", 10, 20);
         let approved = ApprovedEntry {
-            identity: approved_id,
             hostname: Some("waiting".to_string()),
-            user_identity: None,
-            device_cert: None,
+            ..ApprovedEntry::for_test(approved_id)
         };
         let mut source = blob(vec![member(me, true)]);
         source.approved.approve(approved.clone());
@@ -2566,23 +2552,13 @@ mod coordinator_restore_tests {
 #[cfg(test)]
 mod kick_target_tests {
     use super::*;
-
-    fn id(seed: u8) -> EndpointId {
-        let mut bytes = [0u8; 32];
-        bytes[0] = seed;
-        SecretKey::from(bytes).public()
-    }
+    use crate::membership::test_id as id;
 
     fn member(identity: EndpointId, user: Option<EndpointId>, hostname: &str) -> Member {
         Member {
-            identity,
-            is_coordinator: false,
             hostname: Some(hostname.to_string()),
             user_identity: user,
-            device_cert: None,
-            last_seen: None,
-            exit_node: false,
-            exit_families: ExitFamilies::Unknown,
+            ..Member::for_test(identity)
         }
     }
 

@@ -1238,7 +1238,6 @@ fn set_socket_permissions(path: &Path) {
 mod embedded_ipc_tests {
     use super::*;
     use socket2::{Domain, SockAddr, Socket, Type};
-    use std::ffi::OsString;
 
     #[cfg(all(target_os = "linux", feature = "desktop"))]
     #[test]
@@ -1390,29 +1389,12 @@ mod embedded_ipc_tests {
         assert!(bind_ipc_socket(&path).await.is_ok());
     }
 
-    struct ConfigEnv(Option<OsString>);
-
-    impl Drop for ConfigEnv {
-        fn drop(&mut self) {
-            unsafe {
-                match &self.0 {
-                    Some(value) => std::env::set_var("RAYFISH_CONFIG_DIR", value),
-                    None => std::env::remove_var("RAYFISH_CONFIG_DIR"),
-                }
-            }
-        }
-    }
-
     // The shared test lock protects process-wide environment for the whole node lifetime.
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn cli_reads_embedded_status_and_leaves_tunnel_lifecycle_to_host() {
-        let _lock = config::CONFIG_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir = tempfile::tempdir().unwrap();
-        let _env = ConfigEnv(std::env::var_os("RAYFISH_CONFIG_DIR"));
-        unsafe { std::env::set_var("RAYFISH_CONFIG_DIR", dir.path()) };
+        let env = config::TestConfigDir::new();
+        let dir = &env.dir;
         let daemon = tokio::time::timeout(Duration::from_secs(30), build_headless(true))
             .await
             .unwrap()

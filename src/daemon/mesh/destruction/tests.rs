@@ -1,32 +1,9 @@
-use std::ffi::OsString;
-
 use iroh::{RelayMode, endpoint::presets};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use url::Url;
 
 use super::*;
-
-pub(in crate::daemon::mesh) struct ConfigDir(Option<OsString>);
-
-impl ConfigDir {
-    pub(in crate::daemon::mesh) fn set(path: &Path) -> Self {
-        let previous = std::env::var_os("RAYFISH_CONFIG_DIR");
-        unsafe { std::env::set_var("RAYFISH_CONFIG_DIR", path) };
-        Self(previous)
-    }
-}
-
-impl Drop for ConfigDir {
-    fn drop(&mut self) {
-        unsafe {
-            match &self.0 {
-                Some(value) => std::env::set_var("RAYFISH_CONFIG_DIR", value),
-                None => std::env::remove_var("RAYFISH_CONFIG_DIR"),
-            }
-        }
-    }
-}
 
 /// A local discovery relay. Requests go through the real pkarr client and its
 /// signature verification; no production discovery service is used. Shared
@@ -166,11 +143,8 @@ pub(in crate::daemon::mesh) async fn create(daemon: &Daemon, name: &str) -> conf
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::await_holding_lock)]
 async fn rename_restarts_a_live_network_under_its_new_name() {
-    let _lock = config::CONFIG_ENV_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let dir = tempfile::tempdir().unwrap();
-    let _env = ConfigDir::set(dir.path());
+    let _env = config::TestConfigDir::new();
+    let _dir = &_env.dir;
     let relay = Relay::start().await;
     relay.configure();
     let daemon = build_headless(false).await.unwrap();
@@ -288,11 +262,8 @@ async fn rename_restarts_a_live_network_under_its_new_name() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::await_holding_lock)]
 async fn rename_moves_live_state_filed_under_the_name() {
-    let _lock = config::CONFIG_ENV_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let dir = tempfile::tempdir().unwrap();
-    let _env = ConfigDir::set(dir.path());
+    let _env = config::TestConfigDir::new();
+    let _dir = &_env.dir;
     let relay = Relay::start().await;
     relay.configure();
     let daemon = build_headless(false).await.unwrap();
@@ -391,11 +362,8 @@ async fn rename_moves_live_state_filed_under_the_name() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::await_holding_lock)]
 async fn a_restart_finishes_an_interrupted_rename() {
-    let _lock = config::CONFIG_ENV_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let dir = tempfile::tempdir().unwrap();
-    let _env = ConfigDir::set(dir.path());
+    let _env = config::TestConfigDir::new();
+    let dir = &_env.dir;
     let relay = Relay::start().await;
     relay.configure();
     let daemon = build_headless(false).await.unwrap();
@@ -461,11 +429,8 @@ async fn a_restart_finishes_an_interrupted_rename() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::await_holding_lock)]
 async fn last_coordinator_nuke_delivers_proof_and_preserves_shared_links() {
-    let _lock = config::CONFIG_ENV_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let dir = tempfile::tempdir().unwrap();
-    let env = ConfigDir::set(dir.path());
+    let mut env = config::TestConfigDir::new();
+    let _dir = &env.dir;
     let relay = Relay::start().await;
     relay.configure();
     let daemon = build_headless(false).await.unwrap();
@@ -565,11 +530,9 @@ async fn last_coordinator_nuke_delivers_proof_and_preserves_shared_links() {
     daemon.shutdown_and_close().await;
     peer.close().await;
     drop(daemon);
-    drop(env);
 
     // A former coordinator has stale config and missed the broadcast.
-    let offline_dir = tempfile::tempdir().unwrap();
-    let _offline_env = ConfigDir::set(offline_dir.path());
+    env.switch_to_fresh_dir();
     relay.configure();
     config::save_network(&net).unwrap();
     let restored = build_headless(false).await.unwrap();
@@ -582,11 +545,8 @@ async fn last_coordinator_nuke_delivers_proof_and_preserves_shared_links() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::await_holding_lock)]
 async fn nuke_leaves_network_to_remaining_coordinator_even_when_offline() {
-    let _lock = config::CONFIG_ENV_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let dir = tempfile::tempdir().unwrap();
-    let _env = ConfigDir::set(dir.path());
+    let _env = config::TestConfigDir::new();
+    let _dir = &_env.dir;
     let relay = Relay::start().await;
     relay.configure();
     let daemon = build_headless(false).await.unwrap();
@@ -728,11 +688,8 @@ async fn nuke_leaves_network_to_remaining_coordinator_even_when_offline() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::await_holding_lock)]
 async fn both_roles_accept_network_signed_proof_with_stale_roster() {
-    let _lock = config::CONFIG_ENV_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let dir = tempfile::tempdir().unwrap();
-    let _env = ConfigDir::set(dir.path());
+    let _env = config::TestConfigDir::new();
+    let _dir = &_env.dir;
     let relay = Relay::start().await;
     relay.configure();
     let daemon = build_headless(false).await.unwrap();
@@ -851,11 +808,8 @@ async fn both_roles_accept_network_signed_proof_with_stale_roster() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::await_holding_lock)]
 async fn member_poller_learns_destruction_without_a_broadcast() {
-    let _lock = config::CONFIG_ENV_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let dir = tempfile::tempdir().unwrap();
-    let _env = ConfigDir::set(dir.path());
+    let _env = config::TestConfigDir::new();
+    let _dir = &_env.dir;
     let relay = Relay::start().await;
     relay.configure();
     let daemon = build_headless(false).await.unwrap();
@@ -900,11 +854,8 @@ async fn member_poller_learns_destruction_without_a_broadcast() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::await_holding_lock)]
 async fn leave_dials_a_coordinator_with_no_live_link() {
-    let _lock = config::CONFIG_ENV_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let dir = tempfile::tempdir().unwrap();
-    let _env = ConfigDir::set(dir.path());
+    let _env = config::TestConfigDir::new();
+    let _dir = &_env.dir;
     let relay = Relay::start().await;
     relay.configure();
     let daemon = build_headless(false).await.unwrap();

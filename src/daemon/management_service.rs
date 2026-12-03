@@ -1297,13 +1297,8 @@ impl ManagementService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::membership::test_id as endpoint;
     use iroh::SecretKey;
-
-    fn endpoint(seed: u8) -> EndpointId {
-        let mut bytes = [0; 32];
-        bytes[0] = seed;
-        SecretKey::from(bytes).public()
-    }
 
     fn settings_with_credential(reusable: bool) -> (config::AppConfig, blake3::Hash) {
         let secret_hash = blake3::hash(b"fabricated enrollment secret");

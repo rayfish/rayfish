@@ -1,34 +1,18 @@
 use super::*;
-use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 // Build a minimal NetworkState for use in test AcceptHandler construction.
 pub(crate) fn make_network_state() -> SharedNetworkState {
     let net_secret = SecretKey::from_bytes(&[1u8; 32]);
     let net_pub = net_secret.public();
-    Arc::new(RwLock::new(NetworkState {
-        group: GroupBlob {
-            members: MemberList::new(),
-            approved: ApprovedList::new(),
-            suggested_firewall: SuggestedFirewall::default(),
+    Arc::new(RwLock::new(NetworkState::for_test(
+        GroupBlob {
             name: Some("test-net".to_string()),
-            reusable_keys: BTreeMap::new(),
-            nullifiers: BTreeSet::new(),
+            ..Default::default()
         },
-        snapshot: None,
-        snapshot_commit: Arc::new(AsyncMutex::new(())),
-        destroyed: false,
-        converged_hash: None,
-        unconfirmed_durable_hash: None,
-        network_secret_key: None,
-        network_public_key: net_pub,
-        network_name: Some("test-net".to_string()),
-        mode: GroupMode::Restricted,
-        pending_suggestions: Vec::new(),
-        pending: HashMap::new(),
-        last_record_timestamp: None,
-        last_published_record: None,
-    }))
+        net_pub,
+        "test-net",
+    )))
 }
 
 #[test]
@@ -64,12 +48,10 @@ fn roster_refresh_clears_requests_approved_by_another_coordinator() {
             },
         );
     }
-    state.group.approved.approve(ApprovedEntry {
-        identity: approved,
-        hostname: None,
-        user_identity: None,
-        device_cert: None,
-    });
+    state
+        .group
+        .approved
+        .approve(ApprovedEntry::for_test(approved));
     state.group.members.add(seated(joined));
     state.refresh_snapshot();
     assert_eq!(state.pending.len(), 1);
@@ -153,16 +135,7 @@ fn handler_parts(h: &AcceptHandler) -> (&SharedNetworkState, &Arc<NetworkRegistr
 }
 
 fn seated(id: EndpointId) -> Member {
-    Member {
-        identity: id,
-        is_coordinator: false,
-        hostname: None,
-        user_identity: None,
-        device_cert: None,
-        last_seen: None,
-        exit_node: false,
-        exit_families: ExitFamilies::Unknown,
-    }
+    Member::for_test(id)
 }
 
 /// The demux wall: a peer on the roster may speak for this network.
@@ -184,12 +157,7 @@ async fn knows_sender_accepts_an_approved_peer() {
     let peer = SecretKey::from_bytes(&[10u8; 32]).public();
     {
         let mut s = state.write().unwrap();
-        s.group.approved.approve(ApprovedEntry {
-            identity: peer,
-            hostname: None,
-            user_identity: None,
-            device_cert: None,
-        });
+        s.group.approved.approve(ApprovedEntry::for_test(peer));
     }
     assert!(h.knows_sender(peer));
 }
@@ -535,53 +503,12 @@ async fn own_device_sender_follows_pairing_at_runtime() {
     endpoint.close().await;
 }
 
-/// Serializes a test that points `RAYFISH_CONFIG_DIR` at a temp dir and
-/// restores it on drop, even if the test panics.
-struct TestConfigDir {
-    _lock: std::sync::MutexGuard<'static, ()>,
-    previous: Option<std::ffi::OsString>,
-    dir: tempfile::TempDir,
-}
-
-impl TestConfigDir {
-    fn new() -> Self {
-        let lock = crate::config::CONFIG_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir = tempfile::tempdir().unwrap();
-        let previous = std::env::var_os("RAYFISH_CONFIG_DIR");
-        unsafe {
-            std::env::set_var("RAYFISH_CONFIG_DIR", dir.path());
-        }
-        Self {
-            _lock: lock,
-            previous,
-            dir,
-        }
-    }
-}
-
-impl Drop for TestConfigDir {
-    fn drop(&mut self) {
-        unsafe {
-            match &self.previous {
-                Some(value) => std::env::set_var("RAYFISH_CONFIG_DIR", value),
-                None => std::env::remove_var("RAYFISH_CONFIG_DIR"),
-            }
-        }
-    }
-}
+use crate::config::TestConfigDir;
 
 fn roster_member(identity: EndpointId, user: Option<EndpointId>) -> Member {
     Member {
-        identity,
-        is_coordinator: false,
-        hostname: None,
         user_identity: user,
-        device_cert: None,
-        last_seen: None,
-        exit_node: false,
-        exit_families: ExitFamilies::Unknown,
+        ..Member::for_test(identity)
     }
 }
 
@@ -699,12 +626,7 @@ async fn classify_marks_blocked_known_and_strangers() {
         "sample-net",
         NetworkRole::Member,
         vec![roster_member(device, Some(user))],
-        vec![ApprovedEntry {
-            identity: approved,
-            hostname: None,
-            user_identity: None,
-            device_cert: None,
-        }],
+        vec![ApprovedEntry::for_test(approved)],
     );
     crate::identity::store_device_cert(&control::DeviceCert::create(&primary, &endpoint.id(), 0))
         .unwrap();
@@ -2286,16 +2208,7 @@ async fn exit_offer_is_recorded_by_every_handler_role() {
         {
             let mut s = state.write().unwrap();
             s.network_secret_key = Some(SecretKey::from_bytes(&[1u8; 32]));
-            s.group.members.add(Member {
-                identity: sender,
-                is_coordinator: false,
-                hostname: None,
-                user_identity: None,
-                device_cert: None,
-                last_seen: None,
-                exit_node: false,
-                exit_families: ExitFamilies::Unknown,
-            });
+            s.group.members.add(Member::for_test(sender));
         }
         registry.networks.insert(
             "test-net".to_string(),
@@ -2440,16 +2353,7 @@ async fn exit_offer_over_the_wire_reaches_the_coordinator_roster() {
     {
         let mut s = state.write().unwrap();
         s.network_secret_key = Some(SecretKey::from_bytes(&[1u8; 32]));
-        s.group.members.add(Member {
-            identity: member_id,
-            is_coordinator: false,
-            hostname: None,
-            user_identity: None,
-            device_cert: None,
-            last_seen: None,
-            exit_node: false,
-            exit_families: ExitFamilies::Unknown,
-        });
+        s.group.members.add(Member::for_test(member_id));
     }
     registry.networks.insert(
         "test-net".to_string(),
@@ -2527,7 +2431,7 @@ async fn sync_exit_offers_delivers_over_the_retained_connection() {
     // ConnectionManager owns); the earlier bug dialed a throwaway connection
     // and dropped it, so the frame never flushed and the coordinator's
     // roster never changed even though the sender logged "delivered".
-    use crate::membership::{ExitFamilies, Member, derive_ipv6};
+    use crate::membership::{Member, derive_ipv6};
     use iroh::endpoint::presets;
     use iroh::{Endpoint, RelayMode, SecretKey};
 
@@ -2558,25 +2462,10 @@ async fn sync_exit_offers_delivers_over_the_retained_connection() {
     let roster = || {
         vec![
             Member {
-                identity: coord_id,
                 is_coordinator: true,
-                hostname: None,
-                user_identity: None,
-                device_cert: None,
-                last_seen: None,
-                exit_node: false,
-                exit_families: ExitFamilies::Unknown,
+                ..Member::for_test(coord_id)
             },
-            Member {
-                identity: member_id,
-                is_coordinator: false,
-                hostname: None,
-                user_identity: None,
-                device_cert: None,
-                last_seen: None,
-                exit_node: false,
-                exit_families: ExitFamilies::Unknown,
-            },
+            Member::for_test(member_id),
         ]
     };
 

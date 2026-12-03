@@ -553,6 +553,31 @@ pub(crate) fn resolve_named_identity(
 #[cfg(test)]
 mod named_identity_tests;
 
+#[cfg(test)]
+impl NetworkState {
+    /// A restricted-mode state with no snapshot, secret key or pending work.
+    /// Callers override fields with struct update syntax and call
+    /// `refresh_snapshot` when a case needs a published generation.
+    pub(crate) fn for_test(group: GroupBlob, network_public_key: EndpointId, name: &str) -> Self {
+        Self {
+            group,
+            snapshot: None,
+            snapshot_commit: Arc::new(AsyncMutex::new(())),
+            destroyed: false,
+            converged_hash: None,
+            unconfirmed_durable_hash: None,
+            network_secret_key: None,
+            network_public_key,
+            network_name: Some(name.to_string()),
+            mode: GroupMode::Restricted,
+            pending_suggestions: Vec::new(),
+            pending: HashMap::new(),
+            last_record_timestamp: None,
+            last_published_record: None,
+        }
+    }
+}
+
 impl NetworkState {
     /// Snapshot the current member roster as an owned `Vec` (the members map is
     /// the single source of truth; callers take a copy to release the lock).
