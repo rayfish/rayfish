@@ -195,23 +195,17 @@ impl InitSystem {
     /// enqueued the restart job with PID 1. OpenRC and SysV kill by pidfile, so
     /// a plain detached child survives on its own.
     pub fn detached_restart_command(self) -> Command {
-        match self {
-            Self::Systemd => {
-                let mut c = Command::new("systemd-run");
-                c.args(["--scope", "systemctl", "restart", SERVICE_NAME]);
-                c
-            }
-            Self::OpenRc => {
-                let mut c = Command::new("rc-service");
-                c.args([SERVICE_NAME, "restart"]);
-                c
-            }
-            Self::SysVInit => {
-                let mut c = Command::new(INITD_SCRIPT);
-                c.arg("restart");
-                c
-            }
-        }
+        let (program, args): (&str, &[&str]) = match self {
+            Self::Systemd => (
+                "systemd-run",
+                &["--scope", "systemctl", "restart", SERVICE_NAME],
+            ),
+            Self::OpenRc => ("rc-service", &[SERVICE_NAME, "restart"]),
+            Self::SysVInit => (INITD_SCRIPT, &["restart"]),
+        };
+        let mut command = Command::new(program);
+        command.args(args);
+        command
     }
 
     /// Whether this init supervises the daemon (restarting it after the panic

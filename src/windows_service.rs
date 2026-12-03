@@ -143,21 +143,22 @@ pub fn start() -> Result<()> {
     wait_for_state(&service, ServiceState::Running)
 }
 
-pub fn stop() -> Result<()> {
-    let service = open(ServiceAccess::STOP | ServiceAccess::QUERY_STATUS)?;
+fn stop_and_wait(service: &windows_service::service::Service) -> Result<()> {
     if service.query_status()?.current_state != ServiceState::Stopped {
         let _ = service.stop().context("stop rayfish Windows service")?;
-        wait_for_state(&service, ServiceState::Stopped)?;
+        wait_for_state(service, ServiceState::Stopped)?;
     }
     Ok(())
 }
 
+pub fn stop() -> Result<()> {
+    let service = open(ServiceAccess::STOP | ServiceAccess::QUERY_STATUS)?;
+    stop_and_wait(&service)
+}
+
 pub fn remove() -> Result<()> {
     let service = open(ServiceAccess::STOP | ServiceAccess::DELETE | ServiceAccess::QUERY_STATUS)?;
-    if service.query_status()?.current_state != ServiceState::Stopped {
-        let _ = service.stop().context("stop rayfish Windows service")?;
-        wait_for_state(&service, ServiceState::Stopped)?;
-    }
+    stop_and_wait(&service)?;
     service.delete().context("remove rayfish Windows service")
 }
 

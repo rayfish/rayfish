@@ -65,8 +65,7 @@ fn run_op(args: &[&str], stdin_body: Option<&str>) -> Result<std::process::Outpu
 pub fn store(vault: Option<&str>, title: &str, blob: &str, public_key: &str) -> Result<()> {
     let mut get_args = vec!["item", "get", title, "--format", "json"];
     if let Some(v) = vault {
-        get_args.push("--vault");
-        get_args.push(v);
+        get_args.extend(["--vault", v]);
     }
     let get = run_op(&get_args, None)?;
     if get.status.success() {
@@ -78,8 +77,7 @@ pub fn store(vault: Option<&str>, title: &str, blob: &str, public_key: &str) -> 
 
         let mut edit_args = vec!["item", "edit", title, "--format", "json"];
         if let Some(v) = vault {
-            edit_args.push("--vault");
-            edit_args.push(v);
+            edit_args.extend(["--vault", v]);
         }
         let edit = run_op(&edit_args, Some(&template))?;
         if edit.status.success() {
@@ -106,8 +104,7 @@ pub fn store(vault: Option<&str>, title: &str, blob: &str, public_key: &str) -> 
 
     let mut create_args = vec!["item", "create", "--format", "json"];
     if let Some(v) = vault {
-        create_args.push("--vault");
-        create_args.push(v);
+        create_args.extend(["--vault", v]);
     }
     create_args.push("-");
 
@@ -150,14 +147,9 @@ pub fn read(vault: Option<&str>, title: &str) -> Result<String> {
     let fields = format!("label={FIELD},label={LEGACY_FIELD}");
     let mut args = vec!["item", "get", title];
     if let Some(v) = vault {
-        args.push("--vault");
-        args.push(v);
+        args.extend(["--vault", v]);
     }
-    args.push("--fields");
-    args.push(&fields);
-    args.push("--reveal");
-    args.push("--format");
-    args.push("json");
+    args.extend(["--fields", &fields, "--reveal", "--format", "json"]);
 
     let out = run_op(&args, None)?;
     if !out.status.success() {
