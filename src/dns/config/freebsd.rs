@@ -1,14 +1,10 @@
-use super::{SearchDomain, resolver_addr};
+use super::{SearchDomain, join_domains, resolver_addr};
 
 #[cfg(target_os = "freebsd")]
 const RAYFISH_MARKER: &str = "# Managed by rayfish.\n";
 
 fn render_resolvconf(domains: &[SearchDomain]) -> String {
-    let mut search = domains
-        .iter()
-        .map(SearchDomain::as_str)
-        .collect::<Vec<_>>()
-        .join(" ");
+    let mut search = join_domains(domains);
     if search.is_empty() {
         search = SearchDomain::root().to_string();
     }

@@ -819,20 +819,18 @@ pub async fn route_peer_range(tun_name: &str) -> Result<()> {
     // so it is re-added on every activate. `route add` fails if the route
     // already exists (e.g. an earlier `up`), so delete any stale entry first and
     // ignore its result. `200::/7` covers `dns::MAGIC_DNS_V6` too.
-    let ranges: &[(&str, &str)] = &[("-inet6", "200::/7")];
-    for (family, net) in ranges.iter().copied() {
-        let _ = Command::new("route")
-            .args(["-n", "delete", family, "-net", net, "-interface", tun_name])
-            .status();
-        let status = Command::new("route")
-            .args(["-n", "add", family, "-net", net, "-interface", tun_name])
+    const NET: &str = "200::/7";
+    let route = |op: &str| {
+        Command::new("route")
+            .args(["-n", op, "-inet6", "-net", NET, "-interface", tun_name])
             .status()
-            .with_context(|| format!("run route add {family} {net}"))?;
-        anyhow::ensure!(
-            status.success(),
-            "route add {family} {net} failed with {status}"
-        );
-    }
+    };
+    let _ = route("delete");
+    let status = route("add").context("run route add -inet6 200::/7")?;
+    anyhow::ensure!(
+        status.success(),
+        "route add -inet6 200::/7 failed with {status}"
+    );
     Ok(())
 }
 
@@ -925,20 +923,18 @@ pub async fn unroute_default_via_tun(tun_name: &str) {
 /// loopback, so pinging your own TUN address works out of the box.
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
 pub async fn route_self_loopback(v6: Ipv6Addr) -> Result<()> {
-    let families = [("-inet6", v6.to_string())];
-    for (family, addr) in families {
-        let _ = Command::new("route")
-            .args(["-n", "delete", family, "-host", &addr, "-interface", "lo0"])
-            .status();
-        let status = Command::new("route")
-            .args(["-n", "add", family, "-host", &addr, "-interface", "lo0"])
+    let addr = v6.to_string();
+    let route = |op: &str| {
+        Command::new("route")
+            .args(["-n", op, "-inet6", "-host", &addr, "-interface", "lo0"])
             .status()
-            .context("run route add (loopback self-route)")?;
-        anyhow::ensure!(
-            status.success(),
-            "route add {family} -host {addr} via lo0 failed with {status}"
-        );
-    }
+    };
+    let _ = route("delete");
+    let status = route("add").context("run route add (loopback self-route)")?;
+    anyhow::ensure!(
+        status.success(),
+        "route add -inet6 -host {addr} via lo0 failed with {status}"
+    );
     Ok(())
 }
 

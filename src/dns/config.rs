@@ -114,7 +114,7 @@ impl std::fmt::Display for SearchDomain {
 }
 
 /// Render a list the way `resolv.conf` and `resolvconf` want it: space-separated.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", test))]
 fn join_domains(domains: &[SearchDomain]) -> String {
     domains
         .iter()
