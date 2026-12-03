@@ -189,12 +189,7 @@ async fn finish_up(
     controller: Option<ipc::EnrollmentTicket>,
 ) -> Result<()> {
     for setting in settings {
-        ipc_mutate(ipc::IpcMessage::ConfigSet {
-            key: setting.key,
-            value: setting.value,
-            replace: false,
-        })
-        .await?;
+        ipc_mutate(crate::config_set(setting.key, setting.value)).await?;
     }
     if let Some(ticket) = controller {
         ipc_enroll_controller(&ticket).await?;

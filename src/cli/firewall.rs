@@ -380,30 +380,14 @@ fn to_ipc(action: FirewallAction) -> Result<ipc::IpcMessage> {
             action
                 .parse::<firewall::Action>()
                 .map_err(anyhow::Error::msg)?;
-            ipc::IpcMessage::ConfigSet {
-                key: NodeKey::Firewall(FirewallKey::DefaultIn),
-                value: action,
-                replace: false,
-            }
+            crate::config_set(NodeKey::Firewall(FirewallKey::DefaultIn), action)
         }
         FirewallAction::Reject { state } => {
             parse_on_off(&state)?;
-            ipc::IpcMessage::ConfigSet {
-                key: NodeKey::Firewall(FirewallKey::Reject),
-                value: state,
-                replace: false,
-            }
+            crate::config_set(NodeKey::Firewall(FirewallKey::Reject), state)
         }
-        FirewallAction::On => ipc::IpcMessage::ConfigSet {
-            key: NodeKey::Firewall(FirewallKey::Enabled),
-            value: "on".to_string(),
-            replace: false,
-        },
-        FirewallAction::Off => ipc::IpcMessage::ConfigSet {
-            key: NodeKey::Firewall(FirewallKey::Enabled),
-            value: "off".to_string(),
-            replace: false,
-        },
+        FirewallAction::On => crate::config_set(NodeKey::Firewall(FirewallKey::Enabled), "on"),
+        FirewallAction::Off => crate::config_set(NodeKey::Firewall(FirewallKey::Enabled), "off"),
         FirewallAction::Accept { network } => ipc::IpcMessage::FirewallAccept { network },
         FirewallAction::Deny { network } => ipc::IpcMessage::FirewallDeny { network },
         FirewallAction::AutoAccept {
@@ -436,16 +420,8 @@ fn to_ipc(action: FirewallAction) -> Result<ipc::IpcMessage> {
 /// the configured port's passthrough and starts/stops the listener.
 fn ssh_to_ipc(action: SshAction) -> ipc::IpcMessage {
     match action {
-        SshAction::On => ipc::IpcMessage::ConfigSet {
-            key: NodeKey::Global(GlobalKey::Ssh),
-            value: "on".to_string(),
-            replace: false,
-        },
-        SshAction::Off => ipc::IpcMessage::ConfigSet {
-            key: NodeKey::Global(GlobalKey::Ssh),
-            value: "off".to_string(),
-            replace: false,
-        },
+        SshAction::On => crate::config_set(NodeKey::Global(GlobalKey::Ssh), "on"),
+        SshAction::Off => crate::config_set(NodeKey::Global(GlobalKey::Ssh), "off"),
         SshAction::Allow {
             network,
             peer,

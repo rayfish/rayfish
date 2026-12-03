@@ -475,27 +475,34 @@ pub(crate) async fn ipc_mutate(msg: ipc::IpcMessage) -> Result<()> {
     print_ok_reply(ipc_request(msg).await?)
 }
 
+/// A `ConfigSet` that merges `value` into the setting's current one.
+pub(crate) fn config_set(key: ipc::NodeKey, value: impl Into<String>) -> ipc::IpcMessage {
+    ipc::IpcMessage::ConfigSet {
+        key,
+        value: value.into(),
+        replace: false,
+    }
+}
+
 /// `ray mdns on|off|scan`. The two toggles are the `mdns` settings key under
 /// another name; `scan` is a read and goes its own way.
 async fn cmd_mdns(action: MdnsAction) -> Result<()> {
     if matches!(action, MdnsAction::Scan) {
         return ipc_lan_peers().await;
     }
-    ipc_mutate(ipc::IpcMessage::ConfigSet {
-        key: ipc::NodeKey::Global(ipc::GlobalKey::Mdns),
-        value: action.to_string(),
-        replace: false,
-    })
+    ipc_mutate(config_set(
+        ipc::NodeKey::Global(ipc::GlobalKey::Mdns),
+        action.to_string(),
+    ))
     .await
 }
 
 /// `ray dns on|off`: apply or remove Magic DNS without changing the data plane.
 async fn cmd_dns(action: DnsAction) -> Result<()> {
-    ipc_mutate(ipc::IpcMessage::ConfigSet {
-        key: ipc::NodeKey::Global(ipc::GlobalKey::Dns),
-        value: action.to_string(),
-        replace: false,
-    })
+    ipc_mutate(config_set(
+        ipc::NodeKey::Global(ipc::GlobalKey::Dns),
+        action.to_string(),
+    ))
     .await
 }
 
@@ -503,11 +510,10 @@ async fn cmd_dns(action: DnsAction) -> Result<()> {
 /// <on|off>`. The daemon persists it and reads it at startup, so the change
 /// takes effect on the next daemon restart.
 async fn cmd_auto_update(state: &str) -> Result<()> {
-    ipc_mutate(ipc::IpcMessage::ConfigSet {
-        key: ipc::NodeKey::Global(ipc::GlobalKey::AutoUpdate),
-        value: state.to_string(),
-        replace: false,
-    })
+    ipc_mutate(config_set(
+        ipc::NodeKey::Global(ipc::GlobalKey::AutoUpdate),
+        state.to_string(),
+    ))
     .await
 }
 

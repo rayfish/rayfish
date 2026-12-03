@@ -312,11 +312,10 @@ async fn config_row(key: NodeKey) -> Result<String> {
 /// Add or remove one peer in a peer-list setting (`file-auto-accept-peers`,
 /// `blocked`). The daemon resolves a hostname to its identity.
 pub(crate) async fn edit_peer_list(key: GlobalKey, peer: &str, remove: bool) -> Result<()> {
-    crate::ipc_mutate(ipc::IpcMessage::ConfigSet {
-        key: NodeKey::Global(key),
-        value: crate::config::settings::peer_list_edit(peer, remove)?,
-        replace: false,
-    })
+    crate::ipc_mutate(crate::config_set(
+        NodeKey::Global(key),
+        crate::config::settings::peer_list_edit(peer, remove)?,
+    ))
     .await
 }
 
@@ -415,11 +414,10 @@ pub(crate) async fn ipc_files(action: Option<FilesAction>) -> Result<()> {
                 if !std::path::Path::new(p).is_absolute() {
                     anyhow::bail!("download-dir must be an absolute path: {p}");
                 }
-                return crate::ipc_mutate(ipc::IpcMessage::ConfigSet {
-                    key: NodeKey::Global(GlobalKey::DownloadDir),
-                    value: p.clone(),
-                    replace: false,
-                })
+                return crate::ipc_mutate(crate::config_set(
+                    NodeKey::Global(GlobalKey::DownloadDir),
+                    p.clone(),
+                ))
                 .await;
             }
             let dir = config_row(NodeKey::Global(GlobalKey::DownloadDir)).await?;
@@ -439,11 +437,10 @@ pub(crate) async fn ipc_files(action: Option<FilesAction>) -> Result<()> {
                 let uid = crate::uid_for_user(u).ok_or_else(|| {
                     anyhow::anyhow!("unknown user '{u}' (pass a valid username or uid)")
                 })?;
-                return crate::ipc_mutate(ipc::IpcMessage::ConfigSet {
-                    key: NodeKey::Global(GlobalKey::DownloadUser),
-                    value: uid.to_string(),
-                    replace: false,
-                })
+                return crate::ipc_mutate(crate::config_set(
+                    NodeKey::Global(GlobalKey::DownloadUser),
+                    uid.to_string(),
+                ))
                 .await;
             }
             let uid = config_row(NodeKey::Global(GlobalKey::DownloadUser)).await?;
