@@ -1587,7 +1587,11 @@ async fn handle_ipc_client(
     } else {
         match host {
             IpcHost::Daemon => daemon.handle_request(req, peer_cred, fds).await,
-            _ => daemon.handle_authorized_request(req, peer_cred, fds).await,
+            IpcHost::PacketTunnel { .. } => {
+                daemon.handle_authorized_request(req, peer_cred, fds).await
+            }
+            #[cfg(all(target_os = "linux", feature = "desktop"))]
+            IpcHost::Rootless { .. } => daemon.handle_authorized_request(req, peer_cred, fds).await,
         }
     };
     let mut framed = ipc::framed(stream);
