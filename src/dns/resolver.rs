@@ -144,12 +144,6 @@ impl Resolver {
         self.defer_off_mesh.store(on, Ordering::Relaxed);
     }
 
-    /// Whether off-mesh names are being declined, for the callers that need to
-    /// know the forwarder is out of the path.
-    pub fn defers_off_mesh(&self) -> bool {
-        self.defer_off_mesh.load(Ordering::Relaxed)
-    }
-
     /// Whether a name outside `.ray` may be claimed. See [`Self::set_short_names`].
     pub fn short_names(&self) -> bool {
         self.short_names.load(Ordering::Relaxed)

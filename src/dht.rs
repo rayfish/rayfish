@@ -312,14 +312,6 @@ pub async fn resolve_network_packet(
     Ok(packet)
 }
 
-pub async fn resolve_network(
-    client: &PkarrClient,
-    network_pubkey: EndpointId,
-) -> Result<(blake3::Hash, Vec<EndpointId>)> {
-    let packet = resolve_network_packet(client, network_pubkey).await?;
-    decode_network_record(&packet)
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
