@@ -396,26 +396,40 @@ fn decline_path() -> Option<PathBuf> {
         .map(|dir| dir.join("file-decisions.json"))
 }
 
-fn load_declines() -> Vec<FileDecision> {
-    let Some(path) = decline_path() else {
+/// Read a JSON list saved by [`save_json_list`], capped at [`MAX_PENDING_FILES`].
+/// A missing file is empty; any other failure is logged as `could not {action}`
+/// and also reads as empty.
+fn load_json_list<T: serde::de::DeserializeOwned>(path: Option<PathBuf>, action: &str) -> Vec<T> {
+    let Some(path) = path else {
         return Vec::new();
     };
-    match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice::<Vec<FileDecision>>(&bytes)
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice::<Vec<T>>(&bytes)
             .map(|mut entries| {
                 entries.truncate(MAX_PENDING_FILES);
                 entries
             })
             .unwrap_or_else(|error| {
-                tracing::warn!(%error, "could not read file declines");
+                tracing::warn!(%error, "could not {action}");
                 Vec::new()
             }),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(error) => {
-            tracing::warn!(%error, "could not read file declines");
+            tracing::warn!(%error, "could not {action}");
             Vec::new()
         }
     }
+}
+
+/// Write `entries` as root-only JSON at `path` (atomic, via `config::write_file`).
+fn save_json_list<T: Serialize>(path: Option<PathBuf>, entries: &[T]) -> Result<(), String> {
+    let path = path.ok_or_else(|| "cannot resolve config directory".to_string())?;
+    let bytes = serde_json::to_vec(entries).map_err(|error| error.to_string())?;
+    config::write_file(&path, &bytes, true).map_err(|error| error.to_string())
+}
+
+fn load_declines() -> Vec<FileDecision> {
+    load_json_list(decline_path(), "read file declines")
 }
 
 /// An outbound send waiting for its peer. Persisted (JSON, in the config dir)
@@ -478,25 +492,7 @@ fn pending_files_path() -> Option<PathBuf> {
 }
 
 fn load_pending_files() -> Vec<PendingFile> {
-    let Some(path) = pending_files_path() else {
-        return Vec::new();
-    };
-    match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice::<Vec<PendingFile>>(&bytes)
-            .map(|mut files| {
-                files.truncate(MAX_PENDING_FILES);
-                files
-            })
-            .unwrap_or_else(|error| {
-                tracing::warn!(%error, "could not load pending files");
-                Vec::new()
-            }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => {
-            tracing::warn!(%error, "could not load pending files");
-            Vec::new()
-        }
-    }
+    load_json_list(pending_files_path(), "load pending files")
 }
 
 /// Save that accepted receive `offer_id` is about to be renamed to `name`,
@@ -526,9 +522,7 @@ fn note_saving_as(
 }
 
 fn save_pending_files(pending: &[PendingFile]) -> Result<(), String> {
-    let path = pending_files_path().ok_or_else(|| "cannot resolve config directory".to_string())?;
-    let bytes = serde_json::to_vec(pending).map_err(|error| error.to_string())?;
-    config::write_file(&path, &bytes, true).map_err(|error| error.to_string())
+    save_json_list(pending_files_path(), pending)
 }
 
 /// An open pairing session: the secret the ticket carries, and when it opened.
@@ -1133,11 +1127,6 @@ impl FileService {
         out.sync_all().await?;
         drop(out);
         Ok(Written { staged, dir })
-    }
-
-    /// This device's pairing cert, as the registry currently holds it.
-    fn current_device_cert(&self) -> Option<control::DeviceCert> {
-        self.registry.current_device_cert()
     }
 
     /// `ray pair list`: enumerate this user's other paired devices as roster
@@ -1752,10 +1741,8 @@ impl FileService {
     }
 
     fn persist_outbox(&self) -> Result<(), String> {
-        let path = outbox_path().ok_or_else(|| "cannot resolve config directory".to_string())?;
         let entries = self.outbox.lock().unwrap();
-        let bytes = serde_json::to_vec(&*entries).map_err(|error| error.to_string())?;
-        config::write_file(&path, &bytes, true).map_err(|error| error.to_string())
+        save_json_list(outbox_path(), &entries)
     }
 
     /// List pending file offers awaiting `ray files accept`, tagging each with
@@ -1893,10 +1880,8 @@ impl FileService {
     }
 
     fn save_declines(&self) -> Result<(), String> {
-        let path = decline_path().ok_or_else(|| "cannot resolve config directory".to_string())?;
         let entries = self.declines.lock().unwrap();
-        let bytes = serde_json::to_vec(&*entries).map_err(|error| error.to_string())?;
-        config::write_file(&path, &bytes, true).map_err(|error| error.to_string())
+        save_json_list(decline_path(), &entries)
     }
 
     /// Sweep the queued file offers, accepting any that now qualify. Called
@@ -1919,20 +1904,16 @@ impl FileService {
     /// its own) may mint device certs; a secondary is refused so a new device
     /// can't be bound to the wrong identity.
     pub(crate) fn start_pairing(&self) -> OpResult<String> {
-        if self.current_device_cert().is_some() {
+        if self.registry.current_device_cert().is_some() {
             return op_err(
-                "this device is already paired; add new devices from your primary device"
-                    .to_string(),
+                "this device is already paired; add new devices from your primary device",
             );
         }
 
         let secret: [u8; 32] = rand::random();
 
         let endpoint_id = self.transport.endpoint.id();
-        let mut ticket_bytes = Vec::with_capacity(64);
-        ticket_bytes.extend_from_slice(endpoint_id.as_bytes());
-        ticket_bytes.extend_from_slice(&secret);
-        let ticket = bs58::encode(&ticket_bytes).into_string();
+        let ticket = control::encode_pairing_ticket(endpoint_id, &secret);
 
         *self.pairing_secret.lock().unwrap() = Some(PairingSession {
             secret,
