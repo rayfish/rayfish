@@ -811,10 +811,7 @@ pub(crate) async fn ipc_apply(
         let resolve = |identity: &str| -> Vec<String> {
             resolve_identity_hosts(&status_networks, net_name, &self_id, identity)
         };
-        let current = joined_hostnames(&status_networks, net_name)
-            .into_iter()
-            .map(|hostname| hostname.parse())
-            .collect::<Result<HashSet<ipc::MachineHostname>, _>>()?;
+        let current = current_hostnames(&status_networks, net_name)?;
         let (efw, empty_aliases) =
             apply::expand_firewall(fw, &net_aliases, &spec.groups, &resolve, &current)?;
         deliveries.extend(planned_deliveries(net_name, &net_aliases, &empty_aliases));
@@ -856,7 +853,7 @@ pub(crate) async fn ipc_apply(
             );
             if let Err(e) = ipc_apply_create(net_name).await {
                 network_failures = true;
-                eprintln!("{}  create failed: {e}", style::red("  !"));
+                warn_line(format_args!("create failed: {e}"));
                 continue;
             }
         } else {
@@ -880,21 +877,18 @@ pub(crate) async fn ipc_apply(
                 Ok(msg) => println!("{}   {msg}", style::faint("→")),
                 Err(e) => {
                     network_failures = true;
-                    eprintln!("{}   suggest failed: {e}", style::red("  !"));
+                    warn_line(format_args!(" suggest failed: {e}"));
                 }
             },
             Err(e) => {
                 network_failures = true;
-                eprintln!("{}   suggest skipped: {e:#}", style::red("  !"));
+                warn_line(format_args!(" suggest skipped: {e:#}"));
             }
         }
 
         // Reconcile this network's concrete hostnames against both the
         // coordinator roster and each online managed machine's own state.
-        let current: HashSet<ipc::MachineHostname> = joined_hostnames(&status_networks, net_name)
-            .into_iter()
-            .map(|hostname| hostname.parse())
-            .collect::<std::result::Result<_, _>>()?;
+        let current = current_hostnames(&status_networks, net_name)?;
         let status_network = status_networks
             .iter()
             .find(|network| network.name == *net_name);
@@ -921,10 +915,9 @@ pub(crate) async fn ipc_apply(
                         println!("{}  {message}", style::faint("managed:"));
                     }
                     Err(error) => {
-                        eprintln!(
-                            "{}  {net_name}: failed to join managed machine '{host}': {error}",
-                            style::red("  !")
-                        );
+                        warn_line(format_args!(
+                            "{net_name}: failed to join managed machine '{host}': {error}"
+                        ));
                         missing_hosts.push((net_name.clone(), host.to_string()));
                     }
                 }
@@ -949,10 +942,9 @@ pub(crate) async fn ipc_apply(
                     Ok(message) => println!("{}  {message}", style::faint("managed:")),
                     Err(error) => {
                         removal_failures = true;
-                        eprintln!(
-                            "{}  {net_name}: failed to remove managed machine '{host}': {error}",
-                            style::red("  !")
-                        );
+                        warn_line(format_args!(
+                            "{net_name}: failed to remove managed machine '{host}': {error}"
+                        ));
                     }
                 }
             } else {
@@ -963,44 +955,28 @@ pub(crate) async fn ipc_apply(
                         .find(|peer| peer.hostname.as_deref() == Some(host.as_ref()))
                 });
                 if let Some(peer) = peer {
-                    match ipc_request(ipc::IpcMessage::Kick {
+                    let reply = ipc_request(ipc::IpcMessage::Kick {
                         network: net_name.clone(),
                         peer: peer.endpoint_id.to_string(),
                         confirm: true,
                     })
-                    .await
-                    {
-                        Ok(ipc::IpcMessage::Ok { message }) => {
-                            println!("{}  {message}", style::faint("kicked:"));
-                        }
-                        Ok(ipc::IpcMessage::Error { message }) => {
+                    .await;
+                    match reply_message(
+                        reply,
+                        &format!("failed to kick '{host}'"),
+                        &format!("kick response for '{host}'"),
+                    ) {
+                        Ok(message) => println!("{}  {message}", style::faint("kicked:")),
+                        Err(failure) => {
                             removal_failures = true;
-                            eprintln!(
-                                "{}  {net_name}: failed to kick '{host}': {message}",
-                                style::red("  !")
-                            );
-                        }
-                        Ok(other) => {
-                            removal_failures = true;
-                            eprintln!(
-                                "{}  {net_name}: unexpected kick response for '{host}': {other:?}",
-                                style::red("  !")
-                            );
-                        }
-                        Err(error) => {
-                            removal_failures = true;
-                            eprintln!(
-                                "{}  {net_name}: failed to kick '{host}': {error}",
-                                style::red("  !")
-                            );
+                            warn_line(format_args!("{net_name}: {failure}"));
                         }
                     }
                 } else {
                     removal_failures = true;
-                    eprintln!(
-                        "{}  {net_name}: host '{host}' is not in the roster and is not controlled",
-                        style::red("  !")
-                    );
+                    warn_line(format_args!(
+                        "{net_name}: host '{host}' is not in the roster and is not controlled"
+                    ));
                 }
             }
         }
@@ -1018,10 +994,9 @@ pub(crate) async fn ipc_apply(
             else {
                 if !grants.is_empty() {
                     ssh_failures = true;
-                    eprintln!(
-                        "{}  {net_name}: SSH grants for '{host}' need a controlled machine",
-                        style::red("  !")
-                    );
+                    warn_line(format_args!(
+                        "{net_name}: SSH grants for '{host}' need a controlled machine"
+                    ));
                 }
                 continue;
             };
@@ -1031,32 +1006,20 @@ pub(crate) async fn ipc_apply(
                 network: ipc::NetworkName::new(net_name.clone()),
                 grants,
             };
-            match ipc_request(request).await {
-                Ok(ipc::IpcMessage::Ok { message }) => {
+            let reply = ipc_request(request).await;
+            match reply_message(
+                reply,
+                &format!("SSH apply failed on '{host}'"),
+                &format!("SSH apply response for '{host}'"),
+            ) {
+                Ok(message) => {
                     if has_grants {
                         println!("{}  {message}", style::faint("managed:"));
                     }
                 }
-                Ok(ipc::IpcMessage::Error { message }) => {
+                Err(failure) => {
                     ssh_failures |= has_grants;
-                    eprintln!(
-                        "{}  {net_name}: SSH apply failed on '{host}': {message}",
-                        style::red("  !")
-                    );
-                }
-                Ok(other) => {
-                    ssh_failures |= has_grants;
-                    eprintln!(
-                        "{}  {net_name}: unexpected SSH apply response for '{host}': {other:?}",
-                        style::red("  !")
-                    );
-                }
-                Err(error) => {
-                    ssh_failures |= has_grants;
-                    eprintln!(
-                        "{}  {net_name}: SSH apply failed on '{host}': {error}",
-                        style::red("  !")
-                    );
+                    warn_line(format_args!("{net_name}: {failure}"));
                 }
             }
         }
@@ -1221,6 +1184,38 @@ async fn deliver_invitations(deliveries: &[PlannedDelivery]) -> bool {
     failed
 }
 
+/// The `Ok` message of a reply, or the failure text: `failed` introduces a
+/// daemon error or transport failure, `what` names the request in the text for
+/// a reply of the wrong kind ("unexpected {what}: ...").
+fn reply_message(
+    reply: Result<ipc::IpcMessage>,
+    failed: &str,
+    what: &str,
+) -> std::result::Result<String, String> {
+    match reply {
+        Ok(ipc::IpcMessage::Ok { message }) => Ok(message),
+        Ok(ipc::IpcMessage::Error { message }) => Err(format!("{failed}: {message}")),
+        Ok(other) => Err(format!("unexpected {what}: {other:?}")),
+        Err(error) => Err(format!("{failed}: {error}")),
+    }
+}
+
+/// A red `!` line on stderr.
+fn warn_line(message: impl std::fmt::Display) {
+    eprintln!("{}  {message}", style::red("  !"));
+}
+
+/// The hostnames joined to `network`, as validated machine hostnames.
+fn current_hostnames(
+    networks: &[ipc::NetworkStatus],
+    network: &str,
+) -> Result<HashSet<ipc::MachineHostname>> {
+    Ok(joined_hostnames(networks, network)
+        .into_iter()
+        .map(|hostname| hostname.parse())
+        .collect::<std::result::Result<_, _>>()?)
+}
+
 /// The dry-run report. Sends nothing: no join, leave, or invitation.
 fn render_apply_dry_run(
     expanded: &apply::DeploySpec,
@@ -1239,10 +1234,7 @@ fn render_apply_dry_run(
     writeln!(out, "{}", style::bold("Membership diff:"))?;
     let mut changes = 0usize;
     for (network_name, firewall) in &expanded.networks {
-        let current: HashSet<ipc::MachineHostname> = joined_hostnames(networks, network_name)
-            .into_iter()
-            .map(|hostname| hostname.parse())
-            .collect::<std::result::Result<_, _>>()?;
+        let current = current_hostnames(networks, network_name)?;
         let status_network = networks
             .iter()
             .find(|network| network.name == *network_name);
