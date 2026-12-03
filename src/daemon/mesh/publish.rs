@@ -109,22 +109,19 @@ pub(crate) async fn snapshot_is_publishable(
     network: &str,
     hash: blake3::Hash,
 ) -> bool {
-    let publishable_generation = {
+    {
         let live = state.read().unwrap();
         if live.destroyed {
             return false;
-        } else if live.converged_hash != Some(hash) {
-            tracing::warn!(network, %hash, "not publishing a group snapshot that differs from live state");
-            false
-        } else if live.unconfirmed_durable_hash.is_some() {
-            tracing::warn!(network, %hash, "not publishing a group snapshot before its durability retry succeeds");
-            false
-        } else {
-            true
         }
-    };
-    if !publishable_generation {
-        return false;
+        if live.converged_hash != Some(hash) {
+            tracing::warn!(network, %hash, "not publishing a group snapshot that differs from live state");
+            return false;
+        }
+        if live.unconfirmed_durable_hash.is_some() {
+            tracing::warn!(network, %hash, "not publishing a group snapshot before its durability retry succeeds");
+            return false;
+        }
     }
     let hash_is_persisted = config::load_network(network)
         .ok()
@@ -238,13 +235,18 @@ pub(crate) fn pending_authored_group_hash(
     (net.last_group_hash == Some(converged) && !net.last_group_hash_published).then_some(converged)
 }
 
+/// Whether `retry` still holds back an attempt for `hash` at `now`.
+fn retry_pending(retry: Option<(blake3::Hash, Instant)>, hash: blake3::Hash, now: Instant) -> bool {
+    retry.is_some_and(|(retry_hash, deadline)| retry_hash == hash && now < deadline)
+}
+
 fn attempt_is_due(
     hash: blake3::Hash,
     last_publish: Option<(blake3::Hash, Instant)>,
     retry: Option<(blake3::Hash, Instant)>,
     now: Instant,
 ) -> bool {
-    if retry.is_some_and(|(retry_hash, deadline)| retry_hash == hash && now < deadline) {
+    if retry_pending(retry, hash, now) {
         return false;
     }
     last_publish.is_none_or(|(last_hash, published_at)| {
@@ -325,9 +327,7 @@ pub(crate) fn spawn_network_publisher(
                 continue;
             }
             let due = target.is_some_and(|hash| {
-                let retry_blocked = retry
-                    .is_some_and(|(retry_hash, deadline)| retry_hash == hash && now < deadline);
-                !retry_blocked
+                !retry_pending(retry, hash, now)
                     && (needs_persistence.is_some()
                         || attempt_is_due(hash, last_publish, retry, now))
             });
@@ -394,11 +394,7 @@ pub(crate) fn spawn_network_publisher(
                     && attempt_is_due(hash, last_publish, retry, Instant::now())
                 {
                     if snapshot_is_publishable(&blob_store, &state, &network_name, hash).await {
-                        let mut seed_peers: Vec<EndpointId> = peers
-                            .peers_for_network(&network_name)
-                            .into_iter()
-                            .map(|(id, _)| id)
-                            .collect();
+                        let mut seed_peers = network_peer_ids(&peers, &network_name);
                         seed_peers.push(endpoint_id);
                         seed_peers.sort();
                         seed_peers.dedup();

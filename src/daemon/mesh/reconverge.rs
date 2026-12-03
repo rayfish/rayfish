@@ -134,6 +134,15 @@ pub(crate) async fn resolve_signed(
     SignedGroupRecord::from_packet(&packet).ok()
 }
 
+/// Every peer currently connected on `network`.
+pub(crate) fn network_peer_ids(peers: &PeerTable, network: &str) -> Vec<EndpointId> {
+    peers
+        .peers_for_network(network)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect()
+}
+
 /// Fetch the group blob for `signed` from any connected peer or seed, and verify
 /// its bytes against `signed`. Returns the verified blob, or `None` if no source
 /// could serve a blob matching the signed hash. The blob is content-addressed by
@@ -158,11 +167,7 @@ pub(crate) async fn fetch_verified_blob(
     seeds: &[EndpointId],
 ) -> Option<crate::membership::GroupBlob> {
     let blob_hash = iroh_blobs::Hash::from_bytes(*signed.as_bytes());
-    let mut peer_ids: Vec<EndpointId> = peers
-        .peers_for_network(network_name)
-        .into_iter()
-        .map(|(id, _)| id)
-        .collect();
+    let mut peer_ids = network_peer_ids(peers, network_name);
     peer_ids.extend_from_slice(seeds);
     peer_ids.sort();
     peer_ids.dedup();
