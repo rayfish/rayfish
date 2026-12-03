@@ -15,7 +15,6 @@ object Rf {
     val Faint = Color(0xFF71717A)       // zinc-500
     val Rose400 = Color(0xFFFB7185)
     val Rose500 = Color(0xFFF43F5E)
-    val Rose600 = Color(0xFFE11D48)
     val Emerald = Color(0xFF34D399)     // emerald-400
     val Amber = Color(0xFFFBBF24)       // amber-400: idle, reachable but not connected
     val OnPrimary = Color(0xFF18181B)   // text on white pills

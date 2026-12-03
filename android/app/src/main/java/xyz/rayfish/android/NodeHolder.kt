@@ -196,14 +196,10 @@ object NodeHolder {
     }
 
     fun isAutoAcceptOwnDevices(context: Context): Boolean =
-        context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_AUTO_ACCEPT_OWN, true)
+        prefs(context).getBoolean(KEY_AUTO_ACCEPT_OWN, true)
 
     fun setAutoAcceptOwnDevices(context: Context, value: Boolean) {
-        context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit().putBoolean(KEY_AUTO_ACCEPT_OWN, value).apply()
+        prefs(context).edit().putBoolean(KEY_AUTO_ACCEPT_OWN, value).apply()
         FileStatusMonitor.request()
     }
 
@@ -218,14 +214,10 @@ object NodeHolder {
     }
 
     fun isCrashReportingEnabled(context: Context): Boolean =
-        context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_CRASH_REPORTING, true)
+        prefs(context).getBoolean(KEY_CRASH_REPORTING, true)
 
     fun setCrashReportingEnabled(context: Context, value: Boolean) {
-        context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit().putBoolean(KEY_CRASH_REPORTING, value).apply()
+        prefs(context).edit().putBoolean(KEY_CRASH_REPORTING, value).apply()
     }
 
     /**
@@ -235,21 +227,16 @@ object NodeHolder {
      */
     fun isPeriodicDiagnosticsEnabled(context: Context): Boolean =
         isCrashReportingEnabled(context) &&
-            context.applicationContext
-                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .getBoolean(KEY_PERIODIC_DIAGNOSTICS, false)
+            prefs(context).getBoolean(KEY_PERIODIC_DIAGNOSTICS, false)
 
     fun setPeriodicDiagnosticsEnabled(context: Context, value: Boolean) {
-        context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit().putBoolean(KEY_PERIODIC_DIAGNOSTICS, value).apply()
+        prefs(context).edit().putBoolean(KEY_PERIODIC_DIAGNOSTICS, value).apply()
     }
 
     /** Stable random id for this install, minted once and persisted. Tags every
      * diagnostics event so a device's events group together in Sentry. */
     fun installId(context: Context): String {
-        val prefs = context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prefs = prefs(context)
         prefs.getString(KEY_INSTALL_ID, null)?.let { return it }
         val id = java.util.UUID.randomUUID().toString()
         prefs.edit().putString(KEY_INSTALL_ID, id).apply()

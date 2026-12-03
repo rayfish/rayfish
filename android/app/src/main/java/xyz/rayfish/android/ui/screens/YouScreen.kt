@@ -26,6 +26,7 @@ import xyz.rayfish.android.Telemetry
 import xyz.rayfish.android.ui.components.*
 import xyz.rayfish.android.ui.qr.rememberQrScanner
 import xyz.rayfish.android.ui.theme.*
+import xyz.rayfish.android.ui.ioCall
 import xyz.rayfish.android.ui.userMessage
 
 @Composable
@@ -273,12 +274,9 @@ fun YouScreen(
             confirmButton = {
                 TextButton(onClick = {
                     confirmUnpair = false
-                    scope.launch {
-                        try {
-                            withContext(Dispatchers.IO) { NodeHolder.get(context).unpair() }
-                            paired = false
-                            onToast(context.getString(R.string.toast_unpaired)); onChanged()
-                        } catch (t: Throwable) { onToast(context.getString(R.string.error_unpair_failed, t.userMessage)) }
+                    scope.ioCall(context, onToast, R.string.error_unpair_failed, call = { unpair() }) {
+                        paired = false
+                        onToast(context.getString(R.string.toast_unpaired)); onChanged()
                     }
                 }) { Text(stringResource(R.string.action_unpair), color = Rf.Rose400, fontFamily = Chakra, fontWeight = FontWeight.SemiBold) }
             },

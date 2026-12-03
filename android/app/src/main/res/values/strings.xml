@@ -39,15 +39,12 @@
     <string name="action_copied">Copied</string>
     <string name="action_copy_failed">Copy failed</string>
     <string name="action_reject">Reject</string>
-    <string name="action_done">Done!</string>
 
     <!-- Common labels -->
     <string name="label_this_device">This device</string>
-    <string name="label_ipv6">IPv6</string>
     <string name="label_node_id">Node ID</string>
     <string name="label_networks">Networks</string>
     <string name="label_hostname">Hostname</string>
-    <string name="label_notifications">Notifications</string>
     <string name="label_peers">Peers</string>
     <string name="label_firewall">Firewall</string>
     <string name="label_about">About</string>
@@ -71,17 +68,13 @@
     <string name="status_offline">offline</string>
     <string name="status_starting">Starting</string>
     <string name="status_starting_ellipsis">Starting…</string>
-    <string name="status_disconnected">Disconnected</string>
-    <string name="status_stopped">stopped</string>
     <string name="status_connecting_ellipsis">connecting…</string>
     <string name="status_not_connected">not connected</string>
     <string name="status_not_connected_reason">not connected · %1$s</string>
 
     <!-- Home -->
-    <string name="tunnel_running">running · this device %s</string>
     <string name="home_file_from">file · %1$s · from %2$s</string>
     <string name="home_waiting_for_peer">waiting for %1$s · %2$s</string>
-    <string name="home_sending_to_peer">sending to %1$s · %2$s</string>
     <string name="home_connect_request">connect request · %1$s · %2$ds</string>
     <string name="home_join_request">wants to join %1$s · %2$s</string>
     <plurals name="status_connected_networks">
@@ -106,7 +99,6 @@
     <string name="qr_pairing_title">Show this to your other device</string>
     <string name="clipboard_code">Rayfish code</string>
     <string name="clipboard_address">address</string>
-    <string name="clipboard_peer">peer</string>
     <plurals name="network_peers_online">
         <item quantity="one">%d online</item>
         <item quantity="other">%d online</item>
@@ -127,7 +119,6 @@
     <string name="leave_title">Leave %s?</string>
     <string name="leave_body">You\'ll lose your address and stop reaching its peers. You can rejoin later with an invite.</string>
     <string name="hostname_on">Hostname on %s</string>
-    <string name="peer_row_meta">%1$s · %2$s</string>
     <string name="peer_unknown" translatable="false">?</string>
     <string name="fw_rule_with_port">%1$s %2$s:%3$s</string>
     <string name="fw_rule_any_port">%1$s %2$s</string>

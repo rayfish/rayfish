@@ -34,14 +34,11 @@
     <string name="action_copied">已复制</string>
     <string name="action_copy_failed">复制失败</string>
     <string name="action_reject">拒绝</string>
-    <string name="action_done">完成！</string>
 
     <string name="label_this_device">此设备</string>
-    <string name="label_ipv6">IPv6</string>
     <string name="label_node_id">节点 ID</string>
     <string name="label_networks">网络</string>
     <string name="label_hostname">主机名</string>
-    <string name="label_notifications">通知</string>
     <string name="label_peers">节点</string>
     <string name="label_firewall">防火墙</string>
     <string name="label_about">关于</string>
@@ -65,16 +62,12 @@
     <string name="status_offline">离线</string>
     <string name="status_starting">正在启动</string>
     <string name="status_starting_ellipsis">正在启动…</string>
-    <string name="status_disconnected">已断开</string>
-    <string name="status_stopped">已停止</string>
     <string name="status_connecting_ellipsis">正在连接…</string>
     <string name="status_not_connected">未连接</string>
     <string name="status_not_connected_reason">未连接 · %1$s</string>
 
-    <string name="tunnel_running">运行中 · 此设备 %s</string>
     <string name="home_file_from">文件 · %1$s · 来自 %2$s</string>
     <string name="home_waiting_for_peer">等待 %1$s · %2$s</string>
-    <string name="home_sending_to_peer">正在发送给 %1$s · %2$s</string>
     <string name="home_connect_request">连接请求 · %1$s · %2$d 秒</string>
     <string name="home_join_request">想加入 %1$s · %2$s</string>
     <plurals name="status_connected_networks">
@@ -96,7 +89,6 @@
     <string name="qr_pairing_title">请给另一台设备扫描</string>
     <string name="clipboard_code">Rayfish 代码</string>
     <string name="clipboard_address">地址</string>
-    <string name="clipboard_peer">节点</string>
     <plurals name="network_peers_online">
         <item quantity="other">%d 个在线</item>
     </plurals>
@@ -114,7 +106,6 @@
     <string name="leave_title">离开 %s？</string>
     <string name="leave_body">你会失去这个地址，也无法再连到其中的节点。之后可以用邀请重新加入。</string>
     <string name="hostname_on">%s 上的主机名</string>
-    <string name="peer_row_meta">%1$s · %2$s</string>
     <string name="fw_rule_with_port">%1$s %2$s:%3$s</string>
     <string name="fw_rule_any_port">%1$s %2$s</string>
     <string name="fw_toggle_edit">%s ✎</string>

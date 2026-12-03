@@ -14,7 +14,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -31,6 +30,7 @@ import xyz.rayfish.android.R
 import xyz.rayfish.android.isActive
 import xyz.rayfish.android.ui.components.*
 import xyz.rayfish.android.ui.theme.*
+import xyz.rayfish.android.ui.ioCall
 import xyz.rayfish.android.ui.userMessage
 
 @Composable
@@ -155,19 +155,17 @@ fun NetworkDetailScreen(
                         pendingCount = pendingCount,
                         peers = detail.peers,
                         onAccept = {
-                            scope.launch {
-                                try {
-                                    withContext(Dispatchers.IO) { NodeHolder.get(context).firewallAcceptSuggestions(detail.name) }
-                                    reloadFirewall(); onChanged(); onToast(context.getString(R.string.toast_suggestions_accepted))
-                                } catch (t: Throwable) { onToast(context.getString(R.string.error_failed, t.userMessage)) }
+                            scope.ioCall(context, onToast, call = { firewallAcceptSuggestions(detail.name) }) {
+                                reloadFirewall()
+                                onChanged()
+                                onToast(context.getString(R.string.toast_suggestions_accepted))
                             }
                         },
                         onDismiss = {
-                            scope.launch {
-                                try {
-                                    withContext(Dispatchers.IO) { NodeHolder.get(context).firewallDenySuggestions(detail.name) }
-                                    reloadFirewall(); onChanged(); onToast(context.getString(R.string.toast_suggestions_dismissed))
-                                } catch (t: Throwable) { onToast(context.getString(R.string.error_failed, t.userMessage)) }
+                            scope.ioCall(context, onToast, call = { firewallDenySuggestions(detail.name) }) {
+                                reloadFirewall()
+                                onChanged()
+                                onToast(context.getString(R.string.toast_suggestions_dismissed))
                             }
                         },
                     )
@@ -184,11 +182,9 @@ fun NetworkDetailScreen(
                         rule = r,
                         peers = detail.peers,
                         onRemove = {
-                            scope.launch {
-                                try {
-                                    withContext(Dispatchers.IO) { NodeHolder.get(context).firewallRemove(globalIndex.toUInt()) }
-                                    reloadFirewall(); onToast(context.getString(R.string.toast_rule_removed))
-                                } catch (t: Throwable) { onToast(context.getString(R.string.error_remove_failed, t.userMessage)) }
+                            scope.ioCall(context, onToast, R.string.error_remove_failed, call = { firewallRemove(globalIndex.toUInt()) }) {
+                                reloadFirewall()
+                                onToast(context.getString(R.string.toast_rule_removed))
                             }
                         },
                     )
@@ -212,21 +208,14 @@ fun NetworkDetailScreen(
                             modifier = Modifier.padding(top = 2.dp),
                         )
                     }
-                    Switch(
+                    RayfishSwitch(
                         checked = autoAccept,
                         onCheckedChange = { enabled ->
-                            scope.launch {
-                                try {
-                                    withContext(Dispatchers.IO) { NodeHolder.get(context).setNetworkFirewallAutoAccept(detail.name, enabled) }
-                                    reloadFirewall(); onChanged()
-                                } catch (t: Throwable) { onToast(context.getString(R.string.error_failed, t.userMessage)) }
+                            scope.ioCall(context, onToast, call = { setNetworkFirewallAutoAccept(detail.name, enabled) }) {
+                                reloadFirewall()
+                                onChanged()
                             }
                         },
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = Color.White, checkedTrackColor = Rf.Emerald,
-                            uncheckedThumbColor = Color.White, uncheckedTrackColor = Rf.Faint,
-                            checkedBorderColor = Color.Transparent, uncheckedBorderColor = Color.Transparent,
-                        ),
                     )
                 }
                 Row(
@@ -278,11 +267,10 @@ fun NetworkDetailScreen(
             confirmButton = {
                 TextButton(onClick = {
                     val h = hostnameInput.trim()
-                    scope.launch {
-                        try {
-                            withContext(Dispatchers.IO) { NodeHolder.get(context).setHostname(detail.name, h) }
-                            onToast(context.getString(R.string.toast_hostname_set)); onChanged(); editing = false
-                        } catch (t: Throwable) { onToast(context.getString(R.string.error_invalid_hostname, t.userMessage)) }
+                    scope.ioCall(context, onToast, R.string.error_invalid_hostname, call = { setHostname(detail.name, h) }) {
+                        onToast(context.getString(R.string.toast_hostname_set))
+                        onChanged()
+                        editing = false
                     }
                 }) { Text(stringResource(R.string.action_save), color = Rf.Rose400, fontFamily = Chakra, fontWeight = FontWeight.SemiBold) }
             },
@@ -319,15 +307,10 @@ fun NetworkDetailScreen(
             onDismiss = { movingGroup = false },
             onSelectGroup = { targetGroup ->
                 movingGroup = false
-                scope.launch {
-                    try {
-                        withContext(Dispatchers.IO) { NodeHolder.get(context).setNetworkGroup(detail.name, targetGroup) }
-                        onChanged()
-                        if (targetGroup == null) onToast(context.getString(R.string.toast_network_ungrouped, detail.name))
-                        else onToast(context.getString(R.string.toast_network_moved, detail.name, targetGroup))
-                    } catch (t: Throwable) {
-                        onToast(context.getString(R.string.error_failed, t.userMessage))
-                    }
+                scope.ioCall(context, onToast, call = { setNetworkGroup(detail.name, targetGroup) }) {
+                    onChanged()
+                    if (targetGroup == null) onToast(context.getString(R.string.toast_network_ungrouped, detail.name))
+                    else onToast(context.getString(R.string.toast_network_moved, detail.name, targetGroup))
                 }
             },
             onCreateAndMove = { newGroup ->

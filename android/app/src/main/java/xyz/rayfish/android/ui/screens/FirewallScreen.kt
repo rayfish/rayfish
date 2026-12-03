@@ -16,7 +16,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -35,6 +34,7 @@ import xyz.rayfish.android.NodeHolder
 import xyz.rayfish.android.R
 import xyz.rayfish.android.ui.components.*
 import xyz.rayfish.android.ui.theme.*
+import xyz.rayfish.android.ui.ioCall
 import xyz.rayfish.android.ui.userMessage
 
 /** True when a firewall rule applies across all networks or to an inactive/removed network. */
@@ -84,41 +84,26 @@ fun FirewallScreen(
     val allPeers = remember(nets) { nets.flatMap { it.peers }.distinctBy { it.nodeId } }
 
     fun setInboundDefault(next: String) {
-        scope.launch {
-            try {
-                withContext(Dispatchers.IO) { NodeHolder.get(context).firewallSetDefaultInbound(next) }
-                reloadFirewall()
-                onChanged()
-                onToast(context.getString(R.string.toast_inbound_default, next))
-            } catch (t: Throwable) {
-                onToast(context.getString(R.string.error_failed, t.userMessage))
-            }
+        scope.ioCall(context, onToast, call = { firewallSetDefaultInbound(next) }) {
+            reloadFirewall()
+            onChanged()
+            onToast(context.getString(R.string.toast_inbound_default, next))
         }
     }
 
     fun setOutboundDefault(next: String) {
-        scope.launch {
-            try {
-                withContext(Dispatchers.IO) { NodeHolder.get(context).firewallSetDefaultOutbound(next) }
-                reloadFirewall()
-                onChanged()
-                onToast(context.getString(R.string.toast_outbound_default, next))
-            } catch (t: Throwable) {
-                onToast(context.getString(R.string.error_failed, t.userMessage))
-            }
+        scope.ioCall(context, onToast, call = { firewallSetDefaultOutbound(next) }) {
+            reloadFirewall()
+            onChanged()
+            onToast(context.getString(R.string.toast_outbound_default, next))
         }
     }
 
     fun setEnabled(enabled: Boolean) {
-        scope.launch {
-            try {
-                withContext(Dispatchers.IO) { NodeHolder.get(context).firewallSetEnabled(enabled) }
-                reloadFirewall()
-                onChanged()
-                onToast(context.getString(if (enabled) R.string.toast_fw_enabled else R.string.toast_fw_paused))
-            } catch (t: Throwable) {
-                onToast(context.getString(R.string.error_failed, t.userMessage))
-            }
+        scope.ioCall(context, onToast, call = { firewallSetEnabled(enabled) }) {
+            reloadFirewall()
+            onChanged()
+            onToast(context.getString(if (enabled) R.string.toast_fw_enabled else R.string.toast_fw_paused))
         }
     }
 
@@ -183,14 +168,9 @@ fun FirewallScreen(
                             modifier = Modifier.padding(top = 2.dp),
                         )
                     }
-                    Switch(
+                    RayfishSwitch(
                         checked = !fw.disabled,
                         onCheckedChange = { setEnabled(it) },
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = Color.White, checkedTrackColor = Rf.Emerald,
-                            uncheckedThumbColor = Color.White, uncheckedTrackColor = Rf.Faint,
-                            checkedBorderColor = Color.Transparent, uncheckedBorderColor = Color.Transparent,
-                        ),
                     )
                 }
 
@@ -250,24 +230,14 @@ fun FirewallScreen(
                             modifier = Modifier.padding(top = 2.dp),
                         )
                     }
-                    Switch(
+                    RayfishSwitch(
                         checked = fw.reject,
                         onCheckedChange = { reject ->
-                            scope.launch {
-                                try {
-                                    withContext(Dispatchers.IO) { NodeHolder.get(context).firewallSetReject(reject) }
-                                    reloadFirewall()
-                                    onChanged()
-                                } catch (t: Throwable) {
-                                    onToast(context.getString(R.string.error_failed, t.userMessage))
-                                }
+                            scope.ioCall(context, onToast, call = { firewallSetReject(reject) }) {
+                                reloadFirewall()
+                                onChanged()
                             }
                         },
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = Color.White, checkedTrackColor = Rf.Emerald,
-                            uncheckedThumbColor = Color.White, uncheckedTrackColor = Rf.Faint,
-                            checkedBorderColor = Color.Transparent, uncheckedBorderColor = Color.Transparent,
-                        ),
                     )
                 }
             }
@@ -293,15 +263,10 @@ fun FirewallScreen(
                         peers = allPeers,
                         networkBadge = netTag ?: stringResource(R.string.fw_all_networks),
                         onRemove = {
-                            scope.launch {
-                                try {
-                                    withContext(Dispatchers.IO) { NodeHolder.get(context).firewallRemove(globalIndex.toUInt()) }
-                                    reloadFirewall()
-                                    onChanged()
-                                    onToast(context.getString(R.string.toast_rule_removed))
-                                } catch (t: Throwable) {
-                                    onToast(context.getString(R.string.error_remove_failed, t.userMessage))
-                                }
+                            scope.ioCall(context, onToast, R.string.error_remove_failed, call = { firewallRemove(globalIndex.toUInt()) }) {
+                                reloadFirewall()
+                                onChanged()
+                                onToast(context.getString(R.string.toast_rule_removed))
                             }
                         },
                     )
@@ -321,27 +286,17 @@ fun FirewallScreen(
                         pendingCount = netFw.pendingRules.size.toUInt(),
                         peers = netPeers,
                         onAccept = {
-                            scope.launch {
-                                try {
-                                    withContext(Dispatchers.IO) { NodeHolder.get(context).firewallAcceptSuggestions(netFw.network) }
-                                    reloadFirewall()
-                                    onChanged()
-                                    onToast(context.getString(R.string.toast_suggestions_accepted))
-                                } catch (t: Throwable) {
-                                    onToast(context.getString(R.string.error_failed, t.userMessage))
-                                }
+                            scope.ioCall(context, onToast, call = { firewallAcceptSuggestions(netFw.network) }) {
+                                reloadFirewall()
+                                onChanged()
+                                onToast(context.getString(R.string.toast_suggestions_accepted))
                             }
                         },
                         onDismiss = {
-                            scope.launch {
-                                try {
-                                    withContext(Dispatchers.IO) { NodeHolder.get(context).firewallDenySuggestions(netFw.network) }
-                                    reloadFirewall()
-                                    onChanged()
-                                    onToast(context.getString(R.string.toast_suggestions_dismissed))
-                                } catch (t: Throwable) {
-                                    onToast(context.getString(R.string.error_failed, t.userMessage))
-                                }
+                            scope.ioCall(context, onToast, call = { firewallDenySuggestions(netFw.network) }) {
+                                reloadFirewall()
+                                onChanged()
+                                onToast(context.getString(R.string.toast_suggestions_dismissed))
                             }
                         },
                     )

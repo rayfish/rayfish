@@ -34,14 +34,11 @@
     <string name="action_copied">コピーしました</string>
     <string name="action_copy_failed">コピーに失敗しました</string>
     <string name="action_reject">拒否</string>
-    <string name="action_done">完了！</string>
 
     <string name="label_this_device">この端末</string>
-    <string name="label_ipv6">IPv6</string>
     <string name="label_node_id">ノード ID</string>
     <string name="label_networks">ネットワーク</string>
     <string name="label_hostname">ホスト名</string>
-    <string name="label_notifications">通知</string>
     <string name="label_peers">ピア</string>
     <string name="label_firewall">ファイアウォール</string>
     <string name="label_about">情報</string>
@@ -65,16 +62,12 @@
     <string name="status_offline">オフライン</string>
     <string name="status_starting">起動中</string>
     <string name="status_starting_ellipsis">起動中…</string>
-    <string name="status_disconnected">切断</string>
-    <string name="status_stopped">停止</string>
     <string name="status_connecting_ellipsis">接続中…</string>
     <string name="status_not_connected">未接続</string>
     <string name="status_not_connected_reason">未接続 · %1$s</string>
 
-    <string name="tunnel_running">稼働中 · この端末 %s</string>
     <string name="home_file_from">ファイル · %1$s · 送信元 %2$s</string>
     <string name="home_waiting_for_peer">%1$s を待機中 · %2$s</string>
-    <string name="home_sending_to_peer">%1$s に送信中 · %2$s</string>
     <string name="home_connect_request">接続リクエスト · %1$s · %2$d 秒</string>
     <string name="home_join_request">%1$s への参加希望 · %2$s</string>
     <plurals name="status_connected_networks">
@@ -96,7 +89,6 @@
     <string name="qr_pairing_title">他の端末にこれを見せてください</string>
     <string name="clipboard_code">Rayfish コード</string>
     <string name="clipboard_address">アドレス</string>
-    <string name="clipboard_peer">ピア</string>
     <plurals name="network_peers_online">
         <item quantity="other">オンライン %d</item>
     </plurals>
@@ -114,7 +106,6 @@
     <string name="leave_title">%s を退出しますか？</string>
     <string name="leave_body">このアドレスは失われ、ピアにも届かなくなります。あとから招待で再参加できます。</string>
     <string name="hostname_on">%s のホスト名</string>
-    <string name="peer_row_meta">%1$s · %2$s</string>
     <string name="fw_rule_with_port">%1$s %2$s:%3$s</string>
     <string name="fw_rule_any_port">%1$s %2$s</string>
     <string name="fw_toggle_edit">%s ✎</string>

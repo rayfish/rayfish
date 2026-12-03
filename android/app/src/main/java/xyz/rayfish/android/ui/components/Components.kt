@@ -124,10 +124,15 @@ fun OutlinePillButton(text: String, onClick: () -> Unit, modifier: Modifier = Mo
 }
 
 @Composable
-fun DestructiveTextButton(text: String, onClick: () -> Unit) {
-    TextButton(onClick = onClick, colors = ButtonDefaults.textButtonColors(contentColor = Rf.Rose400)) {
-        Text(text, fontFamily = Chakra, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-    }
+fun RayfishSwitch(checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Switch(
+        checked = checked, onCheckedChange = onCheckedChange,
+        colors = SwitchDefaults.colors(
+            checkedThumbColor = Color.White, checkedTrackColor = Rf.Emerald,
+            uncheckedThumbColor = Color.White, uncheckedTrackColor = Rf.Faint,
+            checkedBorderColor = Color.Transparent, uncheckedBorderColor = Color.Transparent,
+        ),
+    )
 }
 
 @Composable
@@ -207,13 +212,8 @@ fun ToggleCard(title: String, subtitle: String, checked: Boolean, onCheckedChang
                 Text(title, fontFamily = Chakra, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = Rf.Heading)
                 Text(subtitle, fontFamily = PlexMono, fontSize = 12.sp, color = Rf.Muted, modifier = Modifier.padding(top = 3.dp))
             }
-            Switch(
+            RayfishSwitch(
                 checked = checked, onCheckedChange = onCheckedChange,
-                colors = SwitchDefaults.colors(
-                    checkedThumbColor = Color.White, checkedTrackColor = Rf.Emerald,
-                    uncheckedThumbColor = Color.White, uncheckedTrackColor = Rf.Faint,
-                    checkedBorderColor = Color.Transparent, uncheckedBorderColor = Color.Transparent,
-                ),
             )
         }
     }
