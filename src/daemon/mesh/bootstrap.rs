@@ -687,15 +687,7 @@ async fn build_daemon_inner(
     // `run_daemon`) so embedders built via `build_headless` (mobile) get it too;
     // without it a transient QUIC drop between two mobile peers would never
     // reconnect and the bounded disconnect channel would eventually back up.
-    {
-        let registry = Arc::clone(&registry);
-        let token = token.clone();
-        tokio::spawn(async move {
-            registry
-                .run_connection_supervisor(disconnect_rx, token)
-                .await;
-        });
-    }
+    tokio::spawn(Arc::clone(&registry).run_connection_supervisor(disconnect_rx, token.clone()));
     // Drive the unpairs this device saved, and the devices `ray unpair` still
     // has to tell, until the other side confirms. Spawned here, so the mobile
     // embedder gets them too.
@@ -1225,13 +1217,10 @@ async fn accept_ipc(
 /// UID), Tailscale's model, so the file mode only has to permit the connect().
 #[cfg(unix)]
 fn set_socket_permissions(path: &Path) {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
 
-    if let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) {
-        unsafe { libc::chmod(c_path.as_ptr(), 0o666) };
-        tracing::info!("IPC socket mode 0666 (per-request authorization via peer creds)");
-    }
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666));
+    tracing::info!("IPC socket mode 0666 (per-request authorization via peer creds)");
 }
 
 #[cfg(all(test, unix))]
@@ -1485,10 +1474,7 @@ fn truncate(s: &str) -> String {
     if s.len() <= MAX_DECODE_ERROR_LEN {
         return s.to_string();
     }
-    let end = (0..=MAX_DECODE_ERROR_LEN)
-        .rev()
-        .find(|&i| s.is_char_boundary(i))
-        .unwrap_or(0);
+    let end = s.floor_char_boundary(MAX_DECODE_ERROR_LEN);
     format!("{}... (truncated)", &s[..end])
 }
 
@@ -1601,11 +1587,7 @@ async fn handle_ipc_client(
     } else {
         match host {
             IpcHost::Daemon => daemon.handle_request(req, peer_cred, fds).await,
-            IpcHost::PacketTunnel { .. } => {
-                daemon.handle_authorized_request(req, peer_cred, fds).await
-            }
-            #[cfg(all(target_os = "linux", feature = "desktop"))]
-            IpcHost::Rootless { .. } => daemon.handle_authorized_request(req, peer_cred, fds).await,
+            _ => daemon.handle_authorized_request(req, peer_cred, fds).await,
         }
     };
     let mut framed = ipc::framed(stream);
@@ -1843,13 +1825,7 @@ async fn handle_ipc_client(stream: NamedPipeServer, daemon: &Arc<Daemon>) -> Res
     };
     let peer = Some(peer);
     if is_internal_file_frame(&req) {
-        ipc::send(
-            &mut framed,
-            IpcMessage::Error {
-                message: INTERNAL_FILE_FRAME.to_owned(),
-            },
-        )
-        .await?;
+        ipc::send(&mut framed, ipc_err(INTERNAL_FILE_FRAME)).await?;
         return Ok(());
     }
     // `Logs` answers with a run of frames rather than one message, so it keeps
@@ -1939,9 +1915,7 @@ async fn handle_ipc_client(stream: NamedPipeServer, daemon: &Arc<Daemon>) -> Res
         .await;
         match result {
             Ok(response) => response,
-            Err(error) => IpcMessage::Error {
-                message: format!("in-band file upload failed: {error:#}"),
-            },
+            Err(error) => ipc_err(format!("in-band file upload failed: {error:#}")),
         }
     } else {
         daemon.handle_request(req, peer, Vec::new()).await
