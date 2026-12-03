@@ -15,7 +15,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::peers::PeerTable;
 
-#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord, EncodeLabelValue)]
+#[derive(
+    Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord, EncodeLabelValue, strum::VariantArray,
+)]
 pub enum DropReason {
     Firewall,
     SendFailure,
@@ -62,23 +64,8 @@ pub enum DropReason {
 }
 
 impl DropReason {
-    const ALL: [DropReason; 15] = [
-        DropReason::Firewall,
-        DropReason::SendFailure,
-        DropReason::NoPeer,
-        DropReason::Malformed,
-        DropReason::Spoof,
-        DropReason::ExitDenied,
-        DropReason::PacketTooBig,
-        DropReason::ReassemblyTimeout,
-        DropReason::ReassemblyLimit,
-        DropReason::LazyDialBufferFull,
-        DropReason::LazyDialConcurrency,
-        DropReason::DnsConcurrency,
-        DropReason::QueueDelay,
-        DropReason::QueueFull,
-        DropReason::TunRead,
-    ];
+    /// Every variant, in declaration order.
+    const ALL: &'static [DropReason] = <Self as strum::VariantArray>::VARIANTS;
 }
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq, PartialOrd, Ord, EncodeLabelSet)]
