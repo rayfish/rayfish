@@ -7,13 +7,10 @@ use std::net::Ipv6Addr;
 
 use super::super::*;
 
-/// How often a node re-resolves the signed record when nothing triggers it.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-const GROUP_POLL_INTERVAL: Duration = Duration::from_secs(60);
-
-/// The same poll on a battery-powered node, where every tick is a radio wakeup
-/// that usually learns nothing. Coordinators push `MemberSync` to members they
-/// can dial, so here the poll is a backstop for a trigger that was missed
+/// How often a node re-resolves the signed record when nothing triggers it: a
+/// minute, or 15 minutes on a battery-powered node, where every tick is a radio
+/// wakeup that usually learns nothing. Coordinators push `MemberSync` to members
+/// they can dial, so there the poll is a backstop for a trigger that was missed
 /// entirely (every coordinator offline while the blob changed), not the
 /// mechanism. Reconvergence still happens promptly on wake: bringing the data
 /// plane up fires `NetworkRegistry::poll_nudge`, which resolves immediately.
@@ -21,8 +18,12 @@ const GROUP_POLL_INTERVAL: Duration = Duration::from_secs(60);
 /// Keyed on the platform, not on `on_demand`: that is a desktop config key
 /// (`GlobalKey::OnDemand`) a wired node can set for its own reasons, and a
 /// 15-minute-stale roster is not what it asked for by setting it.
-#[cfg(any(target_os = "android", target_os = "ios"))]
-const GROUP_POLL_INTERVAL_BATTERY: Duration = Duration::from_secs(15 * 60);
+const GROUP_POLL_INTERVAL: Duration =
+    Duration::from_secs(if cfg!(any(target_os = "android", target_os = "ios")) {
+        15 * 60
+    } else {
+        60
+    });
 
 /// Materialize this node's suggested firewall rules for `network` from the
 /// verified blob state, then either install them (replacing the prior
@@ -43,11 +44,7 @@ pub(crate) fn apply_suggested_firewall(
     };
     // Derive my hostname from the member roster (the authoritative source) rather
     // than the join-time claim.
-    let my_hostname = members
-        .iter()
-        .find(|m| m.identity == my_identity)
-        .and_then(|m| m.hostname.clone());
-    let Some(my_hostname) = my_hostname else {
+    let Some(my_hostname) = members.get(&my_identity).and_then(|m| m.hostname.clone()) else {
         return;
     };
     let map: HashMap<&str, EndpointId> = members
@@ -229,15 +226,6 @@ pub(crate) async fn fetch_verified_blob(
 /// `refresh_snapshot` yet, so it cannot safely guard an in-flight reconverge.
 fn current_group_hash(state: &NetworkState) -> blake3::Hash {
     group_blob_hash(&state.group)
-}
-
-/// Replace the blob-derived fields of `state` with a verified blob at `signed`
-/// and refresh the snapshot. The caller holds `snapshot_commit` and the write
-/// guard, and has already revalidated the generation.
-fn adopt_blob(state: &mut NetworkState, data: crate::membership::GroupBlob, signed: blake3::Hash) {
-    state.group = data;
-    state.refresh_snapshot();
-    state.converged_hash = Some(signed);
 }
 
 /// Retain the timestamp of a verified renewal only while its hash still names
@@ -522,19 +510,6 @@ async fn commit_group_blob(
     generation: blake3::Hash,
     data: crate::membership::GroupBlob,
 ) -> ReconvergeOutcome {
-    let NetworkRegistry {
-        peers,
-        transport,
-        firewall,
-        dns,
-        device_user_map,
-        pruned_peers,
-        route_map,
-        ..
-    } = &**registry;
-    let blob_store = &transport.blob_store;
-    let hostname_table = &dns.hostname_table;
-    let reverse_table = &dns.reverse_table;
     let my_identity = registry.transport.identity.local_identity();
     // Self-unpair: if our own device cert is nullified in this (verified, signed)
     // blob and the blob is coordinated by our *own* primary, the primary has
@@ -547,8 +522,8 @@ async fn commit_group_blob(
         .as_ref()
         .filter(|cert| self_is_nullified(cert, &data.members, &data.nullifiers))
         .cloned();
-    let self_removed = !data.members.iter().any(|m| m.identity == my_identity)
-        && !data.approved.iter().any(|a| a.identity == my_identity);
+    let self_removed =
+        !data.members.is_member(&my_identity) && !data.approved.is_approved(&my_identity);
 
     let commit = Arc::clone(&state.read().unwrap().snapshot_commit);
     let commit_guard = commit.lock().await;
@@ -602,7 +577,9 @@ async fn commit_group_blob(
         }
         // What the network agreed on, which is not our re-encoding of it unless
         // the publisher writes the same bytes we would. See `converged_hash`.
-        adopt_blob(&mut s, data, record.hash);
+        s.group = data;
+        s.refresh_snapshot();
+        s.converged_hash = Some(record.hash);
         // Only now: a record we could not fetch must stay acceptable to the
         // next attempt.
         s.last_record_timestamp = Some(record.timestamp);
@@ -616,28 +593,42 @@ async fn commit_group_blob(
     // We record the peer in `pruned_peers` first: closing wakes our own reconnect
     // loop, which would otherwise re-dial the peer (it still lists us).
     prune_departed_peers(
-        peers,
-        device_user_map,
-        pruned_peers,
+        &registry.peers,
+        &registry.device_user_map,
+        &registry.pruned_peers,
         state,
         network_name,
         my_identity,
     );
-    persist_group_hash_locked(state, blob_store, network_name, record.hash, true).await;
+    persist_group_hash_locked(
+        state,
+        &registry.transport.blob_store,
+        network_name,
+        record.hash,
+        true,
+    )
+    .await;
     drop(commit_guard);
     apply_roster_to_dns(
         &roster,
         network_name,
         my_identity,
-        hostname_table,
-        reverse_table,
-        route_map,
+        &registry.dns.hostname_table,
+        &registry.dns.reverse_table,
+        &registry.route_map,
     )
     .await;
-    apply_suggested_firewall(firewall, my_identity, network_name, state);
+    apply_suggested_firewall(&registry.firewall, my_identity, network_name, state);
     // The mirror of the prune: a peer we are already connected to that this roster
     // now lists, but whose connection never got registered for this network.
-    attach_rejoined_peers(peers, device_user_map, &roster, network_name, my_identity).await;
+    attach_rejoined_peers(
+        &registry.peers,
+        &registry.device_user_map,
+        &roster,
+        network_name,
+        my_identity,
+    )
+    .await;
     // If a local rename is still unconfirmed by this just-applied blob, keep
     // delivering it to the coordinator set until it lands.
     drain_pending_rename(&roster, network_name, my_identity, device_cert, registry).await;
@@ -817,10 +808,7 @@ pub(crate) async fn apply_roster_to_dns(
         .collect();
 
     // Our own name in the freshly-fetched (authoritative) blob.
-    let blob_self = members
-        .iter()
-        .find(|m| m.identity == my_identity)
-        .and_then(|m| m.hostname.clone());
+    let blob_self = members.get(&my_identity).and_then(|m| m.hostname.clone());
 
     let _ = config::update_network(network_name, |net| {
         match net.pending_hostname.clone() {
@@ -884,11 +872,7 @@ pub(crate) fn spawn_group_poller(
         // at-start resolve (catching a blob that changed while we were offline or
         // mid-restart) and then settles into its cadence. Without this the first
         // re-check was a full interval after boot.
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        let period = GROUP_POLL_INTERVAL_BATTERY;
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        let period = GROUP_POLL_INTERVAL;
-        let mut tick = tokio::time::interval(period);
+        let mut tick = tokio::time::interval(GROUP_POLL_INTERVAL);
         let nudge = Arc::clone(&registry.poll_nudge);
         loop {
             tokio::select! {
