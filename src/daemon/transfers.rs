@@ -202,8 +202,26 @@ impl TransferRegistry {
         id
     }
 
-    pub fn note_progress(&self, id: u64, transferred: u64) {
+    /// Apply `edit` to transfer `id`, if it exists, and wake subscribers.
+    fn with_entry(&self, id: u64, edit: impl FnOnce(&mut Entry)) {
         if let Some(e) = self.entries.lock().unwrap().get_mut(&id) {
+            edit(e);
+            self.changed();
+        }
+    }
+
+    /// Apply `edit` to the oldest live outgoing transfer for `(hash, peer)`, if
+    /// any (see [`oldest_live_outgoing`]), and wake subscribers.
+    fn with_live_outgoing(&self, hash: Hash, peer: EndpointId, edit: impl FnOnce(&mut Entry)) {
+        let mut entries = self.entries.lock().unwrap();
+        if let Some(id) = oldest_live_outgoing(&entries, hash, peer) {
+            edit(entries.get_mut(&id).expect("id came from this map"));
+            self.changed();
+        }
+    }
+
+    pub fn note_progress(&self, id: u64, transferred: u64) {
+        self.with_entry(id, |e| {
             let transferred = transferred.min(e.info.size);
             // New bytes mean a resumed receive is moving again, so the note
             // left by `note_retrying` no longer describes it.
@@ -212,60 +230,48 @@ impl TransferRegistry {
             }
             e.info.transferred = transferred;
             e.info.state = TransferState::Transferring;
-            self.changed();
-        }
+        });
     }
 
     /// A receive was interrupted and will be retried. It stays
     /// `Transferring`, with the reason in `error`, so `ray files` shows it as
     /// still under way rather than failed.
     pub(crate) fn note_retrying(&self, id: u64, reason: &str) {
-        if let Some(e) = self.entries.lock().unwrap().get_mut(&id) {
+        self.with_entry(id, |e| {
             e.info.error = Some(format!("interrupted, retrying: {reason}"));
-            self.changed();
-        }
+        });
     }
 
-    /// A receive gave up, with the reason shown next to the failure.
+    /// A receive gave up, with the reason shown next to the failure. Also a
+    /// recipient's explicit refusal of an offer, which is terminal and cannot be
+    /// revived by a pull.
     fn fail_receive(&self, id: u64, reason: String) {
-        if let Some(e) = self.entries.lock().unwrap().get_mut(&id) {
+        self.with_entry(id, |e| {
             finish_entry(e, false);
             e.info.error = Some(reason);
-            self.changed();
-        }
+        });
     }
 
     pub fn finish(&self, id: u64, ok: bool) {
-        if let Some(e) = self.entries.lock().unwrap().get_mut(&id) {
-            finish_entry(e, ok);
-            self.changed();
-        }
+        self.with_entry(id, |e| finish_entry(e, ok));
     }
 
     pub fn finish_receive(&self, id: u64, destination: &Path) {
-        if let Some(e) = self.entries.lock().unwrap().get_mut(&id) {
+        self.with_entry(id, |e| {
             e.info.destination = Some(destination.to_path_buf());
             finish_entry(e, true);
-            self.changed();
-        }
+        });
     }
 
     /// An outgoing offer failed before the peer could ever pull it, or was
     /// dropped from the queue.
     pub fn fail_offer(&self, id: u64) {
-        if let Some(e) = self.entries.lock().unwrap().get_mut(&id) {
-            finish_entry(e, false);
-            self.changed();
-        }
+        self.finish(id, false);
     }
 
     /// A recipient's explicit refusal is terminal and cannot be revived by a pull.
     pub(crate) fn decline_offer(&self, id: u64, reason: String) {
-        if let Some(entry) = self.entries.lock().unwrap().get_mut(&id) {
-            finish_entry(entry, false);
-            entry.info.error = Some(reason);
-            self.changed();
-        }
+        self.fail_receive(id, reason);
     }
 
     /// Cancel an outgoing offer or pull. Returns the blob identity so the
@@ -289,25 +295,19 @@ impl TransferRegistry {
 
     /// A peer started pulling a blob, for the first time or to resume.
     pub fn provider_started(&self, hash: Hash, peer: EndpointId) {
-        let mut entries = self.entries.lock().unwrap();
-        if let Some(id) = oldest_live_outgoing(&entries, hash, peer) {
-            let e = entries.get_mut(&id).expect("id came from this map");
+        self.with_live_outgoing(hash, peer, |e| {
             e.info.state = TransferState::Transferring;
             e.info.error = None;
             e.interrupted_at = None;
-            self.changed();
-        }
+        });
     }
 
     pub fn provider_progress(&self, hash: Hash, peer: EndpointId, end_offset: u64) {
-        let mut entries = self.entries.lock().unwrap();
-        if let Some(id) = oldest_live_outgoing(&entries, hash, peer) {
-            let e = entries.get_mut(&id).expect("id came from this map");
+        self.with_live_outgoing(hash, peer, |e| {
             e.info.transferred = end_offset.min(e.info.size);
             e.info.state = TransferState::Transferring;
             e.interrupted_at = None;
-            self.changed();
-        }
+        });
     }
 
     /// A pull ended. A complete one finishes the send; an aborted one leaves
@@ -318,17 +318,14 @@ impl TransferRegistry {
     }
 
     fn provider_finished_at(&self, hash: Hash, peer: EndpointId, ok: bool, now: Instant) {
-        let mut entries = self.entries.lock().unwrap();
-        if let Some(id) = oldest_live_outgoing(&entries, hash, peer) {
-            let e = entries.get_mut(&id).expect("id came from this map");
+        self.with_live_outgoing(hash, peer, |e| {
             if ok {
                 finish_entry(e, true);
             } else {
                 e.info.error = Some(SEND_INTERRUPTED.to_string());
                 e.interrupted_at = Some(now);
             }
-            self.changed();
-        }
+        });
     }
 
     pub fn list(&self) -> Vec<TransferInfo> {
