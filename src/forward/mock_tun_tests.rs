@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::config::QuicEngine;
-use crate::firewall::{Action, FirewallConfig, FirewallRule, PeerFilter, Protocol, RuleOrigin};
+use crate::firewall::{Action, FirewallConfig, FirewallRule, PeerFilter, Protocol};
 use crate::membership::derive_ipv6;
 use crate::tun::{TUN_MTU, TunRead, TunWrite, UnreadablePacket};
 use futures::FutureExt;
@@ -327,12 +327,7 @@ async fn test_endpoint(engine: QuicEngine) -> Endpoint {
 }
 
 fn policy(outbound: Action, rules: Vec<FirewallRule>) -> FirewallConfig {
-    FirewallConfig {
-        default_inbound: Action::Deny,
-        default_outbound: outbound,
-        rules,
-        ..Default::default()
-    }
+    firewall::testing::config(Action::Deny, outbound, rules)
 }
 
 fn rule(
@@ -343,16 +338,8 @@ fn rule(
     network: Option<&str>,
 ) -> FirewallRule {
     FirewallRule {
-        direction,
-        action,
-        protocol: Protocol::Tcp,
-        port: Some(firewall::PortRange {
-            start: port,
-            end: port,
-        }),
-        peer,
         network: network.map(str::to_owned),
-        origin: RuleOrigin::Local,
+        ..firewall::testing::rule(direction, action, Protocol::Tcp, Some((port, port)), peer)
     }
 }
 
@@ -393,14 +380,10 @@ fn packet(
 }
 
 fn raw_ipv6_checksum(packet: &[u8]) -> u16 {
-    let mut sum = (packet.len() - 40) as u32 + u32::from(packet[6]);
-    for bytes in packet[8..40].chunks(2).chain(packet[40..].chunks(2)) {
-        sum += u32::from(u16::from_be_bytes([bytes[0], *bytes.get(1).unwrap_or(&0)]));
-    }
-    while sum > 0xffff {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
+    let addr = |range: std::ops::Range<usize>| {
+        Ipv6Addr::from(<[u8; 16]>::try_from(&packet[range]).unwrap())
+    };
+    crate::reject::ipv6_checksum(&addr(8..24), &addr(24..40), packet[6], &packet[40..])
 }
 
 #[tokio::test]
