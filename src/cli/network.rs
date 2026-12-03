@@ -12,11 +12,7 @@ pub(crate) async fn ipc_create(
     tor: bool,
     group: Option<String>,
 ) -> Result<()> {
-    let transport = if tor {
-        Some(config::TransportMode::Tor)
-    } else {
-        None
-    };
+    let transport = tor.then_some(config::TransportMode::Tor);
     let resp = ipc_request(ipc::IpcMessage::Create {
         mode,
         name,
@@ -30,17 +26,7 @@ pub(crate) async fn ipc_create(
             network_key,
             my_ipv6,
         } => {
-            if let Some(group_name) = group.as_deref().map(str::trim).filter(|s| !s.is_empty())
-                && let ipc::IpcMessage::Error { message } =
-                    ipc_request(ipc::IpcMessage::NetConfigSet {
-                        network: name.clone(),
-                        key: NetworkKey::Group,
-                        value: group_name.to_string(),
-                    })
-                    .await?
-            {
-                print_error("could not assign group", &message, None);
-            }
+            assign_group(&name, group.as_deref()).await?;
             let key_str = network_key.to_string();
             let short = if key_str.len() > 12 {
                 format!("{}…{}", &key_str[..4], &key_str[key_str.len() - 4..])
@@ -73,6 +59,22 @@ pub(crate) async fn ipc_create(
     Ok(())
 }
 
+/// Put a just-created or joined network in `group`; a refusal is reported but
+/// does not fail the command.
+async fn assign_group(network: &str, group: Option<&str>) -> Result<()> {
+    if let Some(group_name) = group.map(str::trim).filter(|s| !s.is_empty())
+        && let ipc::IpcMessage::Error { message } = ipc_request(ipc::IpcMessage::NetConfigSet {
+            network: network.to_string(),
+            key: NetworkKey::Group,
+            value: group_name.to_string(),
+        })
+        .await?
+    {
+        print_error("could not assign group", &message, None);
+    }
+    Ok(())
+}
+
 pub(crate) async fn ipc_join(
     network_key: &str,
     name: Option<&str>,
@@ -82,11 +84,7 @@ pub(crate) async fn ipc_join(
     auto_accept_files: bool,
     group: Option<String>,
 ) -> Result<()> {
-    let transport = if tor {
-        Some(config::TransportMode::Tor)
-    } else {
-        None
-    };
+    let transport = tor.then_some(config::TransportMode::Tor);
     // `ray join <arg>` accepts either a bare room id (the network public key) or
     // a self-contained invite code. An invite decodes to the network key plus the
     // coordinator to dial and a one-time secret to present.
@@ -118,17 +116,7 @@ pub(crate) async fn ipc_join(
             println!("{}", style::printable_lines(&message));
         }
         ipc::IpcMessage::Joined { name, my_ipv6 } => {
-            if let Some(group_name) = group.as_deref().map(str::trim).filter(|s| !s.is_empty())
-                && let ipc::IpcMessage::Error { message } =
-                    ipc_request(ipc::IpcMessage::NetConfigSet {
-                        network: name.clone(),
-                        key: NetworkKey::Group,
-                        value: group_name.to_string(),
-                    })
-                    .await?
-            {
-                print_error("could not assign group", &message, None);
-            }
+            assign_group(&name, group.as_deref()).await?;
             let dns = format!("{name}.{DNS_DOMAIN}");
             println!();
             println!(
