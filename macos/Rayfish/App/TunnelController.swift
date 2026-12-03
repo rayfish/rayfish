@@ -365,27 +365,19 @@ final class TunnelController: ObservableObject {
     func renameNetworkGroup(name: String, newName: String) async -> Bool {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
-        let ok = await perform(ProviderRequest(action: .renameNetworkGroup, name: name, newName: trimmed)) != nil
-        if ok { showToast("Renamed group to \"\(trimmed)\"") }
-        return ok
+        return await perform(ProviderRequest(action: .renameNetworkGroup, name: name, newName: trimmed),
+                             toast: "Renamed group to \"\(trimmed)\"") != nil
     }
 
     func deleteNetworkGroup(name: String) async {
-        if await perform(ProviderRequest(action: .deleteNetworkGroup, name: name)) != nil {
-            showToast("Deleted group \"\(name)\"")
-        }
+        _ = await perform(ProviderRequest(action: .deleteNetworkGroup, name: name), toast: "Deleted group \"\(name)\"")
     }
 
     func setNetworkGroup(network: String, group: String?) async {
         let trimmed = group?.trimmingCharacters(in: .whitespacesAndNewlines)
         let target = (trimmed?.isEmpty == false) ? trimmed : nil
-        if await perform(ProviderRequest(action: .setNetworkGroup, group: target, network: network)) != nil {
-            if let target {
-                showToast("Moved \(network) to \(target)")
-            } else {
-                showToast("Removed \(network) from group")
-            }
-        }
+        let toast = target.map { "Moved \(network) to \($0)" } ?? "Removed \(network) from group"
+        _ = await perform(ProviderRequest(action: .setNetworkGroup, group: target, network: network), toast: toast)
     }
 
     func assignNetworksToGroup(group: String, selected: Set<String>) async {
@@ -601,35 +593,25 @@ final class TunnelController: ObservableObject {
 
     func addFirewallRule(direction: String, action: String, protocolName: String,
                          port: String, peer: String?, network: String?) async -> Bool {
-        let ok = await perform(ProviderRequest(action: .firewallAdd, direction: direction, ruleAction: action,
-                                               protocolName: protocolName, port: port.isEmpty ? nil : port,
-                                               peer: peer, network: network)) != nil
-        if ok { showToast("Firewall rule added") }
-        return ok
+        await perform(ProviderRequest(action: .firewallAdd, direction: direction, ruleAction: action,
+                                      protocolName: protocolName, port: port.isEmpty ? nil : port,
+                                      peer: peer, network: network), toast: "Firewall rule added") != nil
     }
 
     func removeFirewallRule(at index: UInt32) async {
-        if await perform(ProviderRequest(action: .firewallRemove, ruleIndex: index)) != nil {
-            showToast("Firewall rule removed")
-        }
+        _ = await perform(ProviderRequest(action: .firewallRemove, ruleIndex: index), toast: "Firewall rule removed")
     }
 
     func setFirewallDefaultInbound(_ action: String) async {
-        if await perform(ProviderRequest(action: .firewallSetDefault, ruleAction: action)) != nil {
-            showToast("Inbound default set to \(action)")
-        }
+        _ = await perform(ProviderRequest(action: .firewallSetDefault, ruleAction: action), toast: "Inbound default set to \(action)")
     }
 
     func setFirewallDefaultOutbound(_ action: String) async {
-        if await perform(ProviderRequest(action: .firewallSetOutboundDefault, ruleAction: action)) != nil {
-            showToast("Outbound default set to \(action)")
-        }
+        _ = await perform(ProviderRequest(action: .firewallSetOutboundDefault, ruleAction: action), toast: "Outbound default set to \(action)")
     }
 
     func setFirewallEnabled(_ enabled: Bool) async {
-        if await perform(ProviderRequest(action: .firewallSetEnabled, enabled: enabled)) != nil {
-            showToast(enabled ? "Firewall resumed" : "Firewall paused")
-        }
+        _ = await perform(ProviderRequest(action: .firewallSetEnabled, enabled: enabled), toast: enabled ? "Firewall resumed" : "Firewall paused")
     }
 
     func setFirewallReject(_ reject: Bool) async {
@@ -637,22 +619,18 @@ final class TunnelController: ObservableObject {
     }
 
     func acceptFirewallSuggestions(network: String) async {
-        if await perform(ProviderRequest(action: .firewallAcceptSuggestions, network: network)) != nil {
-            showToast("Accepted suggested rules for \(network)")
-        }
+        _ = await perform(ProviderRequest(action: .firewallAcceptSuggestions, network: network), toast: "Accepted suggested rules for \(network)")
     }
 
     func denyFirewallSuggestions(network: String) async {
-        if await perform(ProviderRequest(action: .firewallDenySuggestions, network: network)) != nil {
-            showToast("Dismissed suggested rules for \(network)")
-        }
+        _ = await perform(ProviderRequest(action: .firewallDenySuggestions, network: network), toast: "Dismissed suggested rules for \(network)")
     }
 
     func setNetworkFirewallAutoAccept(network: String, enabled: Bool) async {
         _ = await perform(ProviderRequest(action: .setNetworkFirewallAutoAccept, enabled: enabled, network: network))
     }
 
-    private func perform(_ request: ProviderRequest) async -> ProviderResponse? {
+    private func perform(_ request: ProviderRequest, toast: String? = nil) async -> ProviderResponse? {
         guard !isLoading, !isQuitting else { return nil }
         isLoading = true
         defer { isLoading = false }
@@ -661,6 +639,7 @@ final class TunnelController: ObservableObject {
             status = response.status
             if let firewall = response.firewall { self.firewall = firewall }
             error = nil
+            if let toast { showToast(toast) }
             return response
         } catch {
             self.error = error.localizedDescription
