@@ -168,6 +168,26 @@ fn member(identity: EndpointId, coordinator: bool) -> Member {
     }
 }
 
+/// The encoded snapshot bytes a state would publish.
+fn snapshot_bytes(state: &SharedNetworkState) -> Vec<u8> {
+    state
+        .read()
+        .unwrap()
+        .snapshot
+        .as_ref()
+        .unwrap()
+        .msgpack_bytes
+        .clone()
+}
+
+/// The roster hash saved in the network's config.
+fn saved_hash() -> Option<blake3::Hash> {
+    config::load_network("test")
+        .unwrap()
+        .unwrap()
+        .last_group_hash
+}
+
 fn network_state(key: &SecretKey, members: Vec<Member>) -> SharedNetworkState {
     let mut state = NetworkState {
         network_secret_key: Some(key.clone()),
@@ -205,22 +225,8 @@ async fn renewal_scenario(scenario: Scenario) {
     let admitted = SecretKey::generate().public();
     let local = network_state(&key, vec![member(me, true)]);
     let canonical = network_state(&key, vec![member(me, true), member(admitted, false)]);
-    let old_bytes = local
-        .read()
-        .unwrap()
-        .snapshot
-        .as_ref()
-        .unwrap()
-        .msgpack_bytes
-        .clone();
-    let new_bytes = canonical
-        .read()
-        .unwrap()
-        .snapshot
-        .as_ref()
-        .unwrap()
-        .msgpack_bytes
-        .clone();
+    let old_bytes = snapshot_bytes(&local);
+    let new_bytes = snapshot_bytes(&canonical);
     let old_hash = blake3::hash(&old_bytes);
     let new_hash = blake3::hash(&new_bytes);
     for bytes in [&old_bytes, &new_bytes] {
@@ -285,13 +291,7 @@ async fn renewal_scenario(scenario: Scenario) {
                 .is_err()
         );
         assert_eq!(local.read().unwrap().converged_hash, Some(old_hash));
-        assert_eq!(
-            config::load_network("test")
-                .unwrap()
-                .unwrap()
-                .last_group_hash,
-            Some(old_hash)
-        );
+        assert_eq!(saved_hash(), Some(old_hash));
     } else {
         let mut publication = daemon.registry.records_published.subscribe();
         let publisher = spawn_network_publisher(
@@ -322,13 +322,7 @@ async fn renewal_scenario(scenario: Scenario) {
             local.read().unwrap().last_record_timestamp,
             Some(packet.timestamp().as_micros())
         );
-        assert_eq!(
-            config::load_network("test")
-                .unwrap()
-                .unwrap()
-                .last_group_hash,
-            Some(expected)
-        );
+        assert_eq!(saved_hash(), Some(expected));
         if matches!(scenario, Scenario::NewCanonical) {
             assert!(local.read().unwrap().group.members.is_member(&admitted));
             // The pre-renewal roster, authored before what this node then
@@ -350,13 +344,7 @@ async fn renewal_scenario(scenario: Scenario) {
                 ReconvergeOutcome::Stale
             );
             assert!(local.read().unwrap().group.members.is_member(&admitted));
-            assert_eq!(
-                config::load_network("test")
-                    .unwrap()
-                    .unwrap()
-                    .last_group_hash,
-                Some(new_hash)
-            );
+            assert_eq!(saved_hash(), Some(new_hash));
         }
         token.cancel();
         publisher.await.unwrap();

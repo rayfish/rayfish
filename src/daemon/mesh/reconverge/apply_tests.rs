@@ -29,6 +29,15 @@ pub(in crate::daemon::mesh) struct MemberFixture {
     _env: config::TestConfigDir,
 }
 
+/// A signed record naming `hash`, with no seeds.
+fn rec(hash: blake3::Hash, timestamp: u64) -> SignedGroupRecord {
+    SignedGroupRecord {
+        hash,
+        seeds: Vec::new(),
+        timestamp,
+    }
+}
+
 impl MemberFixture {
     #[allow(clippy::await_holding_lock)]
     pub(in crate::daemon::mesh) async fn start() -> Self {
@@ -132,6 +141,37 @@ impl MemberFixture {
         (blob, blake3::hash(&bytes))
     }
 
+    /// Apply `record` through the same path the poller and the fast path share.
+    async fn apply(&self, record: &SignedGroupRecord) -> ReconvergeOutcome {
+        apply_group_record(
+            &self.daemon.transport.endpoint,
+            &self.registry(),
+            NETWORK,
+            &self.state,
+            &None,
+            record,
+        )
+        .await
+    }
+
+    /// Commit the fetched `blob` for `record` against the current generation.
+    async fn commit(
+        &self,
+        record: &SignedGroupRecord,
+        blob: crate::membership::GroupBlob,
+    ) -> ReconvergeOutcome {
+        commit_group_blob(
+            &self.registry(),
+            NETWORK,
+            &self.state,
+            &None,
+            record,
+            self.generation(),
+            blob,
+        )
+        .await
+    }
+
     /// A record for `hash` authored after the last one applied.
     fn newer_record(&self, hash: blake3::Hash) -> SignedGroupRecord {
         let floor = self.state.read().unwrap().last_record_timestamp;
@@ -203,16 +243,7 @@ async fn applying_a_record_publishes_dns_and_routes() {
     let (blob, hash) = fx.blob_with(|m| m.add(laptop(peer))).await;
     let record = fx.newer_record(hash);
 
-    let outcome = commit_group_blob(
-        &registry,
-        NETWORK,
-        &fx.state,
-        &None,
-        &record,
-        fx.generation(),
-        blob,
-    )
-    .await;
+    let outcome = fx.commit(&record, blob).await;
 
     assert_eq!(outcome, ReconvergeOutcome::Applied);
     let v6 = derive_ipv6(&peer);
@@ -253,15 +284,7 @@ async fn an_older_record_is_refused_on_every_path() {
         timestamp: 500,
     };
 
-    let outcome = apply_group_record(
-        &fx.daemon.transport.endpoint,
-        &fx.registry(),
-        NETWORK,
-        &fx.state,
-        &None,
-        &record,
-    )
-    .await;
+    let outcome = fx.apply(&record).await;
 
     assert_eq!(outcome, ReconvergeOutcome::Stale);
     assert_eq!(fx.generation(), before);
@@ -288,16 +311,7 @@ async fn a_blob_without_us_departs_instead_of_adopting() {
         .await;
     let record = fx.newer_record(hash);
 
-    let outcome = commit_group_blob(
-        &fx.registry(),
-        NETWORK,
-        &fx.state,
-        &None,
-        &record,
-        fx.generation(),
-        blob,
-    )
-    .await;
+    let outcome = fx.commit(&record, blob).await;
 
     assert_eq!(outcome, ReconvergeOutcome::Departed);
     assert_ne!(fx.state.read().unwrap().converged_hash, Some(hash));
@@ -316,40 +330,16 @@ async fn renewing_the_current_record_raises_the_floor() {
         s.converged_hash = Some(current);
         s.last_record_timestamp = Some(10);
     }
-    let renewal = SignedGroupRecord {
-        hash: current,
-        seeds: Vec::new(),
-        timestamp: 50,
-    };
-    let outcome = apply_group_record(
-        &fx.daemon.transport.endpoint,
-        &fx.registry(),
-        NETWORK,
-        &fx.state,
-        &None,
-        &renewal,
-    )
-    .await;
+    let renewal = rec(current, 50);
+    let outcome = fx.apply(&renewal).await;
     assert_eq!(outcome, ReconvergeOutcome::Current);
     assert_eq!(fx.state.read().unwrap().last_record_timestamp, Some(50));
 
     let (_, other) = fx
         .blob_with(|m| m.add(laptop(SecretKey::generate().public())))
         .await;
-    let older = SignedGroupRecord {
-        hash: other,
-        seeds: Vec::new(),
-        timestamp: 30,
-    };
-    let outcome = apply_group_record(
-        &fx.daemon.transport.endpoint,
-        &fx.registry(),
-        NETWORK,
-        &fx.state,
-        &None,
-        &older,
-    )
-    .await;
+    let older = rec(other, 30);
+    let outcome = fx.apply(&older).await;
     assert_eq!(outcome, ReconvergeOutcome::Stale);
     assert_eq!(fx.generation(), current);
     fx.finish().await;
@@ -364,40 +354,16 @@ async fn the_first_current_record_sets_the_floor_of_a_resumed_member() {
     let fx = MemberFixture::start().await;
     let current = fx.generation();
     assert_eq!(fx.state.read().unwrap().last_record_timestamp, None);
-    let renewal = SignedGroupRecord {
-        hash: current,
-        seeds: Vec::new(),
-        timestamp: 5,
-    };
-    let outcome = apply_group_record(
-        &fx.daemon.transport.endpoint,
-        &fx.registry(),
-        NETWORK,
-        &fx.state,
-        &None,
-        &renewal,
-    )
-    .await;
+    let renewal = rec(current, 5);
+    let outcome = fx.apply(&renewal).await;
     assert_eq!(outcome, ReconvergeOutcome::Current);
     assert_eq!(fx.state.read().unwrap().last_record_timestamp, Some(5));
 
     let (_, other) = fx
         .blob_with(|m| m.add(laptop(SecretKey::generate().public())))
         .await;
-    let older = SignedGroupRecord {
-        hash: other,
-        seeds: Vec::new(),
-        timestamp: 1,
-    };
-    let outcome = apply_group_record(
-        &fx.daemon.transport.endpoint,
-        &fx.registry(),
-        NETWORK,
-        &fx.state,
-        &None,
-        &older,
-    )
-    .await;
+    let older = rec(other, 1);
+    let outcome = fx.apply(&older).await;
     assert_eq!(outcome, ReconvergeOutcome::Stale);
     assert_eq!(fx.generation(), current);
     fx.finish().await;
@@ -479,26 +445,9 @@ async fn an_older_removal_keeps_membership_and_the_saved_network() {
         timestamp: 19,
     };
 
-    let outcome = apply_group_record(
-        &fx.daemon.transport.endpoint,
-        &fx.registry(),
-        NETWORK,
-        &fx.state,
-        &None,
-        &older,
-    )
-    .await;
+    let outcome = fx.apply(&older).await;
     assert_eq!(outcome, ReconvergeOutcome::Stale);
-    let outcome = commit_group_blob(
-        &fx.registry(),
-        NETWORK,
-        &fx.state,
-        &None,
-        &older,
-        fx.generation(),
-        blob.clone(),
-    )
-    .await;
+    let outcome = fx.commit(&older, blob.clone()).await;
     assert_eq!(outcome, ReconvergeOutcome::Superseded);
     assert!(fx.state.read().unwrap().group.members.is_member(&me));
     assert!(config::load_network(NETWORK).unwrap().is_some());
@@ -508,16 +457,7 @@ async fn an_older_removal_keeps_membership_and_the_saved_network() {
         timestamp: 21,
         ..older
     };
-    let outcome = commit_group_blob(
-        &fx.registry(),
-        NETWORK,
-        &fx.state,
-        &None,
-        &newer,
-        fx.generation(),
-        blob,
-    )
-    .await;
+    let outcome = fx.commit(&newer, blob).await;
     assert_eq!(outcome, ReconvergeOutcome::Departed);
     tokio::time::timeout(Duration::from_secs(3), async {
         while config::load_network(NETWORK).unwrap().is_some() {
@@ -543,54 +483,20 @@ async fn a_restart_keeps_refusing_an_old_record_that_drops_us() {
             m.remove(&me);
         })
         .await;
-    let old = SignedGroupRecord {
-        hash: old_hash,
-        seeds: Vec::new(),
-        timestamp: 10,
-    };
+    let old = rec(old_hash, 10);
     let (current_blob, current_hash) = fx
         .blob_with(|m| m.add(laptop(SecretKey::generate().public())))
         .await;
-    let current = SignedGroupRecord {
-        hash: current_hash,
-        seeds: Vec::new(),
-        timestamp: 20,
-    };
-    let outcome = commit_group_blob(
-        &fx.registry(),
-        NETWORK,
-        &fx.state,
-        &None,
-        &current,
-        fx.generation(),
-        current_blob,
-    )
-    .await;
+    let current = rec(current_hash, 20);
+    let outcome = fx.commit(&current, current_blob).await;
     assert_eq!(outcome, ReconvergeOutcome::Applied);
 
     fx.restart().await;
 
     assert_eq!(fx.state.read().unwrap().last_record_timestamp, Some(20));
-    let outcome = apply_group_record(
-        &fx.daemon.transport.endpoint,
-        &fx.registry(),
-        NETWORK,
-        &fx.state,
-        &None,
-        &old,
-    )
-    .await;
+    let outcome = fx.apply(&old).await;
     assert_eq!(outcome, ReconvergeOutcome::Stale);
-    let outcome = commit_group_blob(
-        &fx.registry(),
-        NETWORK,
-        &fx.state,
-        &None,
-        &old,
-        fx.generation(),
-        without_us,
-    )
-    .await;
+    let outcome = fx.commit(&old, without_us).await;
     assert_eq!(outcome, ReconvergeOutcome::Superseded);
     assert!(fx.state.read().unwrap().group.members.is_member(&me));
     assert!(config::load_network(NETWORK).unwrap().is_some());
@@ -633,15 +539,7 @@ async fn a_mesh_record_cannot_remove_us_before_any_floor() {
     assert!(fx.state.read().unwrap().group.members.is_member(&me));
     assert!(config::load_network(NETWORK).unwrap().is_some());
 
-    let outcome = apply_group_record(
-        &fx.daemon.transport.endpoint,
-        &registry,
-        NETWORK,
-        &fx.state,
-        &None,
-        &record,
-    )
-    .await;
+    let outcome = fx.apply(&record).await;
     assert_eq!(outcome, ReconvergeOutcome::Departed);
     tokio::time::timeout(Duration::from_secs(3), async {
         while config::load_network(NETWORK).unwrap().is_some() {

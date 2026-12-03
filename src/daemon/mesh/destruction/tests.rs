@@ -26,6 +26,23 @@ pub(in crate::daemon::mesh) async fn loopback_peer(
         .unwrap()
 }
 
+/// Add a member to `state`'s roster, cloned from its first entry (the
+/// creator) with the given identity, role and hostname.
+fn add_member(
+    state: &mut NetworkState,
+    identity: EndpointId,
+    is_coordinator: bool,
+    hostname: &str,
+) {
+    let template = state.group.members.iter().next().unwrap().clone();
+    state.group.members.add(Member {
+        identity,
+        is_coordinator,
+        hostname: Some(hostname.to_string()),
+        ..template
+    });
+}
+
 /// A local discovery relay. Requests go through the real pkarr client and its
 /// signature verification; no production discovery service is used. Shared
 /// with the unpair tests.
@@ -176,13 +193,7 @@ async fn rename_restarts_a_live_network_under_its_new_name() {
     let roster = {
         let handle = daemon.registry.networks.get("home").unwrap();
         let mut state = handle.state.write().unwrap();
-        let template = state.group.members.iter().next().unwrap().clone();
-        state.group.members.add(Member {
-            identity: peer.id(),
-            is_coordinator: false,
-            hostname: Some("laptop".to_string()),
-            ..template
-        });
+        add_member(&mut state, peer.id(), false, "laptop");
         state.roster()
     };
     daemon.registry.seed_route_map("home", &roster);
@@ -493,11 +504,7 @@ async fn last_coordinator_nuke_delivers_proof_and_preserves_shared_links() {
     let state = Arc::clone(&daemon.registry.networks.get("doomed").unwrap().state);
     {
         let mut state = state.write().unwrap();
-        let mut member = state.group.members.iter().next().unwrap().clone();
-        member.identity = peer.id();
-        member.hostname = Some("member-node".to_string());
-        member.is_coordinator = false;
-        state.group.members.add(member);
+        add_member(&mut state, peer.id(), false, "member-node");
     }
     assert!(matches!(
         daemon.registry.nuke_network("doomed", false).await,
@@ -581,13 +588,7 @@ async fn nuke_leaves_network_to_remaining_coordinator_even_when_offline() {
         let state = Arc::clone(&daemon.registry.networks.get(name).unwrap().state);
         {
             let mut state = state.write().unwrap();
-            let template = state.group.members.iter().next().unwrap().clone();
-            state.group.members.add(Member {
-                identity: peer.id(),
-                is_coordinator: true,
-                hostname: Some("other-coordinator".to_string()),
-                ..template
-            });
+            add_member(&mut state, peer.id(), true, "other-coordinator");
         }
         if connected {
             daemon.registry.peers.add(ip, conn.clone(), peer.id(), name);
@@ -869,13 +870,7 @@ async fn leave_dials_a_coordinator_with_no_live_link() {
         handle.role = NetworkRole::Member;
         let mut state = handle.state.write().unwrap();
         state.network_secret_key = None;
-        let template = state.group.members.iter().next().unwrap().clone();
-        state.group.members.add(Member {
-            identity: coordinator.id(),
-            is_coordinator: true,
-            hostname: Some("laptop".to_string()),
-            ..template
-        });
+        add_member(&mut state, coordinator.id(), true, "laptop");
         state.roster()
     };
     daemon.registry.seed_route_map("home", &roster);

@@ -68,15 +68,7 @@ async fn watching_relay() -> tokio::sync::mpsc::UnboundedReceiver<()> {
         .await
         .unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    config::update_settings(|cfg| {
-        cfg.mdns_enabled = false;
-        cfg.discovery_dns = config::ServerOverride {
-            servers: vec![url],
-            replace: true,
-        };
-        Ok(())
-    })
-    .unwrap();
+    set_discovery(url);
     let (lookups, seen) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
@@ -102,18 +94,44 @@ async fn watching_relay() -> tokio::sync::mpsc::UnboundedReceiver<()> {
     seen
 }
 
-/// Discovery pointed at a port nothing listens on, so a publisher fails fast
-/// instead of reaching a public relay.
-fn offline_discovery() {
+/// Join `key` under `name` with no invite, hostname or flags.
+async fn try_join(
+    registry: &Arc<NetworkRegistry>,
+    key: EndpointId,
+    name: &str,
+    initial: bool,
+) -> Result<TryJoin> {
+    registry
+        .join_network_inner(
+            &key.to_string(),
+            Some(name),
+            None,
+            None,
+            None,
+            false,
+            false,
+            initial,
+        )
+        .await
+}
+
+/// Point discovery at the one relay `url`, with local discovery off.
+fn set_discovery(url: String) {
     config::update_settings(|cfg| {
         cfg.mdns_enabled = false;
         cfg.discovery_dns = config::ServerOverride {
-            servers: vec!["http://127.0.0.1:1/pkarr".into()],
+            servers: vec![url],
             replace: true,
         };
         Ok(())
     })
     .unwrap();
+}
+
+/// Discovery pointed at a port nothing listens on, so a publisher fails fast
+/// instead of reaching a public relay.
+fn offline_discovery() {
+    set_discovery("http://127.0.0.1:1/pkarr".into());
 }
 
 fn roster_row(identity: EndpointId, is_coordinator: bool, last_seen: Option<u64>) -> Member {
@@ -298,19 +316,7 @@ async fn refuses_a_network_live_under_another_name(initial: bool) {
     let key = SecretKey::generate().public();
     hold_live(&daemon.registry, "home", key);
 
-    let joined = daemon
-        .registry
-        .join_network_inner(
-            &key.to_string(),
-            Some("other"),
-            None,
-            None,
-            None,
-            false,
-            false,
-            initial,
-        )
-        .await;
+    let joined = try_join(&daemon.registry, key, "other", initial).await;
     let Err(error) = joined else {
         panic!("a second join of a live network");
     };
@@ -332,19 +338,7 @@ async fn a_join_waits_out_another_join_of_the_same_network() {
     let _first = daemon.registry.claim_network_key(key).unwrap();
 
     for initial in [true, false] {
-        let joined = daemon
-            .registry
-            .join_network_inner(
-                &key.to_string(),
-                Some("lab"),
-                None,
-                None,
-                None,
-                false,
-                false,
-                initial,
-            )
-            .await;
+        let joined = try_join(&daemon.registry, key, "lab", initial).await;
         let Err(error) = joined else {
             panic!("a second join of a network being joined");
         };
@@ -458,19 +452,7 @@ async fn a_fresh_join_waits_out_a_restore_of_the_same_name() {
     let key = SecretKey::generate().public();
     let restoring = daemon.registry.claim_registration("home").unwrap();
 
-    let joined = daemon
-        .registry
-        .join_network_inner(
-            &key.to_string(),
-            Some("home"),
-            None,
-            None,
-            None,
-            false,
-            false,
-            true,
-        )
-        .await;
+    let joined = try_join(&daemon.registry, key, "home", true).await;
     let error = joined.err().expect("the name is being restored");
     assert!(
         format!("{error:#}").contains("already being joined or restored"),
@@ -586,15 +568,7 @@ async fn a_warm_resume_releases_its_claim_while_the_record_is_unreadable() {
 async fn a_warm_resume_records_an_incompatible_mesh_version() {
     let _config = config::TestConfigDir::new();
     let relay = super::super::destruction::tests::Relay::start().await;
-    config::update_settings(|cfg| {
-        cfg.mdns_enabled = false;
-        cfg.discovery_dns = config::ServerOverride {
-            servers: vec![relay.url.to_string()],
-            replace: true,
-        };
-        Ok(())
-    })
-    .unwrap();
+    set_discovery(relay.url.to_string());
     let daemon = build_headless(false).await.unwrap();
     let registry = Arc::clone(&daemon.registry);
     let network_key = SecretKey::generate();
