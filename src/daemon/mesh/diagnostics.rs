@@ -376,19 +376,15 @@ impl Daemon {
     pub fn status(&self) -> NodeStatus {
         let hostname_snapshot = self.registry.dns.hostname_table.try_read().ok();
         let my_id = self.transport.endpoint.id();
-        let saved = config::load().ok();
+        let saved = config::load().unwrap_or_default();
         // Direct-connection networks are flagged in config; collect their names
         // so each NetworkStatus can be tagged `[direct]` in the CLI.
         let direct_names: HashSet<String> = saved
-            .as_ref()
-            .map(|c| {
-                c.networks
-                    .iter()
-                    .filter(|n| n.direct)
-                    .map(|n| n.name.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
+            .networks
+            .iter()
+            .filter(|n| n.direct)
+            .map(|n| n.name.clone())
+            .collect();
         let mut statuses: Vec<NetworkStatus> = self
             .registry
             .networks
@@ -442,38 +438,30 @@ impl Daemon {
         // Persisted pending-join markers, minus any network that has since
         // become active (admitted while we were retrying in the background).
         let pending_networks: Vec<String> = saved
-            .as_ref()
-            .map(|c| {
-                c.pending_joins
-                    .iter()
-                    .filter(|p| !self.registry.networks.contains_key(&p.network_key))
-                    .map(|p| p.name.clone().unwrap_or_else(|| p.network_key.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
+            .pending_joins
+            .iter()
+            .filter(|p| !self.registry.networks.contains_key(&p.network_key))
+            .map(|p| p.name.clone().unwrap_or_else(|| p.network_key.clone()))
+            .collect();
         // Saved networks the daemon has not registered: a restore that has not
         // landed. Reported from here rather than read from config by the CLI,
         // which resolves the *calling user's* config directory and so finds an
         // empty one wherever the daemon's is root-owned, turning every failed
         // restore into a network that simply is not mentioned.
         let mut inactive_networks: Vec<InactiveNetwork> = saved
-            .as_ref()
-            .map(|c| {
-                c.networks
-                    .iter()
-                    .filter(|n| !self.registry.networks.contains_key(&n.name))
-                    .map(|n| InactiveNetwork {
-                        name: n.name.clone(),
-                        reason: self
-                            .registry
-                            .restore_errors
-                            .get(&n.name)
-                            .map(|e| e.value().clone()),
-                        saved: Some(saved_network_status(n, my_id)),
-                    })
-                    .collect()
+            .networks
+            .iter()
+            .filter(|n| !self.registry.networks.contains_key(&n.name))
+            .map(|n| InactiveNetwork {
+                name: n.name.clone(),
+                reason: self
+                    .registry
+                    .restore_errors
+                    .get(&n.name)
+                    .map(|e| e.value().clone()),
+                saved: Some(saved_network_status(n, my_id)),
             })
-            .unwrap_or_default();
+            .collect();
 
         for error in self.registry.restore_errors.iter() {
             if !self.registry.networks.contains_key(error.key())
@@ -493,10 +481,7 @@ impl Daemon {
         inactive_networks.sort_by_key(|n| {
             config::network_sort_key(n.saved.as_ref().and_then(|s| s.created_at), &n.name)
         });
-        let network_groups = saved
-            .as_ref()
-            .map(config::effective_network_groups)
-            .unwrap_or_default();
+        let network_groups = config::effective_network_groups(&saved);
 
         NodeStatus {
             endpoint_id: self.transport.endpoint.id(),
@@ -947,6 +932,11 @@ impl Daemon {
         let Some(ip) = self.member_ipv6(&id) else {
             return false;
         };
+        self.dial_ip(ip).await
+    }
+
+    /// Dial the peer at `ip` on demand; `dial_target` stamps reachability.
+    async fn dial_ip(&self, ip: Ipv6Addr) -> bool {
         match self.registry.resolve_route(IpAddr::V6(ip)) {
             Some(target) => self.registry.dial_target(&target).await,
             None => false,
@@ -969,11 +959,8 @@ impl Daemon {
     /// Active liveness probe: send `count` `Ping` control messages over the
     /// peer's live mesh connection and time each `Pong` reply.
     pub(crate) async fn ping(&self, peer: &str, count: u32, interval_ms: u64) -> IpcMessage {
-        let (ip, display) = match self.resolve_peer_ip(peer).await {
-            Some(x) => x,
-            None => {
-                return ipc_err(format!("unknown peer '{peer}'"));
-            }
+        let Some((ip, display)) = self.resolve_peer_ip(peer).await else {
+            return ipc_err(format!("unknown peer '{peer}'"));
         };
         let route = match self.registry.peers.lookup_v6(&ip) {
             Some(r) => r,
@@ -982,19 +969,13 @@ impl Daemon {
                 // demand so ping works like a reach probe, then re-look up.
                 // `dial_target` stamps reachability, so a failure here also flips
                 // the peer's status to offline.
-                match self.registry.resolve_route(IpAddr::V6(ip)) {
-                    Some(target) if self.registry.dial_target(&target).await => {
-                        match self.registry.peers.lookup_v6(&ip) {
-                            Some(r) => r,
-                            None => {
-                                return ipc_err(format!("{display}: dialed but no route to {ip}"));
-                            }
-                        }
-                    }
-                    _ => {
-                        return ipc_err(format!("{display} is unreachable (no answer at {ip})"));
-                    }
+                if !self.dial_ip(ip).await {
+                    return ipc_err(format!("{display} is unreachable (no answer at {ip})"));
                 }
+                let Some(r) = self.registry.peers.lookup_v6(&ip) else {
+                    return ipc_err(format!("{display}: dialed but no route to {ip}"));
+                };
+                r
             }
         };
         let network = route.network.to_string();

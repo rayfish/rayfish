@@ -546,23 +546,18 @@ impl NetworkRegistry {
                 .into_iter()
                 .filter(|m| m.exit_node)
                 .collect();
-            let available_v6 = offers
-                .iter()
-                .filter(|m| m.exit_families.carries_v6())
-                .map(display_name)
-                .collect();
-            let available_v4 = offers
-                .iter()
-                .filter(|m| m.exit_families.carries_v4())
-                .map(display_name)
-                .collect();
+            let names = |keep: &dyn Fn(&Member) -> bool| {
+                offers
+                    .iter()
+                    .filter(|m| keep(m))
+                    .map(display_name)
+                    .collect::<Vec<_>>()
+            };
+            let available_v6 = names(&|m| m.exit_families.carries_v6());
+            let available_v4 = names(&|m| m.exit_families.carries_v4());
             // From the same predicate `ray exit-node use` will run, so the list
             // cannot disagree with what the command does.
-            let refused = offers
-                .iter()
-                .filter(|m| gateway_family_refusal(m, "gw").is_some())
-                .map(display_name)
-                .collect();
+            let refused = names(&|m| gateway_family_refusal(m, "gw").is_some());
             let not_in_effect = n
                 .exit_node_use
                 .as_deref()
@@ -608,18 +603,9 @@ impl NetworkRegistry {
     /// network key we record it on our own roster entry and republish the signed
     /// blob directly. Otherwise we deliver [`ControlMsg::ExitNodeOffer`] to the
     /// coordinator set over each coordinator's **retained** mesh connection (the
-    /// daemon keeps a connection to every saved network for its lifetime).
-    ///
-    /// The connection has to be one the [`ConnectionManager`] owns, not a
-    /// locally-held dial: a control frame is written on a fresh bidirectional
-    /// stream and only flushes while its connection stays open, so sending over a
-    /// connection this function owns and then drops cuts the stream off before
-    /// the bytes reach the coordinator (the sender sees a clean `Ok` while the
-    /// coordinator never receives the frame, the bug this replaced). A coordinator
-    /// with no live connection right now (an idle-closed on-demand link) is
-    /// skipped; [`Self::sync_exit_offers`] retries on the backstop / group-poll
-    /// cadence, and the reconnect loop re-establishes the link, so a later pass
-    /// delivers.
+    /// daemon keeps a connection to every saved network for its lifetime). See
+    /// [`Self::deliver_self_flag`] for why the connection must be a retained one;
+    /// [`Self::sync_exit_offers`] retries a skipped coordinator.
     async fn publish_exit_offer(&self, network: &str, enabled: bool, families: ExitFamilies) {
         if self
             .deliver_self_flag(
@@ -660,13 +646,14 @@ impl NetworkRegistry {
     ) -> bool {
         let self_id = self.transport.endpoint.id();
         let user_id = self.device_user_map.resolve(&self_id);
-        let (net_pubkey, is_coordinator) = match self.networks.get(network) {
-            Some(h) => {
-                let s = h.state.read().unwrap();
-                (s.network_public_key, s.network_secret_key.is_some())
-            }
-            None => return false,
+        let Some(h) = self.networks.get(network) else {
+            return false;
         };
+        let (net_pubkey, is_coordinator) = {
+            let s = h.state.read().unwrap();
+            (s.network_public_key, s.network_secret_key.is_some())
+        };
+        drop(h);
         tracing::debug!(network = %network, is_coordinator, "advertising {what}");
         if is_coordinator {
             return true;
