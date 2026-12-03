@@ -1962,12 +1962,11 @@ impl AcceptHandler {
                 }),
                 _ => None,
             };
-            if let Some(reply) = reply {
-                if let Err(error) =
+            if let Some(reply) = reply
+                && let Err(error) =
                     control::send_msg(&mut send, Some(self.network_key()), &reply).await
-                {
-                    tracing::debug!(%error, "could not reply for destroyed network");
-                }
+            {
+                tracing::debug!(%error, "could not reply for destroyed network");
             }
             return None;
         }
