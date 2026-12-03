@@ -208,22 +208,14 @@ pub use ray_proto::GroupMode;
 
 /// Active members of a network, keyed by [`EndpointId`]. Ordered by identity,
 /// which is the canonical order the group blob encodes them in.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MemberList {
     members: BTreeMap<EndpointId, Member>,
 }
 
-impl Default for MemberList {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl MemberList {
     pub fn new() -> Self {
-        Self {
-            members: BTreeMap::new(),
-        }
+        Self::default()
     }
 
     pub fn add(&mut self, member: Member) {
@@ -289,19 +281,25 @@ impl MemberList {
     /// (excluding short identity prefixes). Returns `None` on ambiguous
     /// hostnames or no match.
     pub fn resolve_peer_exact(&self, selector: &str) -> Option<EndpointId> {
-        let hostname_matches: Vec<EndpointId> = self
+        match self.hostname_match(selector) {
+            Ok(Some(identity)) => Some(identity),
+            Ok(None) => self.resolve_peer_literal(selector),
+            Err(Ambiguous) => None,
+        }
+    }
+
+    /// The one member named `selector`: `Ok(None)` when none is, `Err` when
+    /// several are.
+    fn hostname_match(&self, selector: &str) -> Result<Option<EndpointId>, Ambiguous> {
+        let mut named = self
             .members
             .values()
             .filter(|member| member.hostname.as_deref() == Some(selector))
-            .map(|member| member.identity)
-            .collect();
-        match hostname_matches.as_slice() {
-            [identity] => return Some(*identity),
-            [] => {}
-            _ => return None,
+            .map(|member| member.identity);
+        match (named.next(), named.next()) {
+            (found, None) => Ok(found),
+            _ => Err(Ambiguous),
         }
-
-        self.resolve_peer_literal(selector)
     }
 
     /// Resolve a unique short identity prefix (device or paired user identity).
@@ -330,23 +328,13 @@ impl MemberList {
     /// matched exactly; addresses and identities use the literal rules above;
     /// short identity prefixes must identify exactly one member.
     pub fn resolve_peer_selector(&self, selector: &str) -> Option<EndpointId> {
-        let hostname_matches: Vec<EndpointId> = self
-            .members
-            .values()
-            .filter(|member| member.hostname.as_deref() == Some(selector))
-            .map(|member| member.identity)
-            .collect();
-        match hostname_matches.as_slice() {
-            [identity] => return Some(*identity),
-            [] => {}
-            _ => return None,
+        match self.hostname_match(selector) {
+            Ok(Some(identity)) => Some(identity),
+            Ok(None) => self
+                .resolve_peer_literal(selector)
+                .or_else(|| self.resolve_peer_prefix(selector)),
+            Err(Ambiguous) => None,
         }
-
-        if let Some(identity) = self.resolve_peer_literal(selector) {
-            return Some(identity);
-        }
-
-        self.resolve_peer_prefix(selector)
     }
 
     pub fn len(&self) -> usize {
@@ -364,13 +352,14 @@ impl From<Vec<Member>> for MemberList {
     }
 }
 
+/// More than one member matched a selector.
+struct Ambiguous;
+
 impl FromIterator<Member> for MemberList {
     fn from_iter<I: IntoIterator<Item = Member>>(members: I) -> Self {
-        let mut list = Self::new();
-        for m in members {
-            list.add(m);
+        Self {
+            members: members.into_iter().map(|m| (m.identity, m)).collect(),
         }
-        list
     }
 }
 
@@ -434,22 +423,14 @@ impl ApprovedEntry {
 
 /// Pre-approved peers that the coordinator has broadcast but that haven't
 /// connected yet. Any peer holding this list can welcome them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ApprovedList {
     entries: BTreeMap<EndpointId, ApprovedEntry>,
 }
 
-impl Default for ApprovedList {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl ApprovedList {
     pub fn new() -> Self {
-        Self {
-            entries: BTreeMap::new(),
-        }
+        Self::default()
     }
 
     pub fn approve(&mut self, entry: ApprovedEntry) {
@@ -479,11 +460,9 @@ impl ApprovedList {
 
 impl From<Vec<ApprovedEntry>> for ApprovedList {
     fn from(entries: Vec<ApprovedEntry>) -> Self {
-        let mut list = Self::new();
-        for e in entries {
-            list.approve(e);
+        Self {
+            entries: entries.into_iter().map(|e| (e.identity, e)).collect(),
         }
-        list
     }
 }
 
