@@ -16,11 +16,7 @@ impl NetworkRegistry {
         config::destruction::save(packet, None)?;
         config::remove_pending_join(&packet.public_key().to_string())?;
         for net in config::load()?.networks {
-            if net
-                .network_public_key
-                .or_else(|| net.network_secret_key.as_ref().map(SecretKey::public))
-                == Some(packet.public_key())
-            {
+            if net.key() == Some(packet.public_key()) {
                 self.destroy_network(&net.name, packet.clone()).await?;
             }
         }
@@ -77,10 +73,7 @@ impl NetworkRegistry {
             s.network_secret_key.clone()
         } else if let Some(saved) = &saved {
             anyhow::ensure!(
-                saved
-                    .network_public_key
-                    .or_else(|| saved.network_secret_key.as_ref().map(SecretKey::public))
-                    == Some(network),
+                saved.key() == Some(network),
                 "destruction is for a different network"
             );
             None

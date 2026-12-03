@@ -1327,10 +1327,7 @@ impl NetworkRegistry {
         }
         Ok(match config::load_network(name)? {
             None => NameOwner::Free,
-            Some(net) => net
-                .network_public_key
-                .or_else(|| net.network_secret_key.as_ref().map(SecretKey::public))
-                .map_or(NameOwner::Unknown, NameOwner::Network),
+            Some(net) => net.key().map_or(NameOwner::Unknown, NameOwner::Network),
         })
     }
 

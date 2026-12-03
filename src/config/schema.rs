@@ -406,6 +406,15 @@ pub struct NetworkConfig {
     pub created_at: Option<UnixTimestampSecs>,
 }
 
+impl NetworkConfig {
+    /// The network's public key: the saved one, else the one its secret key
+    /// derives.
+    pub fn key(&self) -> Option<EndpointId> {
+        self.network_public_key
+            .or_else(|| self.network_secret_key.as_ref().map(SecretKey::public))
+    }
+}
+
 /// One mesh-SSH authorization entry: a peer and the local unix users it may log
 /// in as. `peer` is a peer's user-identity (hex [`EndpointId`]) or `"*"` (any
 /// peer on the network). `users` lists the permitted login accounts; an **empty
