@@ -53,80 +53,27 @@ impl Exit {
     }
 }
 
-/// A unix signal with its RFC 4254 section 6.10 name, which drops the `SIG`
-/// prefix (`USR2`, not `SIGUSR2` or `12`).
-struct NamedSignal {
-    name: &'static str,
-    number: i32,
-}
-
 /// The one table both directions read, so the exit-signal names sent to the
-/// client and the signal requests accepted from it cannot drift apart.
-const SIGNALS: &[NamedSignal] = &[
-    NamedSignal {
-        name: "ABRT",
-        number: libc::SIGABRT,
-    },
-    NamedSignal {
-        name: "ALRM",
-        number: libc::SIGALRM,
-    },
-    NamedSignal {
-        name: "FPE",
-        number: libc::SIGFPE,
-    },
-    NamedSignal {
-        name: "HUP",
-        number: libc::SIGHUP,
-    },
-    NamedSignal {
-        name: "ILL",
-        number: libc::SIGILL,
-    },
-    NamedSignal {
-        name: "INT",
-        number: libc::SIGINT,
-    },
-    NamedSignal {
-        name: "KILL",
-        number: libc::SIGKILL,
-    },
-    NamedSignal {
-        name: "PIPE",
-        number: libc::SIGPIPE,
-    },
-    NamedSignal {
-        name: "QUIT",
-        number: libc::SIGQUIT,
-    },
-    NamedSignal {
-        name: "SEGV",
-        number: libc::SIGSEGV,
-    },
-    NamedSignal {
-        name: "TERM",
-        number: libc::SIGTERM,
-    },
-    NamedSignal {
-        name: "USR1",
-        number: libc::SIGUSR1,
-    },
-    NamedSignal {
-        name: "USR2",
-        number: libc::SIGUSR2,
-    },
-    NamedSignal {
-        name: "TSTP",
-        number: libc::SIGTSTP,
-    },
-    NamedSignal {
-        name: "CONT",
-        number: libc::SIGCONT,
-    },
-    NamedSignal {
-        name: "WINCH",
-        number: libc::SIGWINCH,
-    },
+/// client and the signal requests accepted from it cannot drift apart. Names
+/// are RFC 4254 section 6.10 style, which drops the `SIG` prefix (`USR2`, not
+/// `SIGUSR2` or `12`).
+const SIGNALS: &[(&str, i32)] = &[
+    ("ABRT", libc::SIGABRT),
+    ("ALRM", libc::SIGALRM),
+    ("FPE", libc::SIGFPE),
+    ("HUP", libc::SIGHUP),
+    ("ILL", libc::SIGILL),
+    ("INT", libc::SIGINT),
+    ("KILL", libc::SIGKILL),
+    ("PIPE", libc::SIGPIPE),
+    ("QUIT", libc::SIGQUIT),
+    ("SEGV", libc::SIGSEGV),
+    ("TERM", libc::SIGTERM),
+    ("USR1", libc::SIGUSR1),
+    ("USR2", libc::SIGUSR2),
+    ("TSTP", libc::SIGTSTP),
+    ("CONT", libc::SIGCONT),
+    ("WINCH", libc::SIGWINCH),
 ];
 
 /// The wire name of `sig`. russh keeps its own `Sig::name` private.
@@ -171,8 +118,8 @@ fn sig_from_wire_name(name: &str) -> Sig {
 /// Maps a local unix signal to the name reported in an SSH exit-signal.
 /// A signal outside the table falls back to its number.
 fn signal_name(signal: i32) -> Sig {
-    match SIGNALS.iter().find(|s| s.number == signal) {
-        Some(s) => sig_from_wire_name(s.name),
+    match SIGNALS.iter().find(|s| s.1 == signal) {
+        Some(s) => sig_from_wire_name(s.0),
         None => Sig::Custom(signal.to_string()),
     }
 }
@@ -180,7 +127,7 @@ fn signal_name(signal: i32) -> Sig {
 /// Maps a client's SSH signal request to its local unix signal number.
 pub(super) fn signal_number(signal: &Sig) -> Option<i32> {
     let name = sig_wire_name(signal);
-    SIGNALS.iter().find(|s| s.name == name).map(|s| s.number)
+    SIGNALS.iter().find(|s| s.0 == name).map(|s| s.1)
 }
 
 /// Allocate a PTY, spawn the login shell (or `exec` command), and transfer
@@ -377,12 +324,12 @@ mod tests {
 
     #[test]
     fn every_signal_round_trips() {
-        for s in SIGNALS {
-            let sig = signal_name(s.number);
-            assert_eq!(sig_wire_name(&sig), s.name, "signal {}", s.number);
-            assert_eq!(signal_number(&sig), Some(s.number), "signal {}", s.name);
-            let decoded = sig_from_wire_name(s.name);
-            assert_eq!(signal_number(&decoded), Some(s.number), "signal {}", s.name);
+        for &(name, number) in SIGNALS {
+            let sig = signal_name(number);
+            assert_eq!(sig_wire_name(&sig), name, "signal {number}");
+            assert_eq!(signal_number(&sig), Some(number), "signal {name}");
+            let decoded = sig_from_wire_name(name);
+            assert_eq!(signal_number(&decoded), Some(number), "signal {name}");
         }
     }
 

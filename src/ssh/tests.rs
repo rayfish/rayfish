@@ -524,9 +524,7 @@ async fn keepalives_preserve_idle_sessions_and_close_unresponsive_clients() {
     // automatic SSH replies keep this session alive.
     tokio::time::sleep(interval * 9).await;
     assert!(!server.is_finished(), "responsive idle client was dropped");
-    let mut channel = handle.channel_open_session().await.unwrap();
-    channel.exec(true, "echo alive").await.unwrap();
-    let (out, code) = drain(&mut channel).await;
+    let (out, code) = run(&handle, "echo alive").await;
     assert!(out.contains("alive"));
     assert_eq!(code, Some(0));
 
@@ -581,6 +579,16 @@ async fn drain(channel: &mut Channel<ClientMsg>) -> (String, Option<u32>) {
         .expect("the channel never finished: no output, no exit status, no close")
 }
 
+/// Run one command on a fresh session channel and drain it.
+async fn run(handle: &client::Handle<AcceptAnyHost>, command: &str) -> (String, Option<u32>) {
+    let mut channel = handle
+        .channel_open_session()
+        .await
+        .expect("open session channel");
+    channel.exec(true, command).await.expect("exec");
+    drain(&mut channel).await
+}
+
 #[tokio::test]
 async fn every_channel_on_one_connection_runs_its_command() {
     // The `ssh -M` / ControlMaster case, and what Zed remote development
@@ -588,15 +596,7 @@ async fn every_channel_on_one_connection_runs_its_command() {
     // connection. Run beyond the former limit, including finished commands.
     let handle = connect_to_test_server().await;
     for n in 1..=12 {
-        let mut channel = handle
-            .channel_open_session()
-            .await
-            .expect("open session channel");
-        channel
-            .exec(true, format!("echo ran-{n}"))
-            .await
-            .expect("exec");
-        let (out, code) = drain(&mut channel).await;
+        let (out, code) = run(&handle, &format!("echo ran-{n}")).await;
         assert!(
             out.contains(&format!("ran-{n}")),
             "channel {n} output: {out}"
@@ -1460,15 +1460,7 @@ async fn a_session_knows_it_is_remote() {
     // Prompts, `screen`, and any script that asks "am I over ssh" read
     // these. A session without them looks local.
     let handle = connect_to_test_server().await;
-    let mut channel = handle
-        .channel_open_session()
-        .await
-        .expect("open session channel");
-    channel
-        .exec(true, "echo conn:$SSH_CONNECTION client:$SSH_CLIENT")
-        .await
-        .expect("exec");
-    let (out, code) = drain(&mut channel).await;
+    let (out, code) = run(&handle, "echo conn:$SSH_CONNECTION client:$SSH_CLIENT").await;
     assert_eq!(code, Some(0));
     // "<client ip> <client port> <server ip> <server port>", and the server
     // port is the 22 the client dialled, not the internal listen port.
@@ -1502,36 +1494,33 @@ async fn a_pty_reports_its_terminal() {
 fn reverse_forwards_bind_loopback_only() {
     // A reverse forward publishes the peer's service on this host, so a
     // wildcard bind is narrowed, like sshd's default `GatewayPorts no`.
-    assert_eq!(
-        reverse_bind_addr("localhost"),
-        IpAddr::V4(Ipv4Addr::LOCALHOST)
-    );
-    assert_eq!(reverse_bind_addr(""), IpAddr::V4(Ipv4Addr::LOCALHOST));
-    assert_eq!(reverse_bind_addr("::1"), IpAddr::V6(Ipv6Addr::LOCALHOST));
-    assert_eq!(reverse_bind_addr("*"), IpAddr::V4(Ipv4Addr::LOCALHOST));
-    assert_eq!(
-        reverse_bind_addr("0.0.0.0"),
-        IpAddr::V4(Ipv4Addr::LOCALHOST)
-    );
-    assert_eq!(
-        reverse_bind_addr("10.0.0.1"),
-        IpAddr::V4(Ipv4Addr::LOCALHOST)
-    );
+    for (host, expected) in [
+        ("localhost", IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        ("", IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        ("::1", IpAddr::V6(Ipv6Addr::LOCALHOST)),
+        ("*", IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        ("0.0.0.0", IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        ("10.0.0.1", IpAddr::V4(Ipv4Addr::LOCALHOST)),
+    ] {
+        assert_eq!(reverse_bind_addr(host), expected, "bind host {host:?}");
+    }
 }
 
 #[test]
 fn accepted_env_is_locale_only() {
-    assert!(env_accepted("LANG"));
-    assert!(env_accepted("LC_ALL"));
-    assert!(env_accepted("LC_CTYPE"));
-    assert!(env_accepted("TZ"));
-    assert!(env_accepted("TERM"));
+    for name in ["LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM"] {
+        assert!(env_accepted(name), "{name}");
+    }
     // The ones that would run the peer's code inside the session.
-    assert!(!env_accepted("LD_PRELOAD"));
-    assert!(!env_accepted("LD_LIBRARY_PATH"));
-    assert!(!env_accepted("PATH"));
-    assert!(!env_accepted("BASH_ENV"));
-    assert!(!env_accepted("SSH_AUTH_SOCK"));
+    for name in [
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "PATH",
+        "BASH_ENV",
+        "SSH_AUTH_SOCK",
+    ] {
+        assert!(!env_accepted(name), "{name}");
+    }
 }
 
 #[test]
