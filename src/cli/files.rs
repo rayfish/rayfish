@@ -65,48 +65,20 @@ impl DisplayOut for FilesOutput<'_> {
             return;
         }
         if !self.pending.is_empty() {
-            let rows = self
-                .pending
-                .iter()
-                .map(|f| {
-                    let accept = format!("ray files accept {}", f.id);
-                    let from = style::printable(f.from);
-                    let filename = style::printable(f.filename);
-                    vec![
-                        layout::Cell::new(f.id.to_string(), style::rose(&f.id.to_string())),
-                        layout::Cell::new(from.to_string(), style::value(&from)),
-                        layout::Cell::right(
-                            format_size(f.size),
-                            style::faint(&format_size(f.size)),
-                        ),
-                        layout::Cell::new(filename.to_string(), style::value(&filename)),
-                        layout::Cell::new(accept.clone(), style::faint(&accept)),
-                    ]
-                })
-                .collect();
+            let rows = file_rows(
+                self.pending
+                    .iter()
+                    .map(|f| (f.id, f.from, f.size, f.filename)),
+                "accept",
+            );
             println!();
             print!("{}", table(&["id", "from", "size", "file", ""], rows, 2));
         }
         if !self.queued.is_empty() {
-            let rows = self
-                .queued
-                .iter()
-                .map(|f| {
-                    let cancel = format!("ray files cancel {}", f.id);
-                    let to = style::printable(f.to);
-                    let filename = style::printable(f.filename);
-                    vec![
-                        layout::Cell::new(f.id.to_string(), style::rose(&f.id.to_string())),
-                        layout::Cell::new(to.to_string(), style::value(&to)),
-                        layout::Cell::right(
-                            format_size(f.size),
-                            style::faint(&format_size(f.size)),
-                        ),
-                        layout::Cell::new(filename.to_string(), style::value(&filename)),
-                        layout::Cell::new(cancel.clone(), style::faint(&cancel)),
-                    ]
-                })
-                .collect();
+            let rows = file_rows(
+                self.queued.iter().map(|f| (f.id, f.to, f.size, f.filename)),
+                "cancel",
+            );
             println!();
             println!(
                 "  {}",
@@ -121,6 +93,28 @@ impl DisplayOut for FilesOutput<'_> {
         }
         println!();
     }
+}
+
+/// Table rows of `(id, peer, size, filename)`, each ending in the hint
+/// `ray files <verb> <id>`.
+fn file_rows<'a>(
+    files: impl Iterator<Item = (u64, &'a str, u64, &'a str)>,
+    verb: &str,
+) -> Vec<Vec<layout::Cell>> {
+    files
+        .map(|(id, peer, size, filename)| {
+            let hint = format!("ray files {verb} {id}");
+            let peer = style::printable(peer);
+            let filename = style::printable(filename);
+            vec![
+                layout::Cell::new(id.to_string(), style::rose(&id.to_string())),
+                layout::Cell::new(peer.to_string(), style::value(&peer)),
+                layout::Cell::right(format_size(size), style::faint(&format_size(size))),
+                layout::Cell::new(filename.to_string(), style::value(&filename)),
+                layout::Cell::new(hint.clone(), style::faint(&hint)),
+            ]
+        })
+        .collect()
 }
 
 /// Active transfers as a table: progress is `transferred / total` and the file
@@ -383,6 +377,15 @@ impl DisplayOut for DownloadUserOutput {
     }
 }
 
+/// Send `msg` on `stream` and print the checked `Ok` reply.
+async fn ipc_checked(stream: &mut ipc::IpcFramed, msg: ipc::IpcMessage) -> Result<()> {
+    ipc::send(stream, msg).await?;
+    match ipc::recv(stream).await? {
+        ipc::IpcMessage::Ok { message } => print_checked_message(&message),
+        other => fail_reply("error", other),
+    }
+}
+
 pub(crate) async fn ipc_files(action: Option<FilesAction>) -> Result<()> {
     // These subcommands change (or read) global settings the daemon owns. They
     // route through the daemon so the write lands in the config dir the daemon
@@ -491,31 +494,19 @@ pub(crate) async fn ipc_files(action: Option<FilesAction>) -> Result<()> {
         Some(FilesAction::Reject { id }) => {
             // No spinner, unlike `Accept`: nothing is fetched, the daemon just
             // drops the entry and answers.
-            ipc::send(&mut stream, ipc::IpcMessage::RejectFile { id }).await?;
-            match ipc::recv(&mut stream).await? {
-                ipc::IpcMessage::Ok { message } => print_checked_message(&message)?,
-                other => fail_reply("error", other),
-            }
+            ipc_checked(&mut stream, ipc::IpcMessage::RejectFile { id }).await?
         }
         Some(FilesAction::Cancel { id }) => {
-            ipc::send(&mut stream, ipc::IpcMessage::CancelSend { id }).await?;
-            match ipc::recv(&mut stream).await? {
-                ipc::IpcMessage::Ok { message } => print_checked_message(&message)?,
-                other => fail_reply("error", other),
-            }
+            ipc_checked(&mut stream, ipc::IpcMessage::CancelSend { id }).await?
         }
         Some(FilesAction::CancelTransfer { id }) => {
-            ipc::send(&mut stream, ipc::IpcMessage::CancelTransfer { id }).await?;
-            match ipc::recv(&mut stream).await? {
-                ipc::IpcMessage::Ok { message } => print_checked_message(&message)?,
-                other => fail_reply("error", other),
-            }
+            ipc_checked(&mut stream, ipc::IpcMessage::CancelTransfer { id }).await?
         }
         Some(FilesAction::AutoAccept { network, state, .. }) => {
             let network = network.context("network is required")?;
             let state = state.context("state is required")?;
             parse_on_off(&state)?;
-            ipc::send(
+            ipc_checked(
                 &mut stream,
                 ipc::IpcMessage::NetConfigSet {
                     network,
@@ -523,12 +514,7 @@ pub(crate) async fn ipc_files(action: Option<FilesAction>) -> Result<()> {
                     value: state,
                 },
             )
-            .await?;
-            let resp = ipc::recv(&mut stream).await?;
-            match resp {
-                ipc::IpcMessage::Ok { message } => print_checked_message(&message)?,
-                other => fail_reply("error", other),
-            }
+            .await?
         }
         // Config-only subcommands are handled above and return early.
         Some(FilesAction::DownloadDir { .. }) | Some(FilesAction::DownloadUser { .. }) => {
