@@ -151,9 +151,8 @@ pub(crate) async fn ipc_machines(action: Option<MachinesAction>) -> Result<()> {
         ipc::IpcMessage::MachineEnrollments { enrollments } => {
             printout(&MachineEnrollmentsOutput(&enrollments))?;
         }
-        ipc::IpcMessage::Ok { message } => print_management_message(&message)?,
-        ipc::IpcMessage::Error { message } => fail_with("error", &message),
-        other => fail_unexpected(&other),
+        ipc::IpcMessage::Ok { message } => print_message(&message)?,
+        other => fail_reply("error", other),
     }
     Ok(())
 }
@@ -167,8 +166,7 @@ pub(crate) async fn ipc_controller(action: Option<ControllerAction>) -> Result<(
                 ipc::IpcMessage::Controllers { controllers } => {
                     printout(&ControllersOutput(&controllers))?;
                 }
-                ipc::IpcMessage::Error { message } => fail_with("error", &message),
-                other => fail_unexpected(&other),
+                other => fail_reply("error", other),
             }
             Ok(())
         }
@@ -176,21 +174,19 @@ pub(crate) async fn ipc_controller(action: Option<ControllerAction>) -> Result<(
             if !all && identity.is_none() {
                 anyhow::bail!("controller identity is required, or pass --all");
             }
-            let response = ipc_request(ipc::IpcMessage::ControllerRevoke {
+            ipc_mutate(ipc::IpcMessage::ControllerRevoke {
                 identity: if all { None } else { identity },
             })
-            .await?;
-            print_simple_response(response)
+            .await
         }
     }
 }
 
 pub(crate) async fn ipc_enroll_controller(ticket: &ipc::EnrollmentTicket) -> Result<()> {
-    let response = ipc_request(ipc::IpcMessage::EnrollController {
+    ipc_mutate(ipc::IpcMessage::EnrollController {
         ticket: ticket.clone(),
     })
-    .await?;
-    print_simple_response(response)
+    .await
 }
 
 pub(crate) async fn ipc_delegated_join(
@@ -270,19 +266,6 @@ pub(crate) async fn ipc_management_overview(
         }
     };
     tokio::join!(controllers, machines)
-}
-
-fn print_simple_response(response: ipc::IpcMessage) -> Result<()> {
-    match response {
-        ipc::IpcMessage::Ok { message } => print_management_message(&message)?,
-        ipc::IpcMessage::Error { message } => fail_with("error", &message),
-        other => fail_unexpected(&other),
-    }
-    Ok(())
-}
-
-fn print_management_message(message: &str) -> Result<()> {
-    print_message(message)
 }
 
 fn enrollment_ttl(reusable: bool, expires: Option<&str>) -> Result<Duration> {

@@ -121,13 +121,11 @@ pub(crate) fn paired_devices() -> ArgValueCompleter {
         })
         .unwrap_or_default();
         described(
+            current,
             devices
                 .into_iter()
                 .map(|d| (d.hostname.unwrap_or(d.short_id), d.networks.join(", "))),
         )
-        .into_iter()
-        .filter(|c| starts_with(c, current))
-        .collect()
     })
 }
 
@@ -154,17 +152,17 @@ fn waiting_peers(current: &OsStr, request: IpcMessage) -> Vec<CompletionCandidat
         _ => None,
     })
     .unwrap_or_default();
-    described(requests.into_iter().map(|req| {
-        let value = req.hostname.clone().unwrap_or_else(|| req.short_id.clone());
-        let who = req.hostname.unwrap_or_else(|| "unnamed".to_string());
-        (
-            value,
-            format!("{who}, {}, waiting {}s", req.short_id, req.waiting_secs),
-        )
-    }))
-    .into_iter()
-    .filter(|c| starts_with(c, current))
-    .collect()
+    described(
+        current,
+        requests.into_iter().map(|req| {
+            let value = req.hostname.clone().unwrap_or_else(|| req.short_id.clone());
+            let who = req.hostname.unwrap_or_else(|| "unnamed".to_string());
+            (
+                value,
+                format!("{who}, {}, waiting {}s", req.short_id, req.waiting_secs),
+            )
+        }),
+    )
 }
 
 /// Invites still worth revoking, for `ray invite <net> revoke <id>`.
@@ -186,6 +184,7 @@ pub(crate) fn invite_ids() -> ArgValueCompleter {
         })
         .unwrap_or_default();
         described(
+            current,
             invites
                 .into_iter()
                 .filter(|invite| invite.status == "pending")
@@ -201,9 +200,6 @@ pub(crate) fn invite_ids() -> ArgValueCompleter {
                     (invite.id, help)
                 }),
         )
-        .into_iter()
-        .filter(|c| starts_with(c, current))
-        .collect()
     })
 }
 
@@ -211,20 +207,20 @@ pub(crate) fn invite_ids() -> ArgValueCompleter {
 pub(crate) fn incoming_files() -> ArgValueCompleter {
     ArgValueCompleter::new(|current: &OsStr| {
         let (files, _) = file_queues();
-        described(files.into_iter().map(|file| {
-            (
-                file.id.to_string(),
-                format!(
-                    "{} from {}, {}",
-                    file.filename,
-                    file.from,
-                    format_size(file.size)
-                ),
-            )
-        }))
-        .into_iter()
-        .filter(|c| starts_with(c, current))
-        .collect()
+        described(
+            current,
+            files.into_iter().map(|file| {
+                (
+                    file.id.to_string(),
+                    format!(
+                        "{} from {}, {}",
+                        file.filename,
+                        file.from,
+                        format_size(file.size)
+                    ),
+                )
+            }),
+        )
     })
 }
 
@@ -235,20 +231,20 @@ pub(crate) fn incoming_files() -> ArgValueCompleter {
 pub(crate) fn queued_sends() -> ArgValueCompleter {
     ArgValueCompleter::new(|current: &OsStr| {
         let (_, outbox) = file_queues();
-        described(outbox.into_iter().map(|file| {
-            (
-                file.id.to_string(),
-                format!(
-                    "{} to {}, {}",
-                    file.filename,
-                    file.peer,
-                    format_size(file.size)
-                ),
-            )
-        }))
-        .into_iter()
-        .filter(|c| starts_with(c, current))
-        .collect()
+        described(
+            current,
+            outbox.into_iter().map(|file| {
+                (
+                    file.id.to_string(),
+                    format!(
+                        "{} to {}, {}",
+                        file.filename,
+                        file.peer,
+                        format_size(file.size)
+                    ),
+                )
+            }),
+        )
     })
 }
 
@@ -272,18 +268,18 @@ pub(crate) fn firewall_rules() -> ArgValueCompleter {
             _ => None,
         })
         .unwrap_or_default();
-        described(rules.into_iter().enumerate().map(|(index, rule)| {
-            (
-                index.to_string(),
-                format!(
-                    "{} {} {} {} {}",
-                    rule.direction, rule.action, rule.protocol, rule.port, rule.peer
-                ),
-            )
-        }))
-        .into_iter()
-        .filter(|c| starts_with(c, current))
-        .collect()
+        described(
+            current,
+            rules.into_iter().enumerate().map(|(index, rule)| {
+                (
+                    index.to_string(),
+                    format!(
+                        "{} {} {} {} {}",
+                        rule.direction, rule.action, rule.protocol, rule.port, rule.peer
+                    ),
+                )
+            }),
+        )
     })
 }
 
@@ -297,10 +293,7 @@ pub(crate) fn aliases() -> ArgValueCompleter {
             .filter(|net| named.is_none_or(|name| name == net.name))
             .flat_map(|net| net.aliases.iter())
             .map(|(alias, identity)| (alias.clone(), identity.clone()));
-        described(found)
-            .into_iter()
-            .filter(|c| starts_with(c, current))
-            .collect()
+        described(current, found)
     })
 }
 
@@ -431,10 +424,7 @@ fn peer_candidates(current: &OsStr, filter: PeerFilter) -> Vec<CompletionCandida
     found.sort();
     found.dedup_by(|a, b| a.0 == b.0);
 
-    described(found)
-        .into_iter()
-        .filter(|c| starts_with(c, current))
-        .collect()
+    described(current, found)
 }
 
 /// The network named on the line being completed, if exactly one is.
@@ -568,13 +558,14 @@ fn candidates(values: Vec<String>) -> Vec<CompletionCandidate> {
 
 /// Candidates carrying a second column, which is what tells two offline peers
 /// apart in the list a shell shows.
-fn described<I>(values: I) -> Vec<CompletionCandidate>
+fn described<I>(current: &OsStr, values: I) -> Vec<CompletionCandidate>
 where
     I: IntoIterator<Item = (String, String)>,
 {
     values
         .into_iter()
         .map(|(value, help)| CompletionCandidate::new(value).help(Some(help.into())))
+        .filter(|c| starts_with(c, current))
         .collect()
 }
 

@@ -75,6 +75,14 @@ pub(crate) fn fail_unexpected(reply: &impl std::fmt::Debug) -> ! {
     std::process::exit(1);
 }
 
+/// [`fail_with`] for a daemon `Error` reply, [`fail_unexpected`] for anything else.
+pub(crate) fn fail_reply(title: &str, reply: ipc::IpcMessage) -> ! {
+    match reply {
+        ipc::IpcMessage::Error { message } => fail_with(title, &message),
+        other => fail_unexpected(&other),
+    }
+}
+
 /// A daemon `Ok` message: `{"message": ...}` under `--json`, a plain line (or
 /// a checked line) otherwise.
 #[derive(serde::Serialize)]
@@ -117,8 +125,7 @@ pub(crate) fn print_checked_message(message: &str) -> Result<()> {
 pub(crate) fn print_ok_reply(response: ipc::IpcMessage) -> Result<()> {
     match response {
         ipc::IpcMessage::Ok { message } => print_message(&message),
-        ipc::IpcMessage::Error { message } => fail_with("error", &message),
-        other => fail_unexpected(&other),
+        other => fail_reply("error", other),
     }
 }
 
@@ -613,8 +620,7 @@ pub(crate) async fn ipc_status(show_machines: bool, with_ips: bool) -> Result<()
             };
             printout(&output)?;
         }
-        ipc::IpcMessage::Error { message } => fail_with("status failed", &message),
-        other => fail_unexpected(&other),
+        other => fail_reply("status failed", other),
     }
     Ok(())
 }
@@ -1317,7 +1323,7 @@ fn print_pending_summary(
 /// connections) while leaving the daemon process running so `ray up` can
 /// reactivate it without root.
 pub(crate) async fn ipc_down() -> Result<()> {
-    print_ok_reply(ipc_request(ipc::IpcMessage::Down).await?)
+    ipc_mutate(ipc::IpcMessage::Down).await
 }
 
 /// Base repository for `ray report`. Swap this for a managed upload endpoint
@@ -1352,8 +1358,7 @@ pub(crate) async fn ipc_report() -> Result<()> {
                 println!("\nCouldn't open a browser. Open this URL manually:\n{url}");
             }
         }
-        ipc::IpcMessage::Error { message } => fail_with("error", &message),
-        other => fail_unexpected(&other),
+        other => fail_reply("error", other),
     }
     Ok(())
 }
@@ -1379,12 +1384,11 @@ pub(crate) fn open_url(url: &str) -> bool {
 }
 
 pub(crate) async fn ipc_set_hostname(network: &str, hostname: &str) -> Result<()> {
-    let response = ipc_request(ipc::IpcMessage::SetHostname {
+    ipc_mutate(ipc::IpcMessage::SetHostname {
         network: network.to_string(),
         hostname: hostname.to_string(),
     })
-    .await?;
-    print_ok_reply(response)
+    .await
 }
 
 #[cfg(test)]

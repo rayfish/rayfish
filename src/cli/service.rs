@@ -158,8 +158,7 @@ pub(crate) async fn cmd_up(
                 operator_claim.commit();
                 println!("{}", style::printable_lines(&message));
             }
-            ipc::IpcMessage::Error { message } => fail_with("error", &message),
-            other => fail_unexpected(&other),
+            other => fail_reply("error", other),
         }
         return finish_up(settings, controller).await;
     }

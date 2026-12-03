@@ -159,8 +159,7 @@ pub(crate) async fn ipc_invite(network: &str, action: Option<InviteAction>) -> R
             printout(&InviteListOutput::from(invites.as_slice()))?
         }
         ipc::IpcMessage::Ok { message } => print_message(&message)?,
-        ipc::IpcMessage::Error { message } => fail_with("error", &message),
-        other => fail_unexpected(&other),
+        other => fail_reply("error", other),
     }
     Ok(())
 }
@@ -249,28 +248,25 @@ pub(crate) async fn ipc_requests(network: &str) -> Result<()> {
             "no pending join requests",
             &format!("admit with: ray requests {network} accept <name>"),
         )?,
-        ipc::IpcMessage::Error { message } => fail_with("error", &message),
-        other => fail_unexpected(&other),
+        other => fail_reply("error", other),
     }
     Ok(())
 }
 
 pub(crate) async fn ipc_accept_request(network: &str, id: &str) -> Result<()> {
-    let response = ipc_request(ipc::IpcMessage::AcceptRequest {
+    ipc_mutate(ipc::IpcMessage::AcceptRequest {
         network: network.to_string(),
         id: id.to_string(),
     })
-    .await?;
-    print_ok_reply(response)
+    .await
 }
 
 pub(crate) async fn ipc_deny_request(network: &str, id: &str) -> Result<()> {
-    let response = ipc_request(ipc::IpcMessage::DenyRequest {
+    ipc_mutate(ipc::IpcMessage::DenyRequest {
         network: network.to_string(),
         id: id.to_string(),
     })
-    .await?;
-    print_ok_reply(response)
+    .await
 }
 
 #[derive(serde::Serialize)]

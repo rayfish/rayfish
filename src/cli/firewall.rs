@@ -274,8 +274,7 @@ pub(crate) async fn ipc_firewall(action: FirewallAction) -> Result<()> {
                 rules: &rules,
             })?;
         }
-        ipc::IpcMessage::Error { message } => fail_with("firewall", &message),
-        other => fail_unexpected(&other),
+        other => fail_reply("firewall", other),
     }
     Ok(())
 }
@@ -325,8 +324,7 @@ async fn ipc_firewall_test(req: ipc::IpcMessage, probe: Probe) -> Result<()> {
                 connected,
             })?;
         }
-        ipc::IpcMessage::Error { message } => fail_with("firewall test", &message),
-        other => fail_unexpected(&other),
+        other => fail_reply("firewall test", other),
     }
     Ok(())
 }
@@ -484,8 +482,7 @@ pub(crate) async fn ipc_firewall_ssh(action: SshAction) -> Result<()> {
             port,
             networks,
         } => render_ssh_state(enabled, port, networks, filter.as_deref())?,
-        ipc::IpcMessage::Error { message } => fail_with("ssh", &message),
-        other => fail_unexpected(&other),
+        other => fail_reply("ssh", other),
     }
     Ok(())
 }
@@ -662,8 +659,7 @@ pub(crate) async fn ipc_firewall_pending(network: &str) -> Result<()> {
     .await?;
     let rules = match pending {
         ipc::IpcMessage::FirewallPendingResponse { rules, .. } => rules,
-        ipc::IpcMessage::Error { message } => fail_with("firewall pending", &message),
-        other => fail_unexpected(&other),
+        other => fail_reply("firewall pending", other),
     };
 
     // JSON and non-interactive output stop before the picker can mutate rules.
@@ -695,8 +691,7 @@ pub(crate) async fn ipc_firewall_pending(network: &str) -> Result<()> {
         ipc::IpcMessage::Ok { message } => {
             println!("  {} {}", style::check(), style::value(&message));
         }
-        ipc::IpcMessage::Error { message } => fail_with("firewall pending", &message),
-        other => fail_unexpected(&other),
+        other => fail_reply("firewall pending", other),
     }
     Ok(())
 }
@@ -755,8 +750,7 @@ pub(crate) async fn ipc_firewall_suggest(
     .await?
     {
         ipc::IpcMessage::FirewallSuggestionsResponse { suggestions } => suggestions,
-        ipc::IpcMessage::Error { message } => fail_with("error", &message),
-        other => fail_unexpected(&other),
+        other => fail_reply("error", other),
     };
 
     let entry = suggestions.entry(subject.to_string()).or_default();
@@ -778,12 +772,11 @@ pub(crate) async fn ipc_firewall_suggest(
         suggestions.remove(subject);
     }
 
-    let response = ipc_request(ipc::IpcMessage::FirewallSuggest {
+    ipc_mutate(ipc::IpcMessage::FirewallSuggest {
         network: network.to_string(),
         suggestions,
     })
-    .await?;
-    print_ok_reply(response)
+    .await
 }
 
 /// `ray apply <spec>`: reconcile trusted networks against a deploy spec.

@@ -305,8 +305,7 @@ async fn config_row(key: NodeKey) -> Result<String> {
         ipc::IpcMessage::ConfigValues { rows } => {
             Ok(rows.into_iter().next().map(|(_, v)| v).unwrap_or_default())
         }
-        ipc::IpcMessage::Error { message } => fail_with("error", &message),
-        other => fail_unexpected(&other),
+        other => fail_reply("error", other),
     }
 }
 
@@ -466,8 +465,7 @@ pub(crate) async fn ipc_files(action: Option<FilesAction>) -> Result<()> {
                 } => {
                     printout(&FilesOutput::new(&files, &outbox, &transfers))?;
                 }
-                ipc::IpcMessage::Error { message } => fail_with("error", &message),
-                other => fail_unexpected(&other),
+                other => fail_reply("error", other),
             }
         }
         Some(FilesAction::Accept { id, output }) => {
@@ -490,8 +488,7 @@ pub(crate) async fn ipc_files(action: Option<FilesAction>) -> Result<()> {
             spinner.finish_and_clear();
             match resp {
                 ipc::IpcMessage::Ok { message } => print_checked_message(&message)?,
-                ipc::IpcMessage::Error { message } => fail_with("error", &message),
-                other => fail_unexpected(&other),
+                other => fail_reply("error", other),
             }
         }
         Some(FilesAction::Reject { id }) => {
@@ -500,24 +497,21 @@ pub(crate) async fn ipc_files(action: Option<FilesAction>) -> Result<()> {
             ipc::send(&mut stream, ipc::IpcMessage::RejectFile { id }).await?;
             match ipc::recv(&mut stream).await? {
                 ipc::IpcMessage::Ok { message } => print_checked_message(&message)?,
-                ipc::IpcMessage::Error { message } => fail_with("error", &message),
-                other => fail_unexpected(&other),
+                other => fail_reply("error", other),
             }
         }
         Some(FilesAction::Cancel { id }) => {
             ipc::send(&mut stream, ipc::IpcMessage::CancelSend { id }).await?;
             match ipc::recv(&mut stream).await? {
                 ipc::IpcMessage::Ok { message } => print_checked_message(&message)?,
-                ipc::IpcMessage::Error { message } => fail_with("error", &message),
-                other => fail_unexpected(&other),
+                other => fail_reply("error", other),
             }
         }
         Some(FilesAction::CancelTransfer { id }) => {
             ipc::send(&mut stream, ipc::IpcMessage::CancelTransfer { id }).await?;
             match ipc::recv(&mut stream).await? {
                 ipc::IpcMessage::Ok { message } => print_checked_message(&message)?,
-                ipc::IpcMessage::Error { message } => fail_with("error", &message),
-                other => fail_unexpected(&other),
+                other => fail_reply("error", other),
             }
         }
         Some(FilesAction::AutoAccept { network, state, .. }) => {
@@ -536,8 +530,7 @@ pub(crate) async fn ipc_files(action: Option<FilesAction>) -> Result<()> {
             let resp = ipc::recv(&mut stream).await?;
             match resp {
                 ipc::IpcMessage::Ok { message } => print_checked_message(&message)?,
-                ipc::IpcMessage::Error { message } => fail_with("error", &message),
-                other => fail_unexpected(&other),
+                other => fail_reply("error", other),
             }
         }
         // Config-only subcommands are handled above and return early.

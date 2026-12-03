@@ -123,8 +123,7 @@ pub(crate) async fn ipc_pair_start() -> Result<()> {
         // We could poll for completion, but the daemon logs when it happens.
         // For now, just tell the user it's ready.
         ipc::IpcMessage::PairingTicket { ticket } => printout(&PairingTicketOutput { ticket })?,
-        ipc::IpcMessage::Error { message } => fail_with("error", &message),
-        other => fail_unexpected(&other),
+        other => fail_reply("error", other),
     }
     Ok(())
 }
@@ -142,8 +141,7 @@ pub(crate) async fn ipc_pair_accept(ticket: &str) -> Result<()> {
         ipc::IpcMessage::PairingComplete { user_identity } => printout(&PairedOutput {
             user_identity: user_identity.to_string(),
         })?,
-        ipc::IpcMessage::Error { message } => fail_with("error", &message),
-        other => fail_unexpected(&other),
+        other => fail_reply("error", other),
     }
     Ok(())
 }
@@ -151,18 +149,16 @@ pub(crate) async fn ipc_pair_accept(ticket: &str) -> Result<()> {
 pub(crate) async fn ipc_pair_list() -> Result<()> {
     match ipc_request(ipc::IpcMessage::ListPairedDevices).await? {
         ipc::IpcMessage::PairedDevices { devices } => printout(&PairedDevicesOutput(&devices))?,
-        ipc::IpcMessage::Error { message } => fail_with("error", &message),
-        other => fail_unexpected(&other),
+        other => fail_reply("error", other),
     }
     Ok(())
 }
 
 pub(crate) async fn ipc_unpair(device: &str) -> Result<()> {
-    let response = ipc_request(ipc::IpcMessage::Unpair {
+    ipc_mutate(ipc::IpcMessage::Unpair {
         device: device.to_string(),
     })
-    .await?;
-    print_ok_reply(response)
+    .await
 }
 
 /// Produce the encrypted `enc1…` backup blob for the local identity, prompting
@@ -198,8 +194,7 @@ pub(crate) async fn cmd_pair_backup(
     .await?
     {
         ipc::IpcMessage::IdentityBackup { code, public_key } => (code, public_key),
-        ipc::IpcMessage::Error { message } => fail_with("error", &message),
-        other => fail_unexpected(&other),
+        other => fail_reply("error", other),
     };
 
     if onepassword {
@@ -241,8 +236,7 @@ pub(crate) async fn cmd_pair_restore(
     } else {
         Some(rpassword::prompt_password("Enter backup password: ")?)
     };
-    let response = ipc_request(ipc::IpcMessage::RestoreIdentity { backup, password }).await?;
-    print_ok_reply(response)
+    ipc_mutate(ipc::IpcMessage::RestoreIdentity { backup, password }).await
 }
 
 // ---------------------------------------------------------------------------

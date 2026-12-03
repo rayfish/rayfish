@@ -32,43 +32,33 @@ impl Display for GroupsOutput<'_> {
 
 pub(crate) async fn cmd_group(action: GroupAction) -> Result<()> {
     match action {
-        GroupAction::Create { name } => {
-            let resp = ipc_request(ipc::IpcMessage::GroupCreate { name }).await?;
-            print_ok_reply(resp)
-        }
+        GroupAction::Create { name } => ipc_mutate(ipc::IpcMessage::GroupCreate { name }).await,
         GroupAction::Rename { name, new_name } => {
-            let resp = ipc_request(ipc::IpcMessage::GroupRename { name, new_name }).await?;
-            print_ok_reply(resp)
+            ipc_mutate(ipc::IpcMessage::GroupRename { name, new_name }).await
         }
-        GroupAction::Delete { name } => {
-            let resp = ipc_request(ipc::IpcMessage::GroupDelete { name }).await?;
-            print_ok_reply(resp)
-        }
+        GroupAction::Delete { name } => ipc_mutate(ipc::IpcMessage::GroupDelete { name }).await,
         GroupAction::List => match ipc_request(ipc::IpcMessage::GroupList).await? {
             ipc::IpcMessage::GroupListResponse { groups } => {
                 printout(&GroupsOutput(&groups))?;
                 Ok(())
             }
-            ipc::IpcMessage::Error { message } => fail_with("error", &message),
-            other => fail_unexpected(&other),
+            other => fail_reply("error", other),
         },
         GroupAction::Assign { network, group } => {
-            let resp = ipc_request(ipc::IpcMessage::NetConfigSet {
+            ipc_mutate(ipc::IpcMessage::NetConfigSet {
                 network,
                 key: NetworkKey::Group,
                 value: group,
             })
-            .await?;
-            print_ok_reply(resp)
+            .await
         }
         GroupAction::Unassign { network } => {
-            let resp = ipc_request(ipc::IpcMessage::NetConfigSet {
+            ipc_mutate(ipc::IpcMessage::NetConfigSet {
                 network,
                 key: NetworkKey::Group,
                 value: String::new(),
             })
-            .await?;
-            print_ok_reply(resp)
+            .await
         }
     }
 }

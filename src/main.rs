@@ -547,8 +547,7 @@ async fn cmd_config(action: Option<ConfigAction>) -> Result<()> {
                     };
                     printout(&output)?;
                 }
-                ipc::IpcMessage::Error { message } => fail_with("error", &message),
-                other => fail_unexpected(&other),
+                other => fail_reply("error", other),
             }
             Ok(())
         }

@@ -336,8 +336,7 @@ pub(crate) async fn ipc_connect(peer: &str, hostname: Option<String>) -> Result<
                 style::faint(&my_ipv6.to_string()),
             );
         }
-        ipc::IpcMessage::Error { message } => fail_with("connect failed", &message),
-        other => fail_unexpected(&other),
+        other => fail_reply("connect failed", other),
     }
     Ok(())
 }
@@ -346,10 +345,7 @@ pub(crate) async fn ipc_connections(action: Option<ConnectAction>) -> Result<()>
     match action.unwrap_or(ConnectAction::List) {
         ConnectAction::List => ipc_connections_list().await,
         ConnectAction::Approve { id } => ipc_connections_approve(&id).await,
-        ConnectAction::Deny { id } => {
-            let response = ipc_request(ipc::IpcMessage::ConnectDeny { id }).await?;
-            print_ok_reply(response)
-        }
+        ConnectAction::Deny { id } => ipc_mutate(ipc::IpcMessage::ConnectDeny { id }).await,
     }
 }
 
@@ -360,15 +356,13 @@ pub(crate) async fn ipc_connections_list() -> Result<()> {
             "no pending connection requests",
             "approve with: ray connect approve <name>, or refuse with: ray connect deny <name>",
         )?,
-        ipc::IpcMessage::Error { message } => fail_with("error", &message),
-        other => fail_unexpected(&other),
+        other => fail_reply("error", other),
     }
     Ok(())
 }
 
 pub(crate) async fn ipc_connections_approve(id: &str) -> Result<()> {
-    let response = ipc_request(ipc::IpcMessage::ApproveConnection { id: id.to_string() }).await?;
-    print_ok_reply(response)
+    ipc_mutate(ipc::IpcMessage::ApproveConnection { id: id.to_string() }).await
 }
 
 /// `ray mdns scan`: the rayfish nodes mDNS has seen on this LAN.
@@ -383,8 +377,7 @@ pub(crate) async fn ipc_lan_peers() -> Result<()> {
                 peers: peers.into_iter().map(LanPeerOutput::from).collect(),
             })?;
         }
-        ipc::IpcMessage::Error { message } => fail_with("error", &message),
-        other => fail_unexpected(&other),
+        other => fail_reply("error", other),
     }
     Ok(())
 }
@@ -425,8 +418,7 @@ pub(crate) async fn ipc_ping(peer: &str, count: u32, interval: u64) -> Result<()
                 probe_details,
             })?;
         }
-        ipc::IpcMessage::Error { message } => fail_with("error", &message),
-        other => fail_unexpected(&other),
+        other => fail_reply("error", other),
     }
     Ok(())
 }
@@ -452,8 +444,7 @@ pub(crate) async fn ipc_netcheck() -> Result<()> {
                 udp,
             })?;
         }
-        ipc::IpcMessage::Error { message } => fail_with("error", &message),
-        other => fail_unexpected(&other),
+        other => fail_reply("error", other),
     }
     Ok(())
 }
@@ -487,8 +478,7 @@ pub(crate) async fn ipc_admin(network: &str, action: AdminAction) -> Result<()> 
                     .collect(),
             ))?;
         }
-        ipc::IpcMessage::Error { message } => fail_with("error", &message),
-        other => fail_unexpected(&other),
+        other => fail_reply("error", other),
     }
     Ok(())
 }

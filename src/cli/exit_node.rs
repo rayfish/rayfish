@@ -79,8 +79,7 @@ pub(crate) async fn ipc_exit_node(action: ExitNodeAction) -> Result<()> {
     match ipc_request(req).await? {
         ipc::IpcMessage::Ok { message } => print_message(&message)?,
         ipc::IpcMessage::ExitNodeState { networks } => printout(&ExitNodeOutput::new(&networks))?,
-        ipc::IpcMessage::Error { message } => fail_with("exit-node", &message),
-        other => fail_unexpected(&other),
+        other => fail_reply("exit-node", other),
     }
     Ok(())
 }
@@ -96,8 +95,7 @@ async fn clear_all_exit_selections() -> Result<()> {
                 .filter(|n| n.using.is_some())
                 .map(|n| n.network)
                 .collect(),
-            ipc::IpcMessage::Error { message } => fail_with("exit-node", &message),
-            other => fail_unexpected(&other),
+            other => fail_reply("exit-node", other),
         };
     if active.is_empty() {
         println!("no exit node in use");

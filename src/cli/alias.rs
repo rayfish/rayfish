@@ -69,22 +69,20 @@ async fn alias_set(network: &str, key: &str, alias: &str) -> Result<()> {
         }
     };
 
-    let response = ipc_request(ipc::IpcMessage::AliasSet {
+    ipc_mutate(ipc::IpcMessage::AliasSet {
         network: network.to_string(),
         identity,
         alias: alias.to_string(),
     })
-    .await?;
-    print_ok_reply(response)
+    .await
 }
 
 async fn alias_remove(network: &str, alias: &str) -> Result<()> {
-    let response = ipc_request(ipc::IpcMessage::AliasRemove {
+    ipc_mutate(ipc::IpcMessage::AliasRemove {
         network: network.to_string(),
         alias: alias.to_string(),
     })
-    .await?;
-    print_ok_reply(response)
+    .await
 }
 
 async fn alias_list(network: &str) -> Result<()> {
@@ -96,8 +94,7 @@ async fn alias_list(network: &str) -> Result<()> {
         ipc::IpcMessage::AliasListResponse { aliases } => {
             printout(&AliasesOutput(&aliases))?;
         }
-        ipc::IpcMessage::Error { message } => fail_with("error", &message),
-        other => fail_unexpected(&other),
+        other => fail_reply("error", other),
     }
     Ok(())
 }

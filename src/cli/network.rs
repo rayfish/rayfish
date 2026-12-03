@@ -68,8 +68,7 @@ pub(crate) async fn ipc_create(
             ]);
             println!();
         }
-        ipc::IpcMessage::Error { message } => fail_with("create failed", &message),
-        other => fail_unexpected(&other),
+        other => fail_reply("create failed", other),
     }
     Ok(())
 }
@@ -151,19 +150,17 @@ pub(crate) async fn ipc_join(
             ]);
             println!();
         }
-        ipc::IpcMessage::Error { message } => fail_with("join failed", &message),
-        other => fail_unexpected(&other),
+        other => fail_reply("join failed", other),
     }
     Ok(())
 }
 
 pub(crate) async fn ipc_nuke(name: &str, force: bool) -> Result<()> {
-    let response = ipc_request(ipc::IpcMessage::Nuke {
+    ipc_mutate(ipc::IpcMessage::Nuke {
         name: name.to_string(),
         force,
     })
-    .await?;
-    print_ok_reply(response)
+    .await
 }
 
 /// `ray kick`: remove a member, asking first when the argument names someone
@@ -270,20 +267,18 @@ fn prompt_yes(question: &str) -> Result<bool> {
 }
 
 pub(crate) async fn ipc_leave(name: &str) -> Result<()> {
-    let response = ipc_request(ipc::IpcMessage::Leave {
+    ipc_mutate(ipc::IpcMessage::Leave {
         name: name.to_string(),
     })
-    .await?;
-    print_ok_reply(response)
+    .await
 }
 
 pub(crate) async fn ipc_rename(network: &str, new_name: &str) -> Result<()> {
-    let response = ipc_request(ipc::IpcMessage::RenameNetwork {
+    ipc_mutate(ipc::IpcMessage::RenameNetwork {
         network: network.to_string(),
         new_name: new_name.to_string(),
     })
-    .await?;
-    print_ok_reply(response)
+    .await
 }
 
 /// Render a TTL in seconds back to the largest whole `Nw`/`Nd`/`Nh` unit
@@ -329,8 +324,7 @@ pub(crate) async fn ipc_ephemeral(network: &str, arg: &str) -> Result<()> {
                     },
                 }
             }
-            ipc::IpcMessage::Error { message } => fail_with("error", &message),
-            other => fail_unexpected(&other),
+            other => fail_reply("error", other),
         }
         return Ok(());
     }
