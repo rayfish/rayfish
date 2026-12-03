@@ -1502,17 +1502,12 @@ impl MemberAcceptState {
                 return;
             }
         };
-        let (remote_hash, seed_peers) = match dht::decode_network_record(&packet) {
-            Ok(r) => r,
+        let record = match SignedGroupRecord::from_packet(&packet) {
+            Ok(record) => record,
             Err(e) => {
                 tracing::warn!(error = %e, "undecodable signed record handed over the mesh");
                 return;
             }
-        };
-        let record = SignedGroupRecord {
-            hash: remote_hash,
-            seeds: seed_peers,
-            timestamp: packet.timestamp().as_micros(),
         };
         // Anyone who knows the network id can replay the current record here as
         // often as it likes. A copy of the blob we hold that is no newer than the

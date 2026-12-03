@@ -65,15 +65,10 @@ async fn synchronize_before_renewal(
         registry.schedule_destruction(network, packet);
         return Ok(false);
     }
-    let (hash, seeds) = dht::decode_network_record(&packet)?;
+    let record = SignedGroupRecord::from_packet(&packet)?;
     if has_authored_snapshot(state, network) {
         return Ok(true);
     }
-    let record = SignedGroupRecord {
-        hash,
-        seeds,
-        timestamp: packet.timestamp().as_micros(),
-    };
     let device_cert = crate::identity::load_device_cert().ok().flatten();
     let outcome = apply_group_record(
         &registry.transport.endpoint,

@@ -129,11 +129,9 @@ pub(crate) fn apply_suggested_firewall(
 pub(crate) async fn resolve_signed(
     client: &PkarrClient,
     net_pubkey: EndpointId,
-) -> Option<(blake3::Hash, Vec<EndpointId>, u64)> {
+) -> Option<SignedGroupRecord> {
     let packet = dht::resolve_network_packet(client, net_pubkey).await.ok()?;
-    let ts = packet.timestamp().as_micros();
-    let (hash, seeds) = dht::decode_network_record(&packet).ok()?;
-    Some((hash, seeds, ts))
+    SignedGroupRecord::from_packet(&packet).ok()
 }
 
 /// Fetch the group blob for `signed` from any connected peer or seed, and verify
@@ -266,6 +264,18 @@ pub(crate) struct SignedGroupRecord {
     pub(crate) timestamp: u64,
 }
 
+impl SignedGroupRecord {
+    /// Decode a verified network record packet.
+    pub(crate) fn from_packet(packet: &iroh_dns::pkarr::SignedPacket) -> Result<Self> {
+        let (hash, seeds) = dht::decode_network_record(packet)?;
+        Ok(Self {
+            hash,
+            seeds,
+            timestamp: packet.timestamp().as_micros(),
+        })
+    }
+}
+
 /// Reconverge the live network state from the signed pkarr record and apply it
 /// (roster + DNS + suggested firewall). Invoked when a peer sends a `MemberSync`
 /// or `BlobUpdated` *hint*: the hint is only a trigger; the roster/firewall come
@@ -284,16 +294,9 @@ pub(crate) async fn reconverge_and_apply(
         tracing::debug!(network = %network_name, "reconverge: waiting for the current snapshot durability retry");
         return;
     }
-    let Some((hash, seeds, timestamp)) =
-        resolve_signed(&registry.transport.pkarr, net_pubkey).await
-    else {
+    let Some(record) = resolve_signed(&registry.transport.pkarr, net_pubkey).await else {
         tracing::debug!(network = %network_name, "reconverge: signed record unavailable");
         return;
-    };
-    let record = SignedGroupRecord {
-        hash,
-        seeds,
-        timestamp,
     };
     apply_group_record(
         endpoint,
@@ -903,18 +906,12 @@ pub(crate) fn spawn_group_poller(
                 registry.schedule_destruction(&network_name, packet);
                 break;
             }
-            let timestamp = packet.timestamp().as_micros();
-            let (hash, seeds) = match dht::decode_network_record(&packet) {
+            let record = match SignedGroupRecord::from_packet(&packet) {
                 Ok(record) => record,
                 Err(error) => {
                     tracing::debug!(%error, "invalid group record");
                     continue;
                 }
-            };
-            let record = SignedGroupRecord {
-                hash,
-                seeds,
-                timestamp,
             };
             // Read per tick: the device may have been paired since the poller
             // started.

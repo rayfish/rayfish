@@ -724,10 +724,18 @@ async fn perform_join_handshake(
         // by `join_network_inner`; the config roster is a lossy display cache and
         // must never become publishable after a later promotion.
         let (blob, record_ts) = match resolve_signed(pkarr, net_pubkey).await {
-            Some((signed, seeds, ts)) => {
-                match fetch_verified_blob(ep, blob_store, peers, signed, network_name, &seeds).await
+            Some(record) => {
+                match fetch_verified_blob(
+                    ep,
+                    blob_store,
+                    peers,
+                    record.hash,
+                    network_name,
+                    &record.seeds,
+                )
+                .await
                 {
-                    Some(data) => (data, Some(ts)),
+                    Some(data) => (data, Some(record.timestamp)),
                     None => (fallback_blob.clone(), None),
                 }
             }

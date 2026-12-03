@@ -169,21 +169,23 @@ impl NetworkRegistry {
             // kick. A stale copy, say one from before we joined, does not list
             // us either, and with it any coordinator's kick message would be
             // enough to delete the network here.
-            Some((signed, seeds, ts))
-                if record_is_newer(ts, state.read().unwrap().last_record_timestamp) =>
+            Some(record)
+                if record_is_newer(
+                    record.timestamp,
+                    state.read().unwrap().last_record_timestamp,
+                ) =>
             {
                 fetch_verified_blob(
                     &self.transport.endpoint,
                     &self.transport.blob_store,
                     &self.peers,
-                    signed,
+                    record.hash,
                     network,
-                    &seeds,
+                    &record.seeds,
                 )
                 .await
                 .is_some_and(|data| {
-                    !data.members.iter().any(|m| m.identity == my_id)
-                        && !data.approved.iter().any(|a| a.identity == my_id)
+                    !data.members.is_member(&my_id) && !data.approved.is_approved(&my_id)
                 })
             }
             Some(_) => {
