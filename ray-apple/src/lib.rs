@@ -444,12 +444,6 @@ impl Node {
             .map_err(AppleError::network)
     }
 
-    /// The stable mesh address that the packet tunnel assigns to this device.
-    pub fn ipv6_address(&self) -> Result<String, AppleError> {
-        let state = self.state()?;
-        Ok(membership::derive_ipv6(&state.status().endpoint_id).to_string())
-    }
-
     /// A UI-ready snapshot of the running node.
     pub fn status(&self) -> Result<NodeStatus, AppleError> {
         let state = self.state()?;
@@ -1068,22 +1062,6 @@ impl Node {
             *active = true;
             Ok(())
         }
-    }
-
-    /// Detach the packet flow but leave mesh control connections alive.
-    pub fn deactivate(&self) -> Result<(), AppleError> {
-        let state = self.state()?;
-        #[cfg(target_os = "macos")]
-        let mut active = self
-            .tunnel_active
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        state.detach_tun();
-        #[cfg(target_os = "macos")]
-        {
-            *active = false;
-        }
-        Ok(())
     }
 
     /// Stop the mesh node and release all persistent-store locks.

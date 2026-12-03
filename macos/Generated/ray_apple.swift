@@ -541,11 +541,6 @@ public protocol NodeProtocol: AnyObject, Sendable {
 
     func createNetworkGroup(name: String) throws
 
-    /**
-     * Detach the packet flow but leave mesh control connections alive.
-     */
-    func deactivate() throws
-
     func declineInvitation(id: String) throws
 
     func deleteNetworkGroup(name: String) throws
@@ -569,11 +564,6 @@ public protocol NodeProtocol: AnyObject, Sendable {
     func firewallSetReject(reject: Bool) throws
 
     func firewallShow() throws  -> FirewallState
-
-    /**
-     * The stable mesh address that the packet tunnel assigns to this device.
-     */
-    func ipv6Address() throws  -> String
 
     func joinNetwork(code: String, hostname: String?) throws
 
@@ -807,15 +797,6 @@ open func createNetworkGroup(name: String)throws   {try rustCallWithError(FfiCon
 }
 }
 
-    /**
-     * Detach the packet flow but leave mesh control connections alive.
-     */
-open func deactivate()throws   {try rustCallWithError(FfiConverterTypeAppleError_lift) {
-    uniffi_ray_apple_fn_method_node_deactivate(self.uniffiClonePointer(),$0
-    )
-}
-}
-
 open func declineInvitation(id: String)throws   {try rustCallWithError(FfiConverterTypeAppleError_lift) {
     uniffi_ray_apple_fn_method_node_decline_invitation(self.uniffiClonePointer(),
         FfiConverterString.lower(id),$0
@@ -902,16 +883,6 @@ open func firewallSetReject(reject: Bool)throws   {try rustCallWithError(FfiConv
 open func firewallShow()throws  -> FirewallState  {
     return try  FfiConverterTypeFirewallState_lift(try rustCallWithError(FfiConverterTypeAppleError_lift) {
     uniffi_ray_apple_fn_method_node_firewall_show(self.uniffiClonePointer(),$0
-    )
-})
-}
-
-    /**
-     * The stable mesh address that the packet tunnel assigns to this device.
-     */
-open func ipv6Address()throws  -> String  {
-    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeAppleError_lift) {
-    uniffi_ray_apple_fn_method_node_ipv6_address(self.uniffiClonePointer(),$0
     )
 })
 }
@@ -3758,9 +3729,6 @@ private let initializationResult: InitializationResult = {
     if (uniffi_ray_apple_checksum_method_node_create_network_group() != 8096) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_ray_apple_checksum_method_node_deactivate() != 57091) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_ray_apple_checksum_method_node_decline_invitation() != 29677) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3795,9 +3763,6 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ray_apple_checksum_method_node_firewall_show() != 1365) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_ray_apple_checksum_method_node_ipv6_address() != 24181) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ray_apple_checksum_method_node_join_network() != 53959) {

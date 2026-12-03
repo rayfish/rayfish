@@ -321,11 +321,6 @@ void uniffi_ray_apple_fn_method_node_create_network(void*_Nonnull ptr, RustBuffe
 void uniffi_ray_apple_fn_method_node_create_network_group(void*_Nonnull ptr, RustBuffer name, RustCallStatus *_Nonnull out_status
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_FN_METHOD_NODE_DEACTIVATE
-#define UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_FN_METHOD_NODE_DEACTIVATE
-void uniffi_ray_apple_fn_method_node_deactivate(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
-);
-#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_FN_METHOD_NODE_DECLINE_INVITATION
 #define UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_FN_METHOD_NODE_DECLINE_INVITATION
 void uniffi_ray_apple_fn_method_node_decline_invitation(void*_Nonnull ptr, RustBuffer id, RustCallStatus *_Nonnull out_status
@@ -384,11 +379,6 @@ void uniffi_ray_apple_fn_method_node_firewall_set_reject(void*_Nonnull ptr, int8
 #ifndef UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_FN_METHOD_NODE_FIREWALL_SHOW
 #define UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_FN_METHOD_NODE_FIREWALL_SHOW
 RustBuffer uniffi_ray_apple_fn_method_node_firewall_show(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_FN_METHOD_NODE_IPV6_ADDRESS
-#define UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_FN_METHOD_NODE_IPV6_ADDRESS
-RustBuffer uniffi_ray_apple_fn_method_node_ipv6_address(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_FN_METHOD_NODE_JOIN_NETWORK
@@ -847,12 +837,6 @@ uint16_t uniffi_ray_apple_checksum_method_node_create_network_group(void
 
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_CHECKSUM_METHOD_NODE_DEACTIVATE
-#define UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_CHECKSUM_METHOD_NODE_DEACTIVATE
-uint16_t uniffi_ray_apple_checksum_method_node_deactivate(void
-
-);
-#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_CHECKSUM_METHOD_NODE_DECLINE_INVITATION
 #define UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_CHECKSUM_METHOD_NODE_DECLINE_INVITATION
 uint16_t uniffi_ray_apple_checksum_method_node_decline_invitation(void
@@ -922,12 +906,6 @@ uint16_t uniffi_ray_apple_checksum_method_node_firewall_set_reject(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_CHECKSUM_METHOD_NODE_FIREWALL_SHOW
 #define UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_CHECKSUM_METHOD_NODE_FIREWALL_SHOW
 uint16_t uniffi_ray_apple_checksum_method_node_firewall_show(void
-
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_CHECKSUM_METHOD_NODE_IPV6_ADDRESS
-#define UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_CHECKSUM_METHOD_NODE_IPV6_ADDRESS
-uint16_t uniffi_ray_apple_checksum_method_node_ipv6_address(void
 
 );
 #endif
