@@ -164,17 +164,12 @@ pub(crate) async fn join_mesh_shared(
         dial_claim,
     } = params;
     let my_identity = registry.transport.identity.local_identity();
-    let join_certificate_issuer = if initial
-        && invite_secret.is_none()
-        && !group_blob
-            .members
-            .iter()
-            .any(|member| member.identity == my_identity)
-    {
-        device_cert.as_ref().map(|cert| cert.user_identity)
-    } else {
-        None
-    };
+    let join_certificate_issuer =
+        if initial && invite_secret.is_none() && !group_blob.members.is_member(&my_identity) {
+            device_cert.as_ref().map(|cert| cert.user_identity)
+        } else {
+            None
+        };
 
     let (mut admitted_blob, direct, mut record_ts) = match perform_join_handshake(
         &initial_conn,
@@ -302,7 +297,7 @@ pub(crate) async fn join_mesh_shared(
     )
     .await;
     drop(dial_claim);
-    if let Err(error) = connect_to_roster_peers(
+    connect_to_roster_peers(
         &members,
         network_name,
         net_pubkey,
@@ -312,13 +307,7 @@ pub(crate) async fn join_mesh_shared(
         &registry,
         &protocol_router,
     )
-    .await
-    {
-        // No network will own this state, so its worker must not keep
-        // reconverging it.
-        reconverge_task.abort();
-        return Err(error);
-    }
+    .await;
 
     Ok(JoinResult::Joined {
         state: live_state,
@@ -511,18 +500,7 @@ pub(crate) async fn send_mesh_hello(
         );
         match frame.msg {
             ControlMsg::Welcome { .. } => Ok(()),
-            ControlMsg::JoinDenied { reason } => Err(JoinDenied {
-                network: network_name.to_string(),
-                reason,
-            }
-            .into()),
-            ControlMsg::JoinUnavailable { reason } => {
-                anyhow::bail!("cannot join network '{network_name}': {reason}")
-            }
-            ControlMsg::JoinPending => anyhow::bail!(
-                "network '{network_name}' is not ready to accept this connection; retrying"
-            ),
-            _ => anyhow::bail!("unexpected mesh hello reply"),
+            other => Err(refusal(network_name, other, "unexpected mesh hello reply")),
         }
     })
     .await
@@ -543,7 +521,7 @@ async fn connect_to_roster_peers(
     device_cert: &Option<control::DeviceCert>,
     registry: &Arc<NetworkRegistry>,
     router: &Arc<ProtocolRouter>,
-) -> Result<()> {
+) {
     for member in members {
         if member.identity == my_identity || member.identity == skip_id {
             continue;
@@ -576,7 +554,25 @@ async fn connect_to_roster_peers(
             }
         }
     }
-    Ok(())
+}
+
+/// The error for a coordinator reply that is not a `Welcome`: `unexpected` names
+/// the exchange when the reply is none of the refusals.
+fn refusal(network_name: &str, msg: ControlMsg, unexpected: &str) -> anyhow::Error {
+    match msg {
+        ControlMsg::JoinDenied { reason } => JoinDenied {
+            network: network_name.to_string(),
+            reason,
+        }
+        .into(),
+        ControlMsg::JoinUnavailable { reason } => {
+            anyhow::anyhow!("cannot join network '{network_name}': {reason}")
+        }
+        ControlMsg::JoinPending => anyhow::anyhow!(
+            "network '{network_name}' is not ready to accept this connection; retrying"
+        ),
+        _ => anyhow::anyhow!("{unexpected}"),
+    }
 }
 
 /// Run one coordinator handshake. Both paths are member-speaks-first now (the
@@ -649,19 +645,11 @@ async fn perform_join_handshake(
                     record_ts: None,
                 })
             }
-            ControlMsg::JoinUnavailable { reason } => {
-                anyhow::bail!("cannot join network '{network_name}': {reason}")
-            }
             ControlMsg::JoinPending => {
                 tracing::info!(network = %network_name, "join pending operator approval");
                 Ok(HandshakeOutcome::Pending)
             }
-            ControlMsg::JoinDenied { reason } => Err(JoinDenied {
-                network: network_name.to_string(),
-                reason,
-            }
-            .into()),
-            _ => anyhow::bail!("unexpected join response"),
+            other => Err(refusal(network_name, other, "unexpected join response")),
         }
     } else {
         // Reconnect/restore: re-announce ourselves so the coordinator's demux
@@ -702,20 +690,13 @@ async fn perform_join_handshake(
                 )?;
                 (members, approved, direct)
             }
-            ControlMsg::JoinDenied { reason } => {
-                return Err(JoinDenied {
-                    network: network_name.to_string(),
-                    reason,
-                }
-                .into());
+            other => {
+                return Err(refusal(
+                    network_name,
+                    other,
+                    "unexpected reconnect hello reply",
+                ));
             }
-            ControlMsg::JoinUnavailable { reason } => {
-                anyhow::bail!("cannot join network '{network_name}': {reason}")
-            }
-            ControlMsg::JoinPending => anyhow::bail!(
-                "network '{network_name}' is not ready to accept this connection; retrying"
-            ),
-            _ => anyhow::bail!("unexpected reconnect hello reply"),
         };
         anyhow::ensure!(
             direct

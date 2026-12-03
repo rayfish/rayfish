@@ -269,6 +269,19 @@ struct EstablishedMesh {
     cancel: CancellationToken,
 }
 
+impl EstablishedMesh {
+    /// A network registered from its blob, with no handshake behind it.
+    fn cold(state: SharedNetworkState, cancel: CancellationToken) -> Self {
+        Self {
+            state,
+            direct_exact_hash: None,
+            direct_hash_published: None,
+            reconverge_worker: None,
+            cancel,
+        }
+    }
+}
+
 impl Daemon {
     /// Part of the embedding API (used by `ray-mobile` and future embedders):
     /// create a new network and register this node as its coordinator.
@@ -953,13 +966,10 @@ impl NetworkRegistry {
                 "network runs an incompatible mesh protocol version; registering from the signed blob, no peer on it is reachable"
             );
             self.seed_absent_members(ctx.display_name, &data.members);
-            return Ok(Some(EstablishedMesh {
-                state: self.member_state_from_blob(ctx, data),
-                direct_exact_hash: None,
-                direct_hash_published: None,
-                reconverge_worker: None,
+            return Ok(Some(EstablishedMesh::cold(
+                self.member_state_from_blob(ctx, data),
                 cancel,
-            }));
+            )));
         }
 
         let (state, reconverge_worker) = match self.connect_mesh_peer(coordinator_id).await {
@@ -969,9 +979,8 @@ impl NetworkRegistry {
             {
                 Ok(JoinResult::Joined {
                     state,
-                    direct_exact_hash: _,
-                    direct_hash_published: _,
                     reconverge_worker,
+                    ..
                 }) => (state, Some(reconverge_worker)),
                 Ok(JoinResult::Pending) => {
                     // Closed network: queued for live approval. Stop the just-
@@ -1049,15 +1058,10 @@ impl NetworkRegistry {
         // the route seeding before it would already touch the live network.
         self.ensure_not_live(name, net_pubkey)?;
         self.check_destruction(name, net_pubkey, None).await?;
-        let persisted_hostname = saved.persisted_hostname.clone();
-        let auto_accept_firewall = saved.auto_accept_firewall;
-        let auto_accept_files = saved.auto_accept_files;
-        let cached_hash = saved.cached_hash;
-        let cached_is_published = saved.cached_is_published;
         // A locally authored-but-unpublished pointer belongs to coordinator
         // recovery. A member warm-resume only trusts a record it previously saw
         // published by the network key.
-        let Some(group_hash) = cached_hash.filter(|_| cached_is_published) else {
+        let Some(group_hash) = saved.cached_hash.filter(|_| saved.cached_is_published) else {
             return Ok(false);
         };
         let blob_hash = iroh_blobs::Hash::from_bytes(*group_hash.as_bytes());
@@ -1069,11 +1073,7 @@ impl NetworkRegistry {
             return Ok(false);
         };
         let my_identity = self.transport.identity.local_identity();
-        if !data
-            .members
-            .iter()
-            .any(|member| member.identity == my_identity)
-        {
+        if !data.members.is_member(&my_identity) {
             tracing::warn!(network = %name, %group_hash, "cached group blob does not contain this member; skipping warm resume");
             return Ok(false);
         }
@@ -1081,11 +1081,12 @@ impl NetworkRegistry {
         // The persisted name is normally present.  The roster copy is the
         // fallback for older configs, and a generated name preserves the normal
         // restore behaviour for a very old partial config.
-        let my_hostname = persisted_hostname
+        let my_hostname = saved
+            .persisted_hostname
+            .clone()
             .or_else(|| {
                 data.members
-                    .iter()
-                    .find(|member| member.identity == my_identity)
+                    .get(&my_identity)
                     .and_then(|member| member.hostname.clone())
             })
             .unwrap_or_else(|| default_join_hostname(&data.members, my_identity));
@@ -1096,8 +1097,8 @@ impl NetworkRegistry {
             net_pubkey,
             group_hash,
             invite: None,
-            auto_accept_firewall,
-            auto_accept_files,
+            auto_accept_firewall: saved.auto_accept_firewall,
+            auto_accept_files: saved.auto_accept_files,
             invite_lock,
             coordinator: None,
             // Not known without the record. The restore loop reads it once the
@@ -1106,21 +1107,20 @@ impl NetworkRegistry {
             key_claim: &key_claim,
         };
 
-        let mesh = EstablishedMesh {
-            state: self.member_state_from_blob(&ctx, &data),
-            direct_exact_hash: None,
-            direct_hash_published: None,
-            reconverge_worker: None,
-            cancel: self.shutdown_token.child_token(),
-        };
+        let mesh = EstablishedMesh::cold(
+            self.member_state_from_blob(&ctx, &data),
+            self.shutdown_token.child_token(),
+        );
         // Dial immediately and concurrently.  `seed_absent_members` remains
         // the retry backstop for peers that lose this first race.
         let dial = MemberDial {
             my_hostname: Some(my_hostname.clone()),
         };
-        match self.finalize_join(ctx, mesh, Some(dial)).await? {
-            TryJoin::Joined(_) => {}
-            TryJoin::Pending => return Ok(false),
+        if matches!(
+            self.finalize_join(ctx, mesh, Some(dial)).await?,
+            TryJoin::Pending
+        ) {
+            return Ok(false);
         }
         self.seed_absent_members(name, &data.members);
         tracing::info!(network = %name, %group_hash, "warm-resumed member network from cached verified roster");
@@ -1285,10 +1285,10 @@ impl NetworkRegistry {
         };
         drop(commit_guard);
 
-        let initially_published = (finalized_config.last_group_hash == converged_hash
-            && finalized_config.last_group_hash_published)
-            .then_some(converged_hash)
-            .flatten();
+        let initially_published = converged_hash.filter(|&hash| {
+            finalized_config.last_group_hash == Some(hash)
+                && finalized_config.last_group_hash_published
+        });
         let installed = self
             .install_network(NetworkInstall {
                 name: display_name,
