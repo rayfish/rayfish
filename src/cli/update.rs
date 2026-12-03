@@ -59,6 +59,20 @@ pub(crate) fn print_release_notes(tag: &str, body: Option<&str>) {
     }
 }
 
+/// GET `url` from the GitHub API and decode the JSON body, failing on a non-2xx.
+async fn gh_json<T: serde::de::DeserializeOwned>(
+    client: &Client,
+    token: &Option<String>,
+    url: &str,
+) -> reqwest::Result<T> {
+    authed(client.get(url), token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await
+}
+
 /// Print the release notes the user would gain by updating. For the stable
 /// channel this walks every published release in `(current, latest]`, newest
 /// first; for `--nightly` or a pinned `--version` it prints the single resolved
@@ -196,22 +210,16 @@ pub(crate) async fn cmd_update(
     } else {
         format!("https://api.github.com/repos/{REPO_SLUG}/releases/latest")
     };
-    let release: GhRelease = (async {
-        authed(client.get(&api), &token)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
+    let release: GhRelease =
+        gh_json(&client, &token, &api)
             .await
-    })
-    .await
-    .context(if let Some(tag) = &pinned_tag {
-        format!("failed to find release {tag} (see `ray update --list`)")
-    } else if nightly {
-        "failed to query the nightly pre-release (is one published yet?)".to_string()
-    } else {
-        "failed to query the GitHub releases API (is a release published yet?)".to_string()
-    })?;
+            .context(if let Some(tag) = &pinned_tag {
+                format!("failed to find release {tag} (see `ray update --list`)")
+            } else if nightly {
+                "failed to query the nightly pre-release (is one published yet?)".to_string()
+            } else {
+                "failed to query the GitHub releases API (is a release published yet?)".to_string()
+            })?;
     spinner.finish_and_clear();
 
     let tag = release.tag_name.clone();
@@ -268,6 +276,18 @@ pub(crate) async fn cmd_update(
         !version_is_newer(latest, current)
     };
 
+    let pending_changelog = || {
+        print_pending_changelog(
+            &client,
+            &token,
+            current,
+            latest,
+            &release,
+            nightly,
+            pinned_tag.is_some(),
+        )
+    };
+
     if check {
         println!("current: {FULL_VERSION}");
         println!("latest:  {remote_label}");
@@ -282,16 +302,7 @@ pub(crate) async fn cmd_update(
         if up_to_date {
             println!("rayfish is up to date");
         } else {
-            print_pending_changelog(
-                &client,
-                &token,
-                current,
-                latest,
-                &release,
-                nightly,
-                pinned_tag.is_some(),
-            )
-            .await;
+            pending_changelog().await;
             let flag = if nightly {
                 " --nightly".to_string()
             } else if let Some(v) = &version {
@@ -310,16 +321,7 @@ pub(crate) async fn cmd_update(
     }
 
     // Show what this update brings before touching the binary.
-    print_pending_changelog(
-        &client,
-        &token,
-        current,
-        latest,
-        &release,
-        nightly,
-        pinned_tag.is_some(),
-    )
-    .await;
+    pending_changelog().await;
 
     #[cfg(windows)]
     let install_identity = target_identity.as_deref();
@@ -350,16 +352,9 @@ pub(crate) fn update_label(current: &str, remote_label: &str) -> String {
 async fn cmd_update_list(client: &Client, token: &Option<String>, current: &str) -> Result<()> {
     let spinner = progress::spinner("fetching releases…");
     let api = format!("https://api.github.com/repos/{REPO_SLUG}/releases?per_page=30");
-    let releases: Vec<GhRelease> = (async {
-        authed(client.get(&api), token)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await
-    })
-    .await
-    .context("failed to list releases")?;
+    let releases: Vec<GhRelease> = gh_json(client, token, &api)
+        .await
+        .context("failed to list releases")?;
     spinner.finish_and_clear();
 
     if releases.is_empty() {
@@ -487,9 +482,7 @@ async fn download_verify_and_install(
 /// Returns `None` if no daemon is reachable or it predates the version field
 /// (empty string). Used by `ray update --check` and never fails the caller.
 pub(crate) async fn daemon_version() -> Option<String> {
-    let mut stream = ipc::connect().await.ok()?;
-    ipc::send(&mut stream, ipc::IpcMessage::Status).await.ok()?;
-    match ipc::recv(&mut stream).await.ok()? {
+    match ipc_request(ipc::IpcMessage::Status).await.ok()? {
         ipc::IpcMessage::StatusResponse(ipc::NodeStatus { daemon_version, .. })
             if !daemon_version.is_empty() =>
         {
