@@ -217,13 +217,7 @@ impl NetworkRegistry {
         state.write().unwrap().group.members.remove(&member_id);
         commit_current_snapshot(&state, &self.transport.blob_store, &dht_notify).await;
         drop(commit_guard);
-        dns::remove_hostname_by_ip(
-            &self.dns.hostname_table,
-            &self.dns.reverse_table,
-            network,
-            ev.ipv6,
-        )
-        .await;
+        self.dns.remove_by_ip(network, ev.ipv6).await;
         broadcast_member_sync(self, net_pubkey, network, None).await;
         tracing::info!(peer = %member_id.fmt_short(), network, "pruned member after leave");
     }
@@ -278,13 +272,7 @@ impl NetworkRegistry {
         commit_current_snapshot(&state, &self.transport.blob_store, &dht_notify).await;
         drop(commit_guard);
         if let Some(ip) = leaver_ip {
-            dns::remove_hostname_by_ip(
-                &self.dns.hostname_table,
-                &self.dns.reverse_table,
-                network,
-                ip,
-            )
-            .await;
+            self.dns.remove_by_ip(network, ip).await;
         }
         broadcast_member_sync(self, net_pubkey, network, None).await;
         tracing::info!(peer = %member_id.fmt_short(), network, "pruned member after in-band leave");
@@ -405,13 +393,7 @@ impl NetworkRegistry {
                 continue;
             }
             if !net.independent {
-                dns::remove_hostname_by_ip(
-                    &self.dns.hostname_table,
-                    &self.dns.reverse_table,
-                    &net.name,
-                    derive_ipv6(&target),
-                )
-                .await;
+                self.dns.remove_by_ip(&net.name, derive_ipv6(&target)).await;
             }
             update_snapshot_and_publish(&net.state, &self.transport.blob_store, &net.dht_notify)
                 .await;
@@ -421,11 +403,11 @@ impl NetworkRegistry {
                 continue;
             }
             for (pid, ip, _conn) in self.peers.peers_for_network_with_conn(&net.name) {
-                if pid == target {
-                    self.pruned_peers.insert((net.name.clone(), pid));
-                    if let Some(last_conn) = self.peers.remove_peer_from_network(&ip, &net.name) {
-                        last_conn.close(VarInt::from_u32(forward::KICK_CODE), b"unpaired");
-                    }
+                if pid == target
+                    && let Some(last_conn) =
+                        revoke_peer_network(&self.peers, &self.pruned_peers, &net.name, pid, ip)
+                {
+                    last_conn.close(VarInt::from_u32(forward::KICK_CODE), b"unpaired");
                 }
             }
         }
@@ -558,20 +540,21 @@ impl NetworkRegistry {
     pub(crate) fn spawn_reconnect(self: Arc<Self>, peer_id: EndpointId, nets: Vec<SmolStr>) {
         // Networks to re-handshake: those we haven't pruned this peer from
         // (kick/departure records a one-shot suppression here).
-        let mut candidate_nets: Vec<SmolStr> = Vec::new();
-        for net in &nets {
-            // Consume the one-shot prune suppression exactly once, here, so a later
-            // dial iteration can't re-include a net we deliberately dropped.
-            if self
-                .pruned_peers
-                .remove(&(net.to_string(), peer_id))
-                .is_some()
-            {
-                tracing::info!(peer = %peer_id.fmt_short(), network = %net, "peer removed from roster, not reconnecting");
-                continue;
-            }
-            candidate_nets.push(net.clone());
-        }
+        // Consume the one-shot prune suppression exactly once, here, so a later
+        // dial iteration can't re-include a net we deliberately dropped.
+        let candidate_nets: Vec<SmolStr> = nets
+            .into_iter()
+            .filter(|net| {
+                let pruned = self
+                    .pruned_peers
+                    .remove(&(net.to_string(), peer_id))
+                    .is_some();
+                if pruned {
+                    tracing::info!(peer = %peer_id.fmt_short(), network = %net, "peer removed from roster, not reconnecting");
+                }
+                !pruned
+            })
+            .collect();
         if candidate_nets.is_empty() {
             return;
         }
@@ -680,10 +663,8 @@ pub(crate) fn should_prune(
     if m.is_coordinator || is_self || connected {
         return false;
     }
-    match m.last_seen {
-        None => false,
-        Some(t) => now.saturating_sub(t) > ttl_secs,
-    }
+    m.last_seen
+        .is_some_and(|t| now.saturating_sub(t) > ttl_secs)
 }
 /// Interval between stale-member sweeps. Well under the 1-hour TTL floor so a
 /// member that crosses the threshold is evicted within one interval.
@@ -704,13 +685,10 @@ pub(crate) async fn remove_member_roster_only(
         s.group.members.remove(&member_id);
         s.group.approved.remove(&member_id);
     }
-    dns::remove_hostname_by_ip(
-        &registry.dns.hostname_table,
-        &registry.dns.reverse_table,
-        network,
-        derive_ipv6(&member_id),
-    )
-    .await;
+    registry
+        .dns
+        .remove_by_ip(network, derive_ipv6(&member_id))
+        .await;
 }
 
 /// Republish the signed blob, broadcast a payload-free `MemberSync`, and send each

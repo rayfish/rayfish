@@ -795,13 +795,10 @@ impl CoordinatorAcceptState {
         drop(commit_guard);
 
         // Re-assert this peer's DNS entry (idempotent).
-        dns::remove_hostname_by_ip(
-            &self.registry.dns.hostname_table,
-            &self.registry.dns.reverse_table,
-            &self.network_name,
-            derive_ipv6(&remote_id),
-        )
-        .await;
+        self.registry
+            .dns
+            .remove_by_ip(&self.network_name, derive_ipv6(&remote_id))
+            .await;
         dns::update_hostname(
             &self.registry.dns.hostname_table,
             &self.registry.dns.reverse_table,

@@ -92,6 +92,11 @@ impl DnsService {
         }
     }
 
+    /// Drop the `.ray` name a network holds for `ip`.
+    pub(crate) async fn remove_by_ip(&self, network: &str, ip: Ipv6Addr) {
+        dns::remove_hostname_by_ip(&self.hostname_table, &self.reverse_table, network, ip).await;
+    }
+
     /// Drop a network's `.ray` names entirely (on leave / nuke / kick).
     pub(crate) async fn clear_network(&self, network: &str) {
         dns::remove_network(&self.hostname_table, &self.reverse_table, network).await;

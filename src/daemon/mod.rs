@@ -1236,13 +1236,13 @@ impl Daemon {
         }
 
         // Update DNS table: remove old entry for our IP, insert new one.
-        dns::remove_hostname_by_ip(
-            &self.registry.dns.hostname_table,
-            &self.registry.dns.reverse_table,
-            network,
-            derive_ipv6(&self.transport.identity.local_identity()),
-        )
-        .await;
+        self.registry
+            .dns
+            .remove_by_ip(
+                network,
+                derive_ipv6(&self.transport.identity.local_identity()),
+            )
+            .await;
         dns::update_hostname(
             &self.registry.dns.hostname_table,
             &self.registry.dns.reverse_table,
