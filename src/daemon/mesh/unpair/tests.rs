@@ -8,7 +8,7 @@
 use iroh::RelayMode;
 use iroh::endpoint::presets;
 
-use super::super::destruction::tests::Relay;
+use super::super::destruction::tests::{Relay, create, loopback_peer};
 use super::*;
 use crate::endpoint_hints::{self, EndpointHint};
 
@@ -124,6 +124,20 @@ impl Node {
         self.run(async move { daemon.unpair_self().await }).await
     }
 
+    /// Unpair this device, asserting that the local unpair itself succeeds.
+    async fn unpair_self_ok(&self) {
+        let result = self.unpair_self().await;
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// Try to pair this device with `primary` over a fresh ticket.
+    async fn try_pair(&self, primary: &Node) -> OpResult<EndpointId> {
+        let (primary_id, secret) = ticket(primary).await;
+        let daemon = self.daemon();
+        self.run(async move { daemon.pair_with_device(primary_id, secret.to_vec()).await })
+            .await
+    }
+
     /// Wait for whatever holds this device's unpair lock to finish, such as a
     /// notice being handled: that runs on a task of its own, which takes the
     /// lock as soon as it runs.
@@ -178,17 +192,6 @@ fn introduce(from: &Node, to: &Node) {
         .add_endpoint_info(to.daemon().transport.endpoint.addr());
 }
 
-async fn create(daemon: &Daemon, name: &str) {
-    let result = daemon
-        .create_network(
-            GroupMode::Restricted,
-            Some(name.to_string()),
-            Some("test-node".to_string()),
-        )
-        .await;
-    assert!(result.is_ok(), "{result:?}");
-}
-
 /// Give `device` the certificate `primary_key` signs for it and "home", a
 /// network it first joined with that certificate. Returns the certificate.
 async fn hold_certificate(device: &Node, primary_key: &SecretKey) -> control::DeviceCert {
@@ -208,6 +211,16 @@ async fn hold_certificate(device: &Node, primary_key: &SecretKey) -> control::De
         })
         .await;
     cert
+}
+
+/// A relay with a primary and a device on it, both running.
+async fn started_pair() -> (Relay, Node, Node) {
+    let relay = Relay::start().await;
+    let mut primary = Node::new(&relay).await;
+    let mut device = Node::new(&relay).await;
+    primary.start().await;
+    device.start().await;
+    (relay, primary, device)
 }
 
 /// Pair `device` with `primary` as a completed pairing leaves them: the device
@@ -253,11 +266,7 @@ async fn ticket(primary: &Node) -> (EndpointId, [u8; 32]) {
 
 /// Pair `device` with `primary` for real. Returns the certificate it stored.
 async fn pair(primary: &Node, device: &Node) -> control::DeviceCert {
-    let (primary_id, secret) = ticket(primary).await;
-    let daemon = device.daemon();
-    let result = device
-        .run(async move { daemon.pair_with_device(primary_id, secret.to_vec()).await })
-        .await;
+    let result = device.try_pair(primary).await;
     assert!(result.is_ok(), "{result:?}");
     device
         .cert()
@@ -325,18 +334,13 @@ fn notice(device: EndpointId, generation: u64) -> PendingUnpairNotice {
 /// saved the revocation, nullifier included.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_offline_primary_records_the_unpair_once_it_is_back() {
-    let relay = Relay::start().await;
-    let mut primary = Node::new(&relay).await;
-    let mut device = Node::new(&relay).await;
-    primary.start().await;
-    device.start().await;
+    let (relay, mut primary, mut device) = started_pair().await;
     let cert = paired(&primary, &device).await;
     primary.stop().await;
     // Lookups fail at once while the primary is away, as for one never seen.
     relay.fail.store(true, Ordering::Relaxed);
 
-    let result = device.unpair_self().await;
-    assert!(result.is_ok(), "{result:?}");
+    device.unpair_self_ok().await;
     assert_eq!(device.cert().await, None);
     assert!(!device.has_network("home").await);
     assert_eq!(device.settings().await.pending_unpairs, waiting(&cert));
@@ -362,11 +366,7 @@ async fn an_offline_primary_records_the_unpair_once_it_is_back() {
 /// not the roster, shows the pairing (#239 review).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_primary_records_an_unpair_after_its_roster_dropped_the_device() {
-    let relay = Relay::start().await;
-    let mut primary = Node::new(&relay).await;
-    let mut device = Node::new(&relay).await;
-    primary.start().await;
-    device.start().await;
+    let (_relay, mut primary, mut device) = started_pair().await;
     paired(&primary, &device).await;
     let daemon = primary.daemon();
     let device_id = device.id();
@@ -384,8 +384,7 @@ async fn a_primary_records_an_unpair_after_its_roster_dropped_the_device() {
         .await;
     introduce(&device, &primary);
 
-    let result = device.unpair_self().await;
-    assert!(result.is_ok(), "{result:?}");
+    device.unpair_self_ok().await;
     device
         .eventually("the primary to confirm", |cfg| {
             cfg.pending_unpairs.is_empty()
@@ -403,11 +402,7 @@ async fn a_primary_records_an_unpair_after_its_roster_dropped_the_device() {
 /// for a new pairing (#239 review).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restart_during_cleanup_finishes_the_unpair() {
-    let relay = Relay::start().await;
-    let mut primary = Node::new(&relay).await;
-    let mut device = Node::new(&relay).await;
-    primary.start().await;
-    device.start().await;
+    let (_relay, mut primary, mut device) = started_pair().await;
     let cert = paired(&primary, &device).await;
     // As an unpair interrupted right after it was saved leaves the device,
     // which also knows where its primary is from earlier connections.
@@ -457,11 +452,7 @@ async fn a_restart_during_cleanup_finishes_the_unpair() {
 /// answer was lost asks again safely, and keeps its request until it gets one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lost_confirmation_is_answered_again() {
-    let relay = Relay::start().await;
-    let mut primary = Node::new(&relay).await;
-    let mut device = Node::new(&relay).await;
-    primary.start().await;
-    device.start().await;
+    let (_relay, mut primary, mut device) = started_pair().await;
     let cert = paired(&primary, &device).await;
     // The device is offline until it asks again, holding what its unpair
     // leaves: the request, with the certificate and its network gone. Its own
@@ -520,18 +511,13 @@ async fn a_lost_confirmation_is_answered_again() {
 /// earlier one, acted on only now, ends it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pairing_again_cancels_the_unpair_request() {
-    let relay = Relay::start().await;
-    let mut primary = Node::new(&relay).await;
-    let mut device = Node::new(&relay).await;
-    primary.start().await;
-    device.start().await;
+    let (relay, mut primary, mut device) = started_pair().await;
     // The primary coordinates no network the device is on, so nothing links the
     // two before the device pairs again: the request cannot reach the primary
     // while lookups fail, and the pairing shares no network to join.
     let cert = hold_certificate(&device, &primary.key).await;
     relay.fail.store(true, Ordering::Relaxed);
-    let result = device.unpair_self().await;
-    assert!(result.is_ok(), "{result:?}");
+    device.unpair_self_ok().await;
     assert_eq!(device.settings().await.pending_unpairs, waiting(&cert));
 
     relay.fail.store(false, Ordering::Relaxed);
@@ -594,11 +580,7 @@ async fn pairing_again_cancels_the_unpair_request() {
 /// would have the device take the new pairing for revoked (#239 review).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pairing_again_completes_once_the_revocation_is_lifted() {
-    let relay = Relay::start().await;
-    let mut primary = Node::new(&relay).await;
-    let mut device = Node::new(&relay).await;
-    primary.start().await;
-    device.start().await;
+    let (_relay, mut primary, mut device) = started_pair().await;
     let cert = paired(&primary, &device).await;
     let home = unpaired_from_shared_network(&primary, &device).await;
 
@@ -638,20 +620,12 @@ async fn pairing_again_completes_once_the_revocation_is_lifted() {
 /// completes once the record is out (#239 review).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pairing_again_is_refused_until_the_lifted_revocation_is_published() {
-    let relay = Relay::start().await;
-    let mut primary = Node::new(&relay).await;
-    let mut device = Node::new(&relay).await;
-    primary.start().await;
-    device.start().await;
+    let (relay, mut primary, mut device) = started_pair().await;
     let cert = paired(&primary, &device).await;
     let home = unpaired_from_shared_network(&primary, &device).await;
 
     relay.fail.store(true, Ordering::Relaxed);
-    let (primary_id, secret) = ticket(&primary).await;
-    let daemon = device.daemon();
-    let result = device
-        .run(async move { daemon.pair_with_device(primary_id, secret.to_vec()).await })
-        .await;
+    let result = device.try_pair(&primary).await;
     assert!(result.is_err(), "{result:?}");
     assert_eq!(device.cert().await, None);
     let settings = primary.settings().await;
@@ -677,20 +651,12 @@ async fn pairing_again_is_refused_until_the_lifted_revocation_is_published() {
 /// completes. A device that is not revoked pairs regardless.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pairing_again_is_refused_while_a_network_is_not_running() {
-    let relay = Relay::start().await;
-    let mut primary = Node::new(&relay).await;
-    let mut device = Node::new(&relay).await;
-    primary.start().await;
-    device.start().await;
+    let (_relay, mut primary, mut device) = started_pair().await;
     let cert = paired(&primary, &device).await;
     let home = unpaired_from_shared_network(&primary, &device).await;
 
     let restoring = stopped(&primary, "home").await;
-    let (primary_id, secret) = ticket(&primary).await;
-    let daemon = device.daemon();
-    let result = device
-        .run(async move { daemon.pair_with_device(primary_id, secret.to_vec()).await })
-        .await;
+    let result = device.try_pair(&primary).await;
     assert!(result.is_err(), "{result:?}");
     assert_eq!(device.cert().await, None);
     let settings = primary.settings().await;
@@ -724,11 +690,7 @@ async fn pairing_again_is_refused_while_a_network_is_not_running() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rename_waits_for_a_pairing_that_lifts_a_revocation() {
-    let relay = Relay::start().await;
-    let mut primary = Node::new(&relay).await;
-    let mut device = Node::new(&relay).await;
-    primary.start().await;
-    device.start().await;
+    let (_relay, mut primary, mut device) = started_pair().await;
     revoked_on_two_networks(&primary, &device).await;
 
     let registry = Arc::clone(&primary.daemon().registry);
@@ -773,11 +735,7 @@ async fn a_rename_waits_for_a_pairing_that_lifts_a_revocation() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn leaving_a_network_waits_for_a_pairing_that_lifts_a_revocation() {
-    let relay = Relay::start().await;
-    let mut primary = Node::new(&relay).await;
-    let mut device = Node::new(&relay).await;
-    primary.start().await;
-    device.start().await;
+    let (_relay, mut primary, mut device) = started_pair().await;
     revoked_on_two_networks(&primary, &device).await;
 
     let registry = Arc::clone(&primary.daemon().registry);
@@ -811,11 +769,7 @@ async fn leaving_a_network_waits_for_a_pairing_that_lifts_a_revocation() {
 /// device until the destruction is published (#258 review).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pairing_waits_for_a_network_being_destroyed() {
-    let relay = Relay::start().await;
-    let mut primary = Node::new(&relay).await;
-    let mut device = Node::new(&relay).await;
-    primary.start().await;
-    device.start().await;
+    let (_relay, mut primary, mut device) = started_pair().await;
     revoked_on_two_networks(&primary, &device).await;
     // A member of "work" that never answers, so telling the members that the
     // network is destroyed takes as long as the primary waits for it.
@@ -926,8 +880,7 @@ async fn unpaired_from_shared_network(primary: &Node, device: &Node) -> Endpoint
         .unwrap()
         .network_key;
     introduce(device, primary);
-    let result = device.unpair_self().await;
-    assert!(result.is_ok(), "{result:?}");
+    device.unpair_self_ok().await;
     device
         .eventually("the primary to confirm", |cfg| {
             cfg.pending_unpairs.is_empty()
@@ -995,11 +948,7 @@ async fn restored(primary: &Node, name: &'static str) {
 /// one (#239 review).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_notice_read_after_pairing_again_leaves_the_new_pairing() {
-    let relay = Relay::start().await;
-    let mut primary = Node::new(&relay).await;
-    let mut device = Node::new(&relay).await;
-    primary.start().await;
-    device.start().await;
+    let (_relay, mut primary, mut device) = started_pair().await;
     introduce(&device, &primary);
     let first = pair(&primary, &device).await;
 
@@ -1040,11 +989,7 @@ async fn a_notice_read_after_pairing_again_leaves_the_new_pairing() {
 /// is back. The device cleans up and confirms, which ends the notice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_offline_device_is_told_once_it_is_back() {
-    let relay = Relay::start().await;
-    let mut primary = Node::new(&relay).await;
-    let mut device = Node::new(&relay).await;
-    primary.start().await;
-    device.start().await;
+    let (relay, mut primary, mut device) = started_pair().await;
     paired(&primary, &device).await;
     device.stop().await;
     relay.fail.store(true, Ordering::Relaxed);
@@ -1312,16 +1257,7 @@ async fn an_unanswered_request_stays_pending() {
     device.start().await;
     let primary_key = SecretKey::generate();
     // The primary's end: it reads each request, then closes without an answer.
-    let primary = Endpoint::builder(presets::N0)
-        .secret_key(primary_key.clone())
-        .relay_mode(RelayMode::Disabled)
-        .clear_ip_transports()
-        .bind_addr((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .alpns(vec![PAIR_ALPN.to_vec()])
-        .bind()
-        .await
-        .unwrap();
+    let primary = loopback_peer(Some(primary_key.clone()), vec![PAIR_ALPN.to_vec()]).await;
     let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
     let accept = tokio::spawn({
         let primary = primary.clone();
@@ -1344,8 +1280,7 @@ async fn an_unanswered_request_stays_pending() {
         .warm_lookup
         .add_endpoint_info(primary.addr());
 
-    let result = device.unpair_self().await;
-    assert!(result.is_ok(), "{result:?}");
+    device.unpair_self_ok().await;
     let request = tokio::time::timeout(Duration::from_secs(15), received.recv())
         .await
         .unwrap()
@@ -1370,19 +1305,11 @@ async fn an_older_primary_gets_the_earlier_request_and_the_unpair_stays() {
     let mut device = Node::new(&relay).await;
     device.start().await;
     let primary_key = SecretKey::generate();
-    let primary = Endpoint::builder(presets::N0)
-        .secret_key(primary_key.clone())
-        .relay_mode(RelayMode::Disabled)
-        .clear_ip_transports()
-        .bind_addr((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .alpns(vec![
-            PAIR_V2_ALPN.to_vec(),
-            transport::MESH_V6_ALPN.to_vec(),
-        ])
-        .bind()
-        .await
-        .unwrap();
+    let primary = loopback_peer(
+        Some(primary_key.clone()),
+        vec![PAIR_V2_ALPN.to_vec(), transport::MESH_V6_ALPN.to_vec()],
+    )
+    .await;
     let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
     let accept = tokio::spawn({
         let primary = primary.clone();
@@ -1409,8 +1336,7 @@ async fn an_older_primary_gets_the_earlier_request_and_the_unpair_stays() {
         .warm_lookup
         .add_endpoint_info(primary.addr());
 
-    let result = device.unpair_self().await;
-    assert!(result.is_ok(), "{result:?}");
+    device.unpair_self_ok().await;
     let (alpn, msg) = tokio::time::timeout(Duration::from_secs(15), received.recv())
         .await
         .unwrap()
@@ -1516,16 +1442,7 @@ async fn notice_taker(
     tokio::sync::mpsc::UnboundedReceiver<ControlMsg>,
     tokio::task::JoinHandle<()>,
 ) {
-    let device = Endpoint::builder(presets::N0)
-        .secret_key(key)
-        .relay_mode(RelayMode::Disabled)
-        .clear_ip_transports()
-        .bind_addr((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .alpns(vec![alpn.to_vec()])
-        .bind()
-        .await
-        .unwrap();
+    let device = loopback_peer(Some(key), vec![alpn.to_vec()]).await;
     let (notices, told) = tokio::sync::mpsc::unbounded_channel();
     let accept = tokio::spawn({
         let device = device.clone();
@@ -1552,15 +1469,7 @@ async fn notice_taker(
 /// the handshake until the peer gives up. One that took the connection would
 /// acknowledge what is sent on it, read or not.
 async fn unanswering_member() -> Endpoint {
-    Endpoint::builder(presets::N0)
-        .relay_mode(RelayMode::Disabled)
-        .clear_ip_transports()
-        .bind_addr((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .alpns(vec![transport::mesh_alpn()])
-        .bind()
-        .await
-        .unwrap()
+    loopback_peer(None, vec![transport::mesh_alpn()]).await
 }
 
 /// The next message a [`notice_taker`] passes on.

@@ -5,6 +5,27 @@ use url::Url;
 
 use super::*;
 
+/// A loopback-only endpoint with no relay, optionally under a fixed `key`, as
+/// the remote end of a dial.
+pub(in crate::daemon::mesh) async fn loopback_peer(
+    key: Option<SecretKey>,
+    alpns: Vec<Vec<u8>>,
+) -> Endpoint {
+    let mut builder = Endpoint::builder(presets::N0);
+    if let Some(key) = key {
+        builder = builder.secret_key(key);
+    }
+    builder
+        .relay_mode(RelayMode::Disabled)
+        .clear_ip_transports()
+        .bind_addr((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .alpns(alpns)
+        .bind()
+        .await
+        .unwrap()
+}
+
 /// A local discovery relay. Requests go through the real pkarr client and its
 /// signature verification; no production discovery service is used. Shared
 /// with the unpair tests.
@@ -148,15 +169,7 @@ async fn rename_restarts_a_live_network_under_its_new_name() {
     let relay = Relay::start().await;
     relay.configure();
     let daemon = build_headless(false).await.unwrap();
-    let peer = Endpoint::builder(presets::N0)
-        .relay_mode(RelayMode::Disabled)
-        .clear_ip_transports()
-        .bind_addr((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .alpns(vec![transport::mesh_alpn()])
-        .bind()
-        .await
-        .unwrap();
+    let peer = loopback_peer(None, vec![transport::mesh_alpn()]).await;
     daemon.transport.warm_lookup.add_endpoint_info(peer.addr());
     let net = create(&daemon, "home").await;
     let net_pubkey = net.network_secret_key.unwrap().public();
@@ -462,15 +475,7 @@ async fn last_coordinator_nuke_delivers_proof_and_preserves_shared_links() {
     relay.fail.store(false, Ordering::Relaxed);
 
     let alpn = transport::mesh_alpn();
-    let peer = Endpoint::builder(presets::N0)
-        .relay_mode(RelayMode::Disabled)
-        .clear_ip_transports()
-        .bind_addr((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .alpns(vec![alpn.clone()])
-        .bind()
-        .await
-        .unwrap();
+    let peer = loopback_peer(None, vec![alpn.clone()]).await;
     let (outbound, inbound) = tokio::join!(
         daemon.transport.endpoint.connect(peer.addr(), &alpn),
         async { peer.accept().await.unwrap().await.unwrap() },
@@ -551,15 +556,7 @@ async fn nuke_leaves_network_to_remaining_coordinator_even_when_offline() {
     relay.configure();
     let daemon = build_headless(false).await.unwrap();
     let alpn = transport::mesh_alpn();
-    let peer = Endpoint::builder(presets::N0)
-        .relay_mode(RelayMode::Disabled)
-        .clear_ip_transports()
-        .bind_addr((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .alpns(vec![alpn.clone()])
-        .bind()
-        .await
-        .unwrap();
+    let peer = loopback_peer(None, vec![alpn.clone()]).await;
     let (outbound, inbound) = tokio::join!(
         daemon.transport.endpoint.connect(peer.addr(), &alpn),
         async { peer.accept().await.unwrap().await.unwrap() },
@@ -859,15 +856,7 @@ async fn leave_dials_a_coordinator_with_no_live_link() {
     let relay = Relay::start().await;
     relay.configure();
     let daemon = build_headless(false).await.unwrap();
-    let coordinator = Endpoint::builder(presets::N0)
-        .relay_mode(RelayMode::Disabled)
-        .clear_ip_transports()
-        .bind_addr((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .alpns(vec![transport::mesh_alpn()])
-        .bind()
-        .await
-        .unwrap();
+    let coordinator = loopback_peer(None, vec![transport::mesh_alpn()]).await;
     daemon
         .transport
         .warm_lookup
