@@ -210,7 +210,7 @@ impl From<ipc::PeerState> for PeerConnState {
 }
 
 /// One peer in a network snapshot.
-#[derive(uniffi::Record)]
+#[derive(Clone, uniffi::Record)]
 pub struct PeerInfo {
     /// The peer's mesh IPv6, derived from its identity. The only address it has:
     /// the overlay carries no IPv4.
@@ -527,17 +527,44 @@ impl Node {
             .ok_or(RayError::NotStarted)
     }
 
+    /// Run a synchronous daemon operation against the running state.
+    fn call_with<T, E: Into<RayError>>(
+        &self,
+        f: impl FnOnce(&DaemonState) -> Result<T, E>,
+    ) -> Result<T, RayError> {
+        f(&*self.state()?).map_err(Into::into)
+    }
+
+    /// Run an async daemon operation to completion on the node's runtime.
+    fn run_with<T, E: Into<RayError>, F: Future<Output = Result<T, E>>>(
+        &self,
+        f: impl FnOnce(Arc<DaemonState>) -> F,
+    ) -> Result<T, RayError> {
+        self.runtime.block_on(f(self.state()?)).map_err(Into::into)
+    }
+
+    /// [`Self::call_with`] for operations whose success value is unused.
+    fn call<T, E: Into<RayError>>(
+        &self,
+        f: impl FnOnce(&DaemonState) -> Result<T, E>,
+    ) -> Result<(), RayError> {
+        self.call_with(f).map(drop)
+    }
+
+    /// [`Self::run_with`] for operations whose success value is unused.
+    fn run<T, E: Into<RayError>, F: Future<Output = Result<T, E>>>(
+        &self,
+        f: impl FnOnce(Arc<DaemonState>) -> F,
+    ) -> Result<(), RayError> {
+        self.run_with(f).map(drop)
+    }
+
     fn edit_blocked(&self, peer: &str, remove: bool) -> Result<(), RayError> {
-        let state = self.state()?;
-        self.runtime
-            .block_on(state.edit_peer_list(GlobalKey::Blocked, peer, remove))?;
-        Ok(())
+        self.run(|s| async move { s.edit_peer_list(GlobalKey::Blocked, peer, remove).await })
     }
 
     fn set_global(&self, key: GlobalKey, value: &str) -> Result<(), RayError> {
-        let state = self.state()?;
-        self.runtime.block_on(state.config_set(key, value))?;
-        Ok(())
+        self.run(|s| async move { s.config_set(key, value).await })
     }
 
     /// This node's endpoint id, read from a fresh `status()` snapshot.
@@ -898,28 +925,26 @@ impl Node {
 
     /// Mint a single-use invite code for `network` (default 7d TTL), to share.
     pub fn invite(&self, network: String) -> Result<String, RayError> {
-        let state = self.state()?;
         // 7 days, single-use, coordinator-picked hostname (None).
-        let invite =
-            self.runtime
-                .block_on(state.invite_create(&network, 7 * 24 * 60 * 60, None, false))?;
-        Ok(invite.code)
+        self.run_with(|s| async move {
+            s.invite_create(&network, 7 * 24 * 60 * 60, None, false)
+                .await
+        })
+        .map(|invite| invite.code)
     }
 
     /// Leave `network`: tears down its runtime and removes it from config.
     pub fn leave(&self, network: String) -> Result<(), RayError> {
-        let state = self.state()?;
-        self.runtime.block_on(state.leave_network(&network))?;
-        Ok(())
+        self.run(|s| async move { s.leave_network(&network).await })
     }
 
     /// Set this device's hostname on `network`. Validated by the core.
     pub fn set_hostname(&self, network: String, hostname: String) -> Result<(), RayError> {
-        let state = self.state()?;
-        self.runtime
-            .block_on(state.set_hostname(&network, &hostname))
-            .map_err(|e| RayError::BadCode(e.to_string()))?;
-        Ok(())
+        self.run(|s| async move {
+            s.set_hostname(&network, &hostname)
+                .await
+                .map_err(|e| RayError::BadCode(e.to_string()))
+        })
     }
 
     /// The device's default hostname (seeds every join, incl. pairing
@@ -1051,9 +1076,7 @@ impl Node {
 
     /// Remove the rule at the given index (as shown by firewall_show).
     pub fn firewall_remove(&self, index: u32) -> Result<(), RayError> {
-        let state = self.state()?;
-        state.firewall_remove(index as usize)?;
-        Ok(())
+        self.call(|s| s.firewall_remove(index as usize))
     }
 
     /// Set the inbound default action ("allow" or "deny"). Inbound ICMP-allow
@@ -1075,30 +1098,22 @@ impl Node {
 
     /// Enable or pause packet-firewall enforcement while keeping stored rules.
     pub fn firewall_set_enabled(&self, enabled: bool) -> Result<(), RayError> {
-        let state = self.state()?;
-        state.firewall_set_enabled(enabled)?;
-        Ok(())
+        self.call(|s| s.firewall_set_enabled(enabled))
     }
 
     /// Send TCP RST / ICMPv6 admin-prohibited instead of silently dropping blocked packets.
     pub fn firewall_set_reject(&self, reject: bool) -> Result<(), RayError> {
-        let state = self.state()?;
-        state.firewall_set_reject(reject)?;
-        Ok(())
+        self.call(|s| s.firewall_set_reject(reject))
     }
 
     /// Accept pending coordinator-suggested firewall rules for `network`.
     pub fn firewall_accept_suggestions(&self, network: String) -> Result<(), RayError> {
-        let state = self.state()?;
-        state.firewall_accept_suggestions(&network)?;
-        Ok(())
+        self.call(|s| s.firewall_accept_suggestions(&network))
     }
 
     /// Dismiss pending coordinator-suggested firewall rules for `network`.
     pub fn firewall_deny_suggestions(&self, network: String) -> Result<(), RayError> {
-        let state = self.state()?;
-        state.firewall_deny_suggestions(&network)?;
-        Ok(())
+        self.call(|s| s.firewall_deny_suggestions(&network))
     }
 
     /// Automatically apply coordinator-suggested firewall rules for `network`.
@@ -1107,14 +1122,11 @@ impl Node {
         network: String,
         enabled: bool,
     ) -> Result<(), RayError> {
-        let state = self.state()?;
         let value = if enabled { "on" } else { "off" };
-        self.runtime.block_on(state.net_config_set(
-            &network,
-            NetworkKey::AutoAcceptFirewall,
-            value,
-        ))?;
-        Ok(())
+        self.run(|s| async move {
+            s.net_config_set(&network, NetworkKey::AutoAcceptFirewall, value)
+                .await
+        })
     }
 
     /// Create a local network group/folder on this device.
@@ -1184,9 +1196,7 @@ impl Node {
     }
 
     pub fn send_file(&self, path: String, peer: String) -> Result<(), RayError> {
-        let state = self.state()?;
-        self.runtime.block_on(state.send_file(&path, &peer))?;
-        Ok(())
+        self.run(|s| async move { s.send_file(&path, &peer).await })
     }
 
     /// Subscribe to file/transfer changes, including one initial reconciliation.
@@ -1240,16 +1250,12 @@ impl Node {
     /// Fails if the offer has already been delivered, since there is nothing
     /// left on this side to withdraw.
     pub fn cancel_send(&self, id: u64) -> Result<(), RayError> {
-        let state = self.state()?;
-        state.cancel_send(id)?;
-        Ok(())
+        self.call(|s| s.cancel_send(id))
     }
 
     /// Cancel an outgoing transfer that has already been offered or started.
     pub fn cancel_transfer(&self, id: u64) -> Result<(), RayError> {
-        let state = self.state()?;
-        state.cancel_transfer(id)?;
-        Ok(())
+        self.call(|s| s.cancel_transfer(id))
     }
 
     /// In-flight and recently finished transfers, both directions. Terminal entries
@@ -1291,9 +1297,7 @@ impl Node {
 
     /// Decline a file offer without downloading it.
     pub fn reject_file_offer(&self, id: u64) -> Result<(), RayError> {
-        let state = self.state()?;
-        state.reject_file(id)?;
-        Ok(())
+        self.call(|s| s.reject_file(id))
     }
 
     /// Incoming `ray connect` friend requests waiting for a decision.
@@ -1308,53 +1312,39 @@ impl Node {
 
     /// Approve an incoming connect request (mints a direct 2-peer network).
     pub fn approve_connect_request(&self, short_id: String) -> Result<(), RayError> {
-        let state = self.state()?;
-        self.runtime.block_on(state.approve_connection(&short_id))?;
-        Ok(())
+        self.run(|s| async move { s.approve_connection(&short_id).await })
     }
 
     /// Decline an incoming connect request.
     pub fn reject_connect_request(&self, short_id: String) -> Result<(), RayError> {
-        let state = self.state()?;
-        state.reject_connect(&short_id)?;
-        Ok(())
+        self.call(|s| s.reject_connect(&short_id))
     }
 
     /// Decline an incoming connect request and block the requester.
     pub fn block_connect_request(&self, short_id: String) -> Result<(), RayError> {
-        let state = self.state()?;
-        self.runtime.block_on(state.deny_connection(&short_id))?;
-        Ok(())
+        self.run(|s| async move { s.deny_connection(&short_id).await })
     }
 
     /// Ask the user behind `peer` (an identity) for a direct connection. They
     /// must approve it before a private network is created.
     pub fn connect_peer(&self, peer: String, hostname: Option<String>) -> Result<String, RayError> {
-        let state = self.state()?;
-        Ok(self
-            .runtime
-            .block_on(state.connect(peer.trim(), hostname))?
-            .summary())
+        self.run_with(|s| async move { s.connect(peer.trim(), hostname).await })
+            .map(|r| r.summary())
     }
 
     /// Invitations coordinators delivered to this node, newest state included.
     pub fn list_invitations(&self) -> Result<Vec<Invitation>, RayError> {
-        let state = self.state()?;
-        let invitations = self.runtime.block_on(state.list_invitations())?;
+        let invitations = self.run_with(|s| async move { s.list_invitations().await })?;
         Ok(invitations.into_iter().map(Invitation::from).collect())
     }
 
     /// Join the network an invitation names.
     pub fn accept_invitation(&self, id: String) -> Result<(), RayError> {
-        let state = self.state()?;
-        self.runtime.block_on(state.accept_invitation(&id, None))?;
-        Ok(())
+        self.run(|s| async move { s.accept_invitation(&id, None).await })
     }
 
     pub fn decline_invitation(&self, id: String) -> Result<(), RayError> {
-        let state = self.state()?;
-        self.runtime.block_on(state.decline_invitation(&id))?;
-        Ok(())
+        self.run(|s| async move { s.decline_invitation(&id).await })
     }
 
     /// Deliver an invite for `network` to `recipient`'s identity. An offline
@@ -1400,17 +1390,12 @@ impl Node {
 
     /// Approve a pending join request on a network we coordinate.
     pub fn accept_join_request(&self, network: String, short_id: String) -> Result<(), RayError> {
-        let state = self.state()?;
-        self.runtime
-            .block_on(state.accept_request(&network, &short_id))?;
-        Ok(())
+        self.run(|s| async move { s.accept_request(&network, &short_id).await })
     }
 
     /// Deny a pending join request on a network we coordinate.
     pub fn deny_join_request(&self, network: String, short_id: String) -> Result<(), RayError> {
-        let state = self.state()?;
-        state.deny_request(&network, &short_id)?;
-        Ok(())
+        self.call(|s| s.deny_request(&network, &short_id))
     }
 
     /// Whether this device already holds a device cert (it was paired to a
@@ -1737,12 +1722,7 @@ impl Node {
         let mut flat_peers = Vec::new();
         for n in &networks {
             let peers: Vec<PeerInfo> = n.peers.iter().map(peer_info).collect();
-            flat_peers.extend(peers.iter().map(|p| PeerInfo {
-                ipv6: p.ipv6.clone(),
-                node_id: p.node_id.clone(),
-                hostname: p.hostname.clone(),
-                state: p.state,
-            }));
+            flat_peers.extend(peers.iter().cloned());
             detail.push(NetworkDetail {
                 name: n.name.clone(),
                 ipv6: n.my_ipv6.to_string(),

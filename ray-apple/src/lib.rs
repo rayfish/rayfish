@@ -337,17 +337,44 @@ impl Node {
             .ok_or(AppleError::NotStarted)
     }
 
+    /// Run a synchronous daemon operation against the running state.
+    fn call_with<T, E: Into<AppleError>>(
+        &self,
+        f: impl FnOnce(&DaemonState) -> Result<T, E>,
+    ) -> Result<T, AppleError> {
+        f(&*self.state()?).map_err(Into::into)
+    }
+
+    /// Run an async daemon operation to completion on the node's runtime.
+    fn run_with<T, E: Into<AppleError>, F: Future<Output = Result<T, E>>>(
+        &self,
+        f: impl FnOnce(Arc<DaemonState>) -> F,
+    ) -> Result<T, AppleError> {
+        self.runtime.block_on(f(self.state()?)).map_err(Into::into)
+    }
+
+    /// [`Self::call_with`] for operations whose success value is unused.
+    fn call<T, E: Into<AppleError>>(
+        &self,
+        f: impl FnOnce(&DaemonState) -> Result<T, E>,
+    ) -> Result<(), AppleError> {
+        self.call_with(f).map(drop)
+    }
+
+    /// [`Self::run_with`] for operations whose success value is unused.
+    fn run<T, E: Into<AppleError>, F: Future<Output = Result<T, E>>>(
+        &self,
+        f: impl FnOnce(Arc<DaemonState>) -> F,
+    ) -> Result<(), AppleError> {
+        self.run_with(f).map(drop)
+    }
+
     fn edit_blocked(&self, peer: &str, remove: bool) -> Result<(), AppleError> {
-        let state = self.state()?;
-        self.runtime
-            .block_on(state.edit_peer_list(GlobalKey::Blocked, peer, remove))?;
-        Ok(())
+        self.run(|s| async move { s.edit_peer_list(GlobalKey::Blocked, peer, remove).await })
     }
 
     fn set_global(&self, key: GlobalKey, value: &str) -> Result<(), AppleError> {
-        let state = self.state()?;
-        self.runtime.block_on(state.config_set(key, value))?;
-        Ok(())
+        self.run(|s| async move { s.config_set(key, value).await })
     }
 }
 
@@ -744,11 +771,7 @@ impl Node {
         users: Vec<String>,
         allow: bool,
     ) -> Result<(), AppleError> {
-        self.runtime.block_on(
-            self.state()?
-                .firewall_ssh_allow(&network, &peer, users, allow),
-        )?;
-        Ok(())
+        self.run(|s| async move { s.firewall_ssh_allow(&network, &peer, users, allow).await })
     }
 
     pub fn firewall_show(&self) -> Result<FirewallState, AppleError> {
@@ -805,53 +828,47 @@ impl Node {
         let direction: Direction = direction.parse().map_err(AppleError::network)?;
         let action: Action = action.parse().map_err(AppleError::network)?;
         let protocol: Protocol = protocol.parse().map_err(AppleError::network)?;
-        let state = self.state()?;
-        self.runtime.block_on(state.firewall_add(
-            direction,
-            action,
-            protocol,
-            port.as_deref(),
-            peer.as_deref(),
-            network.as_deref(),
-        ))?;
-        Ok(())
+        self.run(|s| async move {
+            s.firewall_add(
+                direction,
+                action,
+                protocol,
+                port.as_deref(),
+                peer.as_deref(),
+                network.as_deref(),
+            )
+            .await
+        })
     }
 
     pub fn firewall_remove(&self, index: u32) -> Result<(), AppleError> {
-        self.state()?.firewall_remove(index as usize)?;
-        Ok(())
+        self.call(|s| s.firewall_remove(index as usize))
     }
 
     pub fn firewall_set_default_inbound(&self, action: String) -> Result<(), AppleError> {
         let action: Action = action.parse().map_err(AppleError::network)?;
-        self.state()?.firewall_default(action)?;
-        Ok(())
+        self.call(|s| s.firewall_default(action))
     }
 
     pub fn firewall_set_default_outbound(&self, action: String) -> Result<(), AppleError> {
         let action: Action = action.parse().map_err(AppleError::network)?;
-        self.state()?.firewall_default_outbound(action)?;
-        Ok(())
+        self.call(|s| s.firewall_default_outbound(action))
     }
 
     pub fn firewall_set_enabled(&self, enabled: bool) -> Result<(), AppleError> {
-        self.state()?.firewall_set_enabled(enabled)?;
-        Ok(())
+        self.call(|s| s.firewall_set_enabled(enabled))
     }
 
     pub fn firewall_set_reject(&self, reject: bool) -> Result<(), AppleError> {
-        self.state()?.firewall_set_reject(reject)?;
-        Ok(())
+        self.call(|s| s.firewall_set_reject(reject))
     }
 
     pub fn firewall_accept_suggestions(&self, network: String) -> Result<(), AppleError> {
-        self.state()?.firewall_accept_suggestions(&network)?;
-        Ok(())
+        self.call(|s| s.firewall_accept_suggestions(&network))
     }
 
     pub fn firewall_deny_suggestions(&self, network: String) -> Result<(), AppleError> {
-        self.state()?.firewall_deny_suggestions(&network)?;
-        Ok(())
+        self.call(|s| s.firewall_deny_suggestions(&network))
     }
 
     pub fn set_network_firewall_auto_accept(
@@ -859,29 +876,23 @@ impl Node {
         network: String,
         enabled: bool,
     ) -> Result<(), AppleError> {
-        let state = self.state()?;
         let value = if enabled { "on" } else { "off" };
-        self.runtime.block_on(state.net_config_set(
-            &network,
-            NetworkKey::AutoAcceptFirewall,
-            value,
-        ))?;
-        Ok(())
+        self.run(|s| async move {
+            s.net_config_set(&network, NetworkKey::AutoAcceptFirewall, value)
+                .await
+        })
     }
 
     pub fn create_network_group(&self, name: String) -> Result<(), AppleError> {
-        self.state()?.create_network_group(&name)?;
-        Ok(())
+        self.call(|s| s.create_network_group(&name))
     }
 
     pub fn rename_network_group(&self, name: String, new_name: String) -> Result<(), AppleError> {
-        self.state()?.rename_network_group(&name, &new_name)?;
-        Ok(())
+        self.call(|s| s.rename_network_group(&name, &new_name))
     }
 
     pub fn delete_network_group(&self, name: String) -> Result<(), AppleError> {
-        self.state()?.delete_network_group(&name)?;
-        Ok(())
+        self.call(|s| s.delete_network_group(&name))
     }
 
     pub fn set_network_group(
@@ -889,9 +900,7 @@ impl Node {
         network: String,
         group: Option<String>,
     ) -> Result<(), AppleError> {
-        self.state()?
-            .assign_network_group(&network, group.as_deref())?;
-        Ok(())
+        self.call(|s| s.assign_network_group(&network, group.as_deref()))
     }
 
     pub fn connect_peer(
@@ -899,41 +908,29 @@ impl Node {
         peer: String,
         hostname: Option<String>,
     ) -> Result<String, AppleError> {
-        let state = self.state()?;
-        Ok(self
-            .runtime
-            .block_on(state.connect(&peer, hostname))?
-            .summary())
+        self.run_with(|s| async move { s.connect(&peer, hostname).await })
+            .map(|r| r.summary())
     }
 
     pub fn approve_connection(&self, id: String) -> Result<(), AppleError> {
-        let state = self.state()?;
-        self.runtime.block_on(state.approve_connection(&id))?;
-        Ok(())
+        self.run(|s| async move { s.approve_connection(&id).await })
     }
 
     pub fn reject_connection(&self, id: String) -> Result<(), AppleError> {
-        self.state()?.reject_connect(&id)?;
-        Ok(())
+        self.call(|s| s.reject_connect(&id))
     }
 
     /// Drop a pending connection request and block the requester.
     pub fn block_connection(&self, id: String) -> Result<(), AppleError> {
-        let state = self.state()?;
-        self.runtime.block_on(state.deny_connection(&id))?;
-        Ok(())
+        self.run(|s| async move { s.deny_connection(&id).await })
     }
 
     pub fn accept_invitation(&self, id: String) -> Result<(), AppleError> {
-        let state = self.state()?;
-        self.runtime.block_on(state.accept_invitation(&id, None))?;
-        Ok(())
+        self.run(|s| async move { s.accept_invitation(&id, None).await })
     }
 
     pub fn decline_invitation(&self, id: String) -> Result<(), AppleError> {
-        let state = self.state()?;
-        self.runtime.block_on(state.decline_invitation(&id))?;
-        Ok(())
+        self.run(|s| async move { s.decline_invitation(&id).await })
     }
 
     /// Deliver an invite for `network` to `recipient`'s identity. An offline
@@ -988,8 +985,7 @@ impl Node {
     }
 
     pub fn reject_file(&self, id: u64) -> Result<(), AppleError> {
-        self.state()?.reject_file(id)?;
-        Ok(())
+        self.call(|s| s.reject_file(id))
     }
 
     pub fn create_network(
@@ -997,10 +993,7 @@ impl Node {
         name: Option<String>,
         hostname: Option<String>,
     ) -> Result<(), AppleError> {
-        let state = self.state()?;
-        self.runtime
-            .block_on(state.create_network(GroupMode::default(), name, hostname))?;
-        Ok(())
+        self.run(|s| async move { s.create_network(GroupMode::default(), name, hostname).await })
     }
 
     pub fn join_network(&self, code: String, hostname: Option<String>) -> Result<(), AppleError> {
@@ -1027,36 +1020,27 @@ impl Node {
 
     /// Mint a single-use invite that expires after seven days.
     pub fn create_invite(&self, network: String) -> Result<String, AppleError> {
-        let state = self.state()?;
-        let invite =
-            self.runtime
-                .block_on(state.invite_create(&network, 7 * 24 * 60 * 60, None, false))?;
-        Ok(invite.code)
+        self.run_with(|s| async move {
+            s.invite_create(&network, 7 * 24 * 60 * 60, None, false)
+                .await
+        })
+        .map(|invite| invite.code)
     }
 
     pub fn leave_network(&self, network: String) -> Result<(), AppleError> {
-        let state = self.state()?;
-        self.runtime.block_on(state.leave_network(&network))?;
-        Ok(())
+        self.run(|s| async move { s.leave_network(&network).await })
     }
 
     pub fn set_hostname(&self, network: String, hostname: String) -> Result<(), AppleError> {
-        let state = self.state()?;
-        self.runtime
-            .block_on(state.set_hostname(&network, &hostname))?;
-        Ok(())
+        self.run(|s| async move { s.set_hostname(&network, &hostname).await })
     }
 
     pub fn accept_request(&self, network: String, id: String) -> Result<(), AppleError> {
-        let state = self.state()?;
-        self.runtime.block_on(state.accept_request(&network, &id))?;
-        Ok(())
+        self.run(|s| async move { s.accept_request(&network, &id).await })
     }
 
     pub fn deny_request(&self, network: String, id: String) -> Result<(), AppleError> {
-        let state = self.state()?;
-        state.deny_request(&network, &id)?;
-        Ok(())
+        self.call(|s| s.deny_request(&network, &id))
     }
 
     /// Attach the system packet tunnel and start forwarding packets.
