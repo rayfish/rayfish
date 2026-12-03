@@ -69,15 +69,7 @@ enum FirewallRules {
             return selector
         }
         let candidates = scopedNetwork.map { name in networks.filter { $0.name == name } } ?? networks
-        for network in candidates {
-            for peer in network.peers where !peer.hostname.isEmpty {
-                if peer.nodeId == selector || peer.ipv6 == selector
-                    || peer.nodeId.hasPrefix(selector) || selector.hasPrefix(peer.nodeId) {
-                    return "\(peer.hostname) (\(selector.prefix(8)))"
-                }
-            }
-        }
-        for network in networks {
+        for network in candidates + networks {
             for peer in network.peers where !peer.hostname.isEmpty {
                 if peer.nodeId == selector || peer.ipv6 == selector
                     || peer.nodeId.hasPrefix(selector) || selector.hasPrefix(peer.nodeId) {
