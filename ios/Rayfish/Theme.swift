@@ -156,19 +156,28 @@ struct KeyValueRow: View {
 struct PillButton: View {
     var title: String
     var outline = false
+    /// Shows a spinner in place of the title and ignores taps.
+    var busy = false
     var action: () -> Void
 
-    init(_ title: String, outline: Bool = false, action: @escaping () -> Void) {
+    init(_ title: String, outline: Bool = false, busy: Bool = false, action: @escaping () -> Void) {
         self.title = title
         self.outline = outline
+        self.busy = busy
         self.action = action
     }
 
     var body: some View {
         Button(action: action) {
-            Text(title).font(Rf.semibold(14)).frame(maxWidth: .infinity, minHeight: 40)
+            ZStack {
+                Text(title).font(Rf.semibold(14)).opacity(busy ? 0 : 1)
+                if busy { ProgressView().tint(outline ? Rf.body : Rf.onPrimary) }
+            }
+            .frame(maxWidth: .infinity, minHeight: 40)
         }
         .buttonStyle(PillStyle(outline: outline))
+        .allowsHitTesting(!busy)
+        .accessibilityLabel(busy ? "\(title), in progress" : title)
     }
 }
 

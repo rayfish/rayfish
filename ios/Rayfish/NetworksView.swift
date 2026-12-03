@@ -339,28 +339,36 @@ struct AddNetworkSheet: View {
     @State private var code = ""
     @State private var name = ""
     @State private var scanning = false
+    /// Joining dials the coordinator and can take a while, so the sheet stays
+    /// up with a spinner until the tunnel answers.
+    @State private var submitting = false
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 SectionLabel("Join or pair")
                 RayfishField("Invite or pairing code", text: $code)
+                    .disabled(submitting)
                 HStack(spacing: 8) {
-                    PillButton("Continue") { submit(code) }
+                    PillButton("Continue", busy: submitting) { submit(code) }
                     PillButton("Scan", outline: true) { scanning = true }
+                        .disabled(submitting)
                 }
                 SectionLabel("Create a network").padding(.top, 14)
                 RayfishField("Network name (optional)", text: $name)
+                    .disabled(submitting)
                 PillButton("Create network") {
                     let trimmed = name.trimmingCharacters(in: .whitespaces)
                     dismiss()
                     Task { await model.perform(.create(name: trimmed.isEmpty ? nil : trimmed)) }
                 }
+                .disabled(submitting)
             }
             .padding(20)
         }
         .rayfishPage()
         .presentationDetents([.medium, .large])
+        .interactiveDismissDisabled(submitting)
         .sheet(isPresented: $scanning) {
             QRScannerSheet { scanned in
                 scanning = false
@@ -375,8 +383,12 @@ struct AddNetworkSheet: View {
             model.toast = "Enter a code first"
             return
         }
-        dismiss()
-        Task { await model.perform(.submitCode(trimmed)) }
+        submitting = true
+        Task {
+            await model.perform(.submitCode(trimmed))
+            submitting = false
+            dismiss()
+        }
     }
 }
 

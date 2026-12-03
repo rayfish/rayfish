@@ -10,6 +10,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
@@ -126,11 +127,17 @@ fun HomeScreen(snapshot: AppSnapshot, starting: Boolean, onToast: (String) -> Un
     // that throws leaves the offer still pending core-side, so the notification
     // suppression taken out ahead of it has to come back off or that offer is
     // never announced again.
-    fun act(onFailure: () -> Unit = {}, block: suspend () -> Unit) {
+    fun act(onFailure: () -> Unit = {}, block: suspend () -> Unit) =
         scope.launch {
             try { withContext(Dispatchers.IO) { block() }; onRefresh() }
             catch (t: Throwable) { onFailure(); if (t is CancellationException) throw t; onToast(context.getString(R.string.error_failed, t.userMessage)) }
         }
+    // Accepting an invitation fetches the roster from the coordinator and can
+    // take a while, so its row shows a spinner until the call returns.
+    var joining by remember { mutableStateOf(setOf<String>()) }
+    fun joinInvitation(id: String) {
+        joining = joining + id
+        act { NodeHolder.get(context).acceptInvitation(id) }.invokeOnCompletion { joining = joining - id }
     }
     // The foreground service owns downloads, including their move to Downloads.
     // Observing its state keeps Save disabled across tab changes and recreation.
@@ -221,9 +228,10 @@ fun HomeScreen(snapshot: AppSnapshot, starting: Boolean, onToast: (String) -> Un
                         NotifRow(
                             title = stringResource(R.string.home_invitation_title, i.network),
                             subtitle = stringResource(R.string.home_invitation_from, i.coordinator.take(10)),
-                            acceptLabel = stringResource(R.string.action_join), onAccept = { act { NodeHolder.get(context).acceptInvitation(i.id) } },
+                            acceptLabel = stringResource(R.string.action_join), onAccept = { joinInvitation(i.id) },
                             onReject = { act { NodeHolder.get(context).declineInvitation(i.id) } },
                             rejectLabel = stringResource(R.string.action_decline_block),
+                            busy = i.id in joining,
                         )
                     }
                     joins.forEach { (net, j) ->
@@ -250,19 +258,23 @@ fun HomeScreen(snapshot: AppSnapshot, starting: Boolean, onToast: (String) -> Un
 }
 
 @Composable
-private fun NotifRow(title: String, subtitle: String, acceptLabel: String, onAccept: () -> Unit, onReject: () -> Unit, onBlock: (() -> Unit)? = null, rejectLabel: String = stringResource(R.string.action_decline)) {
+private fun NotifRow(title: String, subtitle: String, acceptLabel: String, onAccept: () -> Unit, onReject: () -> Unit, onBlock: (() -> Unit)? = null, rejectLabel: String = stringResource(R.string.action_decline), busy: Boolean = false) {
     Column {
         Text(title, fontFamily = Chakra, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = Rf.Heading, maxLines = 1)
         Text(subtitle, fontFamily = PlexMono, fontSize = 12.sp, color = Rf.Muted)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            TextButton(onClick = onAccept, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
-                Text(acceptLabel, color = Rf.Emerald, fontFamily = Chakra, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (busy) {
+                CircularProgressIndicator(Modifier.padding(horizontal = 14.dp).size(18.dp), color = Rf.Emerald, strokeWidth = 2.dp)
+            } else {
+                TextButton(onClick = onAccept, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                    Text(acceptLabel, color = Rf.Emerald, fontFamily = Chakra, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                }
             }
-            TextButton(onClick = onReject, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+            TextButton(onClick = onReject, enabled = !busy, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
                 Text(rejectLabel, color = Rf.Rose400, fontFamily = Chakra, fontSize = 14.sp)
             }
             if (onBlock != null) {
-                TextButton(onClick = onBlock, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                TextButton(onClick = onBlock, enabled = !busy, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
                     Text(stringResource(R.string.action_block), color = Rf.Rose400, fontFamily = Chakra, fontSize = 14.sp)
                 }
             }
