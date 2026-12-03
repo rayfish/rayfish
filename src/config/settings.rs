@@ -16,9 +16,7 @@ use iroh::EndpointId;
 
 pub use ray_proto::settings::{FirewallKey, GlobalKey, NetworkKey, NodeKey};
 
-use super::{
-    AppConfig, DnsMode, InboundPolicy, NetworkConfig, QuicEngine, ServerOverride, TcpCongestion,
-};
+use super::{AppConfig, NetworkConfig, ServerOverride};
 use crate::firewall::{Action, FirewallConfig};
 
 /// Parse an on/off value. An empty value (what `ConfigUnset` sends) resets to
@@ -66,35 +64,14 @@ pub fn apply_global(cfg: &mut AppConfig, key: GlobalKey, value: &str, replace: b
             replace || value.trim().is_empty(),
         )?,
         GlobalKey::Inbound => {
-            cfg.inbound = if value.trim().is_empty() {
-                InboundPolicy::default()
-            } else {
-                value
-                    .trim()
-                    .parse()
-                    .map_err(|_| anyhow::anyhow!("inbound must be anyone, known, or none"))?
-            }
+            cfg.inbound = parse_or_default(value, "inbound must be anyone, known, or none")?
         }
         GlobalKey::Mdns => cfg.mdns_enabled = parse_bool(value, true)?,
         GlobalKey::Dns => {
-            cfg.dns_mode = if value.trim().is_empty() {
-                DnsMode::default()
-            } else {
-                value
-                    .trim()
-                    .parse()
-                    .map_err(|_| anyhow::anyhow!("DNS mode must be on, partial, or off"))?
-            }
+            cfg.dns_mode = parse_or_default(value, "DNS mode must be on, partial, or off")?
         }
         GlobalKey::QuicEngine => {
-            cfg.quic_engine = if value.trim().is_empty() {
-                QuicEngine::default()
-            } else {
-                value
-                    .trim()
-                    .parse()
-                    .map_err(|_| anyhow::anyhow!("QUIC engine must be standalone or fq-codel"))?
-            }
+            cfg.quic_engine = parse_or_default(value, "QUIC engine must be standalone or fq-codel")?
         }
         GlobalKey::MeshOffload => cfg.mesh_offload = parse_bool(value, true)?,
         GlobalKey::QuicWindowMib => {
@@ -105,14 +82,8 @@ pub fn apply_global(cfg: &mut AppConfig, key: GlobalKey, value: &str, replace: b
             };
         }
         GlobalKey::TcpCongestion => {
-            cfg.tcp_congestion = if value.trim().is_empty() {
-                TcpCongestion::default()
-            } else {
-                value
-                    .trim()
-                    .parse()
-                    .map_err(|_| anyhow::anyhow!("TCP congestion control must be system or bbr"))?
-            };
+            cfg.tcp_congestion =
+                parse_or_default(value, "TCP congestion control must be system or bbr")?
         }
         GlobalKey::AutoUpdate => cfg.auto_update = parse_bool(value, false)?,
         GlobalKey::OnDemand => cfg.on_demand = parse_bool(value, true)?,
@@ -274,11 +245,15 @@ pub fn render_global(cfg: &AppConfig, key: GlobalKey) -> String {
 }
 
 fn on_off(v: bool) -> String {
-    if v {
-        "on".to_string()
-    } else {
-        "off".to_string()
+    (if v { "on" } else { "off" }).to_string()
+}
+
+/// Parse a trimmed enum value; blank resets to the default.
+fn parse_or_default<T: std::str::FromStr + Default>(value: &str, msg: &'static str) -> Result<T> {
+    if value.trim().is_empty() {
+        return Ok(T::default());
     }
+    value.trim().parse().map_err(|_| anyhow::anyhow!(msg))
 }
 
 /// `firewall.toml` (`FirewallConfig`) is a separate store from `settings.toml`,
@@ -373,6 +348,7 @@ fn parse_action(value: &str, default: Action) -> Result<Action> {
 #[cfg(test)]
 mod tests {
     use super::super::empty_network_config as empty_network;
+    use super::super::{DnsMode, InboundPolicy, QuicEngine, TcpCongestion};
     use super::*;
 
     #[test]
