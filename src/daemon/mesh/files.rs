@@ -121,16 +121,11 @@ impl Daemon {
         };
         let (mut send, mut recv) = match conn.open_bi().await {
             Ok(pair) => pair,
-            Err(e) => {
-                return op_err(format!("failed to open stream: {e}"));
-            }
+            Err(e) => return op_err(format!("failed to open stream: {e}")),
         };
 
-        let secret_arr: [u8; 32] = match secret.try_into() {
-            Ok(a) => a,
-            Err(_) => {
-                return op_err("invalid secret length".to_string());
-            }
+        let Ok(secret_arr) = <[u8; 32]>::try_from(secret) else {
+            return op_err("invalid secret length");
         };
 
         let request = control::PairMsg::Request {
@@ -143,9 +138,7 @@ impl Daemon {
 
         let response: control::PairMsg = match control::recv_framed(&mut recv).await {
             Ok(response) => response,
-            Err(e) => {
-                return op_err(format!("failed to read pair response: {e:#}"));
-            }
+            Err(e) => return op_err(format!("failed to read pair response: {e:#}")),
         };
 
         match response {
@@ -154,7 +147,7 @@ impl Daemon {
                     || cert.device_key != self.transport.endpoint.id()
                     || cert.user_identity != endpoint_id
                 {
-                    return op_err("received invalid device certificate".to_string());
+                    return op_err("received invalid device certificate");
                 }
                 if let Err(e) = identity::store_device_cert(&cert) {
                     return op_err(format!("failed to store device certificate: {e}"));
@@ -179,7 +172,7 @@ impl Daemon {
                 tracing::info!("pairing complete; device certificate stored");
                 Ok(cert.user_identity)
             }
-            _ => op_err("unexpected pairing response".to_string()),
+            _ => op_err("unexpected pairing response"),
         }
     }
 
@@ -309,18 +302,15 @@ impl Daemon {
         // Only the primary holds the user identity secret that signs both the
         // certs and their revocation. A secondary carries a device cert.
         if self.current_device_cert().is_some() {
-            return op_err("only your primary device can unpair a device".to_string());
+            return op_err("only your primary device can unpair a device");
         }
         let own_user = self.transport.endpoint.id();
 
-        let target = match self.resolve_peer_flexible(device).await {
-            Some(id) => id,
-            None => {
-                return op_err(format!("could not resolve device '{device}'"));
-            }
+        let Some(target) = self.resolve_peer_flexible(device).await else {
+            return op_err(format!("could not resolve device '{device}'"));
         };
         if target == own_user {
-            return op_err("that is your primary device, not a paired secondary".to_string());
+            return op_err("that is your primary device, not a paired secondary");
         }
 
         // Save the revocation and the notice, then write the authoritative
@@ -472,13 +462,7 @@ fn pick_download_target(
         let owner = user.map(|(_, cred)| cred).or(dir_owner);
         return Some((d, owner));
     }
-    if let Some((home, cred)) = user {
-        return Some((home, Some(cred)));
-    }
-    if let Some((home, cred)) = operator {
-        return Some((home, Some(cred)));
-    }
-    None
+    user.or(operator).map(|(home, cred)| (home, Some(cred)))
 }
 
 #[cfg(test)]

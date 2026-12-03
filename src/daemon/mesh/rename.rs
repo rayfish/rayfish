@@ -10,14 +10,15 @@ use super::super::*;
 /// `alice` that the coordinator seated as `alice-1`). Used to clear the pending
 /// intent so we stop resending.
 pub(crate) fn rename_satisfied(pending: &str, blob: Option<&str>) -> bool {
-    match blob {
-        Some(name) if name == pending => true,
-        Some(name) => name
-            .strip_prefix(pending)
-            .and_then(|rest| rest.strip_prefix('-'))
-            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())),
-        None => false,
-    }
+    blob.is_some_and(|name| {
+        name == pending
+            || name
+                .strip_prefix(pending)
+                .and_then(|rest| rest.strip_prefix('-'))
+                .is_some_and(|digits| {
+                    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+                })
+    })
 }
 
 /// Whether this node has an unconfirmed rename queued for `network_name`.
@@ -35,10 +36,8 @@ pub(crate) fn has_pending_hostname(network_name: &str) -> bool {
 /// Read fresh from config at every announce so a rename done mid-session is
 /// advertised on the next (re)connect, not a value captured at daemon start.
 pub(crate) fn outgoing_hostname(network_name: &str) -> Option<String> {
-    match config::load_network(network_name) {
-        Ok(Some(net)) => net.pending_hostname.or(net.my_hostname),
-        _ => None,
-    }
+    let net = config::load_network(network_name).ok().flatten()?;
+    net.pending_hostname.or(net.my_hostname)
 }
 
 /// Drive a queued rename to completion. If `pending_hostname` is still set after
@@ -56,12 +55,11 @@ pub(crate) async fn drain_pending_rename(
 ) {
     // `apply_roster_to_dns` already cleared the intent if the blob confirmed it,
     // so a value here means it's genuinely still outstanding.
-    let (pending, net_pubkey) = match config::load_network(network_name) {
-        Ok(Some(net)) => match (net.pending_hostname, net.network_public_key) {
-            (Some(p), Some(k)) => (p, k),
-            _ => return,
-        },
-        _ => return,
+    let Ok(Some(net)) = config::load_network(network_name) else {
+        return;
+    };
+    let (Some(pending), Some(net_pubkey)) = (net.pending_hostname, net.network_public_key) else {
+        return;
     };
 
     let coordinators: Vec<&Member> = roster

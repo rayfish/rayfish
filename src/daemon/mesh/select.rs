@@ -93,10 +93,6 @@ pub(crate) fn gossip_targets(members: &MemberList, me: EndpointId) -> Vec<Endpoi
         .collect()
 }
 
-/// Rebuild a network's DNS entries from its member roster (the single source of
-/// truth) and persist our own (possibly coordinator-corrected) hostname. Called
-/// whenever a roster update arrives so renames, joins, and departures all reflect
-/// in `*.ray` resolution immediately.
 /// Pick which connection path to report in `ray status`. Prefers the path iroh
 /// has selected; otherwise falls back to the best concrete path so a live
 /// connection never renders as `Unknown` (`?`). Priority Direct > Relay > Tor.
