@@ -59,10 +59,6 @@ pub(crate) fn ensure_rayfish_group() {
     }
 }
 
-/// Write the system service unit/plist, substituting the path of the binary
-/// currently running so the service execs the same `ray` the user invoked
-/// (rather than a hardcoded /usr/local/bin/ray). Idempotent, safe to call on
-/// every `ray up`, keeping the exec path fresh if the binary moves.
 /// Strip the `" (deleted)"` marker Linux appends to `/proc/self/exe` once the
 /// running binary's inode has been unlinked. `ray update` calls `self_replace`,
 /// which unlinks the running binary, and *then* rewrites the service unit from
@@ -74,6 +70,10 @@ pub(crate) fn strip_deleted_suffix(path: &str) -> &str {
     path.strip_suffix(" (deleted)").unwrap_or(path)
 }
 
+/// Write the system service unit/plist, substituting the path of the binary
+/// currently running so the service execs the same `ray` the user invoked
+/// (rather than a hardcoded /usr/local/bin/ray). Idempotent, safe to call on
+/// every `ray up`, keeping the exec path fresh if the binary moves.
 #[allow(unused_variables)]
 pub(crate) fn ensure_service_installed() -> Result<()> {
     let exe = std::env::current_exe()
@@ -283,10 +283,7 @@ pub(crate) async fn install_and_start_service(hostname: Option<String>) -> Resul
                 // Not `fail_unexpected`: exiting here would skip the grant below,
                 // and the ordering above is the whole point. Same treatment as a
                 // daemon-side error, so it exits non-zero after the grant.
-                other => Some(format!(
-                    "unexpected reply from the daemon: {other:?}\n    \
-                     the CLI and the daemon are probably different versions"
-                )),
+                other => Some(unexpected_detail(&other)),
             };
             // We're root here (installing the service). Grant the invoking user
             // operator access so they can run `ray` without sudo from now on,
@@ -447,16 +444,19 @@ pub(crate) async fn restart_service_and_wait() -> Result<()> {
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     anyhow::bail!("system service not supported on this platform");
 
-    match wait_for_daemon(DAEMON_REACHABLE_TIMEOUT).await {
-        Some(_) => {
-            println!("rayfish service restarted.");
-            Ok(())
-        }
-        None => {
-            eprintln!("rayfish service was restarted but the daemon never became reachable.");
-            print_daemon_log_tail();
-            std::process::exit(1);
-        }
+    wait_for_daemon_or_exit("rayfish service was restarted but the daemon never became reachable.")
+        .await;
+    println!("rayfish service restarted.");
+    Ok(())
+}
+
+/// Wait for the daemon to accept IPC, or print `failure` plus the daemon log
+/// tail and exit non-zero.
+async fn wait_for_daemon_or_exit(failure: &str) {
+    if wait_for_daemon(DAEMON_REACHABLE_TIMEOUT).await.is_none() {
+        eprintln!("{failure}");
+        print_daemon_log_tail();
+        std::process::exit(1);
     }
 }
 
@@ -531,17 +531,10 @@ pub(crate) async fn cmd_start() -> Result<()> {
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     anyhow::bail!("system service not supported on this platform");
 
-    match wait_for_daemon(DAEMON_REACHABLE_TIMEOUT).await {
-        Some(_) => {
-            println!("rayfish service started.");
-            Ok(())
-        }
-        None => {
-            eprintln!("rayfish service was started but the daemon never became reachable.");
-            print_daemon_log_tail();
-            std::process::exit(1);
-        }
-    }
+    wait_for_daemon_or_exit("rayfish service was started but the daemon never became reachable.")
+        .await;
+    println!("rayfish service started.");
+    Ok(())
 }
 
 #[cfg(test)]
