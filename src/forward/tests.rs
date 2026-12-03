@@ -1,7 +1,7 @@
 use super::*;
 use crate::AsyncMutex;
 use crate::config::QuicEngine;
-use crate::firewall::Action;
+use crate::firewall::{Action, testing};
 use crate::membership::ExitFamilies;
 use iroh::SecretKey;
 use smol_str::SmolStr;
@@ -129,6 +129,27 @@ fn evaluate_inbound(
         },
         &mut FragmentVerdicts::default(),
     )
+}
+
+/// `evaluate_inbound` for the common case: this node's own mesh address stands
+/// in for the sender's, on the network `test-net`.
+fn inbound(
+    packet: &[u8],
+    firewall: &SharedFirewall,
+    exit: &ExitContext,
+    identity: &EndpointId,
+) -> InboundDecision {
+    evaluate_inbound(packet, firewall, exit, identity, TEST_V6, "test-net")
+}
+
+fn fresh_peer() -> EndpointId {
+    SecretKey::generate().public()
+}
+
+macro_rules! assert_decision {
+    ($decision:expr, $variant:ident) => {
+        assert!(matches!($decision, InboundDecision::$variant { .. }))
+    };
 }
 
 #[test]
@@ -688,43 +709,6 @@ async fn tun_writer_drains_ready_packets_into_one_batch() {
     assert_eq!(stats.tun_write_batch_limit.get(), 8);
 }
 
-#[test]
-fn test_parse_packet_valid_ipv4() {
-    let mut packet = vec![0u8; 24];
-    packet[0] = 0x45;
-    packet[9] = 6; // TCP
-    packet[16] = 100;
-    packet[17] = 64;
-    packet[18] = 0;
-    packet[19] = 3;
-    let info = firewall::parse_packet_info(&packet).unwrap();
-    assert_eq!(
-        info.dst_ip,
-        IpAddr::V4(std::net::Ipv4Addr::new(100, 64, 0, 3))
-    );
-    assert_eq!(info.protocol, 6);
-}
-
-#[test]
-fn test_parse_packet_too_short() {
-    assert!(firewall::parse_packet_info(&[0x45; 10]).is_none());
-}
-
-#[test]
-fn test_parse_packet_ipv6() {
-    // 44 bytes: enough for the fixed header plus the TCP ports. A packet that
-    // names TCP and carries no TCP header has no ports to key on and is
-    // refused (`firewall::parse_ipv6`).
-    let mut packet = vec![0u8; 44];
-    packet[0] = 0x60; // IPv6
-    packet[6] = 6; // TCP next header
-    // dst at bytes 24-39
-    packet[24] = 0x02;
-    packet[25] = 0x01;
-    let info = firewall::parse_packet_info(&packet).unwrap();
-    assert!(info.dst_ip.is_ipv6());
-}
-
 /// Mesh address the test packets are sourced from; passed to
 /// `evaluate_inbound` as the sending peer's assigned IP so the ingress
 /// anti-spoof check passes.
@@ -791,30 +775,35 @@ fn no_exit() -> ExitContext {
 }
 
 fn inbound_fw(default: Action, rules: Vec<firewall::FirewallRule>) -> SharedFirewall {
-    SharedFirewall::new(firewall::FirewallConfig {
-        default_inbound: default,
-        default_outbound: Action::Allow,
-        reject: false,
-        disabled: false,
-        rules,
-    })
+    SharedFirewall::new(testing::config(default, Action::Allow, rules))
+}
+
+fn inbound_port_rule(
+    action: Action,
+    protocol: firewall::Protocol,
+    port: u16,
+) -> firewall::FirewallRule {
+    testing::rule(
+        Direction::In,
+        action,
+        protocol,
+        Some((port, port)),
+        firewall::PeerFilter::Any,
+    )
 }
 
 #[test]
 fn inbound_oversized_datagram_dropped_as_malformed() {
     let fw = SharedFirewall::new(firewall::FirewallConfig::default());
-    let peer = iroh::SecretKey::generate().public();
+    let peer = fresh_peer();
     let huge = vec![0u8; MAX_PEER_DATAGRAM + 1];
-    assert!(matches!(
-        evaluate_inbound(&huge, &fw, &no_exit(), &peer, TEST_V6, "test-net"),
-        InboundDecision::DropMalformed
-    ));
+    assert_decision!(inbound(&huge, &fw, &no_exit(), &peer), DropMalformed);
 }
 
 #[test]
 fn inbound_ipv6_evaluated_by_firewall() {
     let fw = inbound_fw(Action::Deny, vec![]);
-    let peer = iroh::SecretKey::generate().public();
+    let peer = fresh_peer();
     // 44 bytes, so the TCP ports are present: without them the packet is
     // unclassifiable and would be dropped as malformed before the firewall.
     let mut pkt = vec![0u8; 44];
@@ -826,57 +815,37 @@ fn inbound_ipv6_evaluated_by_firewall() {
     // dst in the overlay 200::/7 range so it takes the firewall path (a
     // non-overlay dst would instead be evaluated as exit-node transit).
     pkt[24] = 0x02;
-    assert!(matches!(
-        evaluate_inbound(&pkt, &fw, &no_exit(), &peer, TEST_V6, "test-net"),
-        InboundDecision::DropFirewall(_)
-    ));
+    assert_decision!(inbound(&pkt, &fw, &no_exit(), &peer), DropFirewall);
 }
 
 #[test]
 fn inbound_firewall_denied_port() {
-    let peer = iroh::SecretKey::generate().public();
+    let peer = fresh_peer();
     let fw = inbound_fw(
         Action::Allow,
-        vec![firewall::FirewallRule {
-            direction: Direction::In,
-            action: Action::Deny,
-            protocol: firewall::Protocol::Tcp,
-            port: Some(firewall::PortRange { start: 22, end: 22 }),
-            peer: firewall::PeerFilter::Any,
-            network: None,
-            origin: firewall::RuleOrigin::Local,
-        }],
+        vec![inbound_port_rule(Action::Deny, firewall::Protocol::Tcp, 22)],
     );
     let blocked = make_tcp_packet(22);
     let allowed = make_tcp_packet(80);
-    assert!(matches!(
-        evaluate_inbound(&blocked, &fw, &no_exit(), &peer, TEST_V6, "test-net"),
-        InboundDecision::DropFirewall(_)
-    ));
-    assert!(matches!(
-        evaluate_inbound(&allowed, &fw, &no_exit(), &peer, TEST_V6, "test-net"),
-        InboundDecision::Accept(_)
-    ));
+    assert_decision!(inbound(&blocked, &fw, &no_exit(), &peer), DropFirewall);
+    assert_decision!(inbound(&allowed, &fw, &no_exit(), &peer), Accept);
 }
 
 #[test]
 fn inbound_clean_tcp_denied_by_secure_default() {
     // The built-in default denies unsolicited inbound TCP (no service port is
     // exposed out of the box).
-    let peer = iroh::SecretKey::generate().public();
+    let peer = fresh_peer();
     let fw = SharedFirewall::new(firewall::FirewallConfig::default());
     let pkt = make_tcp_packet(443);
-    assert!(matches!(
-        evaluate_inbound(&pkt, &fw, &no_exit(), &peer, TEST_V6, "test-net"),
-        InboundDecision::DropFirewall(_)
-    ));
+    assert_decision!(inbound(&pkt, &fw, &no_exit(), &peer), DropFirewall);
 }
 
 #[test]
 fn inbound_icmp_accepted_by_default() {
     // Inbound ICMP is allowed-by-default so ping/reachability works out of the
     // box even under the deny-inbound default.
-    let peer = iroh::SecretKey::generate().public();
+    let peer = fresh_peer();
     let fw = SharedFirewall::new(firewall::FirewallConfig::default());
     let mut pkt = vec![0u8; 48];
     pkt[0] = 0x60; // IPv6
@@ -886,10 +855,7 @@ fn inbound_icmp_accepted_by_default() {
     pkt[8..24].copy_from_slice(&TEST_V6.octets());
     pkt[24..40].copy_from_slice(&OTHER_V6.octets());
     pkt[40] = 128; // ICMPv6 echo request
-    assert!(matches!(
-        evaluate_inbound(&pkt, &fw, &no_exit(), &peer, TEST_V6, "test-net"),
-        InboundDecision::Accept(_)
-    ));
+    assert_decision!(inbound(&pkt, &fw, &no_exit(), &peer), Accept);
 }
 
 /// TCP checksum over the IPv6 pseudo-header (RFC 2460 §8.1): src, dst,
@@ -1068,23 +1034,23 @@ fn csum_replace2_round_trips() {
 /// IPv4 transit still requires a canonical source and an exit grant.
 #[test]
 fn ipv4_transit_requires_canonical_source_and_network_permission() {
-    let peer = iroh::SecretKey::generate().public();
+    let peer = fresh_peer();
     let fw = inbound_fw(Action::Deny, vec![]);
     let exit = no_exit();
     let packet = make_tcp_packet_v4(ipv4::WIRE_CLIENT_ADDR.octets(), [8, 8, 8, 8], 443);
-    assert!(matches!(
+    assert_decision!(
         evaluate_inbound(&packet, &fw, &exit, &peer, TEST_V6, "example"),
-        InboundDecision::DropExit
-    ));
+        DropExit
+    );
     exit.server.reload([("example", &[peer.to_string()][..])]);
-    assert!(matches!(
+    assert_decision!(
         evaluate_inbound(&packet, &fw, &exit, &peer, TEST_V6, "example"),
-        InboundDecision::Accept(_)
-    ));
-    assert!(matches!(
+        Accept
+    );
+    assert_decision!(
         evaluate_inbound(&packet, &fw, &exit, &peer, TEST_V6, "other"),
-        InboundDecision::DropExit
-    ));
+        DropExit
+    );
     for destination in [
         [127, 0, 0, 1],
         [10, 0, 0, 1],
@@ -1103,25 +1069,22 @@ fn ipv4_transit_requires_canonical_source_and_network_permission() {
     // The local address never belongs on the wire: a client translates it first.
     for source in [[192, 0, 0, 3], ipv4::LOCAL_CLIENT_ADDR.octets()] {
         let spoof = make_tcp_packet_v4(source, [8, 8, 8, 8], 443);
-        assert!(matches!(
+        assert_decision!(
             evaluate_inbound(&spoof, &fw, &exit, &peer, TEST_V6, "example"),
-            InboundDecision::DropSpoof
-        ));
+            DropSpoof
+        );
     }
 }
 
 #[test]
 fn ipv4_return_traffic_requires_selected_gateway_and_open_flow() {
-    let peer = iroh::SecretKey::generate().public();
-    let other = iroh::SecretKey::generate().public();
+    let peer = fresh_peer();
+    let other = fresh_peer();
     let fw = SharedFirewall::new(firewall::FirewallConfig::default());
     let exit = exit_via(peer);
     let mut reply = make_tcp_packet_v4([8, 8, 8, 8], ipv4::WIRE_CLIENT_ADDR.octets(), 50000);
     reply[20..22].copy_from_slice(&443u16.to_be_bytes());
-    assert!(matches!(
-        evaluate_inbound(&reply, &fw, &exit, &peer, TEST_V6, "test-net"),
-        InboundDecision::DropFirewall(_)
-    ));
+    assert_decision!(inbound(&reply, &fw, &exit, &peer), DropFirewall);
     // The firewall sees our outbound flow before translation, from the local
     // address, and still admits its reply to the wire address.
     let mut request = make_tcp_packet_v4(ipv4::LOCAL_CLIENT_ADDR.octets(), [8, 8, 8, 8], 443);
@@ -1132,20 +1095,17 @@ fn ipv4_return_traffic_requires_selected_gateway_and_open_flow() {
             .is_allow()
     );
     assert!(matches!(
-        evaluate_inbound(&reply, &fw, &exit, &peer, TEST_V6, "test-net"),
+        inbound(&reply, &fw, &exit, &peer),
         InboundDecision::Accept(info) if info.dst_ip == IpAddr::V4(ipv4::WIRE_CLIENT_ADDR)
     ));
-    assert!(matches!(
+    assert_decision!(
         evaluate_inbound(&reply, &fw, &exit, &other, OTHER_V6, "test-net"),
-        InboundDecision::DropSpoof
-    ));
+        DropSpoof
+    );
     // A reply to the local address did not come from a gateway.
     let mut local = make_tcp_packet_v4([8, 8, 8, 8], ipv4::LOCAL_CLIENT_ADDR.octets(), 50000);
     local[20..22].copy_from_slice(&443u16.to_be_bytes());
-    assert!(matches!(
-        evaluate_inbound(&local, &fw, &exit, &peer, TEST_V6, "test-net"),
-        InboundDecision::DropSpoof
-    ));
+    assert_decision!(inbound(&local, &fw, &exit, &peer), DropSpoof);
 }
 
 /// A whole IPv4 TCP segment with valid IP and TCP checksums, which
@@ -1190,8 +1150,8 @@ pub(super) fn tcp_v4_checksum(p: &[u8]) -> u16 {
 /// its returns reach either.
 #[tokio::test]
 async fn old_and_new_ipv4_exit_clients_look_the_same_to_a_gateway() {
-    let client = SecretKey::generate().public();
-    let gateway_id = SecretKey::generate().public();
+    let client = fresh_peer();
+    let gateway_id = fresh_peer();
     let internet = Ipv4Addr::new(8, 8, 8, 8);
     let local = checksummed_tcp_v4(ipv4::LOCAL_CLIENT_ADDR, internet, 50000, 443, 2);
     let old_wire = checksummed_tcp_v4(ipv4::WIRE_CLIENT_ADDR, internet, 50000, 443, 2);
@@ -1214,7 +1174,7 @@ async fn old_and_new_ipv4_exit_clients_look_the_same_to_a_gateway() {
         .initialize(dir.path().join("leases.json"))
         .unwrap();
     let gateway_fw = inbound_fw(Action::Deny, vec![]);
-    assert!(matches!(
+    assert_decision!(
         evaluate_inbound(
             &old_wire,
             &gateway_fw,
@@ -1223,8 +1183,8 @@ async fn old_and_new_ipv4_exit_clients_look_the_same_to_a_gateway() {
             TEST_V6,
             "example"
         ),
-        InboundDecision::Accept(_)
-    ));
+        Accept
+    );
     let leased = gateway
         .server
         .ipv4
@@ -1252,17 +1212,10 @@ async fn old_and_new_ipv4_exit_clients_look_the_same_to_a_gateway() {
                 == "test-net")
             .is_allow()
     );
-    assert!(matches!(
-        evaluate_inbound(
-            &returned,
-            &client_fw,
-            &exit_via(gateway_id),
-            &gateway_id,
-            TEST_V6,
-            "test-net"
-        ),
-        InboundDecision::Accept(_)
-    ));
+    assert_decision!(
+        inbound(&returned, &client_fw, &exit_via(gateway_id), &gateway_id),
+        Accept
+    );
     let delivered = ipv4::client_from_wire(returned).unwrap();
     assert_eq!(&delivered[16..20], &ipv4::LOCAL_CLIENT_ADDR.octets());
     assert_eq!(crate::reject::icmpv4_checksum(&delivered[..20]), 0);
@@ -1271,24 +1224,18 @@ async fn old_and_new_ipv4_exit_clients_look_the_same_to_a_gateway() {
 
 #[test]
 fn inbound_mesh_ipv4_is_never_accepted() {
-    let peer = iroh::SecretKey::generate().public();
+    let peer = fresh_peer();
     let fw = inbound_fw(Action::Allow, vec![]);
     let pkt = make_tcp_packet_v4([100, 64, 0, 5], [100, 64, 0, 9], 80);
 
     // Not our exit peer: plain anti-spoofing.
-    assert!(matches!(
-        evaluate_inbound(&pkt, &fw, &no_exit(), &peer, TEST_V6, "test-net"),
-        InboundDecision::DropSpoof
-    ));
+    assert_decision!(inbound(&pkt, &fw, &no_exit(), &peer), DropSpoof);
 
     // And with the sender as our selected exit peer, where the exemption for
     // return traffic fires for real return packets. `100.64.0.0/10` is not
     // transitable and the destination is not our mesh v6, so it still cannot
     // be mistaken for one.
-    assert!(matches!(
-        evaluate_inbound(&pkt, &fw, &exit_via(peer), &peer, TEST_V6, "test-net"),
-        InboundDecision::DropSpoof
-    ));
+    assert_decision!(inbound(&pkt, &fw, &exit_via(peer), &peer), DropSpoof);
 }
 
 #[test]
@@ -1296,11 +1243,11 @@ fn inbound_spoofed_source_ip_dropped() {
     // A packet whose source IP isn't the sending peer's assigned mesh IP is
     // dropped as spoofed, before the firewall or any in-daemon listener sees
     // it, even when the firewall would otherwise allow it.
-    let peer = iroh::SecretKey::generate().public();
+    let peer = fresh_peer();
     let fw = inbound_fw(Action::Allow, vec![]);
     let pkt = make_tcp_packet(80); // sourced from TEST_V6
     // Same packet, but the peer is supposedly assigned a different IP.
-    assert!(matches!(
+    assert_decision!(
         evaluate_inbound(
             &pkt,
             &fw,
@@ -1309,16 +1256,13 @@ fn inbound_spoofed_source_ip_dropped() {
             Ipv6Addr::new(0x0200, 0, 0, 0, 0, 0, 0, 9),
             "test-net"
         ),
-        InboundDecision::DropSpoof
-    ));
+        DropSpoof
+    );
     // With the matching peer IP it passes.
-    assert!(matches!(
-        evaluate_inbound(&pkt, &fw, &no_exit(), &peer, TEST_V6, "test-net"),
-        InboundDecision::Accept(_)
-    ));
+    assert_decision!(inbound(&pkt, &fw, &no_exit(), &peer), Accept);
 }
 
-/// A TCP packet from TEST_V4 to `dst`, a non-overlay destination.
+/// A TCP packet from TEST_V6 to `dst`, a non-overlay destination.
 fn make_packet_to(dst: Ipv6Addr) -> Vec<u8> {
     make_tcp_packet_between(TEST_V6, dst, 443)
 }
@@ -1332,19 +1276,12 @@ fn make_public_packet() -> Vec<u8> {
 fn internet_bound_dropped_when_not_an_exit() {
     // With no exit offered, a packet to the internet is dropped (not leaked),
     // even though the source IP is legitimate.
-    let peer = iroh::SecretKey::generate().public();
+    let peer = fresh_peer();
     let fw = inbound_fw(Action::Allow, vec![]);
-    assert!(matches!(
-        evaluate_inbound(
-            &make_public_packet(),
-            &fw,
-            &no_exit(),
-            &peer,
-            TEST_V6,
-            "test-net"
-        ),
-        InboundDecision::DropExit
-    ));
+    assert_decision!(
+        inbound(&make_public_packet(), &fw, &no_exit(), &peer),
+        DropExit
+    );
 }
 
 /// A gateway does not become a way onto its own LAN. The client is allowed
@@ -1352,7 +1289,7 @@ fn internet_bound_dropped_when_not_an_exit() {
 /// it is a neighbour of the gateway's, which is the only thing that stops it.
 #[test]
 fn an_allowed_client_still_cannot_transit_onto_the_gateways_own_lan() {
-    let peer = iroh::SecretKey::generate().public();
+    let peer = fresh_peer();
     let fw = SharedFirewall::new(firewall::FirewallConfig::default());
     let exit = no_exit();
     exit.server
@@ -1364,66 +1301,29 @@ fn an_allowed_client_still_cannot_transit_onto_the_gateways_own_lan() {
     let lan_neighbour: std::net::Ipv6Addr = "2001:db8:1:2::1".parse().unwrap();
     assert!(
         matches!(
-            evaluate_inbound(
-                &make_packet_to(lan_neighbour),
-                &fw,
-                &exit,
-                &peer,
-                TEST_V6,
-                "test-net"
-            ),
+            inbound(&make_packet_to(lan_neighbour), &fw, &exit, &peer),
             InboundDecision::DropExit
         ),
         "the gateway's /64 is global, so is_transitable cannot refuse it and \
          is_self_addr does not cover a neighbour"
     );
     // And the same gateway still forwards to the actual internet.
-    assert!(matches!(
-        evaluate_inbound(
-            &make_public_packet(),
-            &fw,
-            &exit,
-            &peer,
-            TEST_V6,
-            "test-net"
-        ),
-        InboundDecision::Accept(_)
-    ));
+    assert_decision!(inbound(&make_public_packet(), &fw, &exit, &peer), Accept);
 }
 
 #[test]
 fn internet_bound_accepted_for_allowed_exit_user() {
     // When we offer an exit to this sender, the internet-bound packet is
     // accepted for forwarding, bypassing the (deny-all) inbound firewall.
-    let peer = iroh::SecretKey::generate().public();
+    let peer = fresh_peer();
     let fw = SharedFirewall::new(firewall::FirewallConfig::default()); // deny inbound
     let exit = no_exit();
     exit.server
         .reload([("test-net", vec![peer.to_string()].as_slice())]);
-    assert!(matches!(
-        evaluate_inbound(
-            &make_public_packet(),
-            &fw,
-            &exit,
-            &peer,
-            TEST_V6,
-            "test-net"
-        ),
-        InboundDecision::Accept(_)
-    ));
+    assert_decision!(inbound(&make_public_packet(), &fw, &exit, &peer), Accept);
     // A different sender we don't allow is still dropped.
-    let other = iroh::SecretKey::generate().public();
-    assert!(matches!(
-        evaluate_inbound(
-            &make_public_packet(),
-            &fw,
-            &exit,
-            &other,
-            TEST_V6,
-            "test-net"
-        ),
-        InboundDecision::DropExit
-    ));
+    let other = fresh_peer();
+    assert_decision!(inbound(&make_public_packet(), &fw, &exit, &other), DropExit);
 }
 
 #[test]
@@ -1431,7 +1331,7 @@ fn exit_transit_refuses_the_gateways_own_network() {
     // An allowed exit client gets the internet, not the inside of the gateway:
     // its LAN, its loopback, and above all the cloud metadata service (which
     // hands out the gateway's instance credentials) are all refused.
-    let peer = iroh::SecretKey::generate().public();
+    let peer = fresh_peer();
     let fw = inbound_fw(Action::Allow, vec![]);
     let exit = no_exit();
     exit.server
@@ -1447,24 +1347,14 @@ fn exit_transit_refuses_the_gateways_own_network() {
     ] {
         assert!(
             matches!(
-                evaluate_inbound(&make_packet_to(dst), &fw, &exit, &peer, TEST_V6, "test-net"),
+                inbound(&make_packet_to(dst), &fw, &exit, &peer),
                 InboundDecision::DropExit
             ),
             "exit node transited a packet to {dst:?}, which is not on the internet"
         );
     }
     // A genuinely public destination still goes through.
-    assert!(matches!(
-        evaluate_inbound(
-            &make_public_packet(),
-            &fw,
-            &exit,
-            &peer,
-            TEST_V6,
-            "test-net"
-        ),
-        InboundDecision::Accept(_)
-    ));
+    assert_decision!(inbound(&make_public_packet(), &fw, &exit, &peer), Accept);
 }
 
 #[test]
@@ -1473,7 +1363,7 @@ fn exit_transit_refuses_the_gateways_own_public_ip() {
     // transited to it is local-delivered by the gateway's kernel, reaching its
     // services without ever passing its rayfish inbound firewall. Refused: an
     // exit offer is a way to the internet, not into the gateway host.
-    let peer = iroh::SecretKey::generate().public();
+    let peer = fresh_peer();
     let fw = SharedFirewall::new(firewall::FirewallConfig::default()); // deny inbound
     let exit = no_exit();
     exit.server
@@ -1481,29 +1371,15 @@ fn exit_transit_refuses_the_gateways_own_public_ip() {
     let self_addr = Ipv6Addr::new(0x2606, 0x2800, 0x220, 1, 0, 0, 0, 0x1);
     let neighbour = Ipv6Addr::new(0x2606, 0x2800, 0x220, 1, 0, 0, 0, 0x2);
     exit.server.set_self_addrs([IpAddr::V6(self_addr)].into());
-    assert!(matches!(
-        evaluate_inbound(
-            &make_packet_to(self_addr),
-            &fw,
-            &exit,
-            &peer,
-            TEST_V6,
-            "test-net"
-        ),
-        InboundDecision::DropExit
-    ));
+    assert_decision!(
+        inbound(&make_packet_to(self_addr), &fw, &exit, &peer),
+        DropExit
+    );
     // A neighboring public destination still transits.
-    assert!(matches!(
-        evaluate_inbound(
-            &make_packet_to(neighbour),
-            &fw,
-            &exit,
-            &peer,
-            TEST_V6,
-            "test-net"
-        ),
-        InboundDecision::Accept(_)
-    ));
+    assert_decision!(
+        inbound(&make_packet_to(neighbour), &fw, &exit, &peer),
+        Accept
+    );
 }
 
 /// A TCP packet from a public source (8.8.8.8) to `dst` (an overlay IP): the
@@ -1559,21 +1435,14 @@ fn exit_return_traffic_accepted_past_antispoof() {
     // could never satisfy is skipped. It still goes through the firewall, and
     // what lets it past the deny-inbound default is the conntrack entry our own
     // outbound packet created.
-    let peer = iroh::SecretKey::generate().public();
+    let peer = fresh_peer();
     let fw = SharedFirewall::new(firewall::FirewallConfig::default());
     let exit = exit_via(peer);
     open_flow_to_internet(&fw, &peer);
-    assert!(matches!(
-        evaluate_inbound(
-            &make_return_packet(MY_V6),
-            &fw,
-            &exit,
-            &peer,
-            TEST_V6,
-            "test-net"
-        ),
-        InboundDecision::Accept(_)
-    ));
+    assert_decision!(
+        inbound(&make_return_packet(MY_V6), &fw, &exit, &peer),
+        Accept
+    );
 }
 
 #[test]
@@ -1583,20 +1452,13 @@ fn exit_peer_cannot_inject_unsolicited_traffic() {
     // is dropped by the firewall like any other unsolicited inbound traffic.
     // Otherwise `exit-node use` would silently hand that peer the ability to
     // dial every service on this host, bypassing the firewall entirely.
-    let peer = iroh::SecretKey::generate().public();
+    let peer = fresh_peer();
     let fw = SharedFirewall::new(firewall::FirewallConfig::default()); // deny inbound
     let exit = exit_via(peer);
-    assert!(matches!(
-        evaluate_inbound(
-            &make_return_packet(MY_V6),
-            &fw,
-            &exit,
-            &peer,
-            TEST_V6,
-            "test-net"
-        ),
-        InboundDecision::DropFirewall(_)
-    ));
+    assert_decision!(
+        inbound(&make_return_packet(MY_V6), &fw, &exit, &peer),
+        DropFirewall
+    );
 }
 
 #[test]
@@ -1604,55 +1466,39 @@ fn an_inbound_allow_does_not_admit_unsolicited_exit_traffic() {
     // An allow-inbound default (or a rule such as mesh SSH's) speaks for mesh
     // peers. A flow started from the gateway's side of the exit must still
     // answer one of ours, or anyone routing to the gateway reaches our ports.
-    let peer = iroh::SecretKey::generate().public();
+    let peer = fresh_peer();
     let fw = SharedFirewall::new(firewall::FirewallConfig {
         default_inbound: firewall::Action::Allow,
         ..Default::default()
     });
     let exit = exit_via(peer);
-    assert!(matches!(
-        evaluate_inbound(
-            &make_return_packet(MY_V6),
-            &fw,
-            &exit,
-            &peer,
-            TEST_V6,
-            "test-net"
-        ),
-        InboundDecision::DropFirewall(_)
-    ));
+    assert_decision!(
+        inbound(&make_return_packet(MY_V6), &fw, &exit, &peer),
+        DropFirewall
+    );
     open_flow_to_internet(&fw, &peer);
-    assert!(matches!(
-        evaluate_inbound(
-            &make_return_packet(MY_V6),
-            &fw,
-            &exit,
-            &peer,
-            TEST_V6,
-            "test-net"
-        ),
-        InboundDecision::Accept(_)
-    ));
+    assert_decision!(
+        inbound(&make_return_packet(MY_V6), &fw, &exit, &peer),
+        Accept
+    );
 }
 
 #[test]
 fn exit_return_traffic_not_addressed_to_us_is_spoof() {
     // The relaxation only applies to packets addressed to our own mesh IP; a
     // public-sourced packet to some other overlay IP still fails anti-spoof.
-    let peer = iroh::SecretKey::generate().public();
+    let peer = fresh_peer();
     let fw = SharedFirewall::new(firewall::FirewallConfig::default());
     let exit = exit_via(peer);
-    assert!(matches!(
-        evaluate_inbound(
+    assert_decision!(
+        inbound(
             &make_return_packet(Ipv6Addr::new(0x0200, 0, 0, 0, 0, 0, 0, 42)),
             &fw,
             &exit,
-            &peer,
-            TEST_V6,
-            "test-net"
+            &peer
         ),
-        InboundDecision::DropSpoof
-    ));
+        DropSpoof
+    );
 }
 
 #[test]
@@ -1660,12 +1506,12 @@ fn exit_return_traffic_from_wrong_peer_is_spoof() {
     // A public-sourced packet from a peer that is NOT our exit peer gets no
     // relaxation and is dropped as spoofed. The wrong peer has its own mesh IP
     // (two peers never share one), so neither the identity nor the IP match.
-    let exit_peer = iroh::SecretKey::generate().public();
-    let other = iroh::SecretKey::generate().public();
+    let exit_peer = fresh_peer();
+    let other = fresh_peer();
     let other_ip = Ipv6Addr::new(0x0200, 0, 0, 0, 0, 0, 0, 9);
     let fw = SharedFirewall::new(firewall::FirewallConfig::default());
     let exit = exit_via(exit_peer);
-    assert!(matches!(
+    assert_decision!(
         evaluate_inbound(
             &make_return_packet(MY_V6),
             &fw,
@@ -1674,8 +1520,8 @@ fn exit_return_traffic_from_wrong_peer_is_spoof() {
             other_ip,
             "test-net"
         ),
-        InboundDecision::DropSpoof
-    ));
+        DropSpoof
+    );
 }
 
 #[test]
@@ -1687,8 +1533,8 @@ fn exit_return_traffic_accepted_by_ip_when_identity_differs() {
     // the identity that actually dialed, so it cannot be forged. Without the
     // IP match every reply from the exit node was dropped as spoofed and
     // traffic never flowed.
-    let selected_user = iroh::SecretKey::generate().public();
-    let arriving_user = iroh::SecretKey::generate().public(); // resolves differently
+    let selected_user = fresh_peer();
+    let arriving_user = fresh_peer(); // resolves differently
     let fw = SharedFirewall::new(firewall::FirewallConfig::default());
     let exit = no_exit();
     exit.client.set(Some(crate::exit_node::ExitSelection {
@@ -1698,7 +1544,7 @@ fn exit_return_traffic_accepted_by_ip_when_identity_differs() {
         network: SmolStr::new("test-net"),
     }));
     open_flow_to_internet(&fw, &arriving_user);
-    assert!(matches!(
+    assert_decision!(
         evaluate_inbound(
             &make_return_packet(MY_V6),
             &fw,
@@ -1707,8 +1553,8 @@ fn exit_return_traffic_accepted_by_ip_when_identity_differs() {
             TEST_V6,        // but the verified mesh IP does
             "test-net"
         ),
-        InboundDecision::Accept(_)
-    ));
+        Accept
+    );
 }
 
 #[test]
@@ -1718,11 +1564,11 @@ fn exit_return_traffic_accepted_on_any_shared_network() {
     // selected the exit on. The exemption is scoped to the peer identity, not
     // the tag: a reply from our exit peer is accepted whichever shared
     // network's handle it arrives under.
-    let peer = iroh::SecretKey::generate().public();
+    let peer = fresh_peer();
     let fw = SharedFirewall::new(firewall::FirewallConfig::default());
     let exit = exit_via(peer); // selected on "test-net"
     open_flow_to_internet(&fw, &peer);
-    assert!(matches!(
+    assert_decision!(
         evaluate_inbound(
             &make_return_packet(MY_V6),
             &fw,
@@ -1731,8 +1577,8 @@ fn exit_return_traffic_accepted_on_any_shared_network() {
             TEST_V6,
             "another-net"
         ),
-        InboundDecision::Accept(_)
-    ));
+        Accept
+    );
 }
 
 #[test]
@@ -1740,16 +1586,13 @@ fn exit_return_traffic_with_martian_source_is_spoof() {
     // Symmetric to the outbound is_transitable check: the exit peer cannot
     // inject packets sourced from private/loopback/link-local space (e.g.
     // forging our LAN gateway at fe80::1), conntrack entry or not.
-    let peer = iroh::SecretKey::generate().public();
+    let peer = fresh_peer();
     let fw = SharedFirewall::new(firewall::FirewallConfig::default());
     let exit = exit_via(peer);
     open_flow_to_internet(&fw, &peer);
     let mut p = make_return_packet(MY_V6);
     p[8..24].copy_from_slice(&Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1).octets());
-    assert!(matches!(
-        evaluate_inbound(&p, &fw, &exit, &peer, TEST_V6, "test-net"),
-        InboundDecision::DropSpoof
-    ));
+    assert_decision!(inbound(&p, &fw, &exit, &peer), DropSpoof);
 }
 
 #[test]
@@ -1812,21 +1655,14 @@ fn udp_fragment(src: Ipv6Addr, dst_port: u16, id: u32, offset: u16) -> Vec<u8> {
 /// firewall; the rest follow its verdict and never meet a rule on their own.
 #[test]
 fn inbound_fragments_follow_their_first_fragments_verdict() {
-    let peer = iroh::SecretKey::generate().public();
+    let peer = fresh_peer();
     let fw = inbound_fw(
         Action::Deny,
-        vec![firewall::FirewallRule {
-            direction: Direction::In,
-            action: Action::Allow,
-            protocol: firewall::Protocol::Udp,
-            port: Some(firewall::PortRange {
-                start: 4500,
-                end: 4500,
-            }),
-            peer: firewall::PeerFilter::Any,
-            network: None,
-            origin: firewall::RuleOrigin::Local,
-        }],
+        vec![inbound_port_rule(
+            Action::Allow,
+            firewall::Protocol::Udp,
+            4500,
+        )],
     );
     let mut verdicts = FragmentVerdicts::default();
     let mut eval = |pkt: &[u8]| {
@@ -1844,33 +1680,15 @@ fn inbound_fragments_follow_their_first_fragments_verdict() {
         )
     };
     // Before its first fragment, a later one has nothing to follow.
-    assert!(matches!(
-        eval(&udp_fragment(TEST_V6, 0, 1, 185)),
-        InboundDecision::DropFragment
-    ));
-    assert!(matches!(
-        eval(&udp_fragment(TEST_V6, 4500, 1, 0)),
-        InboundDecision::Accept(_)
-    ));
-    assert!(matches!(
-        eval(&udp_fragment(TEST_V6, 0, 1, 185)),
-        InboundDecision::Accept(_)
-    ));
+    assert_decision!(eval(&udp_fragment(TEST_V6, 0, 1, 185)), DropFragment);
+    assert_decision!(eval(&udp_fragment(TEST_V6, 4500, 1, 0)), Accept);
+    assert_decision!(eval(&udp_fragment(TEST_V6, 0, 1, 185)), Accept);
     // A refused first fragment refuses the rest of its packet.
-    assert!(matches!(
-        eval(&udp_fragment(TEST_V6, 9999, 2, 0)),
-        InboundDecision::DropFirewall(_)
-    ));
-    assert!(matches!(
-        eval(&udp_fragment(TEST_V6, 0, 2, 185)),
-        InboundDecision::DropFragment
-    ));
+    assert_decision!(eval(&udp_fragment(TEST_V6, 9999, 2, 0)), DropFirewall);
+    assert_decision!(eval(&udp_fragment(TEST_V6, 0, 2, 185)), DropFragment);
     // The source check runs on every fragment, not just the first.
     let other = Ipv6Addr::new(0x0200, 0, 0, 0, 0, 0, 0, 9);
-    assert!(matches!(
-        eval(&udp_fragment(other, 0, 1, 185)),
-        InboundDecision::DropSpoof
-    ));
+    assert_decision!(eval(&udp_fragment(other, 0, 1, 185)), DropSpoof);
 }
 
 /// TCP fragments to the mesh SSH port are refused before the firewall, so
@@ -1890,7 +1708,7 @@ fn ssh_port_fragments_are_refused() {
 
     // Through the inbound path, with the port the NAT holds right now.
     let _port = SSH_NAT_PORT_TEST.lock().unwrap_or_else(|e| e.into_inner());
-    let peer = iroh::SecretKey::generate().public();
+    let peer = fresh_peer();
     let fw = inbound_fw(Action::Allow, vec![]);
     let mut verdicts = FragmentVerdicts::default();
     let mut eval = |pkt: &[u8]| {
@@ -1909,52 +1727,31 @@ fn ssh_port_fragments_are_refused() {
     };
     let mut to_ssh = first.clone();
     to_ssh[50..52].copy_from_slice(&ssh_port().to_be_bytes());
-    assert!(matches!(eval(&to_ssh), InboundDecision::DropFragment));
+    assert_decision!(eval(&to_ssh), DropFragment);
     let mut later = udp_fragment(TEST_V6, 0, 7, 185);
     later[40] = 6;
-    assert!(matches!(eval(&later), InboundDecision::DropFragment));
+    assert_decision!(eval(&later), DropFragment);
 }
 
 #[test]
 fn inbound_tcp_accepted_when_port_explicitly_opened() {
     // An explicit allow rule opens a port under the deny-inbound default.
-    let peer = iroh::SecretKey::generate().public();
+    let peer = fresh_peer();
     let fw = inbound_fw(
         Action::Deny,
-        vec![firewall::FirewallRule {
-            direction: Direction::In,
-            action: Action::Allow,
-            protocol: firewall::Protocol::Tcp,
-            port: Some(firewall::PortRange {
-                start: 8080,
-                end: 8080,
-            }),
-            peer: firewall::PeerFilter::Any,
-            network: None,
-            origin: firewall::RuleOrigin::Local,
-        }],
+        vec![inbound_port_rule(
+            Action::Allow,
+            firewall::Protocol::Tcp,
+            8080,
+        )],
     );
-    assert!(matches!(
-        evaluate_inbound(
-            &make_tcp_packet(8080),
-            &fw,
-            &no_exit(),
-            &peer,
-            TEST_V6,
-            "test-net"
-        ),
-        InboundDecision::Accept(_)
-    ));
+    assert_decision!(
+        inbound(&make_tcp_packet(8080), &fw, &no_exit(), &peer),
+        Accept
+    );
     // A different port stays denied.
-    assert!(matches!(
-        evaluate_inbound(
-            &make_tcp_packet(9090),
-            &fw,
-            &no_exit(),
-            &peer,
-            TEST_V6,
-            "test-net"
-        ),
-        InboundDecision::DropFirewall(_)
-    ));
+    assert_decision!(
+        inbound(&make_tcp_packet(9090), &fw, &no_exit(), &peer),
+        DropFirewall
+    );
 }

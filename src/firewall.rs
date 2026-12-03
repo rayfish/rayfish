@@ -1235,3 +1235,42 @@ pub fn rule_views(rules: &[FirewallRule]) -> Vec<FirewallRuleView> {
 
 #[cfg(test)]
 mod tests;
+
+/// Short constructors shared by the unit tests of this module and `forward`.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    /// A local rule with no network scope. `port` is an inclusive range.
+    pub(crate) fn rule(
+        direction: Direction,
+        action: Action,
+        protocol: Protocol,
+        port: Option<(u16, u16)>,
+        peer: PeerFilter,
+    ) -> FirewallRule {
+        FirewallRule {
+            direction,
+            action,
+            protocol,
+            port: port.map(|(start, end)| PortRange { start, end }),
+            peer,
+            network: None,
+            origin: RuleOrigin::Local,
+        }
+    }
+
+    pub(crate) fn config(
+        default_inbound: Action,
+        default_outbound: Action,
+        rules: Vec<FirewallRule>,
+    ) -> FirewallConfig {
+        FirewallConfig {
+            default_inbound,
+            default_outbound,
+            reject: false,
+            disabled: false,
+            rules,
+        }
+    }
+}

@@ -2,12 +2,7 @@ use super::*;
 use tokio::time::advance;
 
 fn firewall() -> SharedFirewall {
-    SharedFirewall::new(FirewallConfig {
-        default_inbound: Action::Deny,
-        default_outbound: Action::Allow,
-        rules: Vec::new(),
-        ..Default::default()
-    })
+    SharedFirewall::new(config(Action::Deny, Action::Allow, Vec::new()))
 }
 
 fn evaluate(firewall: &SharedFirewall, direction: Direction, flags: u8) -> Action {
@@ -21,15 +16,7 @@ fn evaluate(firewall: &SharedFirewall, direction: Direction, flags: u8) -> Actio
 }
 
 fn inbound_rule(action: Action) -> FirewallRule {
-    FirewallRule {
-        direction: Direction::In,
-        action,
-        protocol: Protocol::Tcp,
-        port: None,
-        peer: PeerFilter::Any,
-        network: None,
-        origin: RuleOrigin::Local,
-    }
+    rule(In, action, Tcp, None, PeerFilter::Any)
 }
 
 #[tokio::test(start_paused = true)]

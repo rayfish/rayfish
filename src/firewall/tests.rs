@@ -1,3 +1,7 @@
+use super::Action::{Allow, Deny};
+use super::Direction::{In, Out};
+use super::Protocol::{Icmp, Tcp, Udp};
+use super::testing::{config, rule};
 use super::*;
 
 fn test_id(seed: u8) -> EndpointId {
@@ -428,13 +432,9 @@ fn dedup_by_selector_keeps_newest_and_collapses_duplicates() {
     // `allow tcp:22` plus a re-accepted copy (and a re-accepted action flip)
     // must collapse to one rule per selector, the newest winning.
     let installed_22 = FirewallRule {
-        direction: Direction::In,
-        action: Action::Allow,
-        protocol: Protocol::Tcp,
-        port: Some(PortRange { start: 22, end: 22 }),
-        peer: PeerFilter::Any,
         network: Some("homelab".into()),
         origin: RuleOrigin::Network("homelab".into()),
+        ..rule(In, Allow, Tcp, Some((22, 22)), PeerFilter::Any)
     };
     let installed_80 = FirewallRule {
         port: Some(PortRange {
@@ -479,15 +479,7 @@ fn explicit_deny_in_icmp_ordered_before_seed_wins() {
     // A user-added `deny in icmp` placed ahead of the seeded allow rule blocks
     // ICMP: first-match wins. (Equivalently, removing the seed rule denies it
     // too; see `removing_seeded_icmp_rule_denies_icmp`.)
-    let deny_icmp = FirewallRule {
-        direction: Direction::In,
-        action: Action::Deny,
-        protocol: Protocol::Icmp,
-        port: None,
-        peer: PeerFilter::Any,
-        network: None,
-        origin: RuleOrigin::Local,
-    };
+    let deny_icmp = rule(In, Deny, Icmp, None, PeerFilter::Any);
     let fw = SharedFirewall::new(FirewallConfig {
         // deny first, then the seeded allow: the deny must win.
         rules: vec![deny_icmp, default_icmp_rule()],
@@ -570,15 +562,7 @@ fn disabled_ignores_explicit_deny_rule() {
     // An explicit deny is bypassed while disabled.
     let fw = SharedFirewall::new(FirewallConfig {
         disabled: true,
-        rules: vec![FirewallRule {
-            direction: Direction::In,
-            action: Action::Deny,
-            protocol: Protocol::Tcp,
-            port: Some(PortRange { start: 22, end: 22 }),
-            peer: PeerFilter::Any,
-            network: None,
-            origin: RuleOrigin::Local,
-        }],
+        rules: vec![rule(In, Deny, Tcp, Some((22, 22)), PeerFilter::Any)],
         ..FirewallConfig::default()
     });
     let me = Ipv4Addr::new(100, 64, 0, 2);
@@ -592,33 +576,17 @@ fn disabled_ignores_explicit_deny_rule() {
 
 #[test]
 fn evaluate_default_deny() {
-    let fw = SharedFirewall::new(FirewallConfig {
-        default_inbound: Action::Deny,
-        default_outbound: Action::Deny,
-        reject: false,
-        disabled: false,
-        rules: vec![],
-    });
+    let fw = SharedFirewall::new(config(Action::Deny, Action::Deny, vec![]));
     assert_eq!(fw.evaluate(Direction::In, 6, 22, &test_id(1)), Action::Deny);
 }
 
 #[test]
 fn evaluate_deny_specific_port() {
-    let fw = SharedFirewall::new(FirewallConfig {
-        default_inbound: Action::Allow,
-        default_outbound: Action::Allow,
-        reject: false,
-        disabled: false,
-        rules: vec![FirewallRule {
-            direction: Direction::In,
-            action: Action::Deny,
-            protocol: Protocol::Tcp,
-            port: Some(PortRange { start: 22, end: 22 }),
-            peer: PeerFilter::Any,
-            network: None,
-            origin: RuleOrigin::Local,
-        }],
-    });
+    let fw = SharedFirewall::new(config(
+        Action::Allow,
+        Action::Allow,
+        vec![rule(In, Deny, Tcp, Some((22, 22)), PeerFilter::Any)],
+    ));
     assert_eq!(fw.evaluate(Direction::In, 6, 22, &test_id(1)), Action::Deny);
     assert_eq!(
         fw.evaluate(Direction::In, 6, 80, &test_id(1)),
@@ -639,13 +607,8 @@ fn rule_scoped_to_shared_network() {
         reject: false,
         disabled: false,
         rules: vec![FirewallRule {
-            direction: Direction::In,
-            action: Action::Deny,
-            protocol: Protocol::Tcp,
-            port: Some(PortRange { start: 22, end: 22 }),
-            peer: PeerFilter::Any,
             network: Some("db".to_string()),
-            origin: RuleOrigin::Local,
+            ..rule(In, Deny, Tcp, Some((22, 22)), PeerFilter::Any)
         }],
     });
     let info = PacketInfo {
@@ -691,13 +654,8 @@ fn shared_network_rules_keep_order_and_peer_filters() {
         SYN,
     );
     let allow = FirewallRule {
-        direction: Direction::In,
-        action: Action::Allow,
-        protocol: Protocol::Any,
-        port: None,
-        peer: PeerFilter::Identity(peer),
         network: Some("allowed".to_string()),
-        origin: RuleOrigin::Local,
+        ..rule(In, Allow, Protocol::Any, None, PeerFilter::Identity(peer))
     };
     let deny = FirewallRule {
         action: Action::Deny,
@@ -726,24 +684,17 @@ fn shared_network_rules_keep_order_and_peer_filters() {
 
 #[test]
 fn evaluate_port_range() {
-    let fw = SharedFirewall::new(FirewallConfig {
-        default_inbound: Action::Deny,
-        default_outbound: Action::Deny,
-        reject: false,
-        disabled: false,
-        rules: vec![FirewallRule {
-            direction: Direction::In,
-            action: Action::Allow,
-            protocol: Protocol::Any,
-            port: Some(PortRange {
-                start: 80,
-                end: 443,
-            }),
-            peer: PeerFilter::Any,
-            network: None,
-            origin: RuleOrigin::Local,
-        }],
-    });
+    let fw = SharedFirewall::new(config(
+        Action::Deny,
+        Action::Deny,
+        vec![rule(
+            In,
+            Allow,
+            Protocol::Any,
+            Some((80, 443)),
+            PeerFilter::Any,
+        )],
+    ));
     assert_eq!(
         fw.evaluate(Direction::In, 6, 80, &test_id(1)),
         Action::Allow
@@ -757,21 +708,17 @@ fn evaluate_port_range() {
 
 #[test]
 fn evaluate_peer_filter() {
-    let fw = SharedFirewall::new(FirewallConfig {
-        default_inbound: Action::Deny,
-        default_outbound: Action::Deny,
-        reject: false,
-        disabled: false,
-        rules: vec![FirewallRule {
-            direction: Direction::In,
-            action: Action::Allow,
-            protocol: Protocol::Any,
-            port: None,
-            peer: PeerFilter::Identity(test_id(1)),
-            network: None,
-            origin: RuleOrigin::Local,
-        }],
-    });
+    let fw = SharedFirewall::new(config(
+        Action::Deny,
+        Action::Deny,
+        vec![rule(
+            In,
+            Allow,
+            Protocol::Any,
+            None,
+            PeerFilter::Identity(test_id(1)),
+        )],
+    ));
     assert_eq!(
         fw.evaluate(Direction::In, 6, 22, &test_id(1)),
         Action::Allow
@@ -781,32 +728,14 @@ fn evaluate_peer_filter() {
 
 #[test]
 fn evaluate_first_match_wins() {
-    let fw = SharedFirewall::new(FirewallConfig {
-        default_inbound: Action::Deny,
-        default_outbound: Action::Deny,
-        reject: false,
-        disabled: false,
-        rules: vec![
-            FirewallRule {
-                direction: Direction::In,
-                action: Action::Deny,
-                protocol: Protocol::Tcp,
-                port: Some(PortRange { start: 22, end: 22 }),
-                peer: PeerFilter::Any,
-                network: None,
-                origin: RuleOrigin::Local,
-            },
-            FirewallRule {
-                direction: Direction::In,
-                action: Action::Allow,
-                protocol: Protocol::Any,
-                port: None,
-                peer: PeerFilter::Any,
-                network: None,
-                origin: RuleOrigin::Local,
-            },
+    let fw = SharedFirewall::new(config(
+        Action::Deny,
+        Action::Deny,
+        vec![
+            rule(In, Deny, Tcp, Some((22, 22)), PeerFilter::Any),
+            rule(In, Allow, Protocol::Any, None, PeerFilter::Any),
         ],
-    });
+    ));
     // SSH denied by first rule even though second allows all
     assert_eq!(fw.evaluate(Direction::In, 6, 22, &test_id(1)), Action::Deny);
     // Other ports allowed by second rule
@@ -880,24 +809,11 @@ fn port_list_parsing() {
 
 #[test]
 fn config_serialization_roundtrip() {
-    let config = FirewallConfig {
-        default_inbound: Action::Deny,
-        default_outbound: Action::Deny,
-        reject: false,
-        disabled: false,
-        rules: vec![FirewallRule {
-            direction: Direction::In,
-            action: Action::Allow,
-            protocol: Protocol::Tcp,
-            port: Some(PortRange {
-                start: 443,
-                end: 443,
-            }),
-            peer: PeerFilter::Any,
-            network: None,
-            origin: RuleOrigin::Local,
-        }],
-    };
+    let config = config(
+        Action::Deny,
+        Action::Deny,
+        vec![rule(In, Allow, Tcp, Some((443, 443)), PeerFilter::Any)],
+    );
     let toml_str = toml::to_string_pretty(&config).unwrap();
     let decoded: FirewallConfig = toml::from_str(&toml_str).unwrap();
     assert_eq!(decoded.default_inbound, Action::Deny);
@@ -945,21 +861,11 @@ fn udp_pkt(src: Ipv4Addr, src_port: u16, dst: Ipv4Addr, dst_port: u16) -> Packet
 #[test]
 fn default_allow_plus_deny_in_22_blocks_ssh_but_allows_return() {
     // Recommended pattern: allow basic traffic, block specific ports.
-    let fw = SharedFirewall::new(FirewallConfig {
-        default_inbound: Action::Allow,
-        default_outbound: Action::Allow,
-        reject: false,
-        disabled: false,
-        rules: vec![FirewallRule {
-            direction: Direction::In,
-            action: Action::Deny,
-            protocol: Protocol::Tcp,
-            port: Some(PortRange { start: 22, end: 22 }),
-            peer: PeerFilter::Any,
-            network: None,
-            origin: RuleOrigin::Local,
-        }],
-    });
+    let fw = SharedFirewall::new(config(
+        Action::Allow,
+        Action::Allow,
+        vec![rule(In, Deny, Tcp, Some((22, 22)), PeerFilter::Any)],
+    ));
     let me = Ipv4Addr::new(100, 64, 0, 2);
     let peer = Ipv4Addr::new(100, 64, 0, 3);
     let peer_id = test_id(1);
@@ -990,24 +896,11 @@ fn default_allow_plus_deny_in_22_blocks_ssh_but_allows_return() {
 #[test]
 fn default_deny_allows_return_traffic_for_initiated_connections() {
     // Strict policy: default deny everywhere, allow outbound HTTPS only.
-    let fw = SharedFirewall::new(FirewallConfig {
-        default_inbound: Action::Deny,
-        default_outbound: Action::Deny,
-        reject: false,
-        disabled: false,
-        rules: vec![FirewallRule {
-            direction: Direction::Out,
-            action: Action::Allow,
-            protocol: Protocol::Tcp,
-            port: Some(PortRange {
-                start: 443,
-                end: 443,
-            }),
-            peer: PeerFilter::Any,
-            network: None,
-            origin: RuleOrigin::Local,
-        }],
-    });
+    let fw = SharedFirewall::new(config(
+        Action::Deny,
+        Action::Deny,
+        vec![rule(Out, Allow, Tcp, Some((443, 443)), PeerFilter::Any)],
+    ));
     let me = Ipv4Addr::new(100, 64, 0, 2);
     let peer = Ipv4Addr::new(100, 64, 0, 3);
     let peer_id = test_id(1);
@@ -1050,24 +943,11 @@ fn default_deny_allows_return_traffic_for_initiated_connections() {
 
 #[test]
 fn tcp_half_close_keeps_return_traffic_allowed() {
-    let fw = SharedFirewall::new(FirewallConfig {
-        default_inbound: Action::Deny,
-        default_outbound: Action::Deny,
-        reject: false,
-        disabled: false,
-        rules: vec![FirewallRule {
-            direction: Direction::Out,
-            action: Action::Allow,
-            protocol: Protocol::Tcp,
-            port: Some(PortRange {
-                start: 443,
-                end: 443,
-            }),
-            peer: PeerFilter::Any,
-            network: None,
-            origin: RuleOrigin::Local,
-        }],
-    });
+    let fw = SharedFirewall::new(config(
+        Action::Deny,
+        Action::Deny,
+        vec![rule(Out, Allow, Tcp, Some((443, 443)), PeerFilter::Any)],
+    ));
     let me = Ipv4Addr::new(100, 64, 0, 2);
     let peer = Ipv4Addr::new(100, 64, 0, 3);
     let peer_id = test_id(2);
@@ -1100,21 +980,11 @@ fn tcp_half_close_keeps_return_traffic_allowed() {
 
 #[test]
 fn udp_return_traffic_tracked_within_flow() {
-    let fw = SharedFirewall::new(FirewallConfig {
-        default_inbound: Action::Deny,
-        default_outbound: Action::Deny,
-        reject: false,
-        disabled: false,
-        rules: vec![FirewallRule {
-            direction: Direction::Out,
-            action: Action::Allow,
-            protocol: Protocol::Udp,
-            port: Some(PortRange { start: 53, end: 53 }),
-            peer: PeerFilter::Any,
-            network: None,
-            origin: RuleOrigin::Local,
-        }],
-    });
+    let fw = SharedFirewall::new(config(
+        Action::Deny,
+        Action::Deny,
+        vec![rule(Out, Allow, Udp, Some((53, 53)), PeerFilter::Any)],
+    ));
     let me = Ipv4Addr::new(100, 64, 0, 2);
     let peer = Ipv4Addr::new(100, 64, 0, 3);
     let peer_id = test_id(3);
@@ -1145,21 +1015,11 @@ fn udp_return_traffic_tracked_within_flow() {
 fn explicit_inbound_rule_still_wins_over_established() {
     // If a peer is explicitly denied inbound, established-bypass must NOT
     // override it (explicit rules always win).
-    let fw = SharedFirewall::new(FirewallConfig {
-        default_inbound: Action::Allow,
-        default_outbound: Action::Allow,
-        reject: false,
-        disabled: false,
-        rules: vec![FirewallRule {
-            direction: Direction::In,
-            action: Action::Deny,
-            protocol: Protocol::Tcp,
-            port: None,
-            peer: PeerFilter::Identity(test_id(9)),
-            network: None,
-            origin: RuleOrigin::Local,
-        }],
-    });
+    let fw = SharedFirewall::new(config(
+        Action::Allow,
+        Action::Allow,
+        vec![rule(In, Deny, Tcp, None, PeerFilter::Identity(test_id(9)))],
+    ));
     let me = Ipv4Addr::new(100, 64, 0, 2);
     let peer = Ipv4Addr::new(100, 64, 0, 3);
     let bad_peer = test_id(9);
@@ -1188,24 +1048,11 @@ fn parse_packet_extracts_tcp_flags() {
 
 #[test]
 fn tcp_rst_evicts_flow() {
-    let fw = SharedFirewall::new(FirewallConfig {
-        default_inbound: Action::Deny,
-        default_outbound: Action::Deny,
-        reject: false,
-        disabled: false,
-        rules: vec![FirewallRule {
-            direction: Direction::Out,
-            action: Action::Allow,
-            protocol: Protocol::Tcp,
-            port: Some(PortRange {
-                start: 443,
-                end: 443,
-            }),
-            peer: PeerFilter::Any,
-            network: None,
-            origin: RuleOrigin::Local,
-        }],
-    });
+    let fw = SharedFirewall::new(config(
+        Action::Deny,
+        Action::Deny,
+        vec![rule(Out, Allow, Tcp, Some((443, 443)), PeerFilter::Any)],
+    ));
     let me = Ipv4Addr::new(100, 64, 0, 2);
     let peer = Ipv4Addr::new(100, 64, 0, 3);
     let peer_id = test_id(4);
@@ -1275,13 +1122,8 @@ fn inbound_echo_request_not_masked_by_prior_outbound_ping() {
     // deny-inbound default, a recent *outbound* ping to a peer must NOT let
     // that peer ping us back in. An inbound echo-request is always new
     // inbound traffic, never "return traffic", even with the same echo id.
-    let fw = SharedFirewall::new(FirewallConfig {
-        default_inbound: Action::Deny,
-        default_outbound: Action::Allow,
-        reject: false,
-        disabled: false,
-        rules: vec![], // seeded allow-icmp removed
-    });
+    // Seeded allow-icmp rule removed.
+    let fw = SharedFirewall::new(config(Action::Deny, Action::Allow, vec![]));
     let me = Ipv4Addr::new(100, 64, 0, 2);
     let peer = Ipv4Addr::new(100, 64, 0, 3);
     let peer_id = test_id(1);
@@ -1306,13 +1148,7 @@ fn inbound_echo_request_not_masked_by_prior_outbound_ping() {
 fn inbound_echo_reply_allowed_for_our_outbound_ping() {
     // The legitimate case the tracking exists for: under deny-inbound, the
     // reply to a ping *we* sent must come back in. Matched by echo id.
-    let fw = SharedFirewall::new(FirewallConfig {
-        default_inbound: Action::Deny,
-        default_outbound: Action::Allow,
-        reject: false,
-        disabled: false,
-        rules: vec![],
-    });
+    let fw = SharedFirewall::new(config(Action::Deny, Action::Allow, vec![]));
     let me = Ipv4Addr::new(100, 64, 0, 2);
     let peer = Ipv4Addr::new(100, 64, 0, 3);
     let peer_id = test_id(1);
@@ -1334,13 +1170,7 @@ fn inbound_echo_reply_allowed_for_our_outbound_ping() {
 fn inbound_echo_reply_for_unrelated_id_is_not_return_traffic() {
     // A reply whose echo id we never sent isn't return traffic for any flow
     // we initiated -> denied under deny-inbound (spoofed-reply hardening).
-    let fw = SharedFirewall::new(FirewallConfig {
-        default_inbound: Action::Deny,
-        default_outbound: Action::Allow,
-        reject: false,
-        disabled: false,
-        rules: vec![],
-    });
+    let fw = SharedFirewall::new(config(Action::Deny, Action::Allow, vec![]));
     let me = Ipv4Addr::new(100, 64, 0, 2);
     let peer = Ipv4Addr::new(100, 64, 0, 3);
     let peer_id = test_id(1);
@@ -1359,13 +1189,7 @@ fn replying_to_a_ping_does_not_whitelist_the_pinger() {
     // Sending an outbound echo-*reply* (because someone pinged us) must NOT
     // create a flow that lets that peer's next echo-request in. Only
     // echo-requests we initiate are trackable.
-    let fw = SharedFirewall::new(FirewallConfig {
-        default_inbound: Action::Deny,
-        default_outbound: Action::Allow,
-        reject: false,
-        disabled: false,
-        rules: vec![],
-    });
+    let fw = SharedFirewall::new(config(Action::Deny, Action::Allow, vec![]));
     let me = Ipv4Addr::new(100, 64, 0, 2);
     let peer = Ipv4Addr::new(100, 64, 0, 3);
     let peer_id = test_id(1);
@@ -1387,13 +1211,7 @@ fn replying_to_a_ping_does_not_whitelist_the_pinger() {
 #[test]
 fn icmpv6_echo_request_not_masked_by_prior_outbound_ping() {
     // Same leak, ICMPv6 (types 128/129).
-    let fw = SharedFirewall::new(FirewallConfig {
-        default_inbound: Action::Deny,
-        default_outbound: Action::Allow,
-        reject: false,
-        disabled: false,
-        rules: vec![],
-    });
+    let fw = SharedFirewall::new(config(Action::Deny, Action::Allow, vec![]));
     let me = Ipv6Addr::new(0x2, 0, 0, 0, 0, 0, 0, 2);
     let peer = Ipv6Addr::new(0x2, 0, 0, 0, 0, 0, 0, 3);
     let peer_id = test_id(1);
@@ -1770,57 +1588,35 @@ fn parse_spec_token_grammar() {
 
 #[test]
 fn replace_network_rules_swaps_network_set_keeps_local() {
-    let local_rule = FirewallRule {
-        direction: Direction::In,
-        action: Action::Allow,
-        protocol: Protocol::Tcp,
-        port: Some(PortRange { start: 22, end: 22 }),
-        peer: PeerFilter::Any,
-        network: None,
-        origin: RuleOrigin::Local,
-    };
+    let local_rule = rule(In, Allow, Tcp, Some((22, 22)), PeerFilter::Any);
     let stale_net = FirewallRule {
-        direction: Direction::In,
-        action: Action::Allow,
-        protocol: Protocol::Tcp,
-        port: Some(PortRange {
-            start: 9000,
-            end: 9000,
-        }),
-        peer: PeerFilter::Identity(test_id(9)),
         network: Some("prod".to_string()),
         origin: RuleOrigin::Network("prod".to_string()),
+        ..rule(
+            In,
+            Allow,
+            Tcp,
+            Some((9000, 9000)),
+            PeerFilter::Identity(test_id(9)),
+        )
     };
     // A rule from a *different* network must survive a prod replace.
     let other_net = FirewallRule {
-        direction: Direction::In,
-        action: Action::Allow,
-        protocol: Protocol::Tcp,
-        port: Some(PortRange {
-            start: 8080,
-            end: 8080,
-        }),
-        peer: PeerFilter::Any,
         network: Some("dev".to_string()),
         origin: RuleOrigin::Network("dev".to_string()),
+        ..rule(In, Allow, Tcp, Some((8080, 8080)), PeerFilter::Any)
     };
-    let config = FirewallConfig {
-        default_inbound: Action::Allow,
-        default_outbound: Action::Allow,
-        reject: false,
-        disabled: false,
-        rules: vec![local_rule.clone(), stale_net, other_net.clone()],
-    };
+    let config = config(
+        Action::Allow,
+        Action::Allow,
+        vec![local_rule.clone(), stale_net, other_net.clone()],
+    );
     let fw = SharedFirewall::new(config);
 
     let fresh = FirewallRule {
-        direction: Direction::In,
-        action: Action::Deny,
-        protocol: Protocol::Any,
-        port: None,
-        peer: PeerFilter::Any,
         network: Some("prod".to_string()),
         origin: RuleOrigin::Network("prod".to_string()),
+        ..rule(In, Deny, Protocol::Any, None, PeerFilter::Any)
     };
     let updated = fw.replace_network_rules("prod", vec![fresh.clone()], |_| {});
 
@@ -1901,18 +1697,8 @@ fn concurrent_edits_are_not_lost() {
                     let port = thread * EDITS + edit + 1;
                     fw.edit(
                         |c| {
-                            c.rules.push(FirewallRule {
-                                direction: Direction::In,
-                                action: Action::Allow,
-                                protocol: Protocol::Tcp,
-                                port: Some(PortRange {
-                                    start: port,
-                                    end: port,
-                                }),
-                                peer: PeerFilter::Any,
-                                network: None,
-                                origin: RuleOrigin::Local,
-                            })
+                            c.rules
+                                .push(rule(In, Allow, Tcp, Some((port, port)), PeerFilter::Any))
                         },
                         |_| {},
                     );
@@ -1956,15 +1742,7 @@ fn edit_hands_off_the_async_worker_while_it_saves() {
 fn ssh_passthrough_toggles_a_single_managed_rule() {
     let fw = SharedFirewall::new(FirewallConfig::default());
     // A hand-added tcp:22 deny that ssh on/off must never touch.
-    let local_22 = FirewallRule {
-        direction: Direction::In,
-        action: Action::Deny,
-        protocol: Protocol::Tcp,
-        port: Some(PortRange { start: 22, end: 22 }),
-        peer: PeerFilter::Any,
-        network: None,
-        origin: RuleOrigin::Local,
-    };
+    let local_22 = rule(In, Deny, Tcp, Some((22, 22)), PeerFilter::Any);
     let mut cfg = (*fw.get_config()).clone();
     cfg.rules.push(local_22.clone());
     fw.update(cfg);
@@ -2006,18 +1784,7 @@ fn probe(direction: Direction, protocol: Protocol, port: Option<u16>) -> PacketI
 }
 
 fn tcp_rule(action: Action, port: u16, peer: PeerFilter) -> FirewallRule {
-    FirewallRule {
-        direction: Direction::In,
-        action,
-        protocol: Protocol::Tcp,
-        port: Some(PortRange {
-            start: port,
-            end: port,
-        }),
-        peer,
-        network: None,
-        origin: RuleOrigin::Local,
-    }
+    rule(In, action, Tcp, Some((port, port)), peer)
 }
 
 #[test]
