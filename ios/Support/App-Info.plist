@@ -39,8 +39,6 @@
     <string>Rayfish finds peers on your local network to connect to them directly.</string>
     <key>UIAppFonts</key>
     <array>
-        <string>ChakraPetch-Regular.ttf</string>
-        <string>ChakraPetch-SemiBold.ttf</string>
         <string>ChakraPetch-Bold.ttf</string>
         <string>IBMPlexMono-Regular.ttf</string>
         <string>PressStart2P-Regular.ttf</string>
