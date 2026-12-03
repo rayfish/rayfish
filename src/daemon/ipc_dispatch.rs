@@ -614,9 +614,18 @@ impl Daemon {
             IpcMessage::FirewallSuggestions { network } => {
                 self.registry.firewall_suggestions(&network)
             }
-            IpcMessage::FirewallPending { network } => self.registry.firewall_pending(&network),
-            IpcMessage::FirewallAccept { network } => self.registry.firewall_accept(&network),
-            IpcMessage::FirewallDeny { network } => self.registry.firewall_deny(&network),
+            IpcMessage::FirewallPending { network } => {
+                reply_with(self.registry.firewall_pending(&network), |rules| {
+                    IpcMessage::FirewallPendingResponse {
+                        network: network.clone(),
+                        rules,
+                    }
+                })
+            }
+            IpcMessage::FirewallAccept { network } => {
+                reply(self.registry.firewall_accept(&network))
+            }
+            IpcMessage::FirewallDeny { network } => reply(self.registry.firewall_deny(&network)),
             IpcMessage::FirewallResolveSuggestions {
                 network,
                 accept,

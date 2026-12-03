@@ -252,19 +252,14 @@ impl NetworkRegistry {
         network: &str,
         suggestions: SuggestedFirewall,
     ) -> IpcMessage {
-        let (state, dht_notify, has_key) = match self.networks.get(network) {
-            Some(h) => {
-                let has_key = h.state.read().unwrap().network_secret_key.is_some();
-                (Arc::clone(&h.state), h.dht_notify.clone(), has_key)
-            }
-            None => {
-                return ipc_err(format!("network '{network}' not found"));
-            }
+        let Some(h) = self.networks.get(network) else {
+            return ipc_err(format!("network '{network}' not found"));
         };
+        let has_key = h.state.read().unwrap().network_secret_key.is_some();
+        let (state, dht_notify) = (Arc::clone(&h.state), h.dht_notify.clone());
+        drop(h);
         if !has_key {
-            return ipc_err(
-                "only a coordinator (network key holder) can suggest firewall rules".to_string(),
-            );
+            return ipc_err("only a coordinator (network key holder) can suggest firewall rules");
         }
         let count: usize = suggestions.len();
         {
@@ -303,29 +298,22 @@ impl NetworkRegistry {
     }
 
     pub(crate) fn firewall_suggestions(&self, network: &str) -> IpcMessage {
-        match self.networks.get(network) {
-            Some(h) => {
-                let suggestions = h.state.read().unwrap().group.suggested_firewall.clone();
-                IpcMessage::FirewallSuggestionsResponse { suggestions }
-            }
-            None => ipc_err(format!("network '{network}' not found")),
-        }
+        let Some(h) = self.networks.get(network) else {
+            return ipc_err(format!("network '{network}' not found"));
+        };
+        let suggestions = h.state.read().unwrap().group.suggested_firewall.clone();
+        IpcMessage::FirewallSuggestionsResponse { suggestions }
     }
 
     /// Materialized suggested rules awaiting manual review (`ray firewall
     /// pending`). Returns the rules as structured views; the CLI renders them as
     /// an interactive picker on a TTY or a static table otherwise.
-    pub(crate) fn firewall_pending(&self, network: &str) -> IpcMessage {
-        match self.networks.get(network) {
-            Some(h) => {
-                let pending = h.state.read().unwrap().pending_suggestions.clone();
-                IpcMessage::FirewallPendingResponse {
-                    network: network.to_string(),
-                    rules: firewall::rule_views(&pending),
-                }
-            }
-            None => ipc_err(format!("network '{network}' not found")),
-        }
+    pub(crate) fn firewall_pending(&self, network: &str) -> OpResult<Vec<FirewallRuleView>> {
+        let Some(h) = self.networks.get(network) else {
+            return op_err(format!("network '{network}' not found"));
+        };
+        let pending = h.state.read().unwrap().pending_suggestions.clone();
+        Ok(firewall::rule_views(&pending))
     }
 
     /// Resolve individual queued suggestions from the interactive picker: install
@@ -338,11 +326,8 @@ impl NetworkRegistry {
         accept: &[FirewallRuleView],
         deny: &[FirewallRuleView],
     ) -> IpcMessage {
-        let h = match self.networks.get(network) {
-            Some(h) => h,
-            None => {
-                return ipc_err(format!("network '{network}' not found"));
-            }
+        let Some(h) = self.networks.get(network) else {
+            return ipc_err(format!("network '{network}' not found"));
         };
         let accept_set: HashSet<&FirewallRuleView> = accept.iter().collect();
         let deny_set: HashSet<&FirewallRuleView> = deny.iter().collect();
@@ -397,40 +382,34 @@ impl NetworkRegistry {
 
     /// Accept the queued suggested rules for a network: install them (replacing
     /// the prior `Network(net)` set), persist, and clear the queue.
-    pub(crate) fn firewall_accept(&self, network: &str) -> IpcMessage {
-        let rules = match self.networks.get(network) {
-            Some(h) => {
-                let mut s = h.state.write().unwrap();
-                std::mem::take(&mut s.pending_suggestions)
-            }
-            None => {
-                return ipc_err(format!("network '{network}' not found"));
-            }
+    pub(crate) fn firewall_accept(&self, network: &str) -> OpResult<Done> {
+        let Some(h) = self.networks.get(network) else {
+            return op_err(format!("network '{network}' not found"));
         };
+        let rules = std::mem::take(&mut h.state.write().unwrap().pending_suggestions);
+        drop(h);
         if rules.is_empty() {
-            return ipc_err(format!("no pending suggested rules for '{network}'"));
+            return op_err(format!("no pending suggested rules for '{network}'"));
         }
         let count = rules.len();
         self.firewall
             .replace_network_rules(network, rules, save_firewall_warn);
-        IpcMessage::Ok {
-            message: format!("accepted {count} suggested rules from '{network}'"),
-        }
+        Ok(Done(format!(
+            "accepted {count} suggested rules from '{network}'"
+        )))
     }
 
     /// Discard the queued suggested rules for a network without installing them.
-    pub(crate) fn firewall_deny(&self, network: &str) -> IpcMessage {
-        match self.networks.get(network) {
-            Some(h) => {
-                let mut s = h.state.write().unwrap();
-                let count = s.pending_suggestions.len();
-                s.pending_suggestions.clear();
-                IpcMessage::Ok {
-                    message: format!("discarded {count} pending suggested rules for '{network}'"),
-                }
-            }
-            None => ipc_err(format!("network '{network}' not found")),
-        }
+    pub(crate) fn firewall_deny(&self, network: &str) -> OpResult<Done> {
+        let Some(h) = self.networks.get(network) else {
+            return op_err(format!("network '{network}' not found"));
+        };
+        let mut s = h.state.write().unwrap();
+        let count = s.pending_suggestions.len();
+        s.pending_suggestions.clear();
+        Ok(Done(format!(
+            "discarded {count} pending suggested rules for '{network}'"
+        )))
     }
 
     /// Re-materialize a network's coordinator-suggested rules under this node's
@@ -557,27 +536,15 @@ impl Daemon {
     }
 
     pub fn firewall_pending_rules(&self, network: &str) -> OpResult<Vec<FirewallRuleView>> {
-        match self.registry.firewall_pending(network) {
-            IpcMessage::FirewallPendingResponse { rules, .. } => Ok(rules),
-            IpcMessage::Error { message } => op_err(message),
-            other => op_err(format!("unexpected firewall_pending reply: {other:?}")),
-        }
+        self.registry.firewall_pending(network)
     }
 
     pub fn firewall_accept_suggestions(&self, network: &str) -> OpResult<Done> {
-        match self.registry.firewall_accept(network) {
-            IpcMessage::Ok { message } => Ok(Done(message)),
-            IpcMessage::Error { message } => op_err(message),
-            other => op_err(format!("unexpected firewall_accept reply: {other:?}")),
-        }
+        self.registry.firewall_accept(network)
     }
 
     pub fn firewall_deny_suggestions(&self, network: &str) -> OpResult<Done> {
-        match self.registry.firewall_deny(network) {
-            IpcMessage::Ok { message } => Ok(Done(message)),
-            IpcMessage::Error { message } => op_err(message),
-            other => op_err(format!("unexpected firewall_deny reply: {other:?}")),
-        }
+        self.registry.firewall_deny(network)
     }
 
     /// Apply the `ssh` settings key (`ray firewall ssh on|off`, `ray config set
