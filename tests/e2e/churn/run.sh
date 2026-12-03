@@ -88,7 +88,6 @@ wait_back(){ retry_until "$3" "[[ \"\$(peer_online '$1' '$2' '$NET')\" == 1 ]]";
 wait_unlisted(){ retry_until "$3" "[[ -z \"\$(peer_ip '$1' '$2' '$NET')\" ]]"; }
 
 # ping_ok <from-ip> <target-vpn-ip> : 0 exit iff the target answers over the TUN.
-ping_ok(){ on "$1" "ping -c 2 -W 3 $2" >/dev/null 2>&1; }
 
 # ---------------------------------------------------------------------------
 step "0. wait for SSH + deploy on all hosts"

@@ -79,12 +79,8 @@ delegate(){
 }
 
 # ping_ok <from-ip> <target>
-ping_ok(){ on "$1" "ping -c 2 -W 3 $2" >/dev/null 2>&1; }
 
 # wait_ping <from-ip> <target> <label>
-wait_ping(){
-  if retry_until 60 "ping_ok '$1' '$2'"; then pass "ping $3"; else fail "ping $3 ($2)"; fi
-}
 
 # ssh_try <from-ip> <dst-mesh-ip> <user> <cmd> : a stock OpenSSH client with no
 # usable key, so only the mesh SSH server's identity check can let it in.
@@ -108,15 +104,8 @@ ssh_grant_on(){
 managed_grant_saved(){ on "$1" "grep -q '^\\[\\[managed_ssh_allow\\]\\]' /etc/rayfish/networks/$2.toml" 2>/dev/null; }
 
 # journal <ip> : this run's daemon journal on a host.
-journal(){ on "$1" "journalctl -u rayfish --utc --since '${SINCE[$1]}' --no-pager -o cat 2>/dev/null"; }
 
 # restart_daemon <ip> : restart the service, wait for IPC, re-activate.
-restart_daemon(){
-  on "$1" 'systemctl restart rayfish' >/dev/null 2>&1 || return 1
-  retry_until 60 "daemon_ready '$1'" || return 1
-  on "$1" 'ray up' >/dev/null 2>&1 || true
-  retry_until 30 "status_json '$1' | jq -e '.active == true' >/dev/null 2>&1"
-}
 
 # still_absent <secs> <ip> <net> : <net> never shows up on <ip> for <secs>.
 # A refused join leaves nothing behind at once, so this is the window in

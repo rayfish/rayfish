@@ -133,12 +133,6 @@ join_with_invite(){
 }
 
 # restart_daemon <ip> : systemctl restart, wait for IPC, re-activate.
-restart_daemon(){
-  on "$1" 'systemctl restart rayfish' >/dev/null 2>&1 || return 1
-  retry_until 60 "daemon_ready '$1'" || return 1
-  on "$1" 'ray up' >/dev/null 2>&1 || true
-  retry_until 30 "status_json '$1' | jq -e '.active == true' >/dev/null 2>&1"
-}
 
 # net_live <ip> : the network is registered (in `networks`, not only saved).
 net_live(){ has_net "$1" "$NET"; }
@@ -158,9 +152,6 @@ key_count(){
 # Isolation
 # ---------------------------------------------------------------------------
 
-ether_devs(){
-  on "$1" "ip -o link show | awk -F': ' '/link\\/ether/ {print \$2}' | cut -d@ -f1" 2>/dev/null
-}
 
 # isolate <ip> [allowed-ip...] : drop everything on the host's ethernet interfaces
 # except ARP, the runner's SSH session and the listed (IPv4) fleet addresses.
@@ -209,7 +200,6 @@ declare -A WOPEN
 window_open(){ local h; for h in "$@"; do WOPEN[$h]="$(host_now "$h")"; done; }
 window_close(){ local h; for h in "$@"; do WINDOWS[$h]+="${WOPEN[$h]}|$(host_now "$h");"; done; }
 
-journal(){ on "$1" "journalctl -u rayfish --utc --since '${SINCE[$1]}' --no-pager -o cat 2>/dev/null"; }
 # journal_outside <ip> : the journal since SINCE minus the marked windows.
 journal_outside(){
   local ip="$1" from="${SINCE[$1]}" w a b

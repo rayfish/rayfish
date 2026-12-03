@@ -57,9 +57,6 @@ STATE=/etc/rayfish
 # ---------------------------------------------------------------------------
 
 # ether_devs <ip> : the host's ethernet interfaces (not lo, not the TUN).
-ether_devs(){
-  on "$1" "ip -o link show | awk -F': ' '/link\\/ether/ {print \$2}' | cut -d@ -f1" 2>/dev/null
-}
 
 # throttle <ip> / unthrottle <ip> : limit the host's egress on every ethernet
 # interface, so the peer's pull is slow enough to interrupt.
@@ -122,7 +119,6 @@ bring_back(){
 # File helpers
 # ---------------------------------------------------------------------------
 
-files_json(){ on "$1" 'timeout --kill-after=2s 15s ray files --json' 2>/dev/null; }
 
 # make_src <name> <bytes> : a random file on srv-a; echo its sha256.
 make_src(){
@@ -130,9 +126,6 @@ make_src(){
 }
 
 # offer_id <name> : the receiver's pending offer id for <name>, or empty.
-offer_id(){
-  files_json "$B" | jq -r --arg f "$1" '[.pending[] | select(.filename == $f)] | .[0].id // empty'
-}
 
 # send_and_accept <name> <dir> : srv-a sends <name>, srv-b accepts it into
 # <dir> in the background. Sets OFFER. Returns 1 when either step fails.

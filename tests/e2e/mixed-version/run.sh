@@ -93,12 +93,8 @@ wait_net_roster(){
 }
 
 # ping_ok <from-ip> <target> : the target (address or name) answers.
-ping_ok(){ on "$1" "ping -c 2 -W 3 $2" >/dev/null 2>&1; }
 
 # wait_ping <from-ip> <target> <label>
-wait_ping(){
-  if retry_until 60 "ping_ok '$1' '$2'"; then pass "ping $3"; else fail "ping $3 ($2)"; fi
-}
 
 # resolves <ip> <name> : the name resolves through the host's system resolver.
 resolves(){ on "$1" "getent ahosts $2" 2>/dev/null | grep -qE '^2[0-9a-f]{2}:'; }
@@ -150,16 +146,9 @@ rosters_equal(){
 }
 
 # journal <ip> : this run's daemon journal on a host.
-journal(){ on "$1" "journalctl -u rayfish --utc --since '${SINCE[$1]}' --no-pager -o cat 2>/dev/null"; }
 
 # restart_daemon <ip> : restart the service the way an upgrade or reboot does,
 # wait for IPC, and re-activate.
-restart_daemon(){
-  on "$1" 'systemctl restart rayfish' >/dev/null 2>&1 || return 1
-  retry_until 60 "daemon_ready '$1'" || return 1
-  on "$1" 'ray up' >/dev/null 2>&1 || true
-  retry_until 30 "status_json '$1' | jq -e '.active == true' >/dev/null 2>&1"
-}
 
 # ---------------------------------------------------------------------------
 step "0. deploy: NEW on srv-a + srv-d, OLD on srv-b + srv-c"

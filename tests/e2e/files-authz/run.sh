@@ -67,12 +67,8 @@ denied(){ grep -qi 'permission denied' <<<"$1" && grep -q 'set-operator' <<<"$1"
 # indent <tag> : prefix each line, for showing what a command printed.
 indent(){ strip | sed "s/^/      $1| /"; }
 
-files_json(){ on "$1" 'timeout --kill-after=2s 15s ray files --json' 2>/dev/null; }
 
 # offer_id <name> : srv-b's pending offer id for <name>, or empty.
-offer_id(){
-  files_json "$B" | jq -r --arg f "$1" '[.pending[] | select(.filename == $f)] | .[0].id // empty'
-}
 
 # nudge : have srv-a deliver every offer still waiting in its outbox, by
 # queueing one more (a send starts a fresh delivery pass for that peer). An

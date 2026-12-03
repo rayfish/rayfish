@@ -611,3 +611,25 @@ send_recv(){
     fail "$label (sent ${src_sha:0:12}… got ${dst_sha:0:12}…)"
   fi
 }
+
+# Helpers shared by several scenarios.
+ping_ok(){ on "$1" "ping -c 2 -W 3 $2" >/dev/null 2>&1; }
+wait_ping(){
+  if retry_until 60 "ping_ok '$1' '$2'"; then pass "ping $3"; else fail "ping $3 ($2)"; fi
+}
+# The journal since the scenario started; the caller fills SINCE[<ip>].
+journal(){ on "$1" "journalctl -u rayfish --utc --since '${SINCE[$1]}' --no-pager -o cat 2>/dev/null"; }
+restart_daemon(){
+  on "$1" 'systemctl restart rayfish' >/dev/null 2>&1 || return 1
+  retry_until 60 "daemon_ready '$1'" || return 1
+  on "$1" 'ray up' >/dev/null 2>&1 || true
+  retry_until 30 "status_json '$1' | jq -e '.active == true' >/dev/null 2>&1"
+}
+ether_devs(){
+  on "$1" "ip -o link show | awk -F': ' '/link\\/ether/ {print \$2}' | cut -d@ -f1" 2>/dev/null
+}
+files_json(){ on "$1" 'timeout --kill-after=2s 15s ray files --json' 2>/dev/null; }
+# offer_id <filename>: id of the pending offer on $B with that file name.
+offer_id(){
+  files_json "$B" | jq -r --arg f "$1" '[.pending[] | select(.filename == $f)] | .[0].id // empty'
+}
