@@ -11,7 +11,7 @@ use std::net::{IpAddr, Ipv4Addr};
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 // Only the test-only `CONFIG_ENV_LOCK` holds one.
 #[cfg(test)]
 use std::sync::Mutex;
@@ -68,6 +68,18 @@ const NETWORKS_SUBDIR: &str = "networks";
 /// exclusive guard so a stale whole-file write cannot overwrite another task's
 /// fields or resurrect a deleted network.
 static NETWORK_CONFIG_LOCK: RwLock<()> = RwLock::new(());
+
+fn read_lock() -> RwLockReadGuard<'static, ()> {
+    NETWORK_CONFIG_LOCK
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn write_lock() -> RwLockWriteGuard<'static, ()> {
+    NETWORK_CONFIG_LOCK
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 thread_local! {
     /// Tripwire for the non-reentrant update callback contract. The process
@@ -247,14 +259,10 @@ pub fn load() -> Result<AppConfig> {
     ensure_not_in_network_update()?;
     let dir = config_dir()?;
     {
-        let _guard = NETWORK_CONFIG_LOCK
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = write_lock();
         migrate_legacy(&dir)?;
     }
-    let _guard = NETWORK_CONFIG_LOCK
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = read_lock();
     load_in(&dir)
 }
 
@@ -271,9 +279,7 @@ pub struct InboundSettings {
 pub fn load_inbound() -> Result<InboundSettings> {
     ensure_not_in_network_update()?;
     let path = config_dir()?.join(SETTINGS_FILE);
-    let _guard = NETWORK_CONFIG_LOCK
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = read_lock();
     if !path.exists() {
         return Ok(InboundSettings::default());
     }
@@ -290,9 +296,7 @@ pub fn load_inbound() -> Result<InboundSettings> {
 /// isn't there, or isn't readable by this user, reads as an empty config.
 pub fn load_for_read() -> Result<AppConfig> {
     ensure_not_in_network_update()?;
-    let _guard = NETWORK_CONFIG_LOCK
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = read_lock();
     load_in(&config_dir_for_read()?)
 }
 
@@ -350,9 +354,7 @@ fn update_settings_in(
     update: impl FnOnce(&mut AppConfig) -> Result<()>,
 ) -> Result<AppConfig> {
     ensure_not_in_network_update()?;
-    let _guard = NETWORK_CONFIG_LOCK
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = write_lock();
     let mut config = load_in(dir)?;
     let before = settings_toml(&config)?;
     let update_scope = NetworkUpdateScope::enter()?;
@@ -487,9 +489,7 @@ pub fn create_network_group(raw_name: &str) -> Result<NetworkGroup> {
     let name = validate_group_name(raw_name)?;
     ensure_not_in_network_update()?;
     let dir = config_dir()?;
-    let _guard = NETWORK_CONFIG_LOCK
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = write_lock();
     let mut cfg = load_in(&dir)?;
     if let Some(existing) = cfg
         .network_groups
@@ -522,9 +522,7 @@ pub fn rename_network_group(raw_old: &str, raw_new: &str) -> Result<NetworkGroup
     let new_name = validate_group_name(raw_new)?;
     ensure_not_in_network_update()?;
     let dir = config_dir()?;
-    let _guard = NETWORK_CONFIG_LOCK
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = write_lock();
     let mut cfg = load_in(&dir)?;
     let existing_idx = cfg
         .network_groups
@@ -588,9 +586,7 @@ pub fn delete_network_group(raw_name: &str) -> Result<usize> {
     anyhow::ensure!(!name.is_empty(), "group name cannot be empty");
     ensure_not_in_network_update()?;
     let dir = config_dir()?;
-    let _guard = NETWORK_CONFIG_LOCK
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = write_lock();
     let mut cfg = load_in(&dir)?;
     let before = cfg.network_groups.len();
     cfg.network_groups
@@ -622,9 +618,7 @@ pub fn delete_network_group(raw_name: &str) -> Result<usize> {
 pub fn assign_network_group(network: &str, raw_group: Option<&str>) -> Result<Option<String>> {
     ensure_not_in_network_update()?;
     let dir = config_dir()?;
-    let _guard = NETWORK_CONFIG_LOCK
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = write_lock();
     let mut cfg = load_in(&dir)?;
     let Some(net_idx) = cfg.networks.iter().position(|n| n.name == network) else {
         anyhow::bail!("network '{network}' not found");
@@ -663,9 +657,7 @@ pub fn assign_network_group(network: &str, raw_group: Option<&str>) -> Result<Op
 pub fn save_network(net: &NetworkConfig) -> Result<()> {
     ensure_not_in_network_update()?;
     let dir = config_dir()?;
-    let _guard = NETWORK_CONFIG_LOCK
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = write_lock();
     save_network_unlocked(&dir, net)
 }
 
@@ -692,9 +684,7 @@ fn save_network_unlocked(dir: &Path, net: &NetworkConfig) -> Result<()> {
 pub fn load_network(name: &str) -> Result<Option<NetworkConfig>> {
     ensure_not_in_network_update()?;
     let dir = config_dir()?;
-    let _guard = NETWORK_CONFIG_LOCK
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = read_lock();
     load_network_unlocked(&dir, name)
 }
 
@@ -729,9 +719,7 @@ fn update_network_in(
     update: impl FnOnce(&mut NetworkConfig) -> Result<()>,
 ) -> Result<Option<NetworkConfig>> {
     ensure_not_in_network_update()?;
-    let _guard = NETWORK_CONFIG_LOCK
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = write_lock();
     let Some(mut net) = load_network_unlocked(dir, name)? else {
         return Ok(None);
     };
@@ -791,9 +779,7 @@ fn update_network_or_insert_in(
     update: impl FnOnce(&mut NetworkConfig) -> Result<()>,
 ) -> Result<NetworkConfig> {
     ensure_not_in_network_update()?;
-    let _guard = NETWORK_CONFIG_LOCK
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = write_lock();
     let existing = load_network_unlocked(dir, name)?;
     let inserting = existing.is_none();
     let mut net = existing.unwrap_or(initial);
@@ -808,9 +794,7 @@ fn update_network_or_insert_in(
 pub fn delete_network(name: &str) -> Result<bool> {
     ensure_not_in_network_update()?;
     let dir = config_dir()?;
-    let _guard = NETWORK_CONFIG_LOCK
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = write_lock();
     delete_network_unlocked(&dir, name)
 }
 
@@ -873,9 +857,7 @@ pub fn rename_network(from: &str, to: &str) -> Result<Option<NetworkConfig>> {
 fn rename_network_in(dir: &Path, from: &str, to: &str) -> Result<Option<NetworkConfig>> {
     ensure_not_in_network_update()?;
     validate_net_name(to)?;
-    let _guard = NETWORK_CONFIG_LOCK
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = write_lock();
     if let Some(pending) = load_rename_intent(dir)? {
         anyhow::bail!(
             "renaming network {:?} to {:?} has not finished; restart the daemon to finish it",
@@ -906,9 +888,7 @@ fn rename_network_in(dir: &Path, from: &str, to: &str) -> Result<Option<NetworkC
 pub fn rename_intent() -> Result<Option<RenameIntent>> {
     ensure_not_in_network_update()?;
     let dir = config_dir()?;
-    let _guard = NETWORK_CONFIG_LOCK
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = read_lock();
     load_rename_intent(&dir)
 }
 
@@ -935,9 +915,7 @@ pub fn finish_rename(intent: &RenameIntent) -> Result<Option<NetworkConfig>> {
 
 fn finish_rename_in(dir: &Path, intent: &RenameIntent) -> Result<Option<NetworkConfig>> {
     ensure_not_in_network_update()?;
-    let _guard = NETWORK_CONFIG_LOCK
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = write_lock();
     finish_rename_unlocked(dir, intent)
 }
 
@@ -988,9 +966,7 @@ pub fn clear_rename_intent() -> Result<()> {
 
 fn clear_rename_intent_in(dir: &Path) -> Result<()> {
     ensure_not_in_network_update()?;
-    let _guard = NETWORK_CONFIG_LOCK
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = write_lock();
     let path = dir.join(RENAME_INTENT_FILE);
     match std::fs::remove_file(&path) {
         Ok(()) => sync_dir(dir),
