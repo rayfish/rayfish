@@ -209,17 +209,46 @@ pub fn asset_download_url(tag: &str, asset: &str) -> String {
     format!("https://github.com/{REPO_SLUG}/releases/download/{tag}/{asset}")
 }
 
+/// GET `url`, turning an HTTP error status into `"{missing} {url}"`.
+async fn get_ok(client: &Client, url: &str, missing: &str) -> Result<reqwest::Response> {
+    client
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()
+        .with_context(|| format!("{missing} {url}"))
+}
+
+/// Download a release asset and check it against the expected SHA-256.
+async fn download_verified(
+    client: &Client,
+    bin_url: &str,
+    expected: &str,
+    asset: &str,
+    failed: &'static str,
+) -> Result<bytes::Bytes> {
+    let bytes = get_ok(client, bin_url, "no release asset at")
+        .await?
+        .bytes()
+        .await
+        .map_err(Error::from)
+        .context(failed)?;
+    let actual = sha256_hex(&bytes);
+    if actual != expected {
+        anyhow::bail!(
+            "checksum mismatch for {asset}\n  expected: {expected}\n  got:      {actual}"
+        );
+    }
+    Ok(bytes)
+}
+
 /// Fetch and parse the published `.sha256` sidecar for a release asset. The
 /// first whitespace field is the digest. Bails if none is published (aborting a
 /// swap we can't verify).
 pub async fn fetch_checksum(client: &Client, tag: &str, asset: &str) -> Result<String> {
     let sha_url = format!("{}.sha256", asset_download_url(tag, asset));
-    let sha_text = client
-        .get(&sha_url)
-        .send()
+    let sha_text = get_ok(client, &sha_url, "no checksum at")
         .await?
-        .error_for_status()
-        .with_context(|| format!("no checksum at {sha_url}"))?
         .text()
         .await
         .context("failed to fetch the published checksum")?;
@@ -237,12 +266,8 @@ pub async fn fetch_checksum(client: &Client, tag: &str, asset: &str) -> Result<S
 /// Fetch and validate a release asset's version sidecar.
 pub async fn fetch_version_manifest(client: &Client, tag: &str, asset: &str) -> Result<String> {
     let url = format!("{}.version", asset_download_url(tag, asset));
-    let text = client
-        .get(&url)
-        .send()
+    let text = get_ok(client, &url, "no version manifest at")
         .await?
-        .error_for_status()
-        .with_context(|| format!("no version manifest at {url}"))?
         .text()
         .await
         .context("failed to fetch the published version manifest")?;
@@ -276,22 +301,7 @@ pub async fn download_msi_to_temp(
     expected: &str,
     asset: &str,
 ) -> Result<PathBuf> {
-    let bytes = client
-        .get(bin_url)
-        .send()
-        .await?
-        .error_for_status()
-        .with_context(|| format!("no release asset at {bin_url}"))?
-        .bytes()
-        .await
-        .map_err(Error::from)
-        .context("MSI download failed")?;
-    let actual = sha256_hex(&bytes);
-    if actual != expected {
-        anyhow::bail!(
-            "checksum mismatch for {asset}\n  expected: {expected}\n  got:      {actual}"
-        );
-    }
+    let bytes = download_verified(client, bin_url, expected, asset, "MSI download failed").await?;
     let path = random_system_stage_path("rayfish-update", ".msi");
     let mut file = crate::windows_security::create_protected_new_file(&path)?;
     let write_result = (|| -> Result<()> {
@@ -330,26 +340,8 @@ fn system_temp_dir() -> PathBuf {
 
 #[cfg(windows)]
 fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let bits = ((chunk[0] as u32) << 16)
-            | ((chunk.get(1).copied().unwrap_or(0) as u32) << 8)
-            | chunk.get(2).copied().unwrap_or(0) as u32;
-        encoded.push(TABLE[((bits >> 18) & 0x3f) as usize] as char);
-        encoded.push(TABLE[((bits >> 12) & 0x3f) as usize] as char);
-        encoded.push(if chunk.len() > 1 {
-            TABLE[((bits >> 6) & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-        encoded.push(if chunk.len() > 2 {
-            TABLE[(bits & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-    }
-    encoded
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 #[cfg(windows)]
@@ -376,16 +368,7 @@ fn sha256_reader(mut reader: impl Read) -> Result<String> {
     use sha2::{Digest, Sha256};
 
     let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let read = reader
-            .read(&mut buffer)
-            .context("read staged MSI for SHA-256")?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
+    std::io::copy(&mut reader, &mut hasher).context("read staged MSI for SHA-256")?;
     Ok(hex::encode(hasher.finalize()))
 }
 
@@ -530,16 +513,22 @@ fn pending_reboot_command(release_identity: &str, code: i32) -> Command {
 }
 
 #[cfg(windows)]
-fn update_pending_reboot_state(release_identity: &str, code: i32) -> Result<()> {
-    let output = pending_reboot_command(release_identity, code)
-        .output()
-        .context("record pending Rayfish reboot state")?;
+fn run_checked(mut command: Command, what: &str) -> Result<()> {
+    let output = command.output().context(what.to_owned())?;
     anyhow::ensure!(
         output.status.success(),
-        "record pending Rayfish reboot state failed: {}",
+        "{what} failed: {}",
         String::from_utf8_lossy(&output.stderr).trim()
     );
     Ok(())
+}
+
+#[cfg(windows)]
+fn update_pending_reboot_state(release_identity: &str, code: i32) -> Result<()> {
+    run_checked(
+        pending_reboot_command(release_identity, code),
+        "record pending Rayfish reboot state",
+    )
 }
 
 #[cfg(windows)]
@@ -549,15 +538,10 @@ fn clear_pending_reboot_script() -> &'static str {
 
 #[cfg(windows)]
 fn clear_pending_reboot_state() -> Result<()> {
-    let output = encoded_powershell_command(clear_pending_reboot_script())
-        .output()
-        .context("clear pending Rayfish reboot state")?;
-    anyhow::ensure!(
-        output.status.success(),
-        "clear pending Rayfish reboot state failed: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    Ok(())
+    run_checked(
+        encoded_powershell_command(clear_pending_reboot_script()),
+        "clear pending Rayfish reboot state",
+    )
 }
 
 #[cfg(windows)]
@@ -584,15 +568,10 @@ fn record_update_failure_state(
     message: &str,
     log: Option<&Path>,
 ) -> Result<()> {
-    let output = update_failure_command(release_identity, message, log)
-        .output()
-        .context("record Windows updater failure state")?;
-    anyhow::ensure!(
-        output.status.success(),
-        "record Windows updater failure state failed: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    Ok(())
+    run_checked(
+        update_failure_command(release_identity, message, log),
+        "record Windows updater failure state",
+    )
 }
 
 #[cfg(windows)]
@@ -607,15 +586,10 @@ fn clear_update_failure_command() -> Command {
 
 #[cfg(windows)]
 fn clear_update_failure_state() -> Result<()> {
-    let output = clear_update_failure_command()
-        .output()
-        .context("clear Windows updater failure state")?;
-    anyhow::ensure!(
-        output.status.success(),
-        "clear Windows updater failure state failed: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    Ok(())
+    run_checked(
+        clear_update_failure_command(),
+        "clear Windows updater failure state",
+    )
 }
 
 #[cfg(windows)]
@@ -831,23 +805,7 @@ pub async fn download_and_swap(
     expected: &str,
     asset: &str,
 ) -> Result<()> {
-    let bytes = client
-        .get(bin_url)
-        .send()
-        .await?
-        .error_for_status()
-        .with_context(|| format!("no release asset at {bin_url}"))?
-        .bytes()
-        .await
-        .map_err(Error::from)
-        .context("download failed")?;
-
-    let actual = sha256_hex(&bytes);
-    if actual != expected {
-        anyhow::bail!(
-            "checksum mismatch for {asset}\n  expected: {expected}\n  got:      {actual}"
-        );
-    }
+    let bytes = download_verified(client, bin_url, expected, asset, "download failed").await?;
 
     let exe = std::env::current_exe().context("failed to determine current executable path")?;
     let staged = StagedBinary::create(&exe, asset, &bytes, expected)?;
