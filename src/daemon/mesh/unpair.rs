@@ -270,21 +270,14 @@ where
     let mut deadline = tokio::time::Instant::now() + Duration::from_secs(24 * 60 * 60);
     loop {
         let left = attempt().await;
-        if left && tokio::time::Instant::now() >= deadline {
+        let exhausted = left && tokio::time::Instant::now() >= deadline;
+        if exhausted {
             tracing::error!(
                 "unpair delivery is still pending; automatic retries paused until another event or restart"
             );
-            tokio::select! {
-                _ = shutdown.cancelled() => return,
-                _ = nudge.notified() => {
-                    deadline = tokio::time::Instant::now() + Duration::from_secs(24 * 60 * 60);
-                    wait = UNPAIR_RETRY_MIN;
-                }
-            }
-            continue;
         }
         let pause = async {
-            if left {
+            if left && !exhausted {
                 tokio::time::sleep(wait).await;
             } else {
                 std::future::pending::<()>().await;

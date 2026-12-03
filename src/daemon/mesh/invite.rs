@@ -3,6 +3,19 @@
 
 use super::super::*;
 
+/// The undenied pending join request `selector` names (hostname or id), `None`
+/// when nothing matches, `Err` when it is ambiguous.
+fn pending_match(state: &NetworkState, selector: &str) -> Result<Option<EndpointId>, ()> {
+    resolve_named_identity(
+        selector,
+        state
+            .pending
+            .iter()
+            .filter(|(_, request)| !request.denied)
+            .map(|(identity, request)| (*identity, request.hostname.clone())),
+    )
+}
+
 impl Daemon {
     // Thin delegates kept for the ray-mobile FFI surface (a separate crate, so it
     // can only call public Daemon methods). The bodies live on NetworkRegistry.
@@ -103,20 +116,13 @@ impl NetworkRegistry {
                  machines); drop --hostname or omit --reusable",
             ));
         }
-        let (state, dht_notify, net_pubkey, has_key) = match self.networks.get(network) {
-            Some(h) => {
-                let has_key = h.state.read().unwrap().network_secret_key.is_some();
-                (
-                    Arc::clone(&h.state),
-                    h.dht_notify.clone(),
-                    h.network_key,
-                    has_key,
-                )
-            }
-            None => {
-                return Err(OpError::msg(format!("network '{network}' not active")));
-            }
+        let Some(h) = self.networks.get(network) else {
+            return Err(OpError::msg(format!("network '{network}' not active")));
         };
+        let has_key = h.state.read().unwrap().network_secret_key.is_some();
+        let (state, dht_notify, net_pubkey) =
+            (Arc::clone(&h.state), h.dht_notify.clone(), h.network_key);
+        drop(h);
         if !has_key {
             return Err(OpError::msg(
                 "only a coordinator (network key holder) can mint a reusable key",
@@ -177,22 +183,20 @@ impl NetworkRegistry {
         {
             let _guard = lock.lock().await;
             if let Ok(store) = crate::invite::InviteStore::load(network) {
-                for v in store.list() {
-                    invites.push(ipc::InviteInfo {
-                        id: v.id,
-                        status: v.status,
-                        created: v.created,
-                        expires: v.expires,
-                        redeemer: v.redeemer,
-                        hostname: v.hostname,
-                        reusable: false,
-                    });
-                }
+                invites.extend(store.list().into_iter().map(|v| ipc::InviteInfo {
+                    id: v.id,
+                    status: v.status,
+                    created: v.created,
+                    expires: v.expires,
+                    redeemer: v.redeemer,
+                    hostname: v.hostname,
+                    reusable: false,
+                }));
             }
         }
         // Reusable keys from the signed blob, known to every network-key holder.
         let now = now_secs();
-        for k in reusable.values() {
+        invites.extend(reusable.values().map(|k| {
             let status = if k.revoked {
                 "revoked"
             } else if now >= k.expires {
@@ -200,7 +204,7 @@ impl NetworkRegistry {
             } else {
                 "active"
             };
-            invites.push(ipc::InviteInfo {
+            ipc::InviteInfo {
                 id: k.id.clone(),
                 status: status.to_string(),
                 created: k.created,
@@ -208,8 +212,8 @@ impl NetworkRegistry {
                 redeemer: None,
                 hostname: None,
                 reusable: true,
-            });
-        }
+            }
+        }));
         IpcMessage::InviteListResponse { invites }
     }
 
@@ -290,18 +294,8 @@ impl NetworkRegistry {
                 return op_err(format!("network '{network}' not active"));
             };
             let mut s = handle.state.write().unwrap();
-            let found = resolve_named_identity(
-                selector,
-                s.pending
-                    .iter()
-                    .filter(|(_, request)| !request.denied)
-                    .map(|(identity, request)| (*identity, request.hostname.clone())),
-            );
-            let found = match found {
-                Ok(found) => found,
-                Err(()) => {
-                    return op_err(format!("pending request '{selector}' is ambiguous"));
-                }
+            let Ok(found) = pending_match(&s, selector) else {
+                return op_err(format!("pending request '{selector}' is ambiguous"));
             };
             found.and_then(|id| s.pending.remove(&id).map(|pj| (id, pj)))
         };
@@ -353,14 +347,7 @@ impl NetworkRegistry {
             return op_err(format!("network '{network}' not active"));
         };
         let mut s = handle.state.write().unwrap();
-        let found = resolve_named_identity(
-            selector,
-            s.pending
-                .iter()
-                .filter(|(_, request)| !request.denied)
-                .map(|(identity, request)| (*identity, request.hostname.clone())),
-        );
-        match found {
+        match pending_match(&s, selector) {
             Ok(Some(id)) => {
                 if let Some(request) = s.pending.get_mut(&id) {
                     request.denied = true;
