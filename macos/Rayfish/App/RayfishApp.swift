@@ -1518,14 +1518,7 @@ private struct SettingsView: View {
                 }
                 if let updater {
                     Rectangle().fill(RayfishTheme.line).frame(height: 1)
-                    HStack {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("Automatically update Rayfish").foregroundColor(RayfishTheme.ink)
-                            Text("Updates download in the background. Restart when notified, or they install when you quit.")
-                                .font(RayfishTheme.text(13))
-                                .foregroundColor(RayfishTheme.muted)
-                        }
-                        Spacer()
+                    SettingRow("Automatically update Rayfish", "Updates download in the background. Restart when notified, or they install when you quit.") {
                         Toggle("Automatically update Rayfish", isOn: Binding(
                             get: { automaticUpdatesEnabled },
                             set: { enabled in
@@ -1539,14 +1532,7 @@ private struct SettingsView: View {
                     }
                 }
                 Rectangle().fill(RayfishTheme.line).frame(height: 1)
-                HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Start at login").foregroundColor(RayfishTheme.ink)
-                        Text("Open Rayfish and connect after you sign in.")
-                            .font(RayfishTheme.text(13))
-                            .foregroundColor(RayfishTheme.muted)
-                    }
-                    Spacer()
+                SettingRow("Start at login", "Open Rayfish and connect after you sign in.") {
                     Toggle("Start at login", isOn: Binding(
                         get: { controller.launchAtLoginEnabled },
                         set: { controller.setLaunchAtLogin($0) }
@@ -1563,26 +1549,14 @@ private struct SettingsView: View {
 
             sectionLabel("CONNECTION & ROUTING")
             VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("VPN tunnel").foregroundColor(RayfishTheme.ink)
-                        Text("Managed by the Rayfish system extension.")
-                            .font(RayfishTheme.text(13)).foregroundColor(RayfishTheme.muted)
-                    }
-                    Spacer()
+                SettingRow("VPN tunnel", "Managed by the Rayfish system extension.") {
                     RayfishBadge(
                         text: controller.connectionLabel.uppercased(),
                         tone: controller.isConnected ? .success : .neutral
                     )
                 }
                 Rectangle().fill(RayfishTheme.line).frame(height: 1)
-                HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Magic DNS").foregroundColor(RayfishTheme.ink)
-                        Text("Resolve device names ending in .ray.")
-                            .font(RayfishTheme.text(13)).foregroundColor(RayfishTheme.muted)
-                    }
-                    Spacer()
+                SettingRow("Magic DNS", "Resolve device names ending in .ray.") {
                     Toggle("Magic DNS", isOn: Binding(
                         get: { controller.status?.dnsEnabled ?? false },
                         set: { enabled in Task { await controller.setSetting(.dns, enabled: enabled) } }
@@ -1608,13 +1582,7 @@ private struct SettingsView: View {
                     .labelsHidden()
                 }
                 Rectangle().fill(RayfishTheme.line).frame(height: 1)
-                HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("QUIC engine").foregroundColor(RayfishTheme.ink)
-                        Text("Standalone sends packets directly. FQ-CoDel is experimental and gives small transfers a turn alongside bulk traffic.")
-                            .font(RayfishTheme.text(13)).foregroundColor(RayfishTheme.muted)
-                    }
-                    Spacer()
+                SettingRow("QUIC engine", "Standalone sends packets directly. FQ-CoDel is experimental and gives small transfers a turn alongside bulk traffic.") {
                     Picker("QUIC engine", selection: Binding(
                         get: { controller.status?.quicFqCodel ?? false },
                         set: { enabled in
@@ -1653,13 +1621,7 @@ private struct SettingsView: View {
             .padding(18).rayfishCard()
 
             sectionLabel("ACCESS & PRIVACY")
-            HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Mesh firewall").font(RayfishTheme.heading(15)).foregroundColor(RayfishTheme.ink)
-                    Text("Configure per-network rules, general cross-network rules, and default policies.")
-                        .font(RayfishTheme.text(13)).foregroundColor(RayfishTheme.muted)
-                }
-                Spacer()
+            SettingRow("Mesh firewall", "Configure per-network rules, general cross-network rules, and default policies.", titleSize: 15) {
                 Button("Open Firewall") {
                     controller.openFirewall()
                 }
@@ -1672,13 +1634,7 @@ private struct SettingsView: View {
 
             sectionLabel("TOOLS")
             VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Command line").font(RayfishTheme.heading(15)).foregroundColor(RayfishTheme.ink)
-                        Text("Make ray and tab completion available in new \(ShellCommandInstaller.shellName()) terminals.")
-                            .font(RayfishTheme.text(13)).foregroundColor(RayfishTheme.muted)
-                    }
-                    Spacer()
+                SettingRow("Command line", "Make ray and tab completion available in new \(ShellCommandInstaller.shellName()) terminals.", titleSize: 15) {
                     Button("Install shell command") {
                         shellCommandResult = Result { try ShellCommandInstaller.install() }
                     }

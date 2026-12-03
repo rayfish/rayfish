@@ -533,13 +533,7 @@ struct FirewallPageView: View {
 
                 Rectangle().fill(RayfishTheme.line).frame(height: 1)
 
-                HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Enforce mesh firewall").foregroundColor(RayfishTheme.ink)
-                        Text("Evaluate rules and defaults on every mesh packet.")
-                            .font(RayfishTheme.text(13)).foregroundColor(RayfishTheme.muted)
-                    }
-                    Spacer()
+                SettingRow("Enforce mesh firewall", "Evaluate rules and defaults on every mesh packet.") {
                     Toggle("Enforce mesh firewall", isOn: Binding(
                         get: { !firewall.disabled },
                         set: { enabled in Task { await controller.setFirewallEnabled(enabled) } }
@@ -550,13 +544,7 @@ struct FirewallPageView: View {
 
                 Rectangle().fill(RayfishTheme.line).frame(height: 1)
 
-                HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Inbound default").foregroundColor(RayfishTheme.ink)
-                        Text("Unsolicited incoming traffic from peers when no rule matches.")
-                            .font(RayfishTheme.text(13)).foregroundColor(RayfishTheme.muted)
-                    }
-                    Spacer()
+                SettingRow("Inbound default", "Unsolicited incoming traffic from peers when no rule matches.") {
                     Picker("Inbound default", selection: Binding(
                         get: { firewall.defaultInbound },
                         set: { next in
@@ -578,13 +566,7 @@ struct FirewallPageView: View {
 
                 Rectangle().fill(RayfishTheme.line).frame(height: 1)
 
-                HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Outbound default").foregroundColor(RayfishTheme.ink)
-                        Text("Outgoing connections started from this Mac when no rule matches.")
-                            .font(RayfishTheme.text(13)).foregroundColor(RayfishTheme.muted)
-                    }
-                    Spacer()
+                SettingRow("Outbound default", "Outgoing connections started from this Mac when no rule matches.") {
                     Picker("Outbound default", selection: Binding(
                         get: { firewall.defaultOutbound },
                         set: { next in
@@ -606,13 +588,7 @@ struct FirewallPageView: View {
 
                 Rectangle().fill(RayfishTheme.line).frame(height: 1)
 
-                HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Reject blocked traffic immediately").foregroundColor(RayfishTheme.ink)
-                        Text("Reply with TCP reset or ICMP unreachable instead of dropping silently.")
-                            .font(RayfishTheme.text(13)).foregroundColor(RayfishTheme.muted)
-                    }
-                    Spacer()
+                SettingRow("Reject blocked traffic immediately", "Reply with TCP reset or ICMP unreachable instead of dropping silently.") {
                     Toggle("Reject blocked traffic immediately", isOn: Binding(
                         get: { firewall.reject },
                         set: { reject in Task { await controller.setFirewallReject(reject) } }
@@ -626,13 +602,7 @@ struct FirewallPageView: View {
             .rayfishCard()
 
             VStack(alignment: .leading, spacing: 0) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("General rules").font(RayfishTheme.heading(15)).foregroundColor(RayfishTheme.ink)
-                        Text("Cross-network rules evaluated in order, first match wins.")
-                            .font(RayfishTheme.text(13)).foregroundColor(RayfishTheme.muted)
-                    }
-                    Spacer()
+                SettingRow("General rules", "Cross-network rules evaluated in order, first match wins.", titleSize: 15) {
                     Button("Add rule") {
                         draftRule = FirewallDraftRule(network: "", lockNetwork: false)
                     }
@@ -798,13 +768,7 @@ struct FirewallPageView: View {
             .rayfishCard()
 
             VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Auto-accept suggested rules").foregroundColor(RayfishTheme.ink)
-                        Text("Automatically install firewall rules published by \(name)'s coordinator without manual review.")
-                            .font(RayfishTheme.text(13)).foregroundColor(RayfishTheme.muted)
-                    }
-                    Spacer()
+                SettingRow("Auto-accept suggested rules", "Automatically install firewall rules published by \(name)'s coordinator without manual review.") {
                     Toggle("Auto-accept suggested rules", isOn: Binding(
                         get: { autoAccept },
                         set: { enabled in Task { await controller.setNetworkFirewallAutoAccept(network: name, enabled: enabled) } }

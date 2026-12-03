@@ -40,6 +40,38 @@ enum RayfishTheme {
     }
 }
 
+/// Title and detail on the left, trailing control on the right.
+struct SettingRow<Control: View>: View {
+    let title: LocalizedStringKey
+    let detail: LocalizedStringKey
+    var titleSize: CGFloat?
+    @ViewBuilder let control: () -> Control
+
+    init(_ title: LocalizedStringKey, _ detail: LocalizedStringKey, titleSize: CGFloat? = nil,
+         @ViewBuilder control: @escaping () -> Control) {
+        self.title = title
+        self.detail = detail
+        self.titleSize = titleSize
+        self.control = control
+    }
+
+    var body: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 3) {
+                if let titleSize {
+                    Text(title).font(RayfishTheme.heading(titleSize)).foregroundColor(RayfishTheme.ink)
+                } else {
+                    Text(title).foregroundColor(RayfishTheme.ink)
+                }
+                Text(detail)
+                    .font(RayfishTheme.text(13)).foregroundColor(RayfishTheme.muted)
+            }
+            Spacer()
+            control()
+        }
+    }
+}
+
 struct RayfishButtonStyle: ButtonStyle {
     enum Kind { case secondary, primary, danger, connected, subtle }
     enum Size { case regular, compact, inline }
