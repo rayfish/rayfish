@@ -1747,6 +1747,47 @@ private struct RenameHostSheet: View {
     }
 }
 
+/// Scrollable checkbox list of networks, each row tagged with its group.
+private struct NetworkChecklist: View {
+    let nets: [ProviderNetwork]
+    @Binding var selected: Set<String>
+    let maxHeight: CGFloat
+    let tag: (ProviderNetwork) -> String
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 0) {
+                ForEach(nets) { net in
+                    let isOn = Binding(
+                        get: { selected.contains(net.name) },
+                        set: { checked in
+                            if checked { selected.insert(net.name) }
+                            else { selected.remove(net.name) }
+                        }
+                    )
+                    Toggle(isOn: isOn) {
+                        HStack {
+                            Text(net.name).foregroundColor(RayfishTheme.ink)
+                            Spacer()
+                            Text(tag(net))
+                                .font(RayfishTheme.mono(11))
+                                .foregroundColor(RayfishTheme.faint)
+                        }
+                    }
+                    .toggleStyle(.checkbox)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    Rectangle().fill(RayfishTheme.line).frame(height: 1)
+                }
+            }
+        }
+        .frame(maxHeight: maxHeight)
+        .background(RayfishTheme.deep)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(RayfishTheme.border))
+    }
+}
+
 private struct GroupEditSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var controller: TunnelController
@@ -1788,36 +1829,9 @@ private struct GroupEditSheet: View {
                         .font(RayfishTheme.mono(10))
                         .tracking(1.1)
                         .foregroundColor(RayfishTheme.faint)
-                    ScrollView {
-                        VStack(spacing: 0) {
-                            ForEach(nets) { net in
-                                let isOn = Binding(
-                                    get: { selectedNetworks.contains(net.name) },
-                                    set: { checked in
-                                        if checked { selectedNetworks.insert(net.name) }
-                                        else { selectedNetworks.remove(net.name) }
-                                    }
-                                )
-                                Toggle(isOn: isOn) {
-                                    HStack {
-                                        Text(net.name).foregroundColor(RayfishTheme.ink)
-                                        Spacer()
-                                        Text(net.group.map { "in \($0)" } ?? "ungrouped")
-                                            .font(RayfishTheme.mono(11))
-                                            .foregroundColor(RayfishTheme.faint)
-                                    }
-                                }
-                                .toggleStyle(.checkbox)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 7)
-                                Rectangle().fill(RayfishTheme.line).frame(height: 1)
-                            }
-                        }
+                    NetworkChecklist(nets: nets, selected: $selectedNetworks, maxHeight: 200) { net in
+                        net.group.map { "in \($0)" } ?? "ungrouped"
                     }
-                    .frame(maxHeight: 200)
-                    .background(RayfishTheme.deep)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(RayfishTheme.border))
                 }
             }
             HStack {
@@ -1868,42 +1882,10 @@ private struct GroupAssignSheet: View {
             if nets.isEmpty {
                 Text("No networks yet.").foregroundColor(RayfishTheme.faint)
             } else {
-                ScrollView {
-                    VStack(spacing: 0) {
-                        ForEach(nets) { net in
-                            let isOn = Binding(
-                                get: { selectedNetworks.contains(net.name) },
-                                set: { checked in
-                                    if checked { selectedNetworks.insert(net.name) }
-                                    else { selectedNetworks.remove(net.name) }
-                                }
-                            )
-                            let tag: String = {
-                                if let g = net.group {
-                                    return g.caseInsensitiveCompare(groupName) == .orderedSame ? "in this group" : "in \(g)"
-                                }
-                                return "ungrouped"
-                            }()
-                            Toggle(isOn: isOn) {
-                                HStack {
-                                    Text(net.name).foregroundColor(RayfishTheme.ink)
-                                    Spacer()
-                                    Text(tag)
-                                        .font(RayfishTheme.mono(11))
-                                        .foregroundColor(RayfishTheme.faint)
-                                }
-                            }
-                            .toggleStyle(.checkbox)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            Rectangle().fill(RayfishTheme.line).frame(height: 1)
-                        }
-                    }
+                NetworkChecklist(nets: nets, selected: $selectedNetworks, maxHeight: 240) { net in
+                    guard let g = net.group else { return "ungrouped" }
+                    return g.caseInsensitiveCompare(groupName) == .orderedSame ? "in this group" : "in \(g)"
                 }
-                .frame(maxHeight: 240)
-                .background(RayfishTheme.deep)
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(RayfishTheme.border))
             }
             HStack {
                 Spacer()
