@@ -130,13 +130,12 @@ impl NetworkRegistry {
 
     pub fn firewall_show(&self) -> FirewallView {
         let config = self.firewall.get_config();
-        let short_id = |id: &EndpointId| -> String { id.fmt_short().to_string() };
         FirewallView {
             default_inbound: config.default_inbound,
             default_outbound: config.default_outbound,
             reject: config.reject,
             disabled: config.disabled,
-            rules: firewall::rule_views(&config.rules, &short_id),
+            rules: firewall::rule_views(&config.rules),
         }
     }
 
@@ -224,10 +223,9 @@ impl NetworkRegistry {
                     .and_then(|m| m.hostname.clone())
             })
             .unwrap_or_else(|| device.fmt_short().to_string());
-        let short_id = |id: &EndpointId| -> String { id.fmt_short().to_string() };
         let (rule_index, rule) = match &verdict.decided_by {
             firewall::DecidedBy::Rule { index, rule } => {
-                (Some(*index), Some(firewall::rule_view(rule, &short_id)))
+                (Some(*index), Some(firewall::rule_view(rule)))
             }
             firewall::DecidedBy::Disabled | firewall::DecidedBy::Default => (None, None),
         };
@@ -321,10 +319,9 @@ impl NetworkRegistry {
         match self.networks.get(network) {
             Some(h) => {
                 let pending = h.state.read().unwrap().pending_suggestions.clone();
-                let short_id = |id: &EndpointId| -> String { id.fmt_short().to_string() };
                 IpcMessage::FirewallPendingResponse {
                     network: network.to_string(),
-                    rules: firewall::rule_views(&pending, &short_id),
+                    rules: firewall::rule_views(&pending),
                 }
             }
             None => ipc_err(format!("network '{network}' not found")),
@@ -341,7 +338,6 @@ impl NetworkRegistry {
         accept: &[FirewallRuleView],
         deny: &[FirewallRuleView],
     ) -> IpcMessage {
-        let short_id = |id: &EndpointId| -> String { id.fmt_short().to_string() };
         let h = match self.networks.get(network) {
             Some(h) => h,
             None => {
@@ -357,7 +353,7 @@ impl NetworkRegistry {
             let mut s = h.state.write().unwrap();
             let mut remaining = Vec::new();
             for rule in std::mem::take(&mut s.pending_suggestions) {
-                let view = firewall::rule_view(&rule, &short_id);
+                let view = firewall::rule_view(&rule);
                 if accept_set.contains(&view) {
                     accepted_rules.push(rule);
                 } else if deny_set.contains(&view) {

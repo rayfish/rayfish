@@ -1167,6 +1167,35 @@ fn argv(args: &[&str]) -> Vec<String> {
     args.iter().map(|a| (*a).to_string()).collect()
 }
 
+/// Run `program` with `input` on stdin and stderr captured. `spawn` and `what`
+/// name the command and the input in error context.
+fn run_with_stdin(
+    program: &str,
+    args: &[&str],
+    spawn: &str,
+    what: &str,
+    input: &str,
+) -> Result<std::process::Output> {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("spawning {spawn}"))?;
+    child
+        .stdin
+        .take()
+        .with_context(|| format!("{program} stdin unavailable"))?
+        .write_all(input.as_bytes())
+        .with_context(|| format!("writing {what}"))?;
+    child
+        .wait_with_output()
+        .with_context(|| format!("waiting for {program}"))
+}
+
 /// The stdin of `ip -batch -`: one command per line, without the leading `ip`
 /// and without the family, which [`run_ip_batch`] passes once for all of them.
 pub(super) fn batch_script(commands: &[Vec<String>]) -> String {
@@ -1176,8 +1205,6 @@ pub(super) fn batch_script(commands: &[Vec<String>]) -> String {
 /// Run several `ip` commands in one process. Without `force`, `ip` stops at the
 /// first failure and so does the result.
 pub(super) fn run_ip_batch(family: &str, commands: &[Vec<String>], force: bool) -> Result<()> {
-    use std::io::Write as _;
-    use std::process::Stdio;
     if commands.is_empty() {
         return Ok(());
     }
@@ -1186,20 +1213,13 @@ pub(super) fn run_ip_batch(family: &str, commands: &[Vec<String>], force: bool) 
         args.push("-force");
     }
     args.extend(["-batch", "-"]);
-    let mut child = Command::new("ip")
-        .args(&args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("spawning `ip -batch -`")?;
-    child
-        .stdin
-        .take()
-        .context("ip stdin unavailable")?
-        .write_all(batch_script(commands).as_bytes())
-        .context("writing ip batch")?;
-    let out = child.wait_with_output().context("waiting for ip")?;
+    let out = run_with_stdin(
+        "ip",
+        &args,
+        "`ip -batch -`",
+        "ip batch",
+        &batch_script(commands),
+    )?;
     if !out.status.success() {
         anyhow::bail!(
             "`ip {family} -batch` failed: {}",
@@ -1532,22 +1552,7 @@ pub(super) fn drop_table(table: &str) -> String {
 }
 
 pub(super) fn nft_load(script: &str) -> Result<()> {
-    use std::io::Write as _;
-    use std::process::Stdio;
-    let mut child = Command::new("nft")
-        .args(["-f", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("spawning `nft -f -`")?;
-    child
-        .stdin
-        .take()
-        .context("nft stdin unavailable")?
-        .write_all(script.as_bytes())
-        .context("writing nft script")?;
-    let out = child.wait_with_output().context("waiting for nft")?;
+    let out = run_with_stdin("nft", &["-f", "-"], "`nft -f -`", "nft script", script)?;
     if !out.status.success() {
         anyhow::bail!(
             "nft ruleset load failed: {}",

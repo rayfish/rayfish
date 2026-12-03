@@ -198,11 +198,7 @@ pub fn parse_ipv6_fragment(packet: &[u8]) -> Option<Ipv6Fragment> {
     if first && !carries_upper_header(packet, chain.protocol, chain.offset) {
         return None;
     }
-    let mut src = [0u8; 16];
-    let mut dst = [0u8; 16];
-    src.copy_from_slice(&packet[8..24]);
-    dst.copy_from_slice(&packet[24..40]);
-    let (src, dst) = (Ipv6Addr::from(src), Ipv6Addr::from(dst));
+    let (src, dst) = v6_addrs(packet);
     let info = packet_info(
         packet,
         chain.protocol,
@@ -253,17 +249,24 @@ fn parse_ipv6(packet: &[u8]) -> Option<PacketInfo> {
     if matches!(protocol, 6 | 17) && packet.len() < header_len + 4 {
         return None;
     }
-    let mut src_octets = [0u8; 16];
-    let mut dst_octets = [0u8; 16];
-    src_octets.copy_from_slice(&packet[8..24]);
-    dst_octets.copy_from_slice(&packet[24..40]);
+    let (src, dst) = v6_addrs(packet);
     packet_info(
         packet,
         protocol,
         header_len,
-        IpAddr::V6(Ipv6Addr::from(src_octets)),
-        IpAddr::V6(Ipv6Addr::from(dst_octets)),
+        IpAddr::V6(src),
+        IpAddr::V6(dst),
     )
+}
+
+/// Source and destination of an IPv6 packet. Callers check `len >= 40`.
+fn v6_addrs(packet: &[u8]) -> (Ipv6Addr, Ipv6Addr) {
+    let addr = |range: std::ops::Range<usize>| {
+        let mut octets = [0u8; 16];
+        octets.copy_from_slice(&packet[range]);
+        Ipv6Addr::from(octets)
+    };
+    (addr(8..24), addr(24..40))
 }
 
 fn packet_info(

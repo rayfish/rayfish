@@ -1193,13 +1193,10 @@ pub(crate) fn materialize_suggestions_with_exclusion_resolver(
 /// Build a display-oriented [`FirewallRuleView`] for one rule, resolving the
 /// peer identity to a short id via `short_id`. Used for IPC (the CLI renders /
 /// serializes the view) and for value-matching queued suggestions.
-pub fn rule_view(
-    rule: &FirewallRule,
-    short_id: &dyn Fn(&EndpointId) -> String,
-) -> FirewallRuleView {
+pub fn rule_view(rule: &FirewallRule) -> FirewallRuleView {
     let peer = match &rule.peer {
         PeerFilter::Any => "any".to_string(),
-        PeerFilter::Identity(id) => short_id(id),
+        PeerFilter::Identity(id) => id.fmt_short().to_string(),
         PeerFilter::Except { hostnames, .. } => format!(
             "any except {}",
             hostnames
@@ -1232,11 +1229,8 @@ pub fn rule_view(
 }
 
 /// Build the views for every rule in `config`, in order.
-pub fn rule_views(
-    rules: &[FirewallRule],
-    short_id: &dyn Fn(&EndpointId) -> String,
-) -> Vec<FirewallRuleView> {
-    rules.iter().map(|r| rule_view(r, short_id)).collect()
+pub fn rule_views(rules: &[FirewallRule]) -> Vec<FirewallRuleView> {
+    rules.iter().map(rule_view).collect()
 }
 
 #[cfg(test)]

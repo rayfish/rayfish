@@ -1445,10 +1445,7 @@ fn excluded_peers_allow_other_members_and_follow_roster_changes() {
     };
     let rules = materialize_suggestions("prod", "sample-net", &suggestions, &resolve);
     assert_eq!(rules.len(), 2);
-    assert_eq!(
-        rule_view(&rules[0], &|id| id.fmt_short().to_string()).peer,
-        "any except a,b"
-    );
+    assert_eq!(rule_view(&rules[0]).peer, "any except a,b");
     let config = FirewallConfig {
         rules,
         ..FirewallConfig::default()
