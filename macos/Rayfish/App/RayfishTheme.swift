@@ -6,7 +6,6 @@ import SwiftUI
 enum RayfishTheme {
     static let background = color(0x18181b)
     static let panel = color(0x1c1c20)
-    static let panelRaised = color(0x222227)
     static let deep = color(0x09090b)
     static let line = color(0x27272a)
     static let border = color(0x3f3f46)
