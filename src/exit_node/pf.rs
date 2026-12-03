@@ -22,7 +22,6 @@ use super::*;
 /// have builds FreeBSD (it is in neither CI nor the release matrix), so a
 /// FreeBSD-only item would be code no compiler ever sees until it reaches a user.
 /// This way both arms are type-checked wherever this file builds at all.
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
 pub(super) const ANCHOR: &str = if cfg!(target_os = "macos") {
     "com.apple/rayfish_exit"
 } else {
@@ -31,7 +30,6 @@ pub(super) const ANCHOR: &str = if cfg!(target_os = "macos") {
 
 /// What the main ruleset has to name for [`ANCHOR`] to be reached. On macOS that is
 /// Apple's wildcard, which our anchor sits under; on FreeBSD it is our anchor itself.
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
 pub(super) const ANCHOR_REF: &str = if cfg!(target_os = "macos") {
     "com.apple/*"
 } else {
@@ -54,7 +52,6 @@ pub(super) const ANCHOR_REF: &str = if cfg!(target_os = "macos") {
 /// the TUN; a route that overlaps the pool leaves it off and IPv6 working. Without
 /// both, IPv4 forwarding keeps its original value, as on Linux. Returns whether
 /// IPv4 transit is on.
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
 pub(super) fn enable(tun_name: &str, v4_uplink: bool) -> Result<bool> {
     let path = snapshot_path().context("no config dir to snapshot the forwarding sysctls into")?;
     let mut snap = if path.exists() {
@@ -138,7 +135,6 @@ fn nat_rules(uplink: Option<&str>, af: &str, prefix: &str) -> String {
 /// from the panic hook (which `abort()`s, and must not leave the host an open
 /// router/NAT). Best-effort and idempotent: a no-op when no snapshot exists (never
 /// enabled, or already torn down).
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
 pub fn disable() {
     let Some(path) = snapshot_path() else { return };
     if !path.exists() {
@@ -167,7 +163,6 @@ pub fn disable() {
 /// it is not already running, record that we did (a fixed marker in the token
 /// slot), and let [`pf_release`] turn pf off only in that case, so an operator's
 /// own running pf is never touched.
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
 pub(super) fn pf_enable() -> Result<Option<String>> {
     if cfg!(target_os = "macos") {
         let out = pfctl(&["-E"])?;
@@ -186,7 +181,6 @@ pub(super) fn pf_enable() -> Result<Option<String>> {
 
 /// Give back the reference [`pf_enable`] took: on macOS release the token, on
 /// FreeBSD disable pf (only ever reached when we were the one to enable it).
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
 pub(super) fn pf_release(token: &str) {
     if cfg!(target_os = "macos") {
         let _ = pfctl(&["-X", token]);
@@ -197,13 +191,11 @@ pub(super) fn pf_release(token: &str) {
 
 /// The marker stored in the snapshot's token slot on FreeBSD when [`pf_enable`]
 /// was the one to turn pf on.
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
 pub(super) const PF_ENABLED_BY_US: &str = "pf-enabled-by-rayfish";
 
 /// Whether pf is currently enabled (`pfctl -s info` reports `Status: Enabled`).
 /// Errs on the side of "running": claiming a running pf is down would make
 /// [`pf_enable`] flip it on and hand [`pf_release`] the right to turn it off.
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
 pub(super) fn pf_running() -> bool {
     pfctl(&["-s", "info"])
         .map(|out| {
@@ -219,7 +211,6 @@ pub(super) fn pf_running() -> bool {
 /// Replace `anchor`'s ruleset with `rules`. Shared with [`crate::hostfw`], which
 /// loads a second anchor of ours for a different job; the pf primitives live
 /// here because this module is where the rest of them already are.
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
 pub(crate) fn pf_load_anchor(anchor: &str, rules: &str) -> Result<()> {
     use std::io::Write as _;
     use std::process::Stdio;
@@ -253,7 +244,6 @@ pub(crate) fn pf_load_anchor(anchor: &str, rules: &str) -> Result<()> {
 /// load the host's own `/etc/pf.conf` (exactly what the system would have done) to
 /// get Apple's anchors in place. A *non*-empty ruleset that still doesn't reach us
 /// belongs to someone else and we refuse rather than overwrite it.
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
 pub(super) fn ensure_anchor_referenced() -> Result<()> {
     if pfctl(&["-sn"]).is_ok_and(|r| r.contains(ANCHOR_REF)) {
         return Ok(());
@@ -273,12 +263,10 @@ pub(super) fn ensure_anchor_referenced() -> Result<()> {
     )
 }
 
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
 pub(super) const PF_CONF: &str = "/etc/pf.conf";
 
 /// The interface the default route for one family (`-inet` / `-inet6`) leaves by,
 /// or `None` if there is no default route for it.
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
 pub(super) fn default_interface(family: &str) -> Option<String> {
     physical_default_route(family).map(|route| route.interface)
 }
@@ -324,7 +312,6 @@ pub(super) fn physical_default_route(family: &str) -> Option<PhysicalDefaultRout
 
 /// Run `pfctl` and return its combined output (it reports most of what we ask for on
 /// stderr). Errors if it exits non-zero.
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
 pub(crate) fn pfctl(args: &[&str]) -> Result<String> {
     let out = Command::new("pfctl")
         .args(args)
@@ -344,7 +331,6 @@ pub(crate) fn pfctl(args: &[&str]) -> Result<String> {
 
 /// The sysctl's current value, or `""` if it can't be read (then it is not
 /// restored on teardown).
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
 pub(super) fn read_sysctl(name: &str) -> String {
     Command::new("sysctl")
         .args(["-n", name])
@@ -355,7 +341,6 @@ pub(super) fn read_sysctl(name: &str) -> String {
         .unwrap_or_default()
 }
 
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
 pub(super) fn write_sysctl(name: &str, value: &str) -> Result<()> {
     let out = Command::new("sysctl")
         .arg(format!("{name}={value}"))

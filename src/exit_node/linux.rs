@@ -6,7 +6,6 @@ use super::*;
 
 /// The nftables tables we own (one per role, so gateway and client are
 /// independent) and the sysctls and routing state the two roles need.
-#[cfg(target_os = "linux")]
 mod names {
     pub(in crate::exit_node) const SERVER_TABLE: &str = "rayfish_exit";
     pub(in crate::exit_node) const CLIENT_TABLE: &str = "rayfish_exit_client";
@@ -27,12 +26,10 @@ mod names {
     pub(in crate::exit_node) const PREF_MAIN: &str = "101"; // main table minus its default route
     pub(in crate::exit_node) const PREF_TUNNEL: &str = "102"; // everything else -> the tunnel
 }
-#[cfg(target_os = "linux")]
 pub(super) use names::*;
 
 pub(super) use crate::sysctl::{ipv6_conf, read_sysctl, write_sysctl};
 
-#[cfg(target_os = "linux")]
 use crate::hostfw;
 
 /// Turn this host into an exit node: enable IPv4/IPv6 forwarding and install an
@@ -74,7 +71,6 @@ use crate::hostfw;
 /// Without both, `ip_forward` stays at its original value: turning it on would
 /// make the host an IPv4 router between all of its interfaces for a family it
 /// does not carry. Returns whether IPv4 transit is on.
-#[cfg(target_os = "linux")]
 pub(super) fn enable(tun_name: &str, v4_uplink: bool) -> Result<bool> {
     let path = snapshot_path().context("no config dir to snapshot the forwarding sysctls into")?;
     let mut snap = if path.exists() {
@@ -143,7 +139,6 @@ pub(super) fn enable(tun_name: &str, v4_uplink: bool) -> Result<bool> {
 /// Re-add the host-firewall forwarding exceptions a firewall reload dropped, for
 /// the periodic kernel check once [`check_kernel_state`] said they need it. Only
 /// a debug line when they cannot be added: [`enable`] already warned with the fix.
-#[cfg(target_os = "linux")]
 pub fn reassert_forward_firewall(tun_name: &str) {
     let dumps = forward_fw::ForwardDumps::read(hostfw::run(&forward_fw::NFT_RULESET));
     if let Some(fix) = forward_fw::reassert(tun_name, &dumps) {
@@ -152,7 +147,6 @@ pub fn reassert_forward_firewall(tun_name: &str) {
 }
 
 /// What one pass of the periodic kernel check found missing.
-#[cfg(target_os = "linux")]
 #[derive(Debug, Default)]
 pub struct KernelCheck {
     /// The gateway's forwarding sysctl or nft table.
@@ -163,7 +157,6 @@ pub struct KernelCheck {
     pub forward_firewall: bool,
 }
 
-#[cfg(target_os = "linux")]
 impl KernelCheck {
     pub fn is_clean(&self) -> bool {
         !self.gateway && !self.client && !self.forward_firewall
@@ -181,7 +174,6 @@ impl KernelCheck {
 /// Read what the gateway (when `serving`) and the client tunnel (when `using`)
 /// need from the kernel, changing nothing. One `nft list ruleset` answers for
 /// both tables and the forwarding exceptions.
-#[cfg(target_os = "linux")]
 pub fn check_kernel_state(serving: bool, using: bool, tun_name: &str) -> KernelCheck {
     let ruleset = hostfw::run(&forward_fw::NFT_RULESET);
     let mut check = KernelCheck::default();
@@ -198,7 +190,6 @@ pub fn check_kernel_state(serving: bool, using: bool, tun_name: &str) -> KernelC
 
 /// Every interface's own IPv6 `forwarding` value (and `default`'s), for the
 /// snapshot. `all` is left out: it is the snapshot's `v6`.
-#[cfg(target_os = "linux")]
 fn interface_forwarding() -> Vec<SavedSysctl> {
     ipv6_conf_interfaces()
         .into_iter()
@@ -213,7 +204,6 @@ fn interface_forwarding() -> Vec<SavedSysctl> {
 
 /// The entries of `/proc/sys/net/ipv6/conf`: every interface plus `all` and
 /// `default`. Empty when IPv6 is disabled.
-#[cfg(target_os = "linux")]
 fn ipv6_conf_interfaces() -> Vec<String> {
     let Ok(dir) = fs::read_dir("/proc/sys/net/ipv6/conf") else {
         return Vec::new();
@@ -227,7 +217,6 @@ fn ipv6_conf_interfaces() -> Vec<String> {
 ///
 /// Runs on every enable, not just the first, so an interface that appeared or was
 /// reset since is covered too; one already recorded is not recorded twice.
-#[cfg(target_os = "linux")]
 fn keep_accepting_ras(tun_name: &str, snap: &mut Snapshot, path: &Path) -> Result<()> {
     let current: Vec<(String, String)> = ipv6_conf_interfaces()
         .into_iter()
@@ -274,7 +263,6 @@ fn keep_accepting_ras(tun_name: &str, snap: &mut Snapshot, path: &Path) -> Resul
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 fn accept_ra_path(name: &str) -> String {
     ipv6_conf(name, "accept_ra")
 }
@@ -283,7 +271,6 @@ fn accept_ra_path(name: &str) -> String {
 /// other than the `all`/`default` templates, loopback, our own TUN, and the
 /// ones in `forwarding`, which were already forwarding on their own and so had
 /// already chosen to ignore RAs.
-#[cfg(target_os = "linux")]
 pub(super) fn ra_interfaces_to_raise(
     current: &[(String, String)],
     tun_name: &str,
@@ -304,14 +291,12 @@ pub(super) fn ra_interfaces_to_raise(
 /// Whether the gateway's kernel state is still what [`enable`] left: forwarding on
 /// and our table loaded. A firewall reload or `nft flush ruleset` removes the
 /// table, and with it the masquerade, without telling us.
-#[cfg(target_os = "linux")]
 fn server_state_intact(ruleset: Option<&str>) -> bool {
     read_sysctl(V6_FORWARD) == "1" && nft_table_exists(ruleset, SERVER_TABLE)
 }
 
 /// Whether the client full tunnel is still installed: our nft table, and for each
 /// family, the bypass and catch-all rules and the tunnel table's default route.
-#[cfg(target_os = "linux")]
 fn client_state_intact(ruleset: Option<&str>) -> bool {
     nft_table_exists(ruleset, CLIENT_TABLE)
         && ["-4", "-6"].iter().all(|family| {
@@ -323,7 +308,6 @@ fn client_state_intact(ruleset: Option<&str>) -> bool {
 
 /// Whether `ip rule show` output still has the rules the tunnel cannot work
 /// without: the mark bypass, the `main` lookup, and the catch-all.
-#[cfg(target_os = "linux")]
 pub(super) fn client_rules_present(show: &str) -> bool {
     let mark = fwmark_selector();
     let at = |pref: &str, want: &[&str]| {
@@ -354,14 +338,12 @@ pub(super) fn client_rules_present(show: &str) -> bool {
 /// Without a readable JSON dump (a failed run, or an `nft` built without JSON
 /// support) that is unknown rather than no, so ask `nft list table` instead:
 /// reading it as missing would re-apply the rules on every check.
-#[cfg(target_os = "linux")]
 fn nft_table_exists(ruleset: Option<&str>, table: &str) -> bool {
     nft_table_exists_with(ruleset, table, || {
         hostfw::run(&["nft", "list", "table", "inet", table]).is_some()
     })
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn nft_table_exists_with(
     ruleset: Option<&str>,
     table: &str,
@@ -379,7 +361,6 @@ pub(super) fn nft_table_exists_with(
 /// Fixed rather than read from the device. It is a ceiling that only ever
 /// lowers an MSS, and 1280 is IPv6's minimum link MTU, so it fits any TUN. On a
 /// wider TUN it costs some segment size, never delivery.
-#[cfg(target_os = "linux")]
 pub(super) const TUN_MSS: u16 = crate::tun::mss_for_mtu(crate::tun::MIN_TUN_MTU);
 
 /// The nftables ruleset masquerading overlay traffic out of `tun_name`'s host.
@@ -403,7 +384,6 @@ pub(super) const TUN_MSS: u16 = crate::tun::mss_for_mtu(crate::tun::MIN_TUN_MTU)
 /// client. The pool route makes every lease reachable from the uplink's
 /// segment, and a client's mesh rules judge such a packet as the gateway's own,
 /// so only replies to masqueraded flows may cross into the TUN.
-#[cfg(target_os = "linux")]
 pub(super) fn server_nft_ruleset(tun_name: &str) -> String {
     format!(
         "{reset}\
@@ -442,7 +422,6 @@ pub(super) fn server_nft_ruleset(tun_name: &str) -> String {
 /// (which `abort()`s, and must not leave the host an open router/NAT). Best-effort
 /// and idempotent: a no-op when no snapshot exists (never enabled, or already torn
 /// down). Linux only.
-#[cfg(target_os = "linux")]
 pub fn disable() {
     let Some(path) = snapshot_path() else { return };
     if !path.exists() {
@@ -464,7 +443,6 @@ pub fn disable() {
 /// overlay (traffic entering the TUN is sourced from there, and bypassing the tunnel
 /// for it would leak exactly what the tunnel is meant to carry) and for addresses
 /// that never leave the host.
-#[cfg(target_os = "linux")]
 pub(super) fn is_bypass_source(addr: IpAddr) -> bool {
     if crate::membership::is_overlay_ip(addr)
         || matches!(addr, IpAddr::V4(v4) if crate::membership::is_cgnat_range(v4)
@@ -488,7 +466,6 @@ pub(super) fn is_bypass_source(addr: IpAddr) -> bool {
 /// accepts, read from `ip -o addr show scope global`. Read fresh at install time,
 /// because which addresses exist is exactly what a DHCP lease or a new interface
 /// changes between one `exit-node use` and the next.
-#[cfg(target_os = "linux")]
 pub(super) fn bypass_source_addrs(family: &str) -> Vec<IpAddr> {
     let out = match Command::new("ip")
         .args([family, "-o", "addr", "show", "scope", "global"])
@@ -540,7 +517,6 @@ pub(super) fn bypass_source_addrs(family: &str) -> Vec<IpAddr> {
 /// the special-purpose ranges and whatever this host or a co-resident VPN routes
 /// on purpose (see [`guarded_exceptions`]). Both base chains are `policy accept`
 /// and only drop: a packet that is not starting a public flow is never touched.
-#[cfg(target_os = "linux")]
 pub(super) fn client_nft_script(tun_name: &str, local: &GuardExceptions) -> String {
     let mark = format!("{SOCKET_MARK:#x}");
     let set = |prefixes: &[String]| prefixes.join(", ");
@@ -593,13 +569,11 @@ pub(super) fn client_nft_script(tun_name: &str, local: &GuardExceptions) -> Stri
 
 /// The metric of the `unreachable default` behind the tunnel's own default in
 /// [`EXIT_TABLE`]: the largest there is, so it only answers when ours is gone.
-#[cfg(target_os = "linux")]
 const FALLBACK_METRIC: &str = "4294967295";
 
 /// Destinations the guard in [`client_nft_script`] never blocks, one list per
 /// family, each already free of overlapping prefixes (nft refuses a set whose
 /// intervals overlap).
-#[cfg(target_os = "linux")]
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct GuardExceptions {
     pub(super) v4: Vec<String>,
@@ -614,7 +588,6 @@ pub(super) struct GuardExceptions {
 ///
 /// Read at install, so a prefix that appears later is blocked until the next
 /// apply, unless it falls in the fixed ranges, which cover the usual LAN.
-#[cfg(target_os = "linux")]
 pub(super) fn guarded_exceptions(routes: &RouteTables, tun_name: &str) -> GuardExceptions {
     let read = |show: Option<&str>, fixed: &[&str]| {
         let mut prefixes: Vec<String> = fixed.iter().map(|p| (*p).to_string()).collect();
@@ -631,13 +604,11 @@ pub(super) fn guarded_exceptions(routes: &RouteTables, tun_name: &str) -> GuardE
 
 /// `ip route show table all` per family, read once per install and shared by
 /// the guard and the foreign-route mirror. `None` where the read failed.
-#[cfg(target_os = "linux")]
 pub(super) struct RouteTables {
     v4: Option<String>,
     v6: Option<String>,
 }
 
-#[cfg(target_os = "linux")]
 impl RouteTables {
     fn read() -> Self {
         Self {
@@ -653,7 +624,6 @@ impl RouteTables {
 
 /// The unicast, non-default destinations in `ip route show` output, other than
 /// our own TUN's and our own table's.
-#[cfg(target_os = "linux")]
 pub(super) fn parse_routed_prefixes(show: &str, tun_name: &str) -> Vec<String> {
     show.lines()
         .filter(|line| !line.starts_with([' ', '\t']))
@@ -686,7 +656,6 @@ pub(super) fn parse_routed_prefixes(show: &str, tun_name: &str) -> Vec<String> {
 
 /// `prefixes` with every one that another contains removed, and duplicates
 /// dropped. Entries that do not parse are dropped too.
-#[cfg(target_os = "linux")]
 pub(super) fn merge_prefixes(prefixes: Vec<String>) -> Vec<String> {
     let parsed: Vec<(IpAddr, u8)> = prefixes
         .iter()
@@ -711,7 +680,6 @@ pub(super) fn merge_prefixes(prefixes: Vec<String>) -> Vec<String> {
 
 /// Whether `outer/outer_len` contains `inner/inner_len`. Different families
 /// never contain each other.
-#[cfg(target_os = "linux")]
 fn prefix_contains(outer: IpAddr, outer_len: u8, inner: IpAddr, inner_len: u8) -> bool {
     // Left-align both families in a u128, so one mask works for either.
     let bits = |addr: IpAddr| match addr {
@@ -751,7 +719,6 @@ fn prefix_contains(outer: IpAddr, outer_len: u8, inner: IpAddr, inner_len: u8) -
 ///
 /// Both families go into the tunnel whatever the gateway carries, so a family it
 /// cannot return is dropped at the forwarder rather than leaving directly.
-#[cfg(target_os = "linux")]
 pub fn install_client_routing(tun_name: &str) -> Result<()> {
     // The client table loads first: nothing routes into the tunnel until the
     // `ip rule`s below go in, but the moment they do, an inbound connection's
@@ -928,7 +895,6 @@ pub fn install_client_routing(tun_name: &str) -> Result<()> {
 /// its routes). `tun_name` is the TUN still carrying the client IPv4 address, or
 /// `None` when the TUN dies with the process and takes the address along. Linux
 /// only.
-#[cfg(target_os = "linux")]
 pub fn teardown_client_routing(tun_name: Option<&str>) {
     for family in ["-4", "-6"] {
         remove_client_rules(family, RuleSweep::All);
@@ -962,7 +928,6 @@ pub fn teardown_client_routing(tun_name: Option<&str>) {
 /// rules back *first*: with the catch-all up and those down, ours is the
 /// highest-priority rule matching anything, and the daemon's own transport goes
 /// into the tunnel it is carrying.
-#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum RuleSweep {
     All,
@@ -971,7 +936,6 @@ pub(super) enum RuleSweep {
 
 /// Whether our catch-all rule is already installed for one family, read back from
 /// `ip rule show` the same way the other rule readbacks work.
-#[cfg(target_os = "linux")]
 pub(super) fn catch_all_installed(family: &str) -> bool {
     let out = match Command::new("ip").args([family, "rule", "show"]).output() {
         Ok(out) if out.status.success() => out.stdout,
@@ -990,7 +954,6 @@ pub(super) fn catch_all_installed(family: &str) -> bool {
 /// co-resident VPN's catch-all, and the pref is ours by construction. Getting
 /// this wrong is not cosmetic: a false negative here used to fail the whole
 /// install, which the caller answers by tearing the tunnel down.
-#[cfg(target_os = "linux")]
 pub(super) fn parse_catch_all(show: &str) -> bool {
     show.lines().any(|line| {
         let Some((pref, rest)) = line.split_once(':') else {
@@ -1010,7 +973,6 @@ pub(super) fn parse_catch_all(show: &str) -> bool {
 /// family, read back from `ip rule show`. Matches only our own shape
 /// (`<pref>: from <addr> lookup main`) so a foreign rule sharing the pref is left
 /// alone. See [`parse_source_rules`] for the parsing.
-#[cfg(target_os = "linux")]
 pub(super) fn installed_source_rules(family: &str) -> Vec<String> {
     let out = match Command::new("ip").args([family, "rule", "show"]).output() {
         Ok(out) if out.status.success() => out.stdout,
@@ -1021,7 +983,6 @@ pub(super) fn installed_source_rules(family: &str) -> Vec<String> {
 
 /// Pull the addresses out of `ip rule show` output for rules that are ours: at
 /// [`PREF_SRC`], `from <addr>`, looking up `main`.
-#[cfg(target_os = "linux")]
 pub(super) fn parse_source_rules(show: &str) -> Vec<String> {
     show.lines()
         .filter_map(|line| {
@@ -1046,7 +1007,6 @@ pub(super) fn parse_source_rules(show: &str) -> Vec<String> {
 /// installed, which stacks a duplicate on the next add. The whole spelling is also
 /// what makes the rule mean "every prefix in our table except the default", so a
 /// test can pin it rather than the constants around it.
-#[cfg(target_os = "linux")]
 pub(super) fn foreign_rule_args<'a>(family: &'a str, verb: &'a str) -> [&'a str; 9] {
     [
         family,
@@ -1069,7 +1029,6 @@ pub(super) fn foreign_rule_args<'a>(family: &'a str, verb: &'a str) -> [&'a str;
 /// name or our id, since `ip rule show` prints whichever `/etc/iproute2/rt_tables`
 /// says) and strict on the shape, so it reclaims our own leftovers without
 /// touching a foreign rule that happens to sit at the same preference.
-#[cfg(target_os = "linux")]
 pub(super) fn strays_at_our_pref(family: &str) -> Vec<String> {
     match ip_output(&[family, "rule", "show"]) {
         Some(out) => parse_strays(&out),
@@ -1078,7 +1037,6 @@ pub(super) fn strays_at_our_pref(family: &str) -> Vec<String> {
 }
 
 /// The text half of [`strays_at_our_pref`], split out to be testable.
-#[cfg(target_os = "linux")]
 pub(super) fn parse_strays(show: &str) -> Vec<String> {
     show.lines()
         .filter_map(|line| {
@@ -1100,7 +1058,6 @@ pub(super) fn parse_strays(show: &str) -> Vec<String> {
 /// first rule matching only the keys given, so a bare `del pref 100` would
 /// destroy a foreign rule (another VPN's, systemd-networkd's) that happens to
 /// sit at one of our preference numbers.
-#[cfg(target_os = "linux")]
 pub(super) fn remove_client_rules(family: &str, sweep: RuleSweep) {
     // Source rules are removed by reading back what is actually installed, not by
     // re-deriving the address list: a lease change between install and teardown
@@ -1187,14 +1144,12 @@ pub(super) fn remove_client_rules(family: &str, sweep: RuleSweep) {
 
 /// The `fwmark` selector of the [`PREF_BYPASS`] rule: our mark under its own
 /// mask, so a packet that also carries another tool's bits still matches.
-#[cfg(target_os = "linux")]
 pub(super) fn fwmark_selector() -> String {
     format!("{SOCKET_MARK:#x}/{SOCKET_MARK:#x}")
 }
 
 /// The [`PREF_BYPASS`] rule for `ip -batch`, `verb` being `add` or `del`, so the
 /// two spell it identically.
-#[cfg(target_os = "linux")]
 pub(super) fn bypass_rule_args(verb: &str) -> Vec<String> {
     argv(&[
         "rule",
@@ -1208,21 +1163,18 @@ pub(super) fn bypass_rule_args(verb: &str) -> Vec<String> {
     ])
 }
 
-#[cfg(target_os = "linux")]
 fn argv(args: &[&str]) -> Vec<String> {
     args.iter().map(|a| (*a).to_string()).collect()
 }
 
 /// The stdin of `ip -batch -`: one command per line, without the leading `ip`
 /// and without the family, which [`run_ip_batch`] passes once for all of them.
-#[cfg(target_os = "linux")]
 pub(super) fn batch_script(commands: &[Vec<String>]) -> String {
     commands.iter().map(|c| c.join(" ") + "\n").collect()
 }
 
 /// Run several `ip` commands in one process. Without `force`, `ip` stops at the
 /// first failure and so does the result.
-#[cfg(target_os = "linux")]
 pub(super) fn run_ip_batch(family: &str, commands: &[Vec<String>], force: bool) -> Result<()> {
     use std::io::Write as _;
     use std::process::Stdio;
@@ -1260,7 +1212,6 @@ pub(super) fn run_ip_batch(family: &str, commands: &[Vec<String>], force: bool) 
 /// One route, as [`parse_foreign_routes`] reads it back off `ip route show`.
 /// `spec` is the route minus its destination and its `table` clause, in the order
 /// `ip` printed it, so re-emitting it is a matter of appending our own table.
-#[cfg(target_os = "linux")]
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct MirroredRoute {
     pub(super) dest: String,
@@ -1308,7 +1259,6 @@ pub(super) struct MirroredRoute {
 /// so a trailing `table` is rejected ("nexthop or end of line is expected instead
 /// of table") and every multipath mirror fails. The position is valid for the
 /// single-path form too, so there is one order rather than two.
-#[cfg(target_os = "linux")]
 pub(super) fn mirror_args(family: &str, route: &MirroredRoute) -> Vec<String> {
     let mut args: Vec<String> = ["route", "replace"].iter().map(|s| s.to_string()).collect();
     args.insert(0, family.to_string());
@@ -1318,7 +1268,6 @@ pub(super) fn mirror_args(family: &str, route: &MirroredRoute) -> Vec<String> {
     args
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn mirror_foreign_routes(family: &str, show: &str, tun_name: &str) -> usize {
     let wanted = parse_foreign_routes(show, tun_name);
     // Drop copies whose source route is gone. Read from our own table, where the
@@ -1389,7 +1338,6 @@ pub(super) fn mirror_foreign_routes(family: &str, show: &str, tun_name: &str) ->
 /// since they lead with the type instead of a destination. That is a deliberate
 /// gap and not the same failure: those destinations are ones the other VPN wants
 /// to fail, so tunnelling them costs a wrong answer rather than a lost route.
-#[cfg(target_os = "linux")]
 pub(super) fn parse_foreign_routes(show: &str, tun_name: &str) -> Vec<MirroredRoute> {
     // Group each route with the indented `nexthop` lines that belong to it.
     let mut groups: Vec<Vec<&str>> = Vec::new();
@@ -1500,7 +1448,6 @@ pub(super) fn parse_foreign_routes(show: &str, tun_name: &str) -> Vec<MirroredRo
 /// wanted set and so is "swept" with a `route del nexthop` that fails on every
 /// re-apply. Our own table holds mirrors of exactly the routes that parse feeds
 /// it, multipath included, so this is the same input read twice.
-#[cfg(target_os = "linux")]
 pub(super) fn parse_table_routes(show: &str) -> Vec<MirroredRoute> {
     show.lines()
         .filter(|line| !line.starts_with([' ', '\t']))
@@ -1570,7 +1517,6 @@ fn route_is_uplink(out: &str, destination: IpAddr) -> bool {
 
 /// `ip <args>` stdout, or `None` when it could not be run or failed. The read-only
 /// counterpart to [`run_ip`], which reports the failure instead.
-#[cfg(target_os = "linux")]
 pub(super) fn ip_output(args: &[&str]) -> Option<String> {
     let out = Command::new("ip").args(args).output().ok()?;
     out.status
@@ -1581,12 +1527,10 @@ pub(super) fn ip_output(args: &[&str]) -> Option<String> {
 /// nft script fragment that removes `table`, whether or not it exists: `delete
 /// table` alone fails when absent, so create it first. Prefixed to an install to
 /// make it a wholesale replace.
-#[cfg(target_os = "linux")]
 pub(super) fn drop_table(table: &str) -> String {
     format!("table inet {table}\ndelete table inet {table}\n")
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn nft_load(script: &str) -> Result<()> {
     use std::io::Write as _;
     use std::process::Stdio;
@@ -1618,12 +1562,10 @@ pub(super) fn nft_load(script: &str) -> Result<()> {
 /// `ip` reports it as `RTNETLINK answers: File exists` on stderr, which `run_ip`
 /// folds into its message. Matched on the errno text rather than the prefix,
 /// which differs between the `rule` and `route` subcommands.
-#[cfg(target_os = "linux")]
 pub(super) fn is_already_exists(e: &anyhow::Error) -> bool {
     e.to_string().contains("File exists")
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn run_ip(args: &[&str]) -> Result<()> {
     let out = Command::new("ip")
         .args(args)
@@ -1639,7 +1581,6 @@ pub(super) fn run_ip(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 fn read_ipv4_routes() -> Result<String> {
     ip_output(&["-4", "route", "show", "table", "all"])
         .context("read IPv4 routes before installing exit routing")
@@ -1647,7 +1588,6 @@ fn read_ipv4_routes() -> Result<String> {
 
 /// Do not take the gateway pool's route from another interface or VPN.
 /// `routes` is `ip -4 route show table all`.
-#[cfg(target_os = "linux")]
 fn ensure_ipv4_routes_available(routes: &str, tun_name: &str) -> Result<()> {
     // `ip route` puts a route type such as `unreachable` before the destination.
     let ours = |fields: &[&str]| fields.windows(2).any(|pair| pair == ["dev", tun_name]);

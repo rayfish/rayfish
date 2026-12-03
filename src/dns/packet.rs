@@ -9,6 +9,7 @@ use std::net::Ipv6Addr;
 use bytes::Bytes;
 
 use crate::firewall::PacketInfo;
+use crate::reject::{ipv6_checksum, wrap_ipv6};
 
 const IPV6_HEADER_LEN: usize = 40;
 const UDP_HEADER_LEN: usize = 8;
@@ -37,37 +38,20 @@ fn build_v6_reply(
     if dns_payload.len() > MAX_DNS_PAYLOAD {
         return None;
     }
-    let total = IPV6_HEADER_LEN + UDP_HEADER_LEN + dns_payload.len();
-    let mut p = vec![0u8; total];
-
-    // ---- IPv6 header ----
-    p[0] = 0x60; // version 6, traffic class 0
-    // flow label (1..4) left zero
     let payload_len = (UDP_HEADER_LEN + dns_payload.len()) as u16;
-    p[4..6].copy_from_slice(&payload_len.to_be_bytes());
-    p[6] = 17; // next header: UDP
-    p[7] = 64; // hop limit
-    p[8..24].copy_from_slice(&magic_ip.octets()); // src = magic IP (reply from)
-    p[24..40].copy_from_slice(&app_ip.octets()); // dst = the app
+    let mut seg = vec![0u8; UDP_HEADER_LEN + dns_payload.len()];
+    seg[0..2].copy_from_slice(&query.dst_port.to_be_bytes()); // src port = 53
+    seg[2..4].copy_from_slice(&query.src_port.to_be_bytes()); // dst = app's port
+    seg[4..6].copy_from_slice(&payload_len.to_be_bytes());
+    // checksum (6..8) zero while computing
+    seg[UDP_HEADER_LEN..].copy_from_slice(dns_payload);
 
-    // ---- UDP header ----
-    let udp_off = IPV6_HEADER_LEN;
-    p[udp_off..udp_off + 2].copy_from_slice(&query.dst_port.to_be_bytes()); // src port = 53
-    p[udp_off + 2..udp_off + 4].copy_from_slice(&query.src_port.to_be_bytes()); // dst = app's port
-    p[udp_off + 4..udp_off + 6].copy_from_slice(&payload_len.to_be_bytes());
-    // checksum (udp_off+6..+8) zero while computing
-    p[udp_off + UDP_HEADER_LEN..].copy_from_slice(dns_payload);
-
-    let udp_csum = udp_checksum(magic_ip, app_ip, &p[udp_off..]);
+    // src = magic IP (reply from), dst = the app
+    let udp_csum = ipv6_checksum(&magic_ip, &app_ip, 17, &seg);
     let udp_csum = if udp_csum == 0 { 0xffff } else { udp_csum };
-    p[udp_off + 6..udp_off + 8].copy_from_slice(&udp_csum.to_be_bytes());
+    seg[6..8].copy_from_slice(&udp_csum.to_be_bytes());
 
-    Some(Bytes::from(p))
-}
-
-/// UDP checksum over the IPv6 pseudo-header + UDP header + payload.
-fn udp_checksum(src: Ipv6Addr, dst: Ipv6Addr, udp_segment: &[u8]) -> u16 {
-    transport_checksum(src, dst, 17, udp_segment)
+    Some(wrap_ipv6(magic_ip, app_ip, 17, &seg))
 }
 
 /// Answer reachability probes to the resolver without looking for a mesh peer.
@@ -90,46 +74,16 @@ pub(crate) fn build_echo_reply(packet: &[u8], query: &PacketInfo) -> Option<Byte
         || echo[0] != 128
         || echo[1] != 0
         || IPV6_HEADER_LEN.checked_add(echo.len())? > MTU
-        || transport_checksum(app, super::MAGIC_DNS_V6, 58, echo) != 0
+        || ipv6_checksum(&app, &super::MAGIC_DNS_V6, 58, echo) != 0
     {
         return None;
     }
-    let mut reply = vec![0; IPV6_HEADER_LEN + echo.len()];
-    reply[0] = 0x60;
-    reply[4..6].copy_from_slice(&u16::try_from(echo.len()).ok()?.to_be_bytes());
-    reply[6] = 58;
-    reply[7] = 64;
-    reply[8..24].copy_from_slice(&super::MAGIC_DNS_V6.octets());
-    reply[24..40].copy_from_slice(&app.octets());
-    reply[40..].copy_from_slice(echo);
-    reply[40] = 129;
-    reply[42..44].fill(0);
-    let checksum = transport_checksum(super::MAGIC_DNS_V6, app, 58, &reply[40..]);
-    reply[42..44].copy_from_slice(&checksum.to_be_bytes());
-    Some(Bytes::from(reply))
-}
-
-fn transport_checksum(src: Ipv6Addr, dst: Ipv6Addr, protocol: u8, payload: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
-    for ip in [src, dst] {
-        for segment in ip.segments() {
-            sum += segment as u32;
-        }
-    }
-    sum += u32::from(protocol);
-    sum += payload.len() as u32;
-    let mut i = 0;
-    while i + 1 < payload.len() {
-        sum += u16::from_be_bytes([payload[i], payload[i + 1]]) as u32;
-        i += 2;
-    }
-    if i < payload.len() {
-        sum += (payload[i] as u32) << 8;
-    }
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
+    let mut msg = echo.to_vec();
+    msg[0] = 129;
+    msg[2..4].fill(0);
+    let checksum = ipv6_checksum(&super::MAGIC_DNS_V6, &app, 58, &msg);
+    msg[2..4].copy_from_slice(&checksum.to_be_bytes());
+    Some(wrap_ipv6(super::MAGIC_DNS_V6, app, 58, &msg))
 }
 
 #[cfg(test)]
@@ -155,7 +109,7 @@ mod tests {
         }
         packet[offset] = 128;
         packet[offset + 4..].copy_from_slice(b"\x12\x34\x00\x01probe");
-        let checksum = transport_checksum(source, MAGIC_DNS_V6, 58, &packet[offset..]);
+        let checksum = ipv6_checksum(&source, &MAGIC_DNS_V6, 58, &packet[offset..]);
         packet[offset + 2..offset + 4].copy_from_slice(&checksum.to_be_bytes());
         packet
     }
@@ -175,7 +129,7 @@ mod tests {
             let IpAddr::V6(app) = info.src_ip else {
                 panic!("IPv6 fixture");
             };
-            assert_eq!(transport_checksum(MAGIC_DNS_V6, app, 58, &reply[40..]), 0);
+            assert_eq!(ipv6_checksum(&MAGIC_DNS_V6, &app, 58, &reply[40..]), 0);
         }
     }
 
@@ -196,7 +150,7 @@ mod tests {
             other[40] = kind;
             other[41] = code;
             other[42..44].fill(0);
-            let checksum = transport_checksum(app, MAGIC_DNS_V6, 58, &other[40..]);
+            let checksum = ipv6_checksum(&app, &MAGIC_DNS_V6, 58, &other[40..]);
             other[42..44].copy_from_slice(&checksum.to_be_bytes());
             let other_info = crate::firewall::parse_packet_info(&other).unwrap();
             assert!(build_echo_reply(&other, &other_info).is_none());
@@ -255,7 +209,10 @@ mod tests {
         // Recomputing over the received segment must come out zero: the sum of
         // the pseudo-header and a segment carrying a correct checksum folds to
         // 0xffff, which the routine complements to 0.
-        assert_eq!(udp_checksum(MAGIC_DNS_V6, app, &pkt[IPV6_HEADER_LEN..]), 0);
+        assert_eq!(
+            ipv6_checksum(&MAGIC_DNS_V6, &app, 17, &pkt[IPV6_HEADER_LEN..]),
+            0
+        );
     }
 
     #[test]

@@ -77,28 +77,7 @@ pub fn build_packet_too_big(packet: &[u8], info: &PacketInfo, mtu: u16) -> Optio
     if is_multicast_or_unspecified(info.src_ip) || is_icmp_error(info) {
         return None;
     }
-    match (info.dst_ip, info.src_ip) {
-        (IpAddr::V4(src), IpAddr::V4(dst)) => {
-            let quote_len = (info.transport_offset + 8).min(packet.len());
-            let mut msg = build_icmp_message(3, 4, &packet[..quote_len]);
-            // RFC 1191: the low 16 bits of the "unused" word carry the next-hop MTU.
-            msg[6..8].copy_from_slice(&mtu.to_be_bytes());
-            let csum = icmpv4_checksum(&msg);
-            msg[2..4].copy_from_slice(&csum.to_be_bytes());
-            Some(wrap_ipv4(src, dst, PROTO_ICMPV4, &msg))
-        }
-        (IpAddr::V6(src), IpAddr::V6(dst)) => {
-            let budget = MTU - IPV6_HEADER_LEN - ICMP_HEADER_LEN;
-            let quote_len = packet.len().min(budget);
-            let mut msg = build_icmp_message(2, 0, &packet[..quote_len]);
-            // RFC 4443: the 32-bit field after the checksum carries the MTU.
-            msg[4..8].copy_from_slice(&(mtu as u32).to_be_bytes());
-            let csum = icmpv6_checksum(&src, &dst, &msg);
-            msg[2..4].copy_from_slice(&csum.to_be_bytes());
-            Some(wrap_ipv6(src, dst, PROTO_ICMPV6, &msg))
-        }
-        _ => None,
-    }
+    icmp_error(packet, info, (3, 4), (2, 0), Some(mtu))
 }
 
 /// IPv4 link-local broadcast, any multicast, or the unspecified address: never a
@@ -188,7 +167,7 @@ pub(crate) fn build_tcp_rst(packet: &[u8], info: &PacketInfo) -> Option<Bytes> {
             Some(wrap_ipv4(src, dst, PROTO_TCP, &seg))
         }
         (IpAddr::V6(src), IpAddr::V6(dst)) => {
-            let csum = tcp_checksum_v6(&src, &dst, &seg);
+            let csum = ipv6_checksum(&src, &dst, PROTO_TCP, &seg);
             seg[16..18].copy_from_slice(&csum.to_be_bytes());
             Some(wrap_ipv6(src, dst, PROTO_TCP, &seg))
         }
@@ -205,12 +184,30 @@ pub(crate) fn build_tcp_rst(packet: &[u8], info: &PacketInfo) -> Option<Bytes> {
 /// gets "administratively prohibited / filtered".
 fn build_icmp_unreachable(packet: &[u8], info: &PacketInfo) -> Option<Bytes> {
     let udp = info.protocol == 17;
+    // v4: port-unreach / admin-filtered. v6: port-unreach / admin-prohibited.
+    let v4 = (3, if udp { 3 } else { 13 });
+    let v6 = (1, if udp { 4 } else { 1 });
+    icmp_error(packet, info, v4, v6, None)
+}
+
+/// Build an ICMP(v6) error `(type, code)` for the family of `info`, quoting the
+/// offending packet and addressed back to its source. `mtu` fills the MTU field
+/// (v4 next-hop MTU, RFC 1191; v6 32-bit MTU, RFC 4443).
+fn icmp_error(
+    packet: &[u8],
+    info: &PacketInfo,
+    v4: (u8, u8),
+    v6: (u8, u8),
+    mtu: Option<u16>,
+) -> Option<Bytes> {
     match (info.dst_ip, info.src_ip) {
         (IpAddr::V4(src), IpAddr::V4(dst)) => {
             // Quote the original IP header + 8 bytes (RFC 792).
             let quote_len = (info.transport_offset + 8).min(packet.len());
-            let code = if udp { 3 } else { 13 }; // port-unreach / admin-filtered
-            let mut msg = build_icmp_message(3, code, &packet[..quote_len]);
+            let mut msg = build_icmp_message(v4.0, v4.1, &packet[..quote_len]);
+            if let Some(mtu) = mtu {
+                msg[6..8].copy_from_slice(&mtu.to_be_bytes());
+            }
             let csum = icmpv4_checksum(&msg);
             msg[2..4].copy_from_slice(&csum.to_be_bytes());
             Some(wrap_ipv4(src, dst, PROTO_ICMPV4, &msg))
@@ -219,9 +216,11 @@ fn build_icmp_unreachable(packet: &[u8], info: &PacketInfo) -> Option<Bytes> {
             // RFC 4443: quote as much of the packet as fits the min MTU.
             let budget = MTU - IPV6_HEADER_LEN - ICMP_HEADER_LEN;
             let quote_len = packet.len().min(budget);
-            let code = if udp { 4 } else { 1 }; // port-unreach / admin-prohibited
-            let mut msg = build_icmp_message(1, code, &packet[..quote_len]);
-            let csum = icmpv6_checksum(&src, &dst, &msg);
+            let mut msg = build_icmp_message(v6.0, v6.1, &packet[..quote_len]);
+            if let Some(mtu) = mtu {
+                msg[4..8].copy_from_slice(&u32::from(mtu).to_be_bytes());
+            }
+            let csum = ipv6_checksum(&src, &dst, PROTO_ICMPV6, &msg);
             msg[2..4].copy_from_slice(&csum.to_be_bytes());
             Some(wrap_ipv6(src, dst, PROTO_ICMPV6, &msg))
         }
@@ -260,7 +259,7 @@ fn wrap_ipv4(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, payload: &[u8]) -> Bytes {
     Bytes::from(p)
 }
 
-fn wrap_ipv6(src: Ipv6Addr, dst: Ipv6Addr, next_header: u8, payload: &[u8]) -> Bytes {
+pub(crate) fn wrap_ipv6(src: Ipv6Addr, dst: Ipv6Addr, next_header: u8, payload: &[u8]) -> Bytes {
     let total = IPV6_HEADER_LEN + payload.len();
     let mut p = vec![0u8; total];
     p[0] = 0x60; // version 6
@@ -311,17 +310,14 @@ fn tcp_checksum_v4(src: &Ipv4Addr, dst: &Ipv4Addr, seg: &[u8]) -> u16 {
     fold(sum)
 }
 
-fn tcp_checksum_v6(src: &Ipv6Addr, dst: &Ipv6Addr, seg: &[u8]) -> u16 {
-    icmpv6_like_checksum(src, dst, PROTO_TCP, seg)
-}
-
-fn icmpv6_checksum(src: &Ipv6Addr, dst: &Ipv6Addr, msg: &[u8]) -> u16 {
-    icmpv6_like_checksum(src, dst, PROTO_ICMPV6, msg)
-}
-
-/// IPv6 pseudo-header checksum (shared by TCP and ICMPv6): src, dst, upper-layer
-/// length, next header, then the payload.
-fn icmpv6_like_checksum(src: &Ipv6Addr, dst: &Ipv6Addr, next_header: u8, payload: &[u8]) -> u16 {
+/// IPv6 pseudo-header checksum (shared by TCP, UDP and ICMPv6): src, dst,
+/// upper-layer length, next header, then the payload.
+pub(crate) fn ipv6_checksum(
+    src: &Ipv6Addr,
+    dst: &Ipv6Addr,
+    next_header: u8,
+    payload: &[u8],
+) -> u16 {
     let mut sum = checksum_words(&src.octets()) + checksum_words(&dst.octets());
     sum += payload.len() as u32;
     sum += next_header as u32;
@@ -337,11 +333,7 @@ mod tests {
     /// A full 16-bit ones-complement sum over a header should fold to 0xffff when
     /// the embedded checksum is correct.
     fn checksum_ok(bytes: &[u8]) -> bool {
-        let mut sum = checksum_words(bytes);
-        while sum >> 16 != 0 {
-            sum = (sum & 0xffff) + (sum >> 16);
-        }
-        sum as u16 == 0xffff
+        fold(checksum_words(bytes)) == 0
     }
 
     fn tcp_v4(flags: u8, seq: u32, ack: u32) -> Vec<u8> {
@@ -387,10 +379,7 @@ mod tests {
         let seg = &reply[IPV4_HEADER_LEN..];
         let mut sum = checksum_words(&s.octets()) + checksum_words(&d.octets());
         sum += PROTO_TCP as u32 + seg.len() as u32 + checksum_words(seg);
-        while sum >> 16 != 0 {
-            sum = (sum & 0xffff) + (sum >> 16);
-        }
-        assert_eq!(sum as u16, 0xffff);
+        assert_eq!(fold(sum), 0);
     }
 
     #[test]
@@ -529,12 +518,7 @@ mod tests {
             panic!("v6");
         };
         let msg = &reply[IPV6_HEADER_LEN..];
-        let mut sum = checksum_words(&s.octets()) + checksum_words(&d.octets());
-        sum += msg.len() as u32 + PROTO_ICMPV6 as u32 + checksum_words(msg);
-        while sum >> 16 != 0 {
-            sum = (sum & 0xffff) + (sum >> 16);
-        }
-        assert_eq!(sum as u16, 0xffff);
+        assert_eq!(ipv6_checksum(&s, &d, PROTO_ICMPV6, msg), 0);
     }
 
     #[test]
@@ -566,14 +550,7 @@ mod tests {
         };
         let seg = &reply[IPV6_HEADER_LEN..];
         // recomputing with the embedded checksum in place should yield 0
-        let mut sum = checksum_words(&s.octets()) + checksum_words(&d.octets());
-        sum += PROTO_TCP as u32;
-        sum += seg.len() as u32;
-        sum += checksum_words(seg);
-        while sum >> 16 != 0 {
-            sum = (sum & 0xffff) + (sum >> 16);
-        }
-        assert_eq!(sum as u16, 0xffff);
+        assert_eq!(ipv6_checksum(&s, &d, PROTO_TCP, seg), 0);
     }
     #[test]
     fn tcp_v6_rst_reads_tcp_past_a_hop_by_hop_header() {
