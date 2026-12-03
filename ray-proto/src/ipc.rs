@@ -2209,6 +2209,12 @@ pub async fn recv_with_fds(stream: &UnixStream) -> Result<(IpcMessage, Vec<Owned
 mod tests {
     use super::*;
 
+    /// Encode as the IPC codec does (named maps) and decode again.
+    fn roundtrip(msg: &IpcMessage) -> IpcMessage {
+        let bytes = rmp_serde::to_vec_named(msg).unwrap();
+        rmp_serde::from_slice(&bytes).unwrap()
+    }
+
     #[cfg(unix)]
     #[test]
     fn connect_errors_name_the_ray_binary_and_tell_refusal_apart() {
@@ -2262,8 +2268,7 @@ mod tests {
             hostname: None,
             transport: None,
         };
-        let bytes = rmp_serde::to_vec_named(&req).unwrap();
-        let decoded: IpcMessage = rmp_serde::from_slice(&bytes).unwrap();
+        let decoded = roundtrip(&req);
         match decoded {
             IpcMessage::Create { mode, .. } => {
                 assert_eq!(mode, GroupMode::Open);
@@ -2285,8 +2290,7 @@ mod tests {
                 done: true,
             },
         ] {
-            let bytes = rmp_serde::to_vec_named(&request).unwrap();
-            let decoded: IpcMessage = rmp_serde::from_slice(&bytes).unwrap();
+            let decoded = roundtrip(&request);
             assert!(matches!(
                 decoded,
                 IpcMessage::SendFileBegin { .. } | IpcMessage::SendFileChunk { .. }
@@ -2426,8 +2430,7 @@ mod tests {
             },
             IpcMessage::ExitNodeStatus { network: None },
         ] {
-            let bytes = rmp_serde::to_vec_named(&req).unwrap();
-            let decoded: IpcMessage = rmp_serde::from_slice(&bytes).unwrap();
+            let decoded = roundtrip(&req);
             assert_eq!(format!("{req:?}"), format!("{decoded:?}"));
         }
     }
@@ -2448,8 +2451,7 @@ mod tests {
                 tunnel_v6: true,
             }],
         };
-        let bytes = rmp_serde::to_vec_named(&resp).unwrap();
-        let decoded: IpcMessage = rmp_serde::from_slice(&bytes).unwrap();
+        let decoded = roundtrip(&resp);
         match decoded {
             IpcMessage::ExitNodeState { networks } => {
                 assert_eq!(networks.len(), 1);
@@ -2591,8 +2593,7 @@ mod tests {
                 connected: false,
             },
         ] {
-            let bytes = rmp_serde::to_vec_named(&msg).unwrap();
-            let decoded: IpcMessage = rmp_serde::from_slice(&bytes).unwrap();
+            let decoded = roundtrip(&msg);
             assert_eq!(format!("{msg:?}"), format!("{decoded:?}"));
         }
     }
@@ -2605,8 +2606,7 @@ mod tests {
             network_key: key,
             my_ipv6: Ipv6Addr::new(0x0200, 0, 0, 0, 0, 0, 0, 5),
         };
-        let bytes = rmp_serde::to_vec_named(&resp).unwrap();
-        let decoded: IpcMessage = rmp_serde::from_slice(&bytes).unwrap();
+        let decoded = roundtrip(&resp);
         match decoded {
             IpcMessage::Created {
                 name,
@@ -2644,8 +2644,7 @@ mod tests {
             since: Some(Duration::from_secs(9000)),
             follow: true,
         };
-        let bytes = rmp_serde::to_vec_named(&req).unwrap();
-        let decoded: IpcMessage = rmp_serde::from_slice(&bytes).unwrap();
+        let decoded = roundtrip(&req);
         match decoded {
             IpcMessage::Logs { since, follow } => {
                 assert_eq!(since, Some(Duration::from_secs(9000)));
@@ -2685,8 +2684,7 @@ mod tests {
         };
         // The IPC codec uses `to_vec_named`; positional encoding can't survive a
         // `skip_serializing_if` field followed by another field.
-        let bytes = rmp_serde::to_vec_named(&req).unwrap();
-        let decoded: IpcMessage = rmp_serde::from_slice(&bytes).unwrap();
+        let decoded = roundtrip(&req);
         match decoded {
             IpcMessage::InviteCreate {
                 network,
@@ -2720,8 +2718,7 @@ mod tests {
             auto_accept_firewall: true,
             auto_accept_files: true,
         };
-        let bytes = rmp_serde::to_vec_named(&request).unwrap();
-        let decoded: IpcMessage = rmp_serde::from_slice(&bytes).unwrap();
+        let decoded = roundtrip(&request);
         match decoded {
             IpcMessage::DelegatedJoin {
                 machine,
@@ -2780,8 +2777,7 @@ mod tests {
                 reusable: false,
             }],
         };
-        let bytes = rmp_serde::to_vec_named(&resp).unwrap();
-        let decoded: IpcMessage = rmp_serde::from_slice(&bytes).unwrap();
+        let decoded = roundtrip(&resp);
         match decoded {
             IpcMessage::InviteListResponse { invites } => {
                 assert_eq!(invites.len(), 1);
@@ -2825,8 +2821,7 @@ mod tests {
             peer: "peerabc".to_string(),
             hostname: Some("laptop".to_string()),
         };
-        let bytes = rmp_serde::to_vec_named(&req).unwrap();
-        let decoded: IpcMessage = rmp_serde::from_slice(&bytes).unwrap();
+        let decoded = roundtrip(&req);
         match decoded {
             IpcMessage::Connect { peer, hostname } => {
                 assert_eq!(peer, "peerabc");
@@ -2866,15 +2861,13 @@ mod tests {
                 key: None,
             },
         ] {
-            let bytes = rmp_serde::to_vec_named(&msg).unwrap();
-            let _: IpcMessage = rmp_serde::from_slice(&bytes).unwrap();
+            roundtrip(&msg);
         }
 
         let resp = IpcMessage::ConfigValues {
             rows: vec![("auto-update".to_string(), "off".to_string())],
         };
-        let bytes = rmp_serde::to_vec_named(&resp).unwrap();
-        match rmp_serde::from_slice::<IpcMessage>(&bytes).unwrap() {
+        match roundtrip(&resp) {
             IpcMessage::ConfigValues { rows } => {
                 assert_eq!(rows, vec![("auto-update".to_string(), "off".to_string())]);
             }
@@ -3043,8 +3036,7 @@ mod tests {
             }],
             mdns_enabled: true,
         };
-        let bytes = rmp_serde::to_vec_named(&resp).unwrap();
-        match rmp_serde::from_slice::<IpcMessage>(&bytes).unwrap() {
+        match roundtrip(&resp) {
             IpcMessage::LanPeersList {
                 peers,
                 mdns_enabled,
