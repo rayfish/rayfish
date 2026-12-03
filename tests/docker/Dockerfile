@@ -13,8 +13,8 @@ FROM ubuntu:22.04
 # rsync: `just scp`. python3: the TCP/UDP probes. procps: `pkill`, used to stop
 #   those probes (without it, listeners leak between steps).
 # iproute2: `ip link` from the daemon, `ss` from the dns scenario.
-RUN apt-get update \
-    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+RUN apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update \
+    && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends \
         systemd systemd-sysv dbus \
         openssh-server openssh-client \
         rsync python3 procps iproute2 iputils-ping \

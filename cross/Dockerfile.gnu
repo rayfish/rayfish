@@ -6,6 +6,6 @@
 # no OpenSSL/aws-lc), so a plain toolchain image is all cross needs.
 FROM ubuntu:22.04
 
-RUN apt-get update \
- && apt-get install -y --no-install-recommends build-essential ca-certificates \
+RUN apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update \
+ && apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends build-essential ca-certificates \
  && rm -rf /var/lib/apt/lists/*

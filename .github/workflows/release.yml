@@ -138,7 +138,7 @@ jobs:
       # musl-gcc, needed for ring's C stubs when linking the static musl target.
       - name: Install musl tools
         if: contains(matrix.target, 'musl')
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
+        run: sudo apt-get -o Acquire::Retries=5 update && sudo apt-get -o Acquire::Retries=5 install -y musl-tools
 
       # Per-target key: the two macOS targets share a runner, so a single
       # shared-key would make them overwrite each other's target dir cache.
@@ -336,10 +336,8 @@ jobs:
 
   android:
     needs: create-release
-    # 24.04 (glibc 2.39): the prebuilt cargo-ndk from install-action is linked
-    # against glibc 2.39 and won't load on 22.04 (glibc 2.35). Safe here because
-    # this job's output is Android-target (bionic .so + APK), so the host glibc
-    # never becomes an end-user floor the way it does for the desktop binaries.
+    # Output is Android-target (bionic .so + APK), so the host glibc never
+    # becomes an end-user floor the way it does for the desktop binaries.
     runs-on: ${{ vars.BOAT_BUILDS_ENABLED == 'true' && 'boat-large' || 'ubuntu-24.04' }}
     permissions:
       contents: write
@@ -380,12 +378,10 @@ jobs:
           path: ${{ env.ANDROID_SDK_ROOT }}/ndk/27.2.12479018
           key: android-ndk-27.2.12479018
 
-      # Prebuilt binary via install-action instead of `cargo install`, which
-      # would compile cargo-ndk from source on every run.
+      # Pinned prebuilt binary instead of `cargo install`, which would compile
+      # cargo-ndk from source on every cold run.
       - name: Install cargo-ndk
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-ndk
+        run: bash scripts/install-cargo-ndk.sh
 
       - name: Install NDK
         run: |

@@ -123,6 +123,18 @@ jobs:
             sleep $((attempt * 10))
           done
 
+      - name: Build E2E binary
+        run: |
+          for attempt in 1 2 3; do
+            if just cross; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            sleep $((attempt * 10))
+          done
+
       - name: "E2E: closed-net"
         run: bash tests/e2e.sh closed-net run
 
@@ -267,9 +279,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Install cargo-ndk
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-ndk
+        run: bash scripts/install-cargo-ndk.sh
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4

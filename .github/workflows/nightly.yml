@@ -104,7 +104,7 @@ jobs:
       # musl-gcc, needed for ring's C stubs when linking the static musl target.
       - name: Install musl tools
         if: contains(matrix.target, 'musl')
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
+        run: sudo apt-get -o Acquire::Retries=5 update && sudo apt-get -o Acquire::Retries=5 install -y musl-tools
 
       # Per-target key, matching release.yml (which is also what lets the two
       # workflows share one cache per target). rust-cache's key carries the
