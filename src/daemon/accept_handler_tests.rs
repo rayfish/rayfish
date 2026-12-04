@@ -2868,6 +2868,183 @@ async fn demux_handles_frames_for_different_networks_side_by_side() {
     blob_store.shutdown().await.unwrap();
 }
 
+/// One coordinator serving two networks, with `device` revoked (`ray unpair`)
+/// on `net-a` only. The device then speaks to the coordinator on `net-b`, which
+/// has not heard about the revocation.
+struct RevokedElsewhere {
+    _env: TestConfigDir,
+    coord_ep: Endpoint,
+    device_ep: Endpoint,
+    store: FsStore,
+    registry: Arc<NetworkRegistry>,
+    state_b: SharedNetworkState,
+    net_b: EndpointId,
+    user: EndpointId,
+    cert: control::DeviceCert,
+    accept: tokio::task::JoinHandle<()>,
+}
+
+impl RevokedElsewhere {
+    async fn start(seated_on_b: bool) -> Self {
+        use iroh::address_lookup::memory::MemoryLookup;
+
+        let env = TestConfigDir::new();
+        let alpn = transport::mesh_alpn();
+        let coord_ep = loopback_endpoint_on(MemoryLookup::new(), vec![alpn.clone()]).await;
+        let device_ep = loopback_endpoint_on(MemoryLookup::new(), vec![alpn]).await;
+        let store = FsStore::load(env.dir.path().join("blobs")).await.unwrap();
+        let registry = sample_registry(
+            coord_ep.clone(),
+            IrohIdentityProvider::new(coord_ep.id()),
+            store.clone(),
+        );
+        let user_secret = SecretKey::from_bytes(&[7u8; 32]);
+        let user = user_secret.public();
+        let cert = control::DeviceCert::create(&user_secret, &device_ep.id(), 1);
+
+        let state_a = make_network_state();
+        let net_a = state_a.read().unwrap().network_public_key;
+        state_a
+            .write()
+            .unwrap()
+            .group
+            .nullifiers
+            .insert(device_ep.id());
+        let state_b = make_network_state();
+        let net_b = SecretKey::from_bytes(&[3u8; 32]).public();
+        {
+            let mut s = state_b.write().unwrap();
+            s.network_public_key = net_b;
+            s.network_name = Some("net-b".to_string());
+            if seated_on_b {
+                s.group.members.add(seated(device_ep.id()));
+            }
+        }
+        for (name, key, state) in [("net-a", net_a, &state_a), ("net-b", net_b, &state_b)] {
+            registry.networks.insert(
+                name.into(),
+                NetworkHandle {
+                    name: name.into(),
+                    network_key: key,
+                    role: NetworkRole::Coordinator,
+                    state: Arc::clone(state),
+                    dht_notify: None,
+                    cancel: CancellationToken::new(),
+                    tasks: Vec::new(),
+                    invite_lock: Arc::new(AsyncMutex::new(())),
+                    incompatible: None,
+                },
+            );
+        }
+        let accept = serve_coordinator(
+            &coord_ep,
+            &registry,
+            vec![
+                ServedNetwork {
+                    key: net_a,
+                    name: "net-a",
+                    state: state_a,
+                },
+                ServedNetwork {
+                    key: net_b,
+                    name: "net-b",
+                    state: Arc::clone(&state_b),
+                },
+            ],
+        );
+        Self {
+            _env: env,
+            coord_ep,
+            device_ep,
+            store,
+            registry,
+            state_b,
+            net_b,
+            user,
+            cert,
+            accept,
+        }
+    }
+
+    /// Send `msg` on `net-b` and return the coordinator's reply.
+    async fn ask_b(&self, msg: &ControlMsg) -> ControlMsg {
+        let conn = self
+            .device_ep
+            .connect(self.coord_ep.addr(), &transport::mesh_alpn())
+            .await
+            .unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        control::send_msg(&mut send, Some(self.net_b), msg)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), control::recv_msg(&mut recv))
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn stop(self) {
+        self.accept.abort();
+        self.device_ep.close().await;
+        self.coord_ep.close().await;
+        self.store.shutdown().await.unwrap();
+    }
+}
+
+/// A device revoked on one network must not earn its user binding back by
+/// joining another network on the same coordinator: the binding is daemon-wide.
+#[tokio::test]
+async fn a_join_cannot_reuse_a_cert_revoked_on_another_network() {
+    let fx = RevokedElsewhere::start(false).await;
+    let reply = fx
+        .ask_b(&ControlMsg::JoinRequest {
+            invite_secret: None,
+            hostname: Some("revoked-device".into()),
+            device_cert: Some(fx.cert.clone()),
+        })
+        .await;
+    assert!(matches!(reply, ControlMsg::JoinDenied { .. }), "{reply:?}");
+    let device = fx.device_ep.id();
+    assert_ne!(fx.registry.device_user_map.resolve(&device), fx.user);
+    fx.stop().await;
+}
+
+/// The coordinator's hello path drops the binding of a device revoked on any
+/// network, as the member path (`check_hello_identity`) already does.
+#[tokio::test]
+async fn a_hello_cannot_reuse_a_cert_revoked_on_another_network() {
+    let fx = RevokedElsewhere::start(true).await;
+    let device = fx.device_ep.id();
+    // The binding the device held before it was revoked. The coordinator
+    // replies Welcome before it settles the binding, so wait for it to go.
+    fx.registry.device_user_map.insert(device, fx.user);
+    let reply = fx
+        .ask_b(&ControlMsg::MeshHello {
+            identity: device,
+            hostname: None,
+            device_cert: Some(fx.cert.clone()),
+        })
+        .await;
+    assert!(matches!(reply, ControlMsg::Welcome { .. }), "{reply:?}");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fx.registry.device_user_map.resolve(&device) == fx.user {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the revoked binding is dropped");
+    let member = fx
+        .state_b
+        .read()
+        .unwrap()
+        .group
+        .members
+        .get(&device)
+        .cloned();
+    assert_eq!(member.and_then(|m| m.user_identity), None);
+    fx.stop().await;
+}
+
 #[test]
 fn holds_key_implies_coordinator_role() {
     assert_eq!(role_for_key_holder(true), NetworkRole::Coordinator);

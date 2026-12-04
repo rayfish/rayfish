@@ -327,6 +327,21 @@ fn restore_displaced_member(
 }
 
 impl CoordinatorAcceptState {
+    /// Whether `device_key` was nullified (`ray unpair`) on this network or on
+    /// any other network this node runs. The user binding a cert earns is
+    /// daemon-wide, so a revocation this network has not heard about yet still
+    /// counts.
+    fn is_revoked(&self, device_key: &EndpointId) -> bool {
+        let here = self
+            .state
+            .read()
+            .unwrap()
+            .group
+            .nullifiers
+            .contains(device_key);
+        here || self.registry.is_nullified_anywhere(device_key)
+    }
+
     /// Durably commit the current roster snapshot and notify the DHT publisher.
     async fn commit_snapshot(&self) -> bool {
         commit_current_snapshot(
@@ -444,18 +459,11 @@ impl CoordinatorAcceptState {
                     .await;
                 return None;
             }
-            // Reject a cert nullified on this network (`ray unpair`). This one check
-            // covers every admission branch below: owner auto-admit, invite,
+            // Reject a revoked cert (see `is_revoked`). This one check covers
+            // every admission branch below: owner auto-admit, invite,
             // live-approved, and open. A nullified device key is refused; every
             // other device is admitted unchanged (no fleet rotation).
-            if self
-                .state
-                .read()
-                .unwrap()
-                .group
-                .nullifiers
-                .contains(&cert.device_key)
-            {
+            if self.is_revoked(&cert.device_key) {
                 self.deny(
                     conn,
                     send,
@@ -727,17 +735,10 @@ impl CoordinatorAcceptState {
         }
 
         // A known independent member can return without a certificate after
-        // unpairing. Clear its old user binding and publish the change.
+        // unpairing. Clear its old user binding and publish the change. A
+        // revoked cert (see `is_revoked`) earns nothing.
         let verified_cert = device_cert.filter(|cert| {
-            cert.verify()
-                && cert.device_key == remote_id
-                && !self
-                    .state
-                    .read()
-                    .unwrap()
-                    .group
-                    .nullifiers
-                    .contains(&cert.device_key)
+            cert.verify() && cert.device_key == remote_id && !self.is_revoked(&cert.device_key)
         });
         let user_identity = verified_cert.as_ref().map(|cert| cert.user_identity);
         let cert_changed = {
@@ -1602,7 +1603,7 @@ impl MemberAcceptState {
         } else {
             self.registry.device_user_map.remove(&transport_id);
         }
-        // A cert that earned no binding (revoked on this network) is not written
+        // A cert that earned no binding (revoked on any network) is not written
         // to the roster either, matching the coordinator's `handle_member_hello`.
         let device_cert = binding.and(device_cert);
         let (is_member, is_approved) = {
