@@ -183,6 +183,8 @@ pub struct GhRelease {
 /// CryptoProvider; install ring (already in the tree via iroh) before building.
 /// `install_default` errors only if one is already set (harmless, so ignore it).
 pub fn build_http_client() -> Result<Client> {
+    // rustls deprecates ring (no post-quantum key exchange), but iroh uses it too.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     Client::builder()
         .user_agent(concat!("ray/", env!("CARGO_PKG_VERSION")))

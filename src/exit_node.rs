@@ -41,7 +41,7 @@ use std::{
 use anyhow::{Context as _, Result};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use iroh::EndpointId;
-use iroh::endpoint::SocketConfigurator;
+use iroh::endpoint::{ConfigureSocket, SocketTarget};
 use smol_str::SmolStr;
 use socket2::{Domain, SockRef};
 
@@ -97,8 +97,16 @@ pub fn full_tunnel_active() -> bool {
 /// dead interface.
 pub struct LoopPrevention;
 
-impl SocketConfigurator for LoopPrevention {
-    fn configure(&self, sock: SockRef<'_>, domain: Domain) -> std::io::Result<()> {
+impl LoopPrevention {
+    /// The hook for `Endpoint::builder().configure_socket`.
+    pub(crate) fn hook() -> ConfigureSocket {
+        Arc::new(|socket, target| {
+            let (SocketTarget::UdpBind(addr) | SocketTarget::RelayConnect(addr)) = target;
+            LoopPrevention.configure(SockRef::from(&socket), Domain::for_address(addr))
+        })
+    }
+
+    pub(crate) fn configure(&self, sock: SockRef<'_>, domain: Domain) -> std::io::Result<()> {
         #[cfg(target_os = "linux")]
         {
             let _ = domain;

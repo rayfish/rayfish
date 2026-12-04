@@ -21,7 +21,7 @@ use iroh::{
     endpoint::presets,
     endpoint::{
         BindOpts, Builder, DefaultNetworkMonitor, NetworkChange, NetworkMonitor, NetworkState,
-        QuicTransportConfig, SocketConfigurator,
+        QuicTransportConfig,
     },
 };
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
@@ -481,7 +481,7 @@ async fn bind_endpoint(cfg: &BindConfig<'_>, port: u16) -> Result<Endpoint> {
     // (the underlay UDP sockets and the relay connection) off the default route that
     // `ray up` points into the TUN, instead of looping the transport back through the
     // tunnel it is carrying. See `exit_node::LoopPrevention`.
-    builder = builder.configure_socket(LoopPrevention);
+    builder = builder.configure_socket(LoopPrevention::hook());
 
     // Override the N0 preset's relay / discovery defaults when configured.
     if let Some(mode) = build_relay_mode(relay)? {
@@ -784,13 +784,9 @@ fn quic_transport_config_with_window(
         // high-latency paths without opening extra streams to gain credit.
         .stream_receive_window(STREAM_RECEIVE_WINDOW.into())
         .receive_window(CONNECTION_RECEIVE_WINDOW.into())
-        // There are no competing data streams of equal priority, so disable
-        // round-robin fairness scheduling. This removes overhead from the few
-        // reliable control streams; DATAGRAM frames are scheduled separately.
-        .send_fairness(false)
         // Linux before 6.11 refuses GSO sends when the NIC lacks TX checksum
         // offload. noq-udp then drops the socket to one datagram per send, and
-        // the patched iroh reads that limit on every transmit, so open
+        // iroh reads that limit on every transmit, so open
         // connections fall back too (n0-computer/iroh#4555).
         .enable_segmentation_offload(mesh_offload)
         // When this bounded queue fills, noQ discards older datagrams rather

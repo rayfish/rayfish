@@ -20,8 +20,8 @@ use socket2::{Domain, SockRef};
 use tokio::net::{TcpSocket, UdpSocket};
 use tokio::time::timeout;
 
+use super::LoopPrevention;
 use super::dns_socket::{UnderlayTcp, UnderlayUdp};
-use super::{LoopPrevention, SocketConfigurator};
 
 #[derive(Clone, Default)]
 struct UnderlayRuntime(TokioRuntimeProvider);

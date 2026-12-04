@@ -167,7 +167,9 @@ pub(crate) async fn cmd_update(
     // reqwest is built with `rustls-no-provider`, so it relies on a process-level
     // default CryptoProvider. Install ring (already in the tree via iroh) before
     // building the client. `install_default` errors only if one is already set
-    // (harmless here), so ignore it.
+    // (harmless here), so ignore it. rustls deprecates ring for lacking
+    // post-quantum key exchange, but iroh uses it too.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let client = Client::builder()

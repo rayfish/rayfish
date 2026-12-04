@@ -15,7 +15,7 @@ crate-type = ["cdylib", "staticlib", "lib"]
 rayfish = { path = "..", default-features = false, features = ["desktop"] }
 anyhow = "1"
 # Same crate and version as `rayfish`, for `EndpointId`.
-iroh = { version = "1.3", features = ["metrics", "unstable-custom-transports", "unstable-net-report"] }
+iroh = { version = "1.6", features = ["metrics", "unstable-custom-transports", "unstable-net-report"] }
 libc = "0.2"
 tempfile = "3"
 thiserror = "2"

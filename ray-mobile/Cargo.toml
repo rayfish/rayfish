@@ -27,7 +27,7 @@ tokio-util = { version = "0.7", features = ["rt"] }
 # For the `Endpoint` type returned by `transport::create_endpoint_with_alpns`
 # (its `id()`/`close()` methods). Same crate/version as `rayfish` uses, so cargo
 # unifies to a single instance.
-iroh = { version = "1.3", features = ["metrics", "unstable-custom-transports", "unstable-net-report"] }
+iroh = { version = "1.6", features = ["metrics", "unstable-custom-transports", "unstable-net-report"] }
 bytes = "1"
 anyhow = "1"
 libc = "0.2"

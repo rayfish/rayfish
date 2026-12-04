@@ -20,7 +20,7 @@ blake3 = "1"
 bs58 = "0.5.1"
 derive_more = { version = "2", features = ["is_variant", "display"] }
 futures = "0.3"
-iroh = { version = "1.3" }
+iroh = { version = "1.6" }
 iroh-tickets = "1"
 postcard = { version = "1", features = ["use-std"] }
 rmp-serde = "1"
