@@ -208,7 +208,10 @@ async fn run() -> Result<()> {
         use tracing_oslog::OsLogger;
         use tracing_subscriber::prelude::*;
         tracing_subscriber::registry()
-            .with(tracing_subscriber::EnvFilter::new("info,rayfish=debug"))
+            .with(tracing_subscriber::EnvFilter::new(format!(
+                "info,rayfish=debug,{}",
+                rayfish::QUIET_HOT_PATH_LOGS
+            )))
             .with(OsLogger::new(rayfish::macos_logs::SUBSYSTEM, "ssh-helper"))
             .init();
         return rayfish::ssh::app_helper::run().await;

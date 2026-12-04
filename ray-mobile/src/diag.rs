@@ -197,8 +197,12 @@ mod android_log {
 /// Install the diagnostics layer as the process subscriber. Idempotent: a second
 /// call is a no-op (the global subscriber can only be set once).
 pub fn install() {
-    let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,rayfish=debug"));
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        EnvFilter::new(format!(
+            "info,rayfish=debug,{}",
+            rayfish::QUIET_HOT_PATH_LOGS
+        ))
+    });
     let registry = tracing_subscriber::registry().with(DiagLayer.with_filter(filter));
     // iOS has no logcat: send the core's events to unified logging too, so they
     // show in Console beside the Swift app and tunnel logs. Info only: the debug
