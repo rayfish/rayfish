@@ -10,8 +10,37 @@
 //!
 //! Both `quic-engine` choices use [`LossTolerant`], which ignores ordinary
 //! loss and leaves rate control to the inner flows, with a window ceiling
-//! and a persistent-congestion reset. `fq-codel` adds inner-flow scheduling
-//! and CoDel queue management in `forward::fq_codel`.
+//! and a persistent-congestion reset. It does watch queueing delay: when the
+//! smoothed RTT rises well above the path's recent minimum, a queue is
+//! building at the bottleneck, so it cuts the window and moves the excess into
+//! the datagram send buffer, where it is dropped and the inner flows see it.
+//! Random loss does not raise the RTT, so it still leaves the window alone.
+//! `fq-codel` adds inner-flow scheduling and CoDel queue management in
+//! `forward::fq_codel`.
+//!
+//! # How a delay cut works
+//!
+//! The window is the most data allowed in flight (sent, not yet acked). A
+//! window above the path's bandwidth-delay product (BDP) sends no faster; the
+//! excess waits in the bottleneck's queue and delays every packet behind it.
+//! Example, 100 Mbit/s and 40 ms base RTT, so a BDP of 500 KB:
+//!
+//! 1. The window has grown to 2 MB. 1.5 MB waits at the bottleneck, adding
+//!    120 ms, so the smoothed RTT reads 160 ms.
+//! 2. On an ack, queueing delay is 160 - 40 = 120 ms. The target is half the
+//!    base RTT, at least [`DELAY_TARGET_FLOOR`]: 20 ms. 120 > 20, so cut.
+//! 3. The new window is the smaller of 2 MB x (40 + 20) / 160 = 750 KB and
+//!    70% of 2 MB, so 750 KB.
+//! 4. Nothing more is sent until acks bring in-flight data under 750 KB. The
+//!    bottleneck drains meanwhile, down to about 20 ms of queue.
+//! 5. Packets from the TUN wait in the datagram send buffer instead, which
+//!    `forward::send_limit` caps at about 5 ms of the send rate. The overflow
+//!    is dropped, and the inner TCP sender backs off on that loss.
+//! 6. Only an ack for a packet sent after the cut can cut again, since earlier
+//!    packets still carry the old queue's delay. So it is one cut per round
+//!    trip.
+//! 7. The RTT settles near 60 ms. The window grows slowly while queueing is
+//!    between half the target and the target, and at full speed below that.
 //!
 //! noq's BBR3 is not offered. On a netem-shaped link (40 ms RTT, 100 Mbit/s,
 //! 0 to 2% loss) it was slower than Cubic in every case, with ping spikes up to
@@ -44,10 +73,28 @@
 //! 1200-byte payloads, both delivered 80 Mbit/s and p99 stayed near 42 ms.
 //! These Linux measurements cover short runs, not long-term fairness or
 //! macOS/Wi-Fi behavior. Cubic was the comparison controller.
+//!
+//! The delay signal, 2026-12-04: two CPU-pinned Docker peers, 100 Mbit/s with
+//! 20 ms delay each way, standalone engine with the rate-sized queue limit in
+//! `forward::send_limit`, medians of three fresh pairs. One TCP flow kept
+//! 84 Mbit/s (87 before) while loaded ping p50/p99 fell from 200/323 ms to
+//! 49/54 ms. Under a 150 Mbit/s UDP flood, ping p50 fell from 186 to 80 ms and
+//! ping loss from 41% to under 1%. Without the queue limit the cut only moves
+//! the queue into the 1 MiB datagram buffer: ping p99 rose to 405 ms and TCP
+//! fell to 59 Mbit/s. One queue cannot protect a small flow from an
+//! unresponsive one; that still needs `fq-codel`.
+//!
+//! The same change on two 2-vCPU DigitalOcean peers, 2026-12-04, medians of
+//! six runs, before / after (Tailscale in brackets): on the shaped link, TCP
+//! loaded ping p50/p99 281/320 ms to 42/61 ms (277/301) at 88.5 to 83.9
+//! Mbit/s (90.5); under the UDP flood, ping p50 824 to 79 ms (109) and ping
+//! loss 43% to 0.2% (9.7%). Unshaped, the queue limit alone cut loaded p99
+//! from 8.7 to 5.7 ms at the same throughput, but the delay cut then cost 6%
+//! (880 to 826 Mbit/s): CPU scheduling spikes on a fast path read as queueing.
 
 use std::any::Any;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use iroh::endpoint::{Controller, ControllerFactory, RttEstimator};
 
@@ -59,6 +106,22 @@ const INITIAL_WINDOW: u64 = 14_720;
 /// It bounds the queue one peer can build at a bottleneck when the inner
 /// traffic does not back off on its own (UDP, or a misbehaving sender).
 const MAX_WINDOW: u64 = 16 * 1024 * 1024;
+
+/// Queueing delay below which a path never counts as congested, so CPU and
+/// scheduling jitter on fast links does not cut the window.
+const DELAY_TARGET_FLOOR: Duration = Duration::from_millis(10);
+
+/// Length of one base-RTT bucket. The base RTT is the lower of the current
+/// and previous bucket, so a minimum is forgotten after 5 to 10 seconds and a
+/// path whose RTT grows is not mistaken for a standing queue.
+const BASE_RTT_EPOCH: Duration = Duration::from_secs(5);
+
+/// Share of the window kept after a delay cut, in tenths.
+const DELAY_CUT_TENTHS: u64 = 7;
+
+/// Growth is divided by this while queueing is between half the target and
+/// the target, so the window approaches the queue limit without overshooting.
+const CAUTIOUS_GROWTH_DIVISOR: u64 = 8;
 
 /// Configuration for [`LossTolerant`].
 #[derive(Debug, Clone)]
@@ -91,11 +154,15 @@ impl ControllerFactory for LossTolerantConfig {
 
 /// A controller that does not treat packet loss as congestion.
 ///
-/// The window grows by every acknowledged byte (slow start, never left) up to
-/// the configured ceiling, and ordinary loss leaves it alone: the inner TCP
-/// flows already see that loss and back off, so a second reaction here only
-/// throttles them twice. Two signals still count:
+/// The window grows by every acknowledged byte up to the configured ceiling,
+/// and ordinary loss leaves it alone: the inner TCP flows already see that
+/// loss and back off, so a second reaction here only throttles them twice.
+/// Three signals still count:
 ///
+/// - Queueing delay. The smoothed RTT minus the recent minimum RTT is the
+///   queue this connection has built. Above the target (half the base RTT,
+///   at least [`DELAY_TARGET_FLOOR`]) the window is cut once per round trip,
+///   in proportion to how far the RTT is over target and by at least 30%. Between half the target and the target it grows slowly.
 /// - ECN CE marks, which a router sets only when its queue is building, halve
 ///   the window.
 /// - Persistent congestion (every packet lost across several PTOs) drops the
@@ -106,6 +173,41 @@ pub(crate) struct LossTolerant {
     config: Arc<LossTolerantConfig>,
     current_mtu: u64,
     window: u64,
+    base_rtt: Option<BaseRtt>,
+    /// When the window was last cut for delay. Only packets sent after it
+    /// reflect the cut, so they alone may trigger the next one.
+    last_delay_cut: Option<Instant>,
+}
+
+/// Windowed minimum of the smoothed RTT, kept in two [`BASE_RTT_EPOCH`]
+/// buckets.
+#[derive(Debug, Clone, Copy)]
+struct BaseRtt {
+    epoch_start: Instant,
+    current: Duration,
+    previous: Duration,
+}
+
+impl BaseRtt {
+    fn new(now: Instant, sample: Duration) -> Self {
+        Self {
+            epoch_start: now,
+            current: sample,
+            previous: sample,
+        }
+    }
+
+    /// Records a sample and returns the base RTT.
+    fn update(&mut self, now: Instant, sample: Duration) -> Duration {
+        if now.saturating_duration_since(self.epoch_start) >= BASE_RTT_EPOCH {
+            self.previous = self.current;
+            self.current = sample;
+            self.epoch_start = now;
+        } else {
+            self.current = self.current.min(sample);
+        }
+        self.current.min(self.previous)
+    }
 }
 
 impl LossTolerant {
@@ -114,6 +216,8 @@ impl LossTolerant {
             window: config.initial_window,
             current_mtu: u64::from(current_mtu),
             config,
+            base_rtt: None,
+            last_delay_cut: None,
         }
     }
 
@@ -132,19 +236,59 @@ impl LossTolerant {
             .saturating_add(acked)
             .min(self.config.max_window);
     }
+
+    /// The window after a delay cut: scaled by the target RTT over the
+    /// measured one, so a deep queue (such as a slow-start overshoot) drains
+    /// within a round trip, and never more than [`DELAY_CUT_TENTHS`] of it.
+    fn delay_cut(&self, srtt: Duration, target_rtt: Duration) -> u64 {
+        let gentle = self.window.saturating_mul(DELAY_CUT_TENTHS) / 10;
+        let scaled = u128::from(self.window) * target_rtt.as_micros() / srtt.as_micros().max(1);
+        let scaled = u64::try_from(scaled).unwrap_or(u64::MAX);
+        gentle.min(scaled).max(self.minimum_window())
+    }
+
+    /// Applies one acknowledgement given the smoothed RTT after it.
+    fn on_ack_with_rtt(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        acked: u64,
+        app_limited: bool,
+        srtt: Duration,
+    ) {
+        let base = match &mut self.base_rtt {
+            Some(base) => base.update(now, srtt),
+            None => {
+                self.base_rtt = Some(BaseRtt::new(now, srtt));
+                srtt
+            }
+        };
+        let queue = srtt.saturating_sub(base);
+        let target = DELAY_TARGET_FLOOR.max(base / 2);
+        if queue > target {
+            if self.last_delay_cut.is_none_or(|cut| sent > cut) {
+                self.window = self.delay_cut(srtt, base + target);
+                self.last_delay_cut = Some(now);
+            }
+        } else if queue > target / 2 {
+            self.grow(acked / CAUTIOUS_GROWTH_DIVISOR, app_limited);
+        } else {
+            self.grow(acked, app_limited);
+        }
+    }
 }
 
 impl Controller for LossTolerant {
     fn on_ack(
         &mut self,
-        _now: Instant,
-        _sent: Instant,
+        now: Instant,
+        sent: Instant,
         bytes: u64,
         _pn: u64,
         app_limited: bool,
-        _rtt: &RttEstimator,
+        rtt: &RttEstimator,
     ) {
-        self.grow(bytes, app_limited);
+        self.on_ack_with_rtt(now, sent, bytes, app_limited, rtt.get());
     }
 
     fn on_congestion_event(
@@ -261,5 +405,104 @@ mod tests {
         congestion(&mut cc, true, false);
         cc.on_mtu_update(9000);
         assert_eq!(cc.window(), 18_000);
+    }
+
+    const BASE: Duration = Duration::from_millis(40);
+
+    /// Acks `bytes` sent at `sent`, arriving at `now` with smoothed RTT `srtt`.
+    fn ack_rtt(cc: &mut LossTolerant, sent: Instant, now: Instant, bytes: u64, srtt: Duration) {
+        cc.on_ack_with_rtt(now, sent, bytes, false, srtt);
+    }
+
+    fn grown(start: Instant) -> LossTolerant {
+        let mut cc = controller();
+        ack_rtt(&mut cc, start, start, 1_000_000, BASE);
+        cc
+    }
+
+    #[test]
+    fn queueing_above_target_cuts_once_per_round_trip() {
+        let t0 = Instant::now();
+        let mut cc = grown(t0);
+        let before = cc.window();
+        let late = BASE + Duration::from_millis(30);
+        let t1 = t0 + Duration::from_millis(100);
+        ack_rtt(&mut cc, t0, t1, 1_200, late);
+        assert_eq!(cc.window(), before * 7 / 10);
+        // Sent before the cut: already counted.
+        ack_rtt(&mut cc, t0, t1 + Duration::from_millis(1), 1_200, late);
+        assert_eq!(cc.window(), before * 7 / 10);
+        // Sent after the cut and still queued: cut again.
+        ack_rtt(
+            &mut cc,
+            t1 + Duration::from_millis(1),
+            t1 + BASE,
+            1_200,
+            late,
+        );
+        assert_eq!(cc.window(), before * 7 / 10 * 7 / 10);
+    }
+
+    #[test]
+    fn growth_slows_as_the_queue_nears_the_target() {
+        let t0 = Instant::now();
+        let mut cc = grown(t0);
+        let before = cc.window();
+        ack_rtt(&mut cc, t0, t0, 8_000, BASE + Duration::from_millis(15));
+        assert_eq!(cc.window(), before + 1_000);
+        ack_rtt(&mut cc, t0, t0, 8_000, BASE + Duration::from_millis(5));
+        assert_eq!(cc.window(), before + 9_000);
+    }
+
+    #[test]
+    fn low_rtt_paths_tolerate_the_floor() {
+        let t0 = Instant::now();
+        let mut cc = controller();
+        ack_rtt(&mut cc, t0, t0, 1_000_000, Duration::from_micros(500));
+        let before = cc.window();
+        ack_rtt(&mut cc, t0, t0, 1_200, Duration::from_millis(9));
+        assert!(cc.window() > before);
+        ack_rtt(&mut cc, t0, t0, 1_200, Duration::from_millis(12));
+        assert!(cc.window() < before);
+    }
+
+    #[test]
+    fn delay_cut_keeps_the_minimum_window() {
+        let t0 = Instant::now();
+        let mut cc = controller();
+        ack_rtt(&mut cc, t0, t0, 0, BASE);
+        for i in 1..40 {
+            let at = t0 + BASE * i;
+            ack_rtt(&mut cc, at, at + Duration::from_millis(1), 0, BASE * 3);
+        }
+        assert_eq!(cc.window(), 2 * u64::from(MTU));
+    }
+
+    #[test]
+    fn base_rtt_forgets_an_old_minimum() {
+        let t0 = Instant::now();
+        let mut base = BaseRtt::new(t0, BASE);
+        let longer = BASE * 3;
+        assert_eq!(base.update(t0 + BASE_RTT_EPOCH, longer), BASE);
+        assert_eq!(base.update(t0 + BASE_RTT_EPOCH * 2, longer), longer);
+    }
+
+    #[test]
+    fn loss_still_leaves_a_delay_controlled_window_alone() {
+        let t0 = Instant::now();
+        let mut cc = grown(t0);
+        let before = cc.window();
+        congestion(&mut cc, false, false);
+        assert_eq!(cc.window(), before);
+    }
+
+    #[test]
+    fn a_deep_queue_is_cut_in_proportion() {
+        let t0 = Instant::now();
+        let mut cc = grown(t0);
+        let before = cc.window();
+        // Base 40 ms, target 20 ms: a 600 ms RTT keeps 60/600 of the window.
+        ack_rtt(&mut cc, t0, t0 + BASE, 1_200, Duration::from_millis(600));
+        assert_eq!(cc.window(), before / 10);
     }
 }

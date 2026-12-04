@@ -14,6 +14,7 @@ use crate::AsyncMutex;
 use crate::audit::AuditLog;
 use crate::config::QuicEngine;
 use crate::forward::fq_codel::Sender as FqSender;
+use crate::forward::send_limit::SendLimit;
 use crate::membership;
 
 mod device_user_map;
@@ -114,6 +115,9 @@ pub struct PeerEntry {
 struct ActiveConnection {
     conn: Connection,
     scheduler: Option<Arc<OnceLock<FqSender>>>,
+    /// The standalone engine's QUIC queue limit; `None` under FQ-CoDel, which
+    /// keeps its own.
+    send_limit: Option<Arc<SendLimit>>,
     /// Identical at both ends of this TLS session, unlike `stable_id()` which
     /// only identifies a local connection object. Both peers keep the connection
     /// with the lowest ID, regardless of initiator or registration order.
@@ -159,6 +163,11 @@ impl ActiveConnection {
     fn new(conn: Connection, engine: QuicEngine) -> Self {
         Self {
             scheduler: (engine == QuicEngine::FqCodel).then(|| Arc::new(OnceLock::new())),
+            send_limit: (engine == QuicEngine::Standalone).then(|| {
+                Arc::new(SendLimit::new(crate::transport::datagram_send_buffer_size(
+                    engine,
+                )))
+            }),
             selection_id: connection_selection_id(&conn),
             conn,
             in_handles: HashMap::new(),
@@ -198,6 +207,7 @@ pub(crate) struct AnnounceTarget {
 pub struct PeerRoute {
     pub conn: Connection,
     pub(crate) scheduler: Option<Arc<OnceLock<FqSender>>>,
+    pub(crate) send_limit: Option<Arc<SendLimit>>,
     pub endpoint_id: EndpointId,
     /// The peer's mesh address, so per-packet membership checks need no rehash.
     pub(crate) ipv6: Ipv6Addr,
@@ -352,6 +362,7 @@ impl PeerEntry {
         PeerRoute {
             conn: self.active.conn.clone(),
             scheduler: self.active.scheduler.clone(),
+            send_limit: self.active.send_limit.clone(),
             endpoint_id: self.endpoint_id,
             ipv6: ip,
             network,
