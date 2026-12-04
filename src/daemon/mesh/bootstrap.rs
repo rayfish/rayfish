@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 #[cfg(windows)]
 use tokio_util::codec::Framed;
@@ -1155,13 +1155,14 @@ async fn bind_ipc_socket(path: &Path) -> Result<IpcSocket> {
 /// user, and each connection costs a task, a descriptor, a request buffer of up
 /// to a frame and any descriptors it carries, so an unbounded count lets one
 /// user exhaust the daemon's fd table. Past the cap the daemon stops accepting
-/// and new clients wait in the listen backlog.
-#[cfg(unix)]
+/// and new clients wait in the listen backlog (on Windows, on the pipe
+/// instances that are not being served yet).
+#[cfg(any(unix, windows))]
 const MAX_IPC_CLIENTS: usize = 64;
 
 /// How many `ray logs` streams may run at once. A stream gives its client slot
 /// back, since `--follow` can run for days, so it needs a cap of its own.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const MAX_LOG_STREAMS: usize = 8;
 
 /// How long a client gets to deliver its request, and the daemon to deliver a
@@ -1479,7 +1480,7 @@ fn truncate(s: &str) -> String {
 }
 
 /// What an IPC connection holds against the daemon's caps.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct IpcSlots {
     /// One of the [`MAX_IPC_CLIENTS`] slots, held until the reply is sent.
     client: OwnedSemaphorePermit,
@@ -1609,7 +1610,20 @@ async fn serve_ipc(daemon: &Arc<Daemon>, token: CancellationToken, ipc: DaemonPi
     let mut server = ipc.server;
     let mut standby = create_named_pipe(&pipe_name, false)?;
     tracing::info!(pipe = %pipe_name, "IPC named pipe listening");
+    let client_slots = Arc::new(Semaphore::new(MAX_IPC_CLIENTS));
+    let log_streams = Arc::new(Semaphore::new(MAX_LOG_STREAMS));
     loop {
+        let permit = tokio::select! {
+            _ = token.cancelled() => {
+                daemon.deactivate().await;
+                return Ok(());
+            }
+            permit = Arc::clone(&client_slots).acquire_owned() => permit?,
+        };
+        let slots = IpcSlots {
+            client: permit,
+            log_streams: Arc::clone(&log_streams),
+        };
         tokio::select! {
             _ = token.cancelled() => {
                 daemon.deactivate().await;
@@ -1630,7 +1644,7 @@ async fn serve_ipc(daemon: &Arc<Daemon>, token: CancellationToken, ipc: DaemonPi
                 let client = server;
                 let client_daemon = daemon.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = handle_ipc_client(client, &client_daemon).await {
+                    if let Err(e) = handle_ipc_client(client, &client_daemon, slots).await {
                         tracing::debug!(error = %e, "IPC client error");
                     }
                 });
@@ -1657,7 +1671,7 @@ async fn serve_ipc(daemon: &Arc<Daemon>, token: CancellationToken, ipc: DaemonPi
                 let client = standby;
                 let client_daemon = daemon.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = handle_ipc_client(client, &client_daemon).await {
+                    if let Err(e) = handle_ipc_client(client, &client_daemon, slots).await {
                         tracing::debug!(error = %e, "IPC client error");
                     }
                 });
@@ -1814,7 +1828,11 @@ async fn read_windows_request(
 }
 
 #[cfg(windows)]
-async fn handle_ipc_client(stream: NamedPipeServer, daemon: &Arc<Daemon>) -> Result<()> {
+async fn handle_ipc_client(
+    stream: NamedPipeServer,
+    daemon: &Arc<Daemon>,
+    slots: IpcSlots,
+) -> Result<()> {
     let mut framed = ipc::framed(stream);
     // Decode and identity errors get a bounded reply instead of looking like
     // a dead daemon to the client. No unidentified request reaches dispatch.
@@ -1823,14 +1841,14 @@ async fn handle_ipc_client(stream: NamedPipeServer, daemon: &Arc<Daemon>) -> Res
         Err(e) => {
             let msg = truncate(&format!("{e:#}"));
             tracing::debug!(error = %msg, "rejected IPC request");
-            let _ = ipc::send(&mut framed, ipc_err(msg)).await;
+            let _ =
+                tokio::time::timeout(IPC_IO_TIMEOUT, ipc::send(&mut framed, ipc_err(msg))).await;
             return Ok(());
         }
     };
     let peer = Some(peer);
     if is_internal_file_frame(&req) {
-        ipc::send(&mut framed, ipc_err(INTERNAL_FILE_FRAME)).await?;
-        return Ok(());
+        return send_windows_reply(&mut framed, ipc_err(INTERNAL_FILE_FRAME)).await;
     }
     // `Logs` answers with a run of frames rather than one message, so it keeps
     // the connection instead of going through `handle_request`. Same open-read
@@ -1838,10 +1856,23 @@ async fn handle_ipc_client(stream: NamedPipeServer, daemon: &Arc<Daemon>) -> Res
     // path uses.
     if let IpcMessage::Logs { since, follow } = &req {
         let (since, follow) = (*since, *follow);
+        // A follow stream can run for days; it must not hold a client slot.
+        let IpcSlots {
+            client,
+            log_streams,
+        } = slots;
+        drop(client);
         if let Some(denied) = Daemon::check_authorized(&req, peer.as_ref()) {
-            let _ = ipc::send(&mut framed, denied).await;
+            let _ = tokio::time::timeout(IPC_IO_TIMEOUT, ipc::send(&mut framed, denied)).await;
             return Ok(());
         }
+        let Ok(_stream_slot) = log_streams.try_acquire_owned() else {
+            let busy = ipc_err(format!(
+                "too many log streams open (at most {MAX_LOG_STREAMS}); close one and retry"
+            ));
+            let _ = tokio::time::timeout(IPC_IO_TIMEOUT, ipc::send(&mut framed, busy)).await;
+            return Ok(());
+        };
         return super::diagnostics::stream_logs(
             &crate::logdir::log_dir(),
             &mut framed,
@@ -1854,8 +1885,7 @@ async fn handle_ipc_client(stream: NamedPipeServer, daemon: &Arc<Daemon>) -> Res
     if matches!(req, ipc::IpcMessage::SendFileBegin { .. })
         && let Some(error) = Daemon::check_authorized(&req, peer.as_ref())
     {
-        ipc::send(&mut framed, error).await?;
-        return Ok(());
+        return send_windows_reply(&mut framed, error).await;
     }
     let resp = if let ipc::IpcMessage::SendFileBegin {
         filename,
@@ -1924,7 +1954,19 @@ async fn handle_ipc_client(stream: NamedPipeServer, daemon: &Arc<Daemon>) -> Res
     } else {
         daemon.handle_request(req, peer, Vec::new()).await
     };
-    ipc::send(&mut framed, resp).await
+    send_windows_reply(&mut framed, resp).await
+}
+
+/// Send a single-frame reply within [`IPC_IO_TIMEOUT`], as the Unix path does,
+/// so a client that never reads cannot park the task and its slot.
+#[cfg(windows)]
+async fn send_windows_reply(
+    framed: &mut Framed<NamedPipeServer, ipc::MsgpackCodec<IpcMessage>>,
+    reply: IpcMessage,
+) -> Result<()> {
+    tokio::time::timeout(IPC_IO_TIMEOUT, ipc::send(framed, reply))
+        .await
+        .context("timed out sending the IPC response")?
 }
 
 /// First auto-update check runs ~5 min after boot (jittered), then every 6h.
