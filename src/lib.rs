@@ -56,6 +56,13 @@ pub(crate) fn spawn_path_logger(conn: IrohConnection, label: String) {
 /// across an await does not fail until it deadlocks.
 pub type AsyncMutex<T> = tokio::sync::Mutex<T>;
 
+/// Log directives every default filter appends. iroh opens an info-level span
+/// for each UDP send in `iroh::socket::transports`, about 1.5% of the
+/// sender's CPU at multi-gigabit rates. That module logs nothing at info, so
+/// `warn` loses no lines; its relay and IP submodules keep `info`.
+pub const QUIET_HOT_PATH_LOGS: &str = "iroh::socket::transports=warn,\
+iroh::socket::transports::relay=info,iroh::socket::transports::ip=info";
+
 pub mod apply;
 pub mod audit;
 #[cfg(any(target_os = "linux", all(feature = "desktop", unix)))]
