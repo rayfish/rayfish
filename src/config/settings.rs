@@ -665,17 +665,28 @@ mod tests {
     #[test]
     fn tcp_congestion_persists_and_resets_without_changing_quic() {
         let mut cfg = AppConfig::default();
-        assert_eq!(render_global(&cfg, GlobalKey::TcpCongestion), "system");
-        apply_global(&mut cfg, GlobalKey::TcpCongestion, "bbr", false).unwrap();
+        assert_eq!(render_global(&cfg, GlobalKey::TcpCongestion), "bbr");
+        apply_global(&mut cfg, GlobalKey::TcpCongestion, "system", false).unwrap();
         let encoded = toml::to_string(&cfg).unwrap();
         let loaded: AppConfig = toml::from_str(&encoded).unwrap();
-        assert_eq!(loaded.tcp_congestion, TcpCongestion::Bbr);
+        assert_eq!(loaded.tcp_congestion, TcpCongestion::System);
         assert_eq!(loaded.quic_engine, QuicEngine::Standalone);
-        assert_eq!(render_global(&loaded, GlobalKey::TcpCongestion), "bbr");
+        assert_eq!(render_global(&loaded, GlobalKey::TcpCongestion), "system");
         assert!(apply_global(&mut cfg, GlobalKey::TcpCongestion, "invalid", false).is_err());
-        assert_eq!(cfg.tcp_congestion, TcpCongestion::Bbr);
-        apply_global(&mut cfg, GlobalKey::TcpCongestion, "", false).unwrap();
         assert_eq!(cfg.tcp_congestion, TcpCongestion::System);
+        apply_global(&mut cfg, GlobalKey::TcpCongestion, "", false).unwrap();
+        assert_eq!(cfg.tcp_congestion, TcpCongestion::Bbr);
+    }
+
+    /// Releases 0.5.17 to 0.5.20 saved `tcp_congestion = "system"` for every
+    /// install. That key is ignored, so those installs get the BBR default.
+    #[test]
+    fn old_tcp_congestion_key_moves_to_the_bbr_default() {
+        let loaded: AppConfig = toml::from_str("tcp_congestion = \"system\"\n").unwrap();
+        assert_eq!(loaded.tcp_congestion, TcpCongestion::Bbr);
+        let saved = toml::to_string(&loaded).unwrap();
+        assert!(saved.contains("mesh_tcp_congestion = \"bbr\""));
+        assert!(!saved.contains("\ntcp_congestion"));
     }
 
     #[test]
