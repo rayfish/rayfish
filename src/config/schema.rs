@@ -101,8 +101,11 @@ pub enum QuicEngine {
 #[serde(rename_all = "kebab-case")]
 #[strum(serialize_all = "kebab-case")]
 pub enum TcpCongestion {
-    #[default]
     System,
+    /// BBR keeps its rate under random loss, where Cubic halves on every lost
+    /// packet: at 1% loss on a 100 Mbit/s, 40 ms path, TCP over the overlay ran
+    /// at 81-84 Mbit/s with BBR and 5-10 Mbit/s with Cubic.
+    #[default]
     Bbr,
 }
 
@@ -774,7 +777,11 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub mesh_offload: bool,
     /// Linux overlay TCP policy. BBR falls back to the system policy if unavailable.
-    #[serde(default)]
+    /// Stored under a new key: releases 0.5.17 to 0.5.20 wrote the old
+    /// `tcp_congestion = "system"` default into every settings file, which
+    /// cannot be told apart from a choice, so the old key is ignored and those
+    /// installs move to the BBR default.
+    #[serde(default, rename = "mesh_tcp_congestion")]
     pub tcp_congestion: TcpCongestion,
     #[serde(default)]
     pub quic_window_mib: QuicWindowMiB,
