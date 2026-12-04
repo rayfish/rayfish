@@ -11,6 +11,7 @@ mod fragment;
 mod lazy_dial;
 #[cfg(test)]
 mod mock_tun_tests;
+pub(crate) mod send_limit;
 
 use std::collections::{HashSet, VecDeque};
 use std::net::{IpAddr, Ipv6Addr};
@@ -1115,7 +1116,17 @@ async fn send_routed(
         sender.enqueue(&flow_info, route.handle, encoded, n);
     } else {
         let datagrams = encoded.datagrams();
+        let bytes = datagrams.iter().map(Bytes::len).sum();
+        if let Some(limit) = &route.send_limit
+            && !limit.admits(route.conn.datagram_send_buffer_space(), bytes)
+        {
+            ctx.stats.record_drop(DropReason::QueueFull);
+            return true;
+        }
         send_batch(ctx, route, datagrams, &[(datagrams.len(), n)]);
+        if let Some(limit) = &route.send_limit {
+            limit.record(bytes, std::time::Instant::now());
+        }
     }
     true
 }
