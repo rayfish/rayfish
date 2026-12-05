@@ -124,9 +124,22 @@ struct State {
     window: Window,
     /// When the delay, above target since a while, may first cause a drop.
     first_above_us: Option<u64>,
+    /// Since when the queue has stood above target, ignoring dips shorter
+    /// than an interval; cleared when it runs empty. The cap keys off this,
+    /// not `first_above_us`: a flood's queue dips below target whenever the
+    /// QUIC window regrows, and restarting the wait on every dip let it refill
+    /// the whole buffer each time.
+    standing: Option<Standing>,
     dropping: bool,
     drop_next_us: u64,
     count: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Standing {
+    since_us: u64,
+    /// When the current dip below target started.
+    below_us: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -152,6 +165,8 @@ struct Delay {
     /// How long a packet arriving now would wait; `None` until the drain rate
     /// is known.
     tail: Option<u64>,
+    /// Under one packet queued.
+    empty: bool,
 }
 
 /// Whether the QUIC window is opening into sizes it has not had before. While
@@ -213,6 +228,7 @@ impl SendLimit {
                 interval_us: micros(MIN_INTERVAL),
                 window: Window::default(),
                 first_above_us: None,
+                standing: None,
                 dropping: false,
                 drop_next_us: 0,
                 count: 0,
@@ -272,7 +288,10 @@ impl State {
         if queued < MIN_BACKLOG as u64 {
             self.marks.clear();
             self.busy = None;
-            return Delay::default();
+            return Delay {
+                empty: true,
+                ..Delay::default()
+            };
         }
         let departed = self.admitted.saturating_sub(queued);
         while self.marks.get(1).is_some_and(|m| m.admitted <= departed) {
@@ -300,7 +319,11 @@ impl State {
             let wait = u128::from(queued) * u128::from(elapsed) / u128::from(drained);
             u64::try_from(wait).unwrap_or(u64::MAX)
         });
-        Delay { head, tail }
+        Delay {
+            head,
+            tail,
+            empty: false,
+        }
     }
 
     fn mark(&mut self, now_us: u64) {
@@ -316,8 +339,53 @@ impl State {
         }
     }
 
+    /// Whether a packet arriving at `delay` would wait past the cap. The cap
+    /// starts two intervals into a standing queue, so the inner flows have had
+    /// one to answer CoDel's first drop.
+    fn capped(&mut self, delay: Delay, small: bool, now_us: u64) -> bool {
+        let above = delay.head > micros(TARGET);
+        let standing = match (&mut self.standing, delay.empty, above) {
+            (_, true, _) => None,
+            (None, false, true) => Some(Standing {
+                since_us: now_us,
+                below_us: None,
+            }),
+            (None, false, false) => None,
+            (Some(s), false, true) => Some(Standing {
+                below_us: None,
+                ..*s
+            }),
+            (Some(s), false, false) => {
+                let below = *s.below_us.get_or_insert(now_us);
+                (now_us.saturating_sub(below) < self.interval_us).then_some(*s)
+            }
+        };
+        self.standing = standing;
+        let Some(standing) = standing else {
+            return false;
+        };
+        if self.window.growing
+            || now_us
+                < standing
+                    .since_us
+                    .saturating_add(self.interval_us.saturating_mul(2))
+        {
+            return false;
+        }
+        let cap = if small {
+            MAX_SOJOURN.saturating_mul(2)
+        } else {
+            MAX_SOJOURN
+        };
+        delay.tail.is_some_and(|wait| wait > micros(cap))
+    }
+
     /// CoDel's enqueue decision for a `bytes` packet arriving at `delay`.
     fn codel(&mut self, delay: Delay, bytes: usize, now_us: u64) -> bool {
+        let small = bytes <= SMALL_PACKET;
+        if self.capped(delay, small, now_us) {
+            return false;
+        }
         if delay.head <= micros(TARGET) {
             self.first_above_us = None;
             self.dropping = false;
@@ -326,27 +394,11 @@ impl State {
         let first_above = *self
             .first_above_us
             .get_or_insert(now_us.saturating_add(self.interval_us));
-        if now_us < first_above {
-            return true;
-        }
         // Above target, but the QUIC window is still opening: the queue
         // drains as it grows, and a drop would only end the inner flows' slow
         // start early.
-        if self.window.growing {
+        if now_us < first_above || self.window.growing {
             return true;
-        }
-        let small = bytes <= SMALL_PACKET;
-        // The cap waits one more interval, for the inner flows to answer
-        // CoDel's first drop.
-        if now_us >= first_above.saturating_add(self.interval_us) {
-            let cap = if small {
-                MAX_SOJOURN.saturating_mul(2)
-            } else {
-                MAX_SOJOURN
-            };
-            if delay.tail.is_some_and(|wait| wait > micros(cap)) {
-                return false;
-            }
         }
         if small {
             return true;
@@ -527,10 +579,11 @@ mod tests {
         link.queued = 300_000.0;
         link.send(3_000_000, 100.0);
         assert!(!link.drops.is_empty());
-        // 5 ms at 100 Mbit/s is 62.5 KB.
+        // 5 ms at 100 Mbit/s is 62.5 KB. Longer than an interval, so the
+        // queue no longer counts as standing either.
         link.queued = 20_000.0;
         let before = link.drops.len();
-        link.send(1_000_000, 100.0);
+        link.send(2_000_000, 100.0);
         assert_eq!(link.drops.len(), before);
         // Above target again: another whole interval before a drop.
         link.queued = 300_000.0;
@@ -610,6 +663,31 @@ mod tests {
             }
         }
         assert!(worst <= MAX_SOJOURN + MARK_EVERY * 2, "{worst:?}");
+    }
+
+    #[test]
+    fn a_short_dip_keeps_the_cap() {
+        let mut link = Link::new(100.0);
+        link.rtt = Some(MIN_INTERVAL);
+        // 400 ms of the flood: the cap is on.
+        link.send(7_500_000, 150.0);
+        let mut worst = Duration::ZERO;
+        for _ in 0..6 {
+            // The QUIC window regrows: 8 ms at 400 Mbit/s takes the queue
+            // below target without emptying it.
+            link.drain = 400.0 / 8.0;
+            link.send(150_000, 150.0);
+            assert!(link.queued > MIN_BACKLOG as f64, "{}", link.queued);
+            link.drain = 100.0 / 8.0;
+            for _ in 0..29 {
+                link.send(187_500, 150.0);
+                worst = worst.max(link.delay());
+            }
+        }
+        // The drain rate averages in the fast dip for an interval or two, so
+        // the cap overshoots a little; without the standing state the buffer
+        // refilled to 84 ms after every dip.
+        assert!(worst <= MAX_SOJOURN * 3 / 2, "{worst:?}");
     }
 
     #[test]
