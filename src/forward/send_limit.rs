@@ -13,18 +13,31 @@
 //! dropped, then the next after `interval / sqrt(count)`, until the delay
 //! falls below target. The interval is the path's smoothed RTT, at least
 //! [`MIN_INTERVAL`], so a sender gets one round trip to react to each drop.
-//! The buffer never reports per-packet arrival times, so the delay is
-//! estimated: queued bytes divided by the rate the buffer drains at. Unlike
-//! CoDel the packet dropped is the arriving one, not the oldest; the inner
-//! TCP sees the same loss signal, one RTT later at most.
+//! Unlike CoDel the packet dropped is the arriving one, not the oldest; the
+//! inner TCP sees the same loss signal, one RTT later at most.
 //!
-//! The drain rate is measured every [`RATE_WINDOW`] as bytes admitted minus
-//! growth of the queue, and smoothed with a max over the last one to two
-//! intervals. A window where the queue ran empty under-reads the rate, since
-//! the link was idle part of the time, and a window-based sender is idle for
-//! part of every RTT. Averaging those in would over-read the delay of the
-//! next burst. A max keeps the busy windows, which is the rate the link
-//! actually drains at, and covering a full RTT means it always holds one.
+//! The delay is the head's sojourn time, as in CoDel. The buffer never reports
+//! arrival times, but it is FIFO: the bytes that have left it are all bytes
+//! admitted minus those it holds now, so the head is the byte at that offset,
+//! and a mark every [`MARK_EVERY`] records when each offset arrived. An earlier
+//! version divided the queue by a measured drain rate instead. QUIC sends in
+//! bursts per ACK, so the rate read high and the delay low: under a 150 Mbit/s
+//! UDP flood into 100 Mbit/s, pings waited about 60 ms in the buffer against
+//! a 25 ms cap.
+//!
+//! Three exceptions keep it from dropping what TCP needs:
+//!
+//! - While the QUIC window grows by half or more per interval, nothing is
+//!   dropped: the queue waits for slow start to open the window, not for the
+//!   network, and a drop would end the inner flows' slow start early. Without
+//!   this a fresh 145 ms connection lost about a quarter of its throughput.
+//! - Packets up to [`SMALL_PACKET`] bytes skip the drop law. A flood takes
+//!   CoDel's drops in proportion to its packets; without this, pings sharing
+//!   the link with one lost 22-30% against 0.3% with a byte-sized tail drop,
+//!   which always has room for a small packet.
+//! - Once the first drop has had an interval to work, anything arriving behind
+//!   a head that has waited longer than [`MAX_SOJOURN`] is dropped, as an
+//!   unresponsive flood would otherwise hold the whole buffer.
 //!
 //! Why not a size limit: an earlier version tail-dropped above 5 ms of the
 //! measured send rate, at least 128 KiB. On a 145 ms RTT link (about
@@ -41,23 +54,34 @@
 //! the same throughput, but cost 16% of unshaped throughput at about 4 Gbit/s.
 //! A target in time rather than bytes keeps the full buffer on fast links.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::VecDeque;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Queueing delay the buffer may hold for longer than an interval.
 const TARGET: Duration = Duration::from_millis(5);
-/// Queueing delay never admitted once the QUIC window has stopped growing.
-/// CoDel ramps its drops up slowly, which suits TCP but lets an unresponsive
-/// flood keep the whole buffer full; this caps that wait. A local burst drains
-/// at noq's own speed and a growing window is exempt, so neither reaches it.
+/// Longest wait admitted once CoDel's first drop has had an interval to work. Its drop
+/// rate ramps up slowly, which suits TCP but lets an unresponsive flood keep
+/// the whole buffer full; this bounds that wait.
 const MAX_SOJOURN: Duration = Duration::from_millis(25);
+/// Packets this small are never picked by CoDel's drop law, only by the cap
+/// (doubled) and a full buffer. Pings, TCP ACKs, DNS and keystrokes are this
+/// size and add almost nothing to the queue; a flow-blind drop would cost them
+/// the same share of loss as the flood they share the link with.
+const SMALL_PACKET: usize = 256;
 /// Shortest interval: CoDel's default, for paths with a short RTT.
 const MIN_INTERVAL: Duration = Duration::from_millis(100);
 /// Longest interval. The smoothed RTT includes the bottleneck queue, so it
 /// grows under load; this keeps that from making drops arbitrarily rare.
 const MAX_INTERVAL: Duration = Duration::from_secs(1);
-/// How often the drain rate is sampled and the RTT read.
-const RATE_WINDOW: Duration = Duration::from_millis(10);
+/// How often the path's RTT and congestion window are read.
+const PATH_EVERY: Duration = Duration::from_millis(10);
+/// Arrival times are kept at this resolution; it bounds the error of a
+/// sojourn time.
+const MARK_EVERY: Duration = Duration::from_millis(1);
+/// Arrival marks kept, at least two seconds of queue at [`MARK_EVERY`]. Once
+/// full, later bytes share the last mark and read as older than they are.
+const MAX_MARKS: usize = 2_048;
 /// A queue this small counts as empty: one packet, as CoDel's `maxpacket`.
 const MIN_BACKLOG: usize = 1_500;
 /// QUIC window growth over one interval, in percent, above which the queue
@@ -66,7 +90,7 @@ const MIN_BACKLOG: usize = 1_500;
 /// the controller's cautious growth near its delay target stays well below.
 const GROWING_PERCENT: u64 = 150;
 
-/// What the selected path reports, read once per [`RATE_WINDOW`].
+/// What the selected path reports, read once per [`PATH_EVERY`].
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PathSample {
     pub(crate) rtt: Duration,
@@ -74,38 +98,99 @@ pub(crate) struct PathSample {
     pub(crate) cwnd: u64,
 }
 
-const RELAXED: Ordering = Ordering::Relaxed;
-
-/// Per-connection drain rate and CoDel drop state. Shared by every route on
-/// the connection, so it uses atomics; a lost race only skews one sample or
-/// shifts one drop.
+/// Per-connection CoDel state, shared by every route on the connection. noq
+/// takes its connection lock for every datagram, so one more short lock per
+/// packet costs little and keeps the drop law's state consistent.
 #[derive(Debug)]
 pub(crate) struct SendLimit {
     epoch: Instant,
     capacity: usize,
-    /// Microseconds since `epoch` when the current sample window started.
-    window_start_us: AtomicU64,
-    /// Bytes admitted since the window started.
-    window_admitted: AtomicU64,
-    /// Bytes queued when the window started.
-    window_queued: AtomicU64,
-    /// Max drain rate, bytes per second, in the current and the previous
-    /// bucket of one interval each.
-    rate_cur: AtomicU64,
-    rate_prev: AtomicU64,
-    bucket_start_us: AtomicU64,
-    interval_us: AtomicU64,
-    /// When the delay, above target since a while, may first cause a drop. Zero
-    /// while below target.
-    first_above_us: AtomicU64,
-    /// QUIC window at the last bucket change, and whether it has grown fast
-    /// since the one before. While it grows, the queue waits for the window
-    /// (slow start), not for the network, so CoDel does not drop.
-    cwnd_prev: AtomicU64,
-    cwnd_growing: AtomicBool,
-    dropping: AtomicBool,
-    drop_next_us: AtomicU64,
-    count: AtomicU64,
+    state: Mutex<State>,
+}
+
+#[derive(Debug)]
+struct State {
+    /// Bytes admitted since the start. Bytes that have left the buffer, sent
+    /// or dropped by noq, are this minus what it holds now.
+    admitted: u64,
+    /// When the byte at `admitted` arrived, at most every [`MARK_EVERY`]. The
+    /// oldest that the departed bytes have reached is when the head arrived.
+    marks: VecDeque<Mark>,
+    /// Departures since the queue last held a backlog, for the drain rate.
+    busy: Option<Busy>,
+    /// When the path was last read; `None` before the first read.
+    path_read_us: Option<u64>,
+    interval_us: u64,
+    window: Window,
+    /// When the delay, above target since a while, may first cause a drop.
+    first_above_us: Option<u64>,
+    dropping: bool,
+    drop_next_us: u64,
+    count: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Mark {
+    at_us: u64,
+    admitted: u64,
+}
+
+/// Bytes departed at two points one to two intervals apart while the queue
+/// never ran empty. The link was busy all along, so their difference over the
+/// time between is the rate it drains at.
+#[derive(Debug, Clone, Copy)]
+struct Busy {
+    prev: Mark,
+    cur: Mark,
+}
+
+/// The queue's delay, microseconds.
+#[derive(Debug, Clone, Copy, Default)]
+struct Delay {
+    /// How long the head has waited.
+    head: u64,
+    /// How long a packet arriving now would wait; `None` until the drain rate
+    /// is known.
+    tail: Option<u64>,
+}
+
+/// Whether the QUIC window is opening. While it grows, the queue waits for the
+/// window (slow start), not for the network, so CoDel does not drop.
+#[derive(Debug, Default)]
+struct Window {
+    last: u64,
+    /// The window at `since_us`, compared once an interval has passed.
+    since: u64,
+    since_us: u64,
+    growing: bool,
+}
+
+impl Window {
+    fn update(&mut self, cwnd: u64, now_us: u64, interval_us: u64) {
+        if self.since == 0 {
+            // A new connection is in slow start: count it as growing until a
+            // whole interval shows otherwise.
+            *self = Self {
+                last: cwnd,
+                since: cwnd.max(1),
+                since_us: now_us,
+                growing: true,
+            };
+            return;
+        }
+        if cwnd < self.last {
+            // A cut ends any growth at once; the next interval starts here.
+            self.growing = false;
+            self.since = cwnd.max(1);
+            self.since_us = now_us;
+        } else if now_us.saturating_sub(self.since_us) >= interval_us {
+            self.growing =
+                u128::from(cwnd) * 100 >= u128::from(self.since) * u128::from(GROWING_PERCENT);
+            self.since = cwnd.max(1);
+            self.since_us = now_us;
+        }
+        self.last = cwnd;
+    }
 }
 
 impl SendLimit {
@@ -113,26 +198,25 @@ impl SendLimit {
         Self {
             epoch: Instant::now(),
             capacity,
-            window_start_us: AtomicU64::new(0),
-            window_admitted: AtomicU64::new(0),
-            window_queued: AtomicU64::new(0),
-            rate_cur: AtomicU64::new(0),
-            rate_prev: AtomicU64::new(0),
-            bucket_start_us: AtomicU64::new(0),
-            interval_us: AtomicU64::new(micros(MIN_INTERVAL)),
-            first_above_us: AtomicU64::new(0),
-            cwnd_prev: AtomicU64::new(0),
-            cwnd_growing: AtomicBool::new(false),
-            dropping: AtomicBool::new(false),
-            drop_next_us: AtomicU64::new(0),
-            count: AtomicU64::new(0),
+            state: Mutex::new(State {
+                admitted: 0,
+                marks: VecDeque::new(),
+                busy: None,
+                path_read_us: None,
+                interval_us: micros(MIN_INTERVAL),
+                window: Window::default(),
+                first_above_us: None,
+                dropping: false,
+                drop_next_us: 0,
+                count: 0,
+            }),
         }
     }
 
     /// Whether `bytes` more may join QUIC's datagram buffer, which reports
     /// `space` bytes free, at `now`. Counts them as sent when it says yes.
-    /// `rtt` reads the path's RTT; it is called at most once per
-    /// [`RATE_WINDOW`], never per packet.
+    /// `path` reads the selected path; it is called at most once per
+    /// [`PATH_EVERY`], never per packet.
     pub(crate) fn admit(
         &self,
         space: usize,
@@ -141,176 +225,140 @@ impl SendLimit {
         path: impl FnOnce() -> Option<PathSample>,
     ) -> bool {
         let queued = self.capacity.saturating_sub(space);
-        let now_us = self.micros(now);
-        self.sample(queued, now_us, path);
-        let admitted = queued.saturating_add(bytes) <= self.capacity && self.codel(queued, now_us);
+        if queued.saturating_add(bytes) > self.capacity {
+            return false;
+        }
+        let now_us = micros(now.saturating_duration_since(self.epoch));
+        let queued = u64::try_from(queued).unwrap_or(u64::MAX);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.read_path(now_us, path);
+        let delay = state.delay(queued, now_us);
+        let admitted = state.codel(delay, bytes, now_us);
         if admitted {
+            state.mark(now_us);
             let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
-            self.window_admitted.fetch_add(bytes, RELAXED);
+            state.admitted = state.admitted.saturating_add(bytes);
         }
         admitted
     }
+}
 
-    /// The drain rate in bytes per second, zero before the first sample.
-    fn rate(&self) -> u64 {
-        self.rate_cur
-            .load(RELAXED)
-            .max(self.rate_prev.load(RELAXED))
-    }
-
-    /// Closes the sample window if it is over and folds its drain rate in.
-    fn sample(&self, queued: usize, now_us: u64, path: impl FnOnce() -> Option<PathSample>) {
-        let start = self.window_start_us.load(RELAXED);
-        let elapsed = now_us.saturating_sub(start);
-        if elapsed < micros(RATE_WINDOW) {
-            return;
-        }
-        // One caller closes the window; the others count into the next.
+impl State {
+    fn read_path(&mut self, now_us: u64, path: impl FnOnce() -> Option<PathSample>) {
         if self
-            .window_start_us
-            .compare_exchange(start, now_us, RELAXED, RELAXED)
-            .is_err()
+            .path_read_us
+            .is_some_and(|at| now_us.saturating_sub(at) < micros(PATH_EVERY))
         {
             return;
         }
-        let queued = u64::try_from(queued).unwrap_or(u64::MAX);
-        let admitted = self.window_admitted.swap(0, RELAXED);
-        let before = self.window_queued.swap(queued, RELAXED);
-        let path = path();
-        // A new connection is in slow start: count it as growing until a
-        // whole interval shows otherwise.
-        if let Some(path) = path
-            && self.cwnd_prev.load(RELAXED) == 0
-            && self
-                .cwnd_prev
-                .compare_exchange(0, path.cwnd.max(1), RELAXED, RELAXED)
-                .is_ok()
-        {
-            self.cwnd_growing.store(true, RELAXED);
-        }
-        let interval = match path {
-            Some(path) => {
-                let interval = micros(path.rtt.clamp(MIN_INTERVAL, MAX_INTERVAL));
-                self.interval_us.store(interval, RELAXED);
-                interval
-            }
-            None => self.interval_us.load(RELAXED),
-        };
-        // A window longer than an interval had no packets for most of it, so
-        // its rate says nothing about the link.
-        let rate = if elapsed > interval {
-            0
-        } else {
-            let departed = admitted.saturating_add(before).saturating_sub(queued);
-            u64::try_from(u128::from(departed) * 1_000_000 / u128::from(elapsed))
-                .unwrap_or(u64::MAX)
-        };
-        let age = now_us.saturating_sub(self.bucket_start_us.load(RELAXED));
-        if age >= interval.saturating_mul(2) {
-            self.rate_prev.store(0, RELAXED);
-        } else if age >= interval {
-            self.rate_prev.store(self.rate_cur.load(RELAXED), RELAXED);
-        } else {
-            self.rate_cur.fetch_max(rate, RELAXED);
-            return;
-        }
-        self.rate_cur.store(rate, RELAXED);
-        self.bucket_start_us.store(now_us, RELAXED);
-        if let Some(path) = path {
-            let prev = self.cwnd_prev.swap(path.cwnd.max(1), RELAXED);
-            let growing =
-                u128::from(path.cwnd) * 100 >= u128::from(prev) * u128::from(GROWING_PERCENT);
-            self.cwnd_growing.store(growing, RELAXED);
+        self.path_read_us = Some(now_us);
+        if let Some(path) = path() {
+            self.interval_us = micros(path.rtt.clamp(MIN_INTERVAL, MAX_INTERVAL));
+            self.window.update(path.cwnd, now_us, self.interval_us);
         }
     }
 
-    /// CoDel's enqueue decision for a packet arriving behind `queued` bytes.
-    fn codel(&self, queued: usize, now_us: u64) -> bool {
-        if !self.above_target(queued) {
-            // Load first: a store on every packet would bounce the cache line
-            // between the routes' threads.
-            if self.first_above_us.load(RELAXED) != 0 {
-                self.first_above_us.store(0, RELAXED);
-            }
-            if self.dropping.load(RELAXED) {
-                self.dropping.store(false, RELAXED);
-            }
+    /// The delay of the buffer, given that `queued` bytes are in it.
+    fn delay(&mut self, queued: u64, now_us: u64) -> Delay {
+        // Below one packet the queue counts as empty. This also forgets what
+        // the marks would make of a few control datagrams queued past us.
+        if queued < MIN_BACKLOG as u64 {
+            self.marks.clear();
+            self.busy = None;
+            return Delay::default();
+        }
+        let departed = self.admitted.saturating_sub(queued);
+        while self.marks.get(1).is_some_and(|m| m.admitted <= departed) {
+            self.marks.pop_front();
+        }
+        let head = self
+            .marks
+            .front()
+            .map_or(0, |m| now_us.saturating_sub(m.at_us));
+        let now = Mark {
+            at_us: now_us,
+            admitted: departed,
+        };
+        let busy = self.busy.get_or_insert(Busy {
+            prev: now,
+            cur: now,
+        });
+        if now_us.saturating_sub(busy.cur.at_us) >= self.interval_us {
+            busy.prev = busy.cur;
+            busy.cur = now;
+        }
+        let elapsed = now_us.saturating_sub(busy.prev.at_us);
+        let drained = departed.saturating_sub(busy.prev.admitted);
+        let tail = (elapsed >= micros(PATH_EVERY) && drained > 0).then(|| {
+            let wait = u128::from(queued) * u128::from(elapsed) / u128::from(drained);
+            u64::try_from(wait).unwrap_or(u64::MAX)
+        });
+        Delay { head, tail }
+    }
+
+    fn mark(&mut self, now_us: u64) {
+        let due = self
+            .marks
+            .back()
+            .is_none_or(|m| now_us.saturating_sub(m.at_us) >= micros(MARK_EVERY));
+        if due && self.marks.len() < MAX_MARKS {
+            self.marks.push_back(Mark {
+                at_us: now_us,
+                admitted: self.admitted,
+            });
+        }
+    }
+
+    /// CoDel's enqueue decision for a `bytes` packet arriving at `delay`.
+    fn codel(&mut self, delay: Delay, bytes: usize, now_us: u64) -> bool {
+        if delay.head <= micros(TARGET) {
+            self.first_above_us = None;
+            self.dropping = false;
             return true;
         }
-        let interval = self.interval_us.load(RELAXED);
-        let first_above = self.first_above_us.load(RELAXED);
-        if first_above == 0 {
-            let at = now_us.saturating_add(interval).max(1);
-            let _ = self
-                .first_above_us
-                .compare_exchange(0, at, RELAXED, RELAXED);
-            return true;
-        }
+        let first_above = *self
+            .first_above_us
+            .get_or_insert(now_us.saturating_add(self.interval_us));
         if now_us < first_above {
             return true;
         }
         // Above target, but the QUIC window is still opening: the queue
         // drains as it grows, and a drop would only end the inner flows' slow
         // start early.
-        if self.cwnd_growing.load(RELAXED) {
+        if self.window.growing {
             return true;
         }
-        if self.waits_longer_than(queued, MAX_SOJOURN) {
-            return false;
-        }
-        if !self.dropping.load(RELAXED) {
-            if self
-                .dropping
-                .compare_exchange(false, true, RELAXED, RELAXED)
-                .is_err()
-            {
-                return true;
+        let small = bytes <= SMALL_PACKET;
+        // The cap waits one more interval, for the inner flows to answer
+        // CoDel's first drop.
+        if now_us >= first_above.saturating_add(self.interval_us) {
+            let cap = if small {
+                MAX_SOJOURN.saturating_mul(2)
+            } else {
+                MAX_SOJOURN
+            };
+            if delay.tail.is_some_and(|wait| wait > micros(cap)) {
+                return false;
             }
-            self.count.store(1, RELAXED);
-            self.drop_next_us
-                .store(now_us.saturating_add(interval), RELAXED);
+        }
+        if small {
+            return true;
+        }
+        if !self.dropping {
+            self.dropping = true;
+            self.count = 1;
+            self.drop_next_us = now_us.saturating_add(self.interval_us);
             return false;
         }
-        let next = self.drop_next_us.load(RELAXED);
-        if now_us < next {
+        if now_us < self.drop_next_us {
             return true;
         }
-        let count = self.count.load(RELAXED).saturating_add(1);
-        // From now rather than from `next`: at enqueue there is no loop to
-        // catch up, and a late arrival should not start a run of drops.
-        let gap = interval as f64 / (count as f64).sqrt();
-        let next_drop = now_us.saturating_add(gap as u64);
-        if self
-            .drop_next_us
-            .compare_exchange(next, next_drop, RELAXED, RELAXED)
-            .is_err()
-        {
-            return true;
-        }
-        self.count.store(count, RELAXED);
+        self.count = self.count.saturating_add(1);
+        // From now rather than from the last drop: at enqueue there is no
+        // loop to catch up, and a late arrival should not start a run of drops.
+        let gap = self.interval_us as f64 / f64::from(self.count).sqrt();
+        self.drop_next_us = now_us.saturating_add(gap as u64);
         false
-    }
-
-    /// Whether `queued` bytes take longer than [`TARGET`] to drain. Without a
-    /// rate yet, no: a sample comes within [`RATE_WINDOW`], well inside an
-    /// interval, and guessing low would drop on a fast link.
-    fn above_target(&self, queued: usize) -> bool {
-        queued >= MIN_BACKLOG && self.waits_longer_than(queued, TARGET)
-    }
-
-    /// Whether `queued` bytes take longer than `wait` to drain; no while the
-    /// drain rate is unknown.
-    fn waits_longer_than(&self, queued: usize, wait: Duration) -> bool {
-        let rate = self.rate();
-        if rate == 0 {
-            return false;
-        }
-        let bytes = u128::from(rate) * u128::from(micros(wait)) / 1_000_000;
-        u128::try_from(queued).unwrap_or(u128::MAX) > bytes
-    }
-
-    fn micros(&self, now: Instant) -> u64 {
-        micros(now.saturating_duration_since(self.epoch))
     }
 }
 
@@ -357,15 +405,15 @@ mod tests {
             self.queued = (self.queued - self.drain * us).max(0.0);
         }
 
-        fn offer(&mut self) -> bool {
+        fn offer(&mut self, size: usize) -> bool {
             let space = CAPACITY.saturating_sub(self.queued.round() as usize);
             let path = self.rtt.map(|rtt| PathSample {
                 rtt,
                 cwnd: self.cwnd,
             });
-            let ok = self.limit.admit(space, PACKET, self.now, || path);
+            let ok = self.limit.admit(space, size, self.now, || path);
             if ok {
-                self.queued += PACKET as f64;
+                self.queued += size as f64;
             } else {
                 self.drops.push(self.elapsed());
             }
@@ -378,11 +426,16 @@ mod tests {
             let mut admitted = 0;
             for _ in 0..bytes / PACKET {
                 self.wait(gap);
-                if self.offer() {
+                if self.offer(PACKET) {
                     admitted += PACKET;
                 }
             }
             admitted
+        }
+
+        /// The head's wait, from the fluid model.
+        fn delay(&self) -> Duration {
+            Duration::from_secs_f64(self.queued / self.drain / 1e6)
         }
 
         fn elapsed(&self) -> Duration {
@@ -432,9 +485,9 @@ mod tests {
         link.send(15_000_000, 100.0);
         let drops = &link.drops;
         assert!(drops.len() > 5, "{drops:?}");
-        // The first window gives a rate, then a whole interval must pass.
-        assert!(drops[0] >= MIN_INTERVAL + RATE_WINDOW, "{drops:?}");
-        assert!(drops[0] < MIN_INTERVAL + RATE_WINDOW * 3, "{drops:?}");
+        // The head passes target 5 ms in, then a whole interval must pass.
+        assert!(drops[0] >= MIN_INTERVAL + TARGET, "{drops:?}");
+        assert!(drops[0] < MIN_INTERVAL + TARGET * 2, "{drops:?}");
         let gaps: Vec<_> = drops.windows(2).map(|w| w[1] - w[0]).collect();
         let packet = Duration::from_micros(100);
         assert!(gaps[0] >= MIN_INTERVAL, "{gaps:?}");
@@ -488,6 +541,7 @@ mod tests {
         assert!(link.drops.len() > 5);
         link.wait(1e6);
         assert_eq!(link.queued, 0.0);
+        assert!(link.offer(PACKET));
         let before = link.drops.len();
         let from = link.elapsed();
         link.queued = 300_000.0;
@@ -518,10 +572,109 @@ mod tests {
     fn an_unresponsive_flood_waits_at_most_the_cap() {
         let mut link = Link::new(100.0);
         link.rtt = Some(MIN_INTERVAL);
-        // 150 Mbit/s offered into a 100 Mbit/s drain for two seconds.
+        // 150 Mbit/s offered into a 100 Mbit/s drain for two seconds; the
+        // full buffer would be 84 ms.
         link.send(37_500_000, 150.0);
-        // 25 ms at 100 Mbit/s is 312.5 KB; the full buffer would be 84 ms.
-        assert!(link.queued <= 320_000.0, "{}", link.queued);
+        let mut worst = Duration::ZERO;
+        for _ in 0..1_000 {
+            link.send(PACKET * 10, 150.0);
+            worst = worst.max(link.delay());
+        }
+        assert!(worst <= MAX_SOJOURN + MARK_EVERY * 2, "{worst:?}");
+    }
+
+    #[test]
+    fn small_packets_get_through_a_flood() {
+        let mut link = Link::new(100.0);
+        link.rtt = Some(MIN_INTERVAL);
+        let mut pings = 0;
+        let mut lost = 0;
+        // 150 Mbit/s of 1200-byte packets with a 100-byte ping every 10 ms.
+        // The buffer fills before the cap starts; count from half a second.
+        for i in 0..300 {
+            link.send(187_500, 150.0);
+            if !link.offer(100) && i >= 50 {
+                lost += 1;
+            }
+            pings += usize::from(i >= 50);
+        }
+        assert!(link.drops.len() > 1_000, "{}", link.drops.len());
+        assert_eq!(lost, 0, "{lost} of {pings}");
+    }
+
+    #[test]
+    fn a_small_packet_flood_waits_at_most_twice_the_cap() {
+        let mut link = Link::new(10.0);
+        link.rtt = Some(MIN_INTERVAL);
+        let mut worst = Duration::ZERO;
+        // 15 Mbit/s of 100-byte packets into 10 Mbit/s for three seconds.
+        for i in 0..56_250 {
+            link.wait(100.0 * 8.0 / 15.0);
+            link.offer(100);
+            if i > 37_500 {
+                worst = worst.max(link.delay());
+            }
+        }
+        assert!(worst <= MAX_SOJOURN * 2 + MARK_EVERY * 2, "{worst:?}");
+    }
+
+    #[test]
+    fn a_slow_link_takes_a_burst_whole() {
+        // 10 Mbit/s with a queue standing above target.
+        let mut link = Link::new(10.0);
+        link.rtt = Some(MIN_INTERVAL);
+        link.cwnd = 64 * 1024;
+        link.send(2_000_000, 10.0);
+        link.wait(10_000.0);
+        // A 64 KB offload batch arrives at once: its head has not waited, so
+        // none of it is tail-dropped, though the batch takes 52 ms to drain.
+        let before = link.drops.len();
+        let mut admitted = 0;
+        for _ in 0..64_000 / PACKET {
+            if link.offer(PACKET) {
+                admitted += 1;
+            }
+        }
+        assert!(link.drops.len() - before <= 1, "{admitted}");
+    }
+
+    #[test]
+    fn a_connection_that_starts_late_still_counts_as_growing() {
+        let mut link = Link::new(100.0);
+        link.rtt = Some(MIN_INTERVAL);
+        link.cwnd = 64 * 1024;
+        // The first packet comes long after the limit was made.
+        link.wait(5e6);
+        link.queued = 300_000.0;
+        for _ in 0..3 {
+            link.send(1_250_000, 100.0);
+            link.cwnd *= 2;
+        }
+        assert!(link.drops.is_empty(), "{:?}", link.drops);
+    }
+
+    #[test]
+    fn a_window_cut_ends_growth_at_once() {
+        let mut link = Link::new(100.0);
+        link.rtt = Some(Duration::from_millis(500));
+        link.cwnd = 64 * 1024;
+        link.queued = 300_000.0;
+        for _ in 0..4 {
+            link.send(6_250_000, 100.0);
+            link.cwnd *= 2;
+        }
+        assert!(link.drops.is_empty(), "{:?}", link.drops);
+        // A cut 10 ms into the next interval: drops resume within it, not
+        // after the 500 ms it has left.
+        link.send(125_000, 100.0);
+        link.cwnd /= 2;
+        let from = link.elapsed();
+        link.send(1_250_000, 100.0);
+        let first = link.drops.first().copied();
+        assert!(
+            first.is_some_and(|d| d - from < Duration::from_millis(50)),
+            "{first:?}"
+        );
     }
 
     #[test]
