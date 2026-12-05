@@ -28,7 +28,10 @@
 //! 1. The window has grown to 2 MB. 1.5 MB waits at the bottleneck, adding
 //!    120 ms, so the smoothed RTT reads 160 ms.
 //! 2. On an ack, queueing delay is 160 - 40 = 120 ms. The target is half the
-//!    base RTT, at least [`DELAY_TARGET_FLOOR`]: 20 ms. 120 > 20, so cut.
+//!    base RTT, at least [`DELAY_TARGET_FLOOR`]: 20 ms. 120 > 20, so the
+//!    window stops growing. If the queue is still above target after
+//!    [`DELAY_PERSIST_FLOOR`] (or one base RTT, if longer), cut. A shorter
+//!    spike, such as a CPU stall on a fast path, ends without a cut.
 //! 3. The new window is the smaller of 2 MB x (40 + 20) / 160 = 750 KB and
 //!    70% of 2 MB, so 750 KB.
 //! 4. Nothing more is sent until acks bring in-flight data under 750 KB. The
@@ -116,6 +119,12 @@ const DELAY_TARGET_FLOOR: Duration = Duration::from_millis(10);
 /// path whose RTT grows is not mistaken for a standing queue.
 const BASE_RTT_EPOCH: Duration = Duration::from_secs(5);
 
+/// Shortest time the queue must stay above target before the first cut. A
+/// spike shorter than this (a CPU stall, a burst from segmentation offload) is
+/// not a standing queue, so it does not shrink the window. Paths whose base RTT
+/// is longer wait one base RTT instead, as CoDel does with its interval.
+const DELAY_PERSIST_FLOOR: Duration = Duration::from_millis(100);
+
 /// Share of the window kept after a delay cut, in tenths.
 const DELAY_CUT_TENTHS: u64 = 7;
 
@@ -161,8 +170,11 @@ impl ControllerFactory for LossTolerantConfig {
 ///
 /// - Queueing delay. The smoothed RTT minus the recent minimum RTT is the
 ///   queue this connection has built. Above the target (half the base RTT,
-///   at least [`DELAY_TARGET_FLOOR`]) the window is cut once per round trip,
-///   in proportion to how far the RTT is over target and by at least 30%. Between half the target and the target it grows slowly.
+///   at least [`DELAY_TARGET_FLOOR`]) the window stops growing, and once the
+///   queue has stayed there for [`DELAY_PERSIST_FLOOR`] or a base RTT it is
+///   cut once per round trip, in proportion to how far the RTT is over target
+///   and by at least 30%. Between half the target and the target it grows
+///   slowly.
 /// - ECN CE marks, which a router sets only when its queue is building, halve
 ///   the window.
 /// - Persistent congestion (every packet lost across several PTOs) drops the
@@ -177,6 +189,8 @@ pub(crate) struct LossTolerant {
     /// When the window was last cut for delay. Only packets sent after it
     /// reflect the cut, so they alone may trigger the next one.
     last_delay_cut: Option<Instant>,
+    /// When queueing delay last rose above target, if it is still there.
+    above_target_since: Option<Instant>,
 }
 
 /// Windowed minimum of the smoothed RTT, kept in two [`BASE_RTT_EPOCH`]
@@ -218,6 +232,7 @@ impl LossTolerant {
             config,
             base_rtt: None,
             last_delay_cut: None,
+            above_target_since: None,
         }
     }
 
@@ -266,11 +281,17 @@ impl LossTolerant {
         let queue = srtt.saturating_sub(base);
         let target = DELAY_TARGET_FLOOR.max(base / 2);
         if queue > target {
-            if self.last_delay_cut.is_none_or(|cut| sent > cut) {
+            // Hold the window while the queue proves it persists, then cut.
+            let since = *self.above_target_since.get_or_insert(now);
+            let persisted = now.saturating_duration_since(since) >= DELAY_PERSIST_FLOOR.max(base);
+            if persisted && self.last_delay_cut.is_none_or(|cut| sent > cut) {
                 self.window = self.delay_cut(srtt, base + target);
                 self.last_delay_cut = Some(now);
             }
-        } else if queue > target / 2 {
+            return;
+        }
+        self.above_target_since = None;
+        if queue > target / 2 {
             self.grow(acked / CAUTIOUS_GROWTH_DIVISOR, app_limited);
         } else {
             self.grow(acked, app_limited);
@@ -428,15 +449,18 @@ mod tests {
         let late = BASE + Duration::from_millis(30);
         let t1 = t0 + Duration::from_millis(100);
         ack_rtt(&mut cc, t0, t1, 1_200, late);
+        assert_eq!(cc.window(), before);
+        let t2 = t1 + DELAY_PERSIST_FLOOR;
+        ack_rtt(&mut cc, t0, t2, 1_200, late);
         assert_eq!(cc.window(), before * 7 / 10);
         // Sent before the cut: already counted.
-        ack_rtt(&mut cc, t0, t1 + Duration::from_millis(1), 1_200, late);
+        ack_rtt(&mut cc, t0, t2 + Duration::from_millis(1), 1_200, late);
         assert_eq!(cc.window(), before * 7 / 10);
         // Sent after the cut and still queued: cut again.
         ack_rtt(
             &mut cc,
-            t1 + Duration::from_millis(1),
-            t1 + BASE,
+            t2 + Duration::from_millis(1),
+            t2 + BASE,
             1_200,
             late,
         );
@@ -462,7 +486,9 @@ mod tests {
         let before = cc.window();
         ack_rtt(&mut cc, t0, t0, 1_200, Duration::from_millis(9));
         assert!(cc.window() > before);
+        let t1 = t0 + DELAY_PERSIST_FLOOR;
         ack_rtt(&mut cc, t0, t0, 1_200, Duration::from_millis(12));
+        ack_rtt(&mut cc, t0, t1, 1_200, Duration::from_millis(12));
         assert!(cc.window() < before);
     }
 
@@ -502,7 +528,43 @@ mod tests {
         let mut cc = grown(t0);
         let before = cc.window();
         // Base 40 ms, target 20 ms: a 600 ms RTT keeps 60/600 of the window.
-        ack_rtt(&mut cc, t0, t0 + BASE, 1_200, Duration::from_millis(600));
+        let deep = Duration::from_millis(600);
+        ack_rtt(&mut cc, t0, t0 + BASE, 1_200, deep);
+        ack_rtt(&mut cc, t0, t0 + BASE + DELAY_PERSIST_FLOOR, 1_200, deep);
         assert_eq!(cc.window(), before / 10);
+    }
+
+    #[test]
+    fn a_short_spike_neither_cuts_nor_grows() {
+        let t0 = Instant::now();
+        let mut cc = grown(t0);
+        let before = cc.window();
+        let spike = BASE * 3;
+        let ms = Duration::from_millis;
+        ack_rtt(&mut cc, t0, t0 + ms(10), 50_000, spike);
+        ack_rtt(&mut cc, t0, t0 + ms(90), 50_000, spike);
+        assert_eq!(cc.window(), before);
+        // Back under target: the streak ends, and a new spike starts over.
+        ack_rtt(&mut cc, t0, t0 + ms(100), 1_000, BASE);
+        assert_eq!(cc.window(), before + 1_000);
+        ack_rtt(&mut cc, t0, t0 + ms(110), 1_000, spike);
+        ack_rtt(&mut cc, t0, t0 + ms(200), 1_000, spike);
+        assert_eq!(cc.window(), before + 1_000);
+    }
+
+    #[test]
+    fn long_paths_wait_one_base_rtt_before_cutting() {
+        let t0 = Instant::now();
+        let base = Duration::from_millis(300);
+        let mut cc = controller();
+        ack_rtt(&mut cc, t0, t0, 1_000_000, base);
+        let before = cc.window();
+        // Target 150 ms; 500 ms is over it.
+        let late = Duration::from_millis(500);
+        ack_rtt(&mut cc, t0, t0, 1_200, late);
+        ack_rtt(&mut cc, t0, t0 + DELAY_PERSIST_FLOOR, 1_200, late);
+        assert_eq!(cc.window(), before);
+        ack_rtt(&mut cc, t0, t0 + base, 1_200, late);
+        assert_eq!(cc.window(), before * 7 / 10);
     }
 }
