@@ -345,6 +345,27 @@ mod tests {
     }
 
     #[test]
+    fn local_bursts_are_not_a_standing_queue() {
+        // TUN hands over bursts far faster than noQ sends, and noQ drains
+        // them at about 1 Gbit/s, while the link averages about 110 Mbit/s.
+        // The queue is deep during each burst but empties between them.
+        for rtt in [None, Some(Duration::from_millis(145))] {
+            let mut link = Link::new(1_000.0);
+            link.rtt = rtt;
+            for _ in 0..20 {
+                // A window of 64 KB offload batches, then one large burst.
+                for _ in 0..30 {
+                    link.send(64_000, 10_000.0);
+                    link.wait(1_000.0);
+                }
+                link.send(900_000, 10_000.0);
+                link.wait(110_000.0);
+            }
+            assert!(link.drops.is_empty(), "{rtt:?}: {:?}", link.drops);
+        }
+    }
+
+    #[test]
     fn a_standing_queue_is_dropped_faster_and_faster() {
         let mut link = Link::new(100.0);
         link.queued = 300_000.0;
