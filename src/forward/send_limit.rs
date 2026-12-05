@@ -55,6 +55,19 @@ const MAX_INTERVAL: Duration = Duration::from_secs(1);
 const RATE_WINDOW: Duration = Duration::from_millis(10);
 /// A queue this small counts as empty: one packet, as CoDel's `maxpacket`.
 const MIN_BACKLOG: usize = 1_500;
+/// QUIC window growth over one interval, in percent, above which the queue
+/// is waiting for the window to open rather than for a full network. Slow
+/// start at least doubles it per interval (the interval is at least an RTT);
+/// the controller's cautious growth near its delay target stays well below.
+const GROWING_PERCENT: u64 = 150;
+
+/// What the selected path reports, read once per [`RATE_WINDOW`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PathSample {
+    pub(crate) rtt: Duration,
+    /// QUIC congestion window, bytes.
+    pub(crate) cwnd: u64,
+}
 
 const RELAXED: Ordering = Ordering::Relaxed;
 
@@ -80,6 +93,11 @@ pub(crate) struct SendLimit {
     /// When the delay, above target since a while, may first cause a drop. Zero
     /// while below target.
     first_above_us: AtomicU64,
+    /// QUIC window at the last bucket change, and whether it has grown fast
+    /// since the one before. While it grows, the queue waits for the window
+    /// (slow start), not for the network, so CoDel does not drop.
+    cwnd_prev: AtomicU64,
+    cwnd_growing: AtomicBool,
     dropping: AtomicBool,
     drop_next_us: AtomicU64,
     count: AtomicU64,
@@ -98,6 +116,8 @@ impl SendLimit {
             bucket_start_us: AtomicU64::new(0),
             interval_us: AtomicU64::new(micros(MIN_INTERVAL)),
             first_above_us: AtomicU64::new(0),
+            cwnd_prev: AtomicU64::new(0),
+            cwnd_growing: AtomicBool::new(false),
             dropping: AtomicBool::new(false),
             drop_next_us: AtomicU64::new(0),
             count: AtomicU64::new(0),
@@ -113,11 +133,11 @@ impl SendLimit {
         space: usize,
         bytes: usize,
         now: Instant,
-        rtt: impl FnOnce() -> Option<Duration>,
+        path: impl FnOnce() -> Option<PathSample>,
     ) -> bool {
         let queued = self.capacity.saturating_sub(space);
         let now_us = self.micros(now);
-        self.sample(queued, now_us, rtt);
+        self.sample(queued, now_us, path);
         let admitted = queued.saturating_add(bytes) <= self.capacity && self.codel(queued, now_us);
         if admitted {
             let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
@@ -134,7 +154,7 @@ impl SendLimit {
     }
 
     /// Closes the sample window if it is over and folds its drain rate in.
-    fn sample(&self, queued: usize, now_us: u64, rtt: impl FnOnce() -> Option<Duration>) {
+    fn sample(&self, queued: usize, now_us: u64, path: impl FnOnce() -> Option<PathSample>) {
         let start = self.window_start_us.load(RELAXED);
         let elapsed = now_us.saturating_sub(start);
         if elapsed < micros(RATE_WINDOW) {
@@ -151,9 +171,21 @@ impl SendLimit {
         let queued = u64::try_from(queued).unwrap_or(u64::MAX);
         let admitted = self.window_admitted.swap(0, RELAXED);
         let before = self.window_queued.swap(queued, RELAXED);
-        let interval = match rtt() {
-            Some(rtt) => {
-                let interval = micros(rtt.clamp(MIN_INTERVAL, MAX_INTERVAL));
+        let path = path();
+        // A new connection is in slow start: count it as growing until a
+        // whole interval shows otherwise.
+        if let Some(path) = path
+            && self.cwnd_prev.load(RELAXED) == 0
+            && self
+                .cwnd_prev
+                .compare_exchange(0, path.cwnd.max(1), RELAXED, RELAXED)
+                .is_ok()
+        {
+            self.cwnd_growing.store(true, RELAXED);
+        }
+        let interval = match path {
+            Some(path) => {
+                let interval = micros(path.rtt.clamp(MIN_INTERVAL, MAX_INTERVAL));
                 self.interval_us.store(interval, RELAXED);
                 interval
             }
@@ -179,6 +211,12 @@ impl SendLimit {
         }
         self.rate_cur.store(rate, RELAXED);
         self.bucket_start_us.store(now_us, RELAXED);
+        if let Some(path) = path {
+            let prev = self.cwnd_prev.swap(path.cwnd.max(1), RELAXED);
+            let growing =
+                u128::from(path.cwnd) * 100 >= u128::from(prev) * u128::from(GROWING_PERCENT);
+            self.cwnd_growing.store(growing, RELAXED);
+        }
     }
 
     /// CoDel's enqueue decision for a packet arriving behind `queued` bytes.
@@ -206,7 +244,12 @@ impl SendLimit {
         if now_us < first_above {
             return true;
         }
-        // Above target for a whole interval.
+        // Above target for a whole interval, but the QUIC window is still
+        // opening: the queue drains as it grows, and a drop would only end the
+        // inner flows' slow start early.
+        if self.cwnd_growing.load(RELAXED) {
+            return true;
+        }
         if !self.dropping.load(RELAXED) {
             if self
                 .dropping
@@ -279,6 +322,7 @@ mod tests {
         /// Bytes per microsecond.
         drain: f64,
         rtt: Option<Duration>,
+        cwnd: u64,
         drops: Vec<Duration>,
     }
 
@@ -292,6 +336,7 @@ mod tests {
                 queued: 0.0,
                 drain: mbit / 8.0,
                 rtt: None,
+                cwnd: 16 * 1024 * 1024,
                 drops: Vec::new(),
             }
         }
@@ -303,8 +348,11 @@ mod tests {
 
         fn offer(&mut self) -> bool {
             let space = CAPACITY.saturating_sub(self.queued.round() as usize);
-            let rtt = self.rtt;
-            let ok = self.limit.admit(space, PACKET, self.now, || rtt);
+            let path = self.rtt.map(|rtt| PathSample {
+                rtt,
+                cwnd: self.cwnd,
+            });
+            let ok = self.limit.admit(space, PACKET, self.now, || path);
             if ok {
                 self.queued += PACKET as f64;
             } else {
@@ -383,6 +431,23 @@ mod tests {
             assert!(pair[1] <= pair[0] + packet, "{gaps:?}");
         }
         assert!(gaps[gaps.len() - 1] < gaps[0] / 2, "{gaps:?}");
+    }
+
+    #[test]
+    fn a_growing_quic_window_holds_drops_back() {
+        let mut link = Link::new(100.0);
+        link.rtt = Some(MIN_INTERVAL);
+        link.cwnd = 64 * 1024;
+        link.queued = 300_000.0;
+        // Slow start: the window doubles every interval (1.25 MB at 100 Mbit/s).
+        for _ in 0..12 {
+            link.send(1_250_000, 100.0);
+            link.cwnd *= 2;
+        }
+        assert!(link.drops.is_empty(), "{:?}", link.drops);
+        // Once it stops growing the same standing queue is dropped.
+        link.send(5_000_000, 100.0);
+        assert!(!link.drops.is_empty());
     }
 
     #[test]
