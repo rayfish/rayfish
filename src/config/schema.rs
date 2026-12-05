@@ -86,6 +86,12 @@ pub enum QuicEngine {
 }
 
 /// Host TCP policy on Linux overlay routes. Other platforms keep their host policy.
+///
+/// BBR stays opt-in. On a 145 ms home link (2026-12-05) it moved one TCP
+/// stream about 20% faster than Cubic and held up under random loss, but four
+/// BBR uploads overran the uplink's short buffer and lost 7 to 8% of other
+/// traffic (pings) against 1 to 2% with Cubic. Loss-driven Cubic leaves room
+/// for calls and keystrokes beside a bulk upload.
 #[derive(
     Debug,
     Clone,
@@ -101,11 +107,8 @@ pub enum QuicEngine {
 #[serde(rename_all = "kebab-case")]
 #[strum(serialize_all = "kebab-case")]
 pub enum TcpCongestion {
-    System,
-    /// BBR keeps its rate under random loss, where Cubic halves on every lost
-    /// packet: at 1% loss on a 100 Mbit/s, 40 ms path, TCP over the overlay ran
-    /// at 81-84 Mbit/s with BBR and 5-10 Mbit/s with Cubic.
     #[default]
+    System,
     Bbr,
 }
 
@@ -777,11 +780,7 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub mesh_offload: bool,
     /// Linux overlay TCP policy. BBR falls back to the system policy if unavailable.
-    /// Stored under a new key: releases 0.5.17 to 0.5.20 wrote the old
-    /// `tcp_congestion = "system"` default into every settings file, which
-    /// cannot be told apart from a choice, so the old key is ignored and those
-    /// installs move to the BBR default.
-    #[serde(default, rename = "mesh_tcp_congestion")]
+    #[serde(default)]
     pub tcp_congestion: TcpCongestion,
     #[serde(default)]
     pub quic_window_mib: QuicWindowMiB,
