@@ -11,6 +11,7 @@ mod fragment;
 mod lazy_dial;
 #[cfg(test)]
 mod mock_tun_tests;
+pub(crate) mod send_limit;
 
 use std::collections::{HashSet, VecDeque};
 use std::net::{IpAddr, Ipv6Addr};
@@ -32,7 +33,7 @@ use crate::dns;
 use crate::exit_node::{ExitClient, ExitContext, ipv4, is_transitable};
 use crate::firewall::{self, Direction, SharedFirewall};
 use crate::membership::{derive_ipv6, is_overlay_ip};
-use crate::peers::{DeviceUserMap, PeerRoute, PeerTable};
+use crate::peers::{DeviceUserMap, PeerRoute, PeerTable, SendQueue};
 use crate::stats::{DropReason, ForwardMetrics};
 use frag_verdicts::FragmentVerdicts;
 use lazy_dial::{LazyDialBuffers, MAX_IN_FLIGHT as LAZY_DIAL_MAX_IN_FLIGHT};
@@ -1107,15 +1108,35 @@ async fn send_routed(
     let Some(encoded) = prepare_datagrams(ctx, route, info, pkt, admission).await else {
         return false;
     };
-    if let Some(slot) = &route.scheduler {
-        let sender = slot.get_or_init(|| {
-            fq_codel::Sender::spawn(route, Arc::clone(ctx.active), Arc::clone(ctx.stats))
-        });
-        let flow_info = admission.scheduler_info(info);
-        sender.enqueue(&flow_info, route.handle, encoded, n);
-    } else {
-        let datagrams = encoded.datagrams();
-        send_batch(ctx, route, datagrams, &[(datagrams.len(), n)]);
+    match &route.send_queue {
+        SendQueue::FqCodel(slot) => {
+            let sender = slot.get_or_init(|| {
+                fq_codel::Sender::spawn(route, Arc::clone(ctx.active), Arc::clone(ctx.stats))
+            });
+            let flow_info = admission.scheduler_info(info);
+            sender.enqueue(&flow_info, route.handle, encoded, n);
+        }
+        SendQueue::Standalone(limit) => {
+            let datagrams = encoded.datagrams();
+            let bytes = datagrams.iter().map(Bytes::len).sum();
+            let space = route.conn.datagram_send_buffer_space();
+            let path = || {
+                let paths = route.conn.paths();
+                paths.iter().find(|p| p.is_selected()).map(|p| {
+                    let stats = p.stats();
+                    send_limit::PathSample {
+                        id: p.id(),
+                        rtt: stats.rtt,
+                        cwnd: stats.cwnd,
+                    }
+                })
+            };
+            if !limit.admit(space, bytes, std::time::Instant::now(), path) {
+                ctx.stats.record_drop(DropReason::QueueFull);
+                return true;
+            }
+            send_batch(ctx, route, datagrams, &[(datagrams.len(), n)]);
+        }
     }
     true
 }

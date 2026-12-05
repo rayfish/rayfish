@@ -903,9 +903,11 @@ mod tests {
         let b_ip = derive_ipv6(&b.id());
         peers.add(b_ip, send.clone(), b.id(), "test");
         let route = peers.lookup_v6(&b_ip).unwrap();
-        assert!(route.scheduler.is_some());
+        let crate::peers::SendQueue::FqCodel(slot) = &route.send_queue else {
+            panic!("FQ-CoDel route without a scheduler");
+        };
         let stats = Arc::new(ForwardMetrics::default());
-        let sender = route.scheduler.as_ref().unwrap().get_or_init(|| {
+        let sender = slot.get_or_init(|| {
             Sender::spawn(&route, Arc::new(AtomicBool::new(true)), Arc::clone(&stats))
         });
         let info = PacketInfo {

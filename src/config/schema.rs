@@ -86,6 +86,12 @@ pub enum QuicEngine {
 }
 
 /// Host TCP policy on Linux overlay routes. Other platforms keep their host policy.
+///
+/// BBR stays opt-in. On a 145 ms home link (2026-12-05) it moved one TCP
+/// stream about 20% faster than Cubic and held up under random loss, but four
+/// BBR uploads overran the uplink's short buffer and lost 7 to 8% of other
+/// traffic (pings) against 1 to 2% with Cubic. Loss-driven Cubic leaves room
+/// for calls and keystrokes beside a bulk upload.
 #[derive(
     Debug,
     Clone,

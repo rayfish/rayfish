@@ -54,7 +54,8 @@ pub enum DropReason {
     DnsConcurrency,
     /// FQ-CoDel discarded a packet to control sustained queue delay.
     QueueDelay,
-    /// The bounded flow scheduler exhausted its retention budget.
+    /// The bounded flow scheduler exhausted its retention budget, or the
+    /// standalone engine's QUIC queue already held its time limit of data.
     QueueFull,
     /// The TUN device delivered a packet its reader could not decode, such as a
     /// Linux offload record needing more segments than tun-rs can split it

@@ -14,6 +14,7 @@ use crate::AsyncMutex;
 use crate::audit::AuditLog;
 use crate::config::QuicEngine;
 use crate::forward::fq_codel::Sender as FqSender;
+use crate::forward::send_limit::SendLimit;
 use crate::membership;
 
 mod device_user_map;
@@ -113,7 +114,7 @@ pub struct PeerEntry {
 
 struct ActiveConnection {
     conn: Connection,
-    scheduler: Option<Arc<OnceLock<FqSender>>>,
+    send_queue: SendQueue,
     /// Identical at both ends of this TLS session, unlike `stable_id()` which
     /// only identifies a local connection object. Both peers keep the connection
     /// with the lowest ID, regardless of initiator or registration order.
@@ -158,7 +159,12 @@ fn decode_exit_ipv4(state: &AtomicU8) -> Option<bool> {
 impl ActiveConnection {
     fn new(conn: Connection, engine: QuicEngine) -> Self {
         Self {
-            scheduler: (engine == QuicEngine::FqCodel).then(|| Arc::new(OnceLock::new())),
+            send_queue: match engine {
+                QuicEngine::FqCodel => SendQueue::FqCodel(Arc::new(OnceLock::new())),
+                QuicEngine::Standalone => SendQueue::Standalone(Arc::new(SendLimit::new(
+                    crate::transport::datagram_send_buffer_size(engine),
+                ))),
+            },
             selection_id: connection_selection_id(&conn),
             conn,
             in_handles: HashMap::new(),
@@ -192,12 +198,22 @@ pub(crate) struct AnnounceTarget {
     pub(crate) lock: Arc<AsyncMutex<()>>,
 }
 
+/// How a connection queues outbound datagrams, fixed by the engine it was
+/// opened with.
+#[derive(Clone)]
+pub(crate) enum SendQueue {
+    /// FQ-CoDel's per-flow scheduler, spawned on the first packet.
+    FqCodel(Arc<OnceLock<FqSender>>),
+    /// The standalone engine's limit on QUIC's own datagram queue.
+    Standalone(Arc<SendLimit>),
+}
+
 /// Result of a routing lookup: the connection to send over, the peer identity,
 /// the network used to tag the packet, and the outbound
 /// handle to tag the datagram with.
 pub struct PeerRoute {
     pub conn: Connection,
-    pub(crate) scheduler: Option<Arc<OnceLock<FqSender>>>,
+    pub(crate) send_queue: SendQueue,
     pub endpoint_id: EndpointId,
     /// The peer's mesh address, so per-packet membership checks need no rehash.
     pub(crate) ipv6: Ipv6Addr,
@@ -351,7 +367,7 @@ impl PeerEntry {
     fn route_to(&self, ip: Ipv6Addr, network: SmolStr, handle: u16) -> PeerRoute {
         PeerRoute {
             conn: self.active.conn.clone(),
-            scheduler: self.active.scheduler.clone(),
+            send_queue: self.active.send_queue.clone(),
             endpoint_id: self.endpoint_id,
             ipv6: ip,
             network,
@@ -406,12 +422,9 @@ impl PeerTable {
             .peers
             .get(&membership::derive_ipv6(&conn.remote_id()))
             .filter(|e| e.active.matches(conn))
-            .and_then(|e| {
-                e.active
-                    .scheduler
-                    .as_ref()?
-                    .get()
-                    .map(FqSender::queued_bytes)
+            .and_then(|e| match &e.active.send_queue {
+                SendQueue::FqCodel(slot) => slot.get().map(FqSender::queued_bytes),
+                SendQueue::Standalone(_) => None,
             })
             .unwrap_or(0);
         quic + scheduled

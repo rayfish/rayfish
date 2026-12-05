@@ -12,8 +12,12 @@ pub(super) fn init() {
     // A process can construct several nodes across tunnel restarts. Install the
     // subscriber before creating the runtime so startup failures are logged too.
     INIT.call_once(|| {
-        let filter = EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| EnvFilter::new("info,rayfish=debug,ray_apple=debug"));
+        let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+            EnvFilter::new(format!(
+                "info,rayfish=debug,ray_apple=debug,{}",
+                rayfish::QUIET_HOT_PATH_LOGS
+            ))
+        });
         if let Err(error) = tracing_subscriber::registry()
             .with(filter)
             .with(OsLogger::new(rayfish::macos_logs::SUBSYSTEM, "core"))

@@ -56,6 +56,24 @@ pub(crate) fn spawn_path_logger(conn: IrohConnection, label: String) {
 /// across an await does not fail until it deadlocks.
 pub type AsyncMutex<T> = tokio::sync::Mutex<T>;
 
+// A macro, not a const, so `concat!` can build `DEFAULT_LOG_FILTER` from it.
+macro_rules! quiet_hot_path_logs {
+    () => {
+        "iroh::socket::transports=warn,\
+         iroh::socket::transports::relay=info,iroh::socket::transports::ip=info"
+    };
+}
+
+/// Log directives every default filter appends. iroh opens an info-level span
+/// for each UDP send in `iroh::socket::transports`, about 1.5% of the
+/// sender's CPU at multi-gigabit rates. That module logs nothing at info, so
+/// `warn` loses no lines; its relay and IP submodules keep `info`.
+pub const QUIET_HOT_PATH_LOGS: &str = quiet_hot_path_logs!();
+
+/// The default log filter: dependencies at info, Rayfish at debug, minus the
+/// per-send span above.
+pub const DEFAULT_LOG_FILTER: &str = concat!("info,rayfish=debug,", quiet_hot_path_logs!());
+
 pub mod apply;
 pub mod audit;
 #[cfg(any(target_os = "linux", all(feature = "desktop", unix)))]

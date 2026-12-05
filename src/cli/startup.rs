@@ -80,9 +80,11 @@ pub(crate) fn init_tracing(to_file: bool) -> LogGuard {
     // file), then keep the console quieter with a per-layer `info` filter below.
     // `RUST_LOG` overrides both, so an operator can still dial either up or down.
     let global_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,rayfish=debug"));
-    let console_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(rayfish::DEFAULT_LOG_FILTER));
+    let console_filter =
+        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+            tracing_subscriber::EnvFilter::new(format!("info,{}", rayfish::QUIET_HOT_PATH_LOGS))
+        });
 
     // Console layer: human text on stdout, held at `info` so CLI output and the
     // daemon console stay readable while the file keeps the `debug` detail.
@@ -292,4 +294,26 @@ pub(crate) fn append_panic_log(
     writeln!(f, "message:  {message}")?;
     writeln!(f, "backtrace:\n{backtrace}\n")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use tracing::{Level, enabled};
+    use tracing_subscriber::layer::SubscriberExt;
+
+    /// The per-send span in `iroh::socket::transports` is off by default, while
+    /// the relay and IP submodules and the rest of iroh still log at info.
+    #[test]
+    fn default_filter_quiets_only_the_send_span() {
+        let filter = tracing_subscriber::EnvFilter::try_new(rayfish::DEFAULT_LOG_FILTER)
+            .expect("default directives parse");
+        let subscriber = tracing_subscriber::registry().with(filter);
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(!enabled!(target: "iroh::socket::transports", Level::INFO));
+            assert!(enabled!(target: "iroh::socket::transports", Level::WARN));
+            assert!(enabled!(target: "iroh::socket::transports::relay::actor", Level::INFO));
+            assert!(enabled!(target: "iroh::socket::transports::ip", Level::INFO));
+            assert!(enabled!(target: "iroh::endpoint", Level::INFO));
+        });
+    }
 }
