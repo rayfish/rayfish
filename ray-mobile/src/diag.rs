@@ -10,8 +10,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
-#[cfg(target_os = "ios")]
-use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::Context;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::registry::LookupSpan;
@@ -197,20 +195,19 @@ mod android_log {
 /// Install the diagnostics layer as the process subscriber. Idempotent: a second
 /// call is a no-op (the global subscriber can only be set once).
 pub fn install() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        EnvFilter::new(format!(
-            "info,rayfish=debug,{}",
-            rayfish::QUIET_HOT_PATH_LOGS
-        ))
-    });
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new(rayfish::DEFAULT_LOG_FILTER));
     let registry = tracing_subscriber::registry().with(DiagLayer.with_filter(filter));
     // iOS has no logcat: send the core's events to unified logging too, so they
     // show in Console beside the Swift app and tunnel logs. Info only: the debug
     // lines are already in the diagnostics buffer, and formatting each one a
-    // second time costs the tunnel's small CPU budget.
+    // second time costs the tunnel's small CPU budget. The per-send span stays
+    // off here too: a span any layer enables is built on every UDP send.
     #[cfg(target_os = "ios")]
     let registry = registry.with(
-        tracing_oslog::OsLogger::new("xyz.rayfish.ios", "core").with_filter(LevelFilter::INFO),
+        tracing_oslog::OsLogger::new("xyz.rayfish.ios", "core").with_filter(EnvFilter::new(
+            format!("info,{}", rayfish::QUIET_HOT_PATH_LOGS),
+        )),
     );
     let _ = registry.try_init();
 }

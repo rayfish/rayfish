@@ -51,11 +51,11 @@ impl SendLimit {
     }
 
     /// Whether `bytes` more may join QUIC's datagram buffer, which reports
-    /// `space` bytes free. An empty queue always takes the packet, whatever
-    /// its size.
+    /// `space` bytes free. One packet is far below [`MIN_FILL`], so an empty
+    /// queue always takes it.
     pub(crate) fn admits(&self, space: usize, bytes: usize) -> bool {
         let queued = self.capacity.saturating_sub(space);
-        queued == 0 || queued.saturating_add(bytes) <= self.limit()
+        queued.saturating_add(bytes) <= self.limit()
     }
 
     fn limit(&self) -> usize {
@@ -151,11 +151,5 @@ mod tests {
         let later = now + Duration::from_secs(1);
         limit.record(1_500, later);
         assert_eq!(limit.limit(), MIN_FILL);
-    }
-
-    #[test]
-    fn an_empty_queue_takes_any_packet() {
-        let limit = SendLimit::new(CAPACITY);
-        assert!(limit.admits(CAPACITY, 10 * MIN_FILL));
     }
 }

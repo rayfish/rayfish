@@ -33,7 +33,7 @@ use crate::dns;
 use crate::exit_node::{ExitClient, ExitContext, ipv4, is_transitable};
 use crate::firewall::{self, Direction, SharedFirewall};
 use crate::membership::{derive_ipv6, is_overlay_ip};
-use crate::peers::{DeviceUserMap, PeerRoute, PeerTable};
+use crate::peers::{DeviceUserMap, PeerRoute, PeerTable, SendQueue};
 use crate::stats::{DropReason, ForwardMetrics};
 use frag_verdicts::FragmentVerdicts;
 use lazy_dial::{LazyDialBuffers, MAX_IN_FLIGHT as LAZY_DIAL_MAX_IN_FLIGHT};
@@ -1108,23 +1108,22 @@ async fn send_routed(
     let Some(encoded) = prepare_datagrams(ctx, route, info, pkt, admission).await else {
         return false;
     };
-    if let Some(slot) = &route.scheduler {
-        let sender = slot.get_or_init(|| {
-            fq_codel::Sender::spawn(route, Arc::clone(ctx.active), Arc::clone(ctx.stats))
-        });
-        let flow_info = admission.scheduler_info(info);
-        sender.enqueue(&flow_info, route.handle, encoded, n);
-    } else {
-        let datagrams = encoded.datagrams();
-        let bytes = datagrams.iter().map(Bytes::len).sum();
-        if let Some(limit) = &route.send_limit
-            && !limit.admits(route.conn.datagram_send_buffer_space(), bytes)
-        {
-            ctx.stats.record_drop(DropReason::QueueFull);
-            return true;
+    match &route.send_queue {
+        SendQueue::FqCodel(slot) => {
+            let sender = slot.get_or_init(|| {
+                fq_codel::Sender::spawn(route, Arc::clone(ctx.active), Arc::clone(ctx.stats))
+            });
+            let flow_info = admission.scheduler_info(info);
+            sender.enqueue(&flow_info, route.handle, encoded, n);
         }
-        send_batch(ctx, route, datagrams, &[(datagrams.len(), n)]);
-        if let Some(limit) = &route.send_limit {
+        SendQueue::Standalone(limit) => {
+            let datagrams = encoded.datagrams();
+            let bytes = datagrams.iter().map(Bytes::len).sum();
+            if !limit.admits(route.conn.datagram_send_buffer_space(), bytes) {
+                ctx.stats.record_drop(DropReason::QueueFull);
+                return true;
+            }
+            send_batch(ctx, route, datagrams, &[(datagrams.len(), n)]);
             limit.record(bytes, std::time::Instant::now());
         }
     }

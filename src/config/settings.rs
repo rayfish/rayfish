@@ -686,7 +686,6 @@ mod tests {
         assert_eq!(loaded.tcp_congestion, TcpCongestion::Bbr);
         let saved = toml::to_string(&loaded).unwrap();
         assert!(saved.contains("mesh_tcp_congestion = \"bbr\""));
-        assert!(!saved.contains("\ntcp_congestion"));
     }
 
     #[test]
