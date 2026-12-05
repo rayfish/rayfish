@@ -1,42 +1,88 @@
-//! Queue limit for the standalone engine's QUIC datagram buffer.
+//! CoDel-style admission for the standalone engine's QUIC datagram buffer.
 //!
 //! The standalone engine hands packets to noQ without waiting. noQ's datagram
 //! send buffer is sized for multi-gigabit bursts (1 MiB), which is 84 ms at
 //! 100 Mbit/s. When the congestion controller holds the window back because a
-//! queue is building at the bottleneck, the excess would wait in that buffer
-//! instead, and every packet behind it waits too. This limit keeps about
-//! [`FILL_TIME`] of the measured send rate queued and drops the rest, so the
-//! inner flows see loss and back off while a fast link still gets deep enough
-//! batches for segmentation offload.
+//! queue is building at the bottleneck, the excess waits in that buffer
+//! instead, and every packet behind it waits too. This module drops packets
+//! when that buffer holds a standing queue, so the inner flows see loss and
+//! back off.
 //!
-//! Benchmark, 2026-12-04, two CPU-pinned Docker peers, 100 Mbit/s with 20 ms
-//! delay each way, single TCP flow with 100 pings per second: a fixed 256 KiB
-//! buffer cut loaded ping p50 from 196 ms to 52 ms at the same throughput, but
-//! cost 16% of unshaped throughput at about 4 Gbit/s. Sizing by rate keeps the
-//! short queue on slow links and the full buffer on fast ones.
+//! It follows CoDel (RFC 8289): bursts are fine, a queue that stays above
+//! [`TARGET`] of delay for a whole interval is not. Once it has, one packet is
+//! dropped, then the next after `interval / sqrt(count)`, until the delay
+//! falls below target. The interval is the path's smoothed RTT, at least
+//! [`MIN_INTERVAL`], so a sender gets one round trip to react to each drop.
+//! The buffer never reports per-packet arrival times, so the delay is
+//! estimated: queued bytes divided by the rate the buffer drains at. Unlike
+//! CoDel the packet dropped is the arriving one, not the oldest; the inner
+//! TCP sees the same loss signal, one RTT later at most.
+//!
+//! The drain rate is measured every [`RATE_WINDOW`] as bytes admitted minus
+//! growth of the queue, and smoothed with a max over the last one to two
+//! intervals. A window where the queue ran empty under-reads the rate, since
+//! the link was idle part of the time, and a window-based sender is idle for
+//! part of every RTT. Averaging those in would over-read the delay of the
+//! next burst. A max keeps the busy windows, which is the rate the link
+//! actually drains at, and covering a full RTT means it always holds one.
+//!
+//! Why not a size limit: an earlier version tail-dropped above 5 ms of the
+//! measured send rate, at least 128 KiB. On a 145 ms RTT link (about
+//! 250 Mbit/s up), inner Cubic sends its ~2 MB window in unpaced bursts once
+//! per RTT. Between bursts the rate estimate decayed, so each burst met the
+//! 128 KiB floor and was mostly dropped: about 2,700 drops per 80 s with no
+//! loss on the network. Cubic halved again and again and throughput fell from
+//! 100-340 Mbit/s to 20-43 Mbit/s. Here the same burst fits the buffer, and
+//! drains before an interval has passed.
+//!
+//! Benchmark of the size limit, 2026-12-04, two CPU-pinned Docker peers,
+//! 100 Mbit/s with 20 ms delay each way, single TCP flow with 100 pings per
+//! second: a fixed 256 KiB buffer cut loaded ping p50 from 196 ms to 52 ms at
+//! the same throughput, but cost 16% of unshaped throughput at about 4 Gbit/s.
+//! A target in time rather than bytes keeps the full buffer on fast links.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// Time's worth of the send rate QUIC's datagram queue may hold.
-const FILL_TIME: Duration = Duration::from_millis(5);
-/// Queue floor, so a burst from TUN offload fits even when the rate is low.
-const MIN_FILL: usize = 128 * 1024;
-/// How often the send rate is sampled.
+/// Queueing delay the buffer may hold for longer than an interval.
+const TARGET: Duration = Duration::from_millis(5);
+/// Shortest interval: CoDel's default, for paths with a short RTT.
+const MIN_INTERVAL: Duration = Duration::from_millis(100);
+/// Longest interval. The smoothed RTT includes the bottleneck queue, so it
+/// grows under load; this keeps that from making drops arbitrarily rare.
+const MAX_INTERVAL: Duration = Duration::from_secs(1);
+/// How often the drain rate is sampled and the RTT read.
 const RATE_WINDOW: Duration = Duration::from_millis(10);
+/// A queue this small counts as empty: one packet, as CoDel's `maxpacket`.
+const MIN_BACKLOG: usize = 1_500;
 
-/// Per-connection send rate and the queue limit derived from it. Shared by
-/// every route on the connection, so it uses atomics; a lost race only skews
-/// one sample.
+const RELAXED: Ordering = Ordering::Relaxed;
+
+/// Per-connection drain rate and CoDel drop state. Shared by every route on
+/// the connection, so it uses atomics; a lost race only skews one sample or
+/// shifts one drop.
 #[derive(Debug)]
 pub(crate) struct SendLimit {
     epoch: Instant,
     capacity: usize,
     /// Microseconds since `epoch` when the current sample window started.
     window_start_us: AtomicU64,
-    window_bytes: AtomicU64,
-    /// Bytes per second.
-    rate: AtomicU64,
+    /// Bytes admitted since the window started.
+    window_admitted: AtomicU64,
+    /// Bytes queued when the window started.
+    window_queued: AtomicU64,
+    /// Max drain rate, bytes per second, in the current and the previous
+    /// bucket of one interval each.
+    rate_cur: AtomicU64,
+    rate_prev: AtomicU64,
+    bucket_start_us: AtomicU64,
+    interval_us: AtomicU64,
+    /// When the delay, above target since a while, may first cause a drop. Zero
+    /// while below target.
+    first_above_us: AtomicU64,
+    dropping: AtomicBool,
+    drop_next_us: AtomicU64,
+    count: AtomicU64,
 }
 
 impl SendLimit {
@@ -45,60 +91,177 @@ impl SendLimit {
             epoch: Instant::now(),
             capacity,
             window_start_us: AtomicU64::new(0),
-            window_bytes: AtomicU64::new(0),
-            rate: AtomicU64::new(0),
+            window_admitted: AtomicU64::new(0),
+            window_queued: AtomicU64::new(0),
+            rate_cur: AtomicU64::new(0),
+            rate_prev: AtomicU64::new(0),
+            bucket_start_us: AtomicU64::new(0),
+            interval_us: AtomicU64::new(micros(MIN_INTERVAL)),
+            first_above_us: AtomicU64::new(0),
+            dropping: AtomicBool::new(false),
+            drop_next_us: AtomicU64::new(0),
+            count: AtomicU64::new(0),
         }
     }
 
     /// Whether `bytes` more may join QUIC's datagram buffer, which reports
-    /// `space` bytes free. One packet is far below [`MIN_FILL`], so an empty
-    /// queue always takes it.
-    pub(crate) fn admits(&self, space: usize, bytes: usize) -> bool {
+    /// `space` bytes free, at `now`. Counts them as sent when it says yes.
+    /// `rtt` reads the path's RTT; it is called at most once per
+    /// [`RATE_WINDOW`], never per packet.
+    pub(crate) fn admit(
+        &self,
+        space: usize,
+        bytes: usize,
+        now: Instant,
+        rtt: impl FnOnce() -> Option<Duration>,
+    ) -> bool {
         let queued = self.capacity.saturating_sub(space);
-        queued.saturating_add(bytes) <= self.limit()
-    }
-
-    fn limit(&self) -> usize {
-        let rate = self.rate.load(Ordering::Relaxed);
-        let bytes = u128::from(rate) * FILL_TIME.as_micros() / 1_000_000;
-        let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
-        bytes.clamp(MIN_FILL, self.capacity.max(MIN_FILL))
-    }
-
-    /// Counts `bytes` handed to QUIC at `now`.
-    pub(crate) fn record(&self, bytes: usize, now: Instant) {
-        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
-        self.window_bytes.fetch_add(bytes, Ordering::Relaxed);
         let now_us = self.micros(now);
-        let start = self.window_start_us.load(Ordering::Relaxed);
+        self.sample(queued, now_us, rtt);
+        let admitted = queued.saturating_add(bytes) <= self.capacity && self.codel(queued, now_us);
+        if admitted {
+            let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+            self.window_admitted.fetch_add(bytes, RELAXED);
+        }
+        admitted
+    }
+
+    /// The drain rate in bytes per second, zero before the first sample.
+    fn rate(&self) -> u64 {
+        self.rate_cur
+            .load(RELAXED)
+            .max(self.rate_prev.load(RELAXED))
+    }
+
+    /// Closes the sample window if it is over and folds its drain rate in.
+    fn sample(&self, queued: usize, now_us: u64, rtt: impl FnOnce() -> Option<Duration>) {
+        let start = self.window_start_us.load(RELAXED);
         let elapsed = now_us.saturating_sub(start);
-        let window = u64::try_from(RATE_WINDOW.as_micros()).unwrap_or(u64::MAX);
-        if elapsed < window {
+        if elapsed < micros(RATE_WINDOW) {
             return;
         }
-        // One caller closes the window; the others keep counting into the next.
+        // One caller closes the window; the others count into the next.
         if self
             .window_start_us
-            .compare_exchange(start, now_us, Ordering::Relaxed, Ordering::Relaxed)
+            .compare_exchange(start, now_us, RELAXED, RELAXED)
             .is_err()
         {
             return;
         }
-        let total = self.window_bytes.swap(0, Ordering::Relaxed);
-        let sample = total.saturating_mul(1_000_000) / elapsed;
-        // Follow increases at once; halve per window otherwise, and forget the
-        // old rate after an idle gap so a slow link is not overfilled.
-        let rate = if elapsed > window.saturating_mul(10) {
-            sample
-        } else {
-            sample.max(self.rate.load(Ordering::Relaxed) / 2)
+        let queued = u64::try_from(queued).unwrap_or(u64::MAX);
+        let admitted = self.window_admitted.swap(0, RELAXED);
+        let before = self.window_queued.swap(queued, RELAXED);
+        let interval = match rtt() {
+            Some(rtt) => {
+                let interval = micros(rtt.clamp(MIN_INTERVAL, MAX_INTERVAL));
+                self.interval_us.store(interval, RELAXED);
+                interval
+            }
+            None => self.interval_us.load(RELAXED),
         };
-        self.rate.store(rate, Ordering::Relaxed);
+        // A window longer than an interval had no packets for most of it, so
+        // its rate says nothing about the link.
+        let rate = if elapsed > interval {
+            0
+        } else {
+            let departed = admitted.saturating_add(before).saturating_sub(queued);
+            u64::try_from(u128::from(departed) * 1_000_000 / u128::from(elapsed))
+                .unwrap_or(u64::MAX)
+        };
+        let age = now_us.saturating_sub(self.bucket_start_us.load(RELAXED));
+        if age >= interval.saturating_mul(2) {
+            self.rate_prev.store(0, RELAXED);
+        } else if age >= interval {
+            self.rate_prev.store(self.rate_cur.load(RELAXED), RELAXED);
+        } else {
+            self.rate_cur.fetch_max(rate, RELAXED);
+            return;
+        }
+        self.rate_cur.store(rate, RELAXED);
+        self.bucket_start_us.store(now_us, RELAXED);
+    }
+
+    /// CoDel's enqueue decision for a packet arriving behind `queued` bytes.
+    fn codel(&self, queued: usize, now_us: u64) -> bool {
+        if !self.above_target(queued) {
+            // Load first: a store on every packet would bounce the cache line
+            // between the routes' threads.
+            if self.first_above_us.load(RELAXED) != 0 {
+                self.first_above_us.store(0, RELAXED);
+            }
+            if self.dropping.load(RELAXED) {
+                self.dropping.store(false, RELAXED);
+            }
+            return true;
+        }
+        let interval = self.interval_us.load(RELAXED);
+        let first_above = self.first_above_us.load(RELAXED);
+        if first_above == 0 {
+            let at = now_us.saturating_add(interval).max(1);
+            let _ = self
+                .first_above_us
+                .compare_exchange(0, at, RELAXED, RELAXED);
+            return true;
+        }
+        if now_us < first_above {
+            return true;
+        }
+        // Above target for a whole interval.
+        if !self.dropping.load(RELAXED) {
+            if self
+                .dropping
+                .compare_exchange(false, true, RELAXED, RELAXED)
+                .is_err()
+            {
+                return true;
+            }
+            self.count.store(1, RELAXED);
+            self.drop_next_us
+                .store(now_us.saturating_add(interval), RELAXED);
+            return false;
+        }
+        let next = self.drop_next_us.load(RELAXED);
+        if now_us < next {
+            return true;
+        }
+        let count = self.count.load(RELAXED).saturating_add(1);
+        // From now rather than from `next`: at enqueue there is no loop to
+        // catch up, and a late arrival should not start a run of drops.
+        let gap = interval as f64 / (count as f64).sqrt();
+        let next_drop = now_us.saturating_add(gap as u64);
+        if self
+            .drop_next_us
+            .compare_exchange(next, next_drop, RELAXED, RELAXED)
+            .is_err()
+        {
+            return true;
+        }
+        self.count.store(count, RELAXED);
+        false
+    }
+
+    /// Whether `queued` bytes take longer than [`TARGET`] to drain. Without a
+    /// rate yet, no: a sample comes within [`RATE_WINDOW`], well inside an
+    /// interval, and guessing low would drop on a fast link.
+    fn above_target(&self, queued: usize) -> bool {
+        if queued < MIN_BACKLOG {
+            return false;
+        }
+        let rate = self.rate();
+        if rate == 0 {
+            return false;
+        }
+        let target_bytes = u128::from(rate) * u128::from(micros(TARGET)) / 1_000_000;
+        u128::try_from(queued).unwrap_or(u128::MAX) > target_bytes
     }
 
     fn micros(&self, now: Instant) -> u64 {
-        u64::try_from(now.saturating_duration_since(self.epoch).as_micros()).unwrap_or(u64::MAX)
+        micros(now.saturating_duration_since(self.epoch))
     }
+}
+
+fn micros(d: Duration) -> u64 {
+    u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]
@@ -106,50 +269,158 @@ mod tests {
     use super::*;
 
     const CAPACITY: usize = 1024 * 1024;
+    const PACKET: usize = 1_200;
 
-    /// Sends at `bytes_per_ms` for `ms` milliseconds, one record per ms.
-    fn send(limit: &SendLimit, start: Instant, ms: u64, bytes_per_ms: usize) -> Instant {
-        let mut now = start;
-        for _ in 0..ms {
-            now += Duration::from_millis(1);
-            limit.record(bytes_per_ms, now);
+    /// noQ's buffer as a fluid queue draining at a fixed rate.
+    struct Link {
+        limit: SendLimit,
+        now: Instant,
+        queued: f64,
+        /// Bytes per microsecond.
+        drain: f64,
+        rtt: Option<Duration>,
+        drops: Vec<Duration>,
+    }
+
+    impl Link {
+        fn new(mbit: f64) -> Self {
+            let limit = SendLimit::new(CAPACITY);
+            let now = limit.epoch;
+            Self {
+                limit,
+                now,
+                queued: 0.0,
+                drain: mbit / 8.0,
+                rtt: None,
+                drops: Vec::new(),
+            }
         }
-        now
+
+        fn wait(&mut self, us: f64) {
+            self.now += Duration::from_secs_f64(us / 1e6);
+            self.queued = (self.queued - self.drain * us).max(0.0);
+        }
+
+        fn offer(&mut self) -> bool {
+            let space = CAPACITY.saturating_sub(self.queued.round() as usize);
+            let rtt = self.rtt;
+            let ok = self.limit.admit(space, PACKET, self.now, || rtt);
+            if ok {
+                self.queued += PACKET as f64;
+            } else {
+                self.drops.push(self.elapsed());
+            }
+            ok
+        }
+
+        /// Offers `bytes` in packets at `mbit` per second; returns admitted.
+        fn send(&mut self, bytes: usize, mbit: f64) -> usize {
+            let gap = PACKET as f64 * 8.0 / mbit;
+            let mut admitted = 0;
+            for _ in 0..bytes / PACKET {
+                self.wait(gap);
+                if self.offer() {
+                    admitted += PACKET;
+                }
+            }
+            admitted
+        }
+
+        fn elapsed(&self) -> Duration {
+            self.now - self.limit.epoch
+        }
     }
 
     #[test]
-    fn slow_links_keep_the_floor() {
-        let limit = SendLimit::new(CAPACITY);
-        // 100 Mbit/s is 12.5 KB per ms: 5 ms is 62.5 KB, under the floor.
-        send(&limit, limit.epoch, 100, 12_500);
-        assert_eq!(limit.limit(), MIN_FILL);
-        assert!(limit.admits(CAPACITY - (MIN_FILL - 1_500), 1_500));
-        assert!(!limit.admits(CAPACITY - MIN_FILL, 1_500));
+    fn long_rtt_bursts_are_admitted() {
+        let mut link = Link::new(120.0);
+        link.rtt = Some(Duration::from_millis(145));
+        for _ in 0..20 {
+            let burst = 2_000_000;
+            assert_eq!(link.send(burst, 200.0), burst / PACKET * PACKET);
+            // The 2 MB arrives in 80 ms; idle for the rest of the RTT.
+            link.wait(65_000.0);
+        }
+        assert!(link.drops.is_empty(), "{:?}", link.drops);
     }
 
     #[test]
-    fn fast_links_get_the_whole_buffer() {
-        let limit = SendLimit::new(CAPACITY);
-        // 4 Gbit/s is 500 KB per ms.
-        send(&limit, limit.epoch, 100, 500_000);
-        assert_eq!(limit.limit(), CAPACITY);
+    fn a_standing_queue_is_dropped_faster_and_faster() {
+        let mut link = Link::new(100.0);
+        link.queued = 300_000.0;
+        // Arrivals match the drain rate, so the queue stands.
+        link.send(15_000_000, 100.0);
+        let drops = &link.drops;
+        assert!(drops.len() > 5, "{drops:?}");
+        // The first window gives a rate, then a whole interval must pass.
+        assert!(drops[0] >= MIN_INTERVAL + RATE_WINDOW, "{drops:?}");
+        assert!(drops[0] < MIN_INTERVAL + RATE_WINDOW * 3, "{drops:?}");
+        let gaps: Vec<_> = drops.windows(2).map(|w| w[1] - w[0]).collect();
+        let packet = Duration::from_micros(100);
+        assert!(gaps[0] >= MIN_INTERVAL, "{gaps:?}");
+        for pair in gaps.windows(2) {
+            assert!(pair[1] <= pair[0] + packet, "{gaps:?}");
+        }
+        assert!(gaps[gaps.len() - 1] < gaps[0] / 2, "{gaps:?}");
     }
 
     #[test]
-    fn mid_rates_scale_with_the_rate() {
-        let limit = SendLimit::new(CAPACITY);
-        // 1 Gbit/s is 125 KB per ms: 5 ms is 625 KB.
-        send(&limit, limit.epoch, 100, 125_000);
-        let got = limit.limit();
-        assert!((600_000..=650_000).contains(&got), "{got}");
+    fn falling_below_target_stops_drops() {
+        let mut link = Link::new(100.0);
+        link.queued = 300_000.0;
+        link.send(3_000_000, 100.0);
+        assert!(!link.drops.is_empty());
+        // 5 ms at 100 Mbit/s is 62.5 KB.
+        link.queued = 20_000.0;
+        let before = link.drops.len();
+        link.send(1_000_000, 100.0);
+        assert_eq!(link.drops.len(), before);
+        // Above target again: another whole interval before a drop.
+        link.queued = 300_000.0;
+        let from = link.elapsed();
+        link.send(3_000_000, 100.0);
+        let next = link.drops[before];
+        assert!(next - from >= MIN_INTERVAL, "{:?}", next - from);
     }
 
     #[test]
-    fn an_idle_gap_forgets_the_old_rate() {
+    fn idle_resets() {
+        let mut link = Link::new(100.0);
+        link.queued = 300_000.0;
+        link.send(15_000_000, 100.0);
+        assert!(link.drops.len() > 5);
+        link.wait(1e6);
+        assert_eq!(link.queued, 0.0);
+        let before = link.drops.len();
+        let from = link.elapsed();
+        link.queued = 300_000.0;
+        link.send(4_000_000, 100.0);
+        let drops = &link.drops[before..];
+        assert!(drops.len() >= 2, "{drops:?}");
+        assert!(drops[0] - from >= MIN_INTERVAL, "{drops:?}");
+        // The count started over: the next drop is a whole interval later.
+        assert!(drops[1] - drops[0] >= MIN_INTERVAL, "{drops:?}");
+    }
+
+    #[test]
+    fn fast_links_never_drop() {
+        // 4 Gbit/s: a full 1 MiB buffer drains in about 2 ms.
+        let mut link = Link::new(4_000.0);
+        link.queued = 900_000.0;
+        link.send(500_000_000, 4_000.0);
+        assert!(link.drops.is_empty(), "{:?}", link.drops);
+        // Bursts well above the link rate up to the buffer's size.
+        for _ in 0..50 {
+            link.wait(2_000.0);
+            link.send(900_000, 40_000.0);
+        }
+        assert!(link.drops.is_empty(), "{:?}", link.drops);
+    }
+
+    #[test]
+    fn a_full_buffer_still_drops_at_the_tail() {
         let limit = SendLimit::new(CAPACITY);
-        let now = send(&limit, limit.epoch, 100, 500_000);
-        let later = now + Duration::from_secs(1);
-        limit.record(1_500, later);
-        assert_eq!(limit.limit(), MIN_FILL);
+        assert!(!limit.admit(PACKET - 1, PACKET, limit.epoch, || None));
+        assert!(limit.admit(PACKET, PACKET, limit.epoch, || None));
     }
 }
