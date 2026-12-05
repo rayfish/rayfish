@@ -47,7 +47,10 @@ tracing-subscriber = { version = "0.3", features = ["registry", "env-filter"] }
 #     Android's trust store through it.
 [target.'cfg(target_os = "android")'.dependencies]
 ndk-context = "0.1"
-rustls-platform-verifier = "0.7"
+# 0.7.1 stops bundling the Kotlin AAR in its crate and fetches it from a
+# GitHub Maven branch instead; android/settings.gradle.kts still reads the
+# bundled copy. Hold at 0.7.0 until the Gradle side moves.
+rustls-platform-verifier = "=0.7.0"
 jni = "0.22"
 
 [target.'cfg(target_os = "ios")'.dependencies]
