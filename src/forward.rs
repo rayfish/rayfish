@@ -1119,12 +1119,16 @@ async fn send_routed(
         SendQueue::Standalone(limit) => {
             let datagrams = encoded.datagrams();
             let bytes = datagrams.iter().map(Bytes::len).sum();
-            if !limit.admits(route.conn.datagram_send_buffer_space(), bytes) {
+            let space = route.conn.datagram_send_buffer_space();
+            let rtt = || {
+                let paths = route.conn.paths();
+                paths.iter().find(|p| p.is_selected()).map(|p| p.rtt())
+            };
+            if !limit.admit(space, bytes, std::time::Instant::now(), rtt) {
                 ctx.stats.record_drop(DropReason::QueueFull);
                 return true;
             }
             send_batch(ctx, route, datagrams, &[(datagrams.len(), n)]);
-            limit.record(bytes, std::time::Instant::now());
         }
     }
     true

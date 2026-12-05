@@ -36,9 +36,10 @@
 //!    70% of 2 MB, so 750 KB.
 //! 4. Nothing more is sent until acks bring in-flight data under 750 KB. The
 //!    bottleneck drains meanwhile, down to about 20 ms of queue.
-//! 5. Packets from the TUN wait in the datagram send buffer instead, which
-//!    `forward::send_limit` caps at about 5 ms of the send rate. The overflow
-//!    is dropped, and the inner TCP sender backs off on that loss.
+//! 5. Packets from the TUN wait in the datagram send buffer instead, where
+//!    `forward::send_limit` runs CoDel: once the queue has held more than
+//!    5 ms of its drain rate for an interval, it drops packets, and the inner
+//!    TCP sender backs off on that loss.
 //! 6. Only an ack for a packet sent after the cut can cut again, since earlier
 //!    packets still carry the old queue's delay. So it is one cut per round
 //!    trip.
