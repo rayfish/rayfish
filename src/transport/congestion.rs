@@ -175,13 +175,8 @@ impl ControllerFactory for LossTolerantConfig {
 /// loss and back off, so a second reaction here only throttles them twice.
 /// Three signals still count:
 ///
-/// - Queueing delay. The smoothed RTT minus the recent minimum RTT is the
-///   queue this connection has built. Above the target (half the base RTT,
-///   at least [`DELAY_TARGET_FLOOR`]) the window stops growing, and once the
-///   queue has stayed there for a base RTT (at least [`DELAY_PERSIST_FLOOR`]) it is
-///   cut once per round trip, in proportion to how far the RTT is over target
-///   and by at least 30%. Between half the target and the target it grows
-///   slowly.
+/// - Queueing delay: the smoothed RTT over the recent minimum. See "How a
+///   delay cut works" in the module docs.
 /// - ECN CE marks, which a router sets only when its queue is building, halve
 ///   the window.
 /// - Persistent congestion (every packet lost across several PTOs) drops the
@@ -198,6 +193,8 @@ pub(crate) struct LossTolerant {
     last_delay_cut: Option<Instant>,
     /// When queueing delay last rose above target, if it is still there.
     above_target_since: Option<Instant>,
+    /// When the first ACK frame arrived; its acks carry no RTT sample.
+    first_ack: Option<Instant>,
 }
 
 /// Windowed minimum of the smoothed RTT, kept in two [`BASE_RTT_EPOCH`]
@@ -240,6 +237,7 @@ impl LossTolerant {
             base_rtt: None,
             last_delay_cut: None,
             above_target_since: None,
+            first_ack: None,
         }
     }
 
@@ -278,13 +276,18 @@ impl LossTolerant {
         app_limited: bool,
         srtt: Duration,
     ) {
-        let base = match &mut self.base_rtt {
-            Some(base) => base.update(now, srtt),
-            None => {
-                self.base_rtt = Some(BaseRtt::new(now, srtt));
-                srtt
-            }
-        };
+        // noq calls `on_ack` before it folds the ACK frame into its RTT
+        // estimate, so the acks of the first frame still carry the configured
+        // initial RTT. Taken as the base, a low one would read as a standing
+        // queue on every later ack.
+        if *self.first_ack.get_or_insert(now) == now {
+            self.grow(acked, app_limited);
+            return;
+        }
+        let base = self
+            .base_rtt
+            .get_or_insert_with(|| BaseRtt::new(now, srtt))
+            .update(now, srtt);
         let queue = srtt.saturating_sub(base);
         let target = DELAY_TARGET_FLOOR.max(base / 2);
         if queue > target {
@@ -367,12 +370,6 @@ mod tests {
         LossTolerant::new(Arc::new(LossTolerantConfig::default()), MTU)
     }
 
-    // `RttEstimator` has no public constructor, so acks enter through `grow`,
-    // the whole of what `on_ack` does.
-    fn ack(cc: &mut LossTolerant, bytes: u64, app_limited: bool) {
-        cc.grow(bytes, app_limited);
-    }
-
     fn congestion(cc: &mut LossTolerant, persistent: bool, ecn: bool) {
         let now = Instant::now();
         cc.on_congestion_event(now, now, persistent, ecn, 1200, 0);
@@ -383,7 +380,7 @@ mod tests {
         let config = Arc::new(LossTolerantConfig::default().with_max_window(64 * 1024 * 1024));
         let mut cc = LossTolerant::new(config, MTU);
         assert_eq!(cc.window(), INITIAL_WINDOW);
-        ack(&mut cc, u64::MAX, false);
+        cc.grow(u64::MAX, false);
         assert_eq!(cc.window(), 64 * 1024 * 1024);
         congestion(&mut cc, false, false);
         assert_eq!(cc.window(), 64 * 1024 * 1024);
@@ -394,7 +391,7 @@ mod tests {
     #[test]
     fn ordinary_loss_leaves_the_window_alone() {
         let mut cc = controller();
-        ack(&mut cc, 100_000, false);
+        cc.grow(100_000, false);
         let before = cc.window();
         congestion(&mut cc, false, false);
         assert_eq!(cc.window(), before);
@@ -403,23 +400,23 @@ mod tests {
     #[test]
     fn window_grows_on_acks_up_to_the_ceiling() {
         let mut cc = controller();
-        ack(&mut cc, 1_000, false);
+        cc.grow(1_000, false);
         assert_eq!(cc.window(), INITIAL_WINDOW + 1_000);
-        ack(&mut cc, u64::MAX, false);
+        cc.grow(u64::MAX, false);
         assert_eq!(cc.window(), MAX_WINDOW);
     }
 
     #[test]
     fn app_limited_acks_do_not_grow_the_window() {
         let mut cc = controller();
-        ack(&mut cc, 1_000_000, true);
+        cc.grow(1_000_000, true);
         assert_eq!(cc.window(), INITIAL_WINDOW);
     }
 
     #[test]
     fn ecn_halves_and_persistent_congestion_resets() {
         let mut cc = controller();
-        ack(&mut cc, 1_000_000, false);
+        cc.grow(1_000_000, false);
         let grown = cc.window();
         congestion(&mut cc, false, true);
         assert_eq!(cc.window(), grown / 2);
@@ -442,8 +439,17 @@ mod tests {
         cc.on_ack_with_rtt(now, sent, bytes, false, srtt);
     }
 
-    fn grown(start: Instant) -> LossTolerant {
+    /// A controller past its first ACK frame, which carries noq's initial RTT
+    /// rather than a sample.
+    fn controller_at(t0: Instant) -> LossTolerant {
         let mut cc = controller();
+        let first = t0 - Duration::from_micros(1);
+        ack_rtt(&mut cc, first, first, 0, Duration::from_millis(333));
+        cc
+    }
+
+    fn grown(start: Instant) -> LossTolerant {
+        let mut cc = controller_at(start);
         ack_rtt(&mut cc, start, start, 1_000_000, BASE);
         cc
     }
@@ -488,7 +494,7 @@ mod tests {
     #[test]
     fn low_rtt_paths_tolerate_the_floor() {
         let t0 = Instant::now();
-        let mut cc = controller();
+        let mut cc = controller_at(t0);
         ack_rtt(&mut cc, t0, t0, 1_000_000, Duration::from_micros(500));
         let before = cc.window();
         ack_rtt(&mut cc, t0, t0, 1_200, Duration::from_millis(9));
@@ -502,13 +508,28 @@ mod tests {
     #[test]
     fn delay_cut_keeps_the_minimum_window() {
         let t0 = Instant::now();
-        let mut cc = controller();
+        let mut cc = controller_at(t0);
         ack_rtt(&mut cc, t0, t0, 0, BASE);
         for i in 1..40 {
             let at = t0 + BASE * i;
             ack_rtt(&mut cc, at, at + Duration::from_millis(1), 0, BASE * 3);
         }
         assert_eq!(cc.window(), 2 * u64::from(MTU));
+    }
+
+    #[test]
+    fn the_first_ack_frame_does_not_set_the_base_rtt() {
+        let t0 = Instant::now();
+        let mut cc = controller();
+        // The first frame still carries an initial RTT far below the path's.
+        ack_rtt(&mut cc, t0, t0, 1_000_000, Duration::from_millis(5));
+        ack_rtt(&mut cc, t0, t0, 1_000, Duration::from_millis(5));
+        let before = cc.window();
+        for i in 1..10 {
+            let at = t0 + BASE * i;
+            ack_rtt(&mut cc, at, at, 1_000, Duration::from_millis(100));
+        }
+        assert_eq!(cc.window(), before + 9_000);
     }
 
     #[test]
@@ -564,7 +585,7 @@ mod tests {
     fn long_paths_wait_one_base_rtt_before_cutting() {
         let t0 = Instant::now();
         let base = Duration::from_millis(300);
-        let mut cc = controller();
+        let mut cc = controller_at(t0);
         ack_rtt(&mut cc, t0, t0, 1_000_000, base);
         let before = cc.window();
         // Target 150 ms; 500 ms is over it.

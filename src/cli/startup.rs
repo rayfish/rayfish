@@ -79,13 +79,8 @@ pub(crate) fn init_tracing(to_file: bool) -> LogGuard {
     // crate at `debug` (dependencies stay at `info` so iroh/quinn don't flood the
     // file), then keep the console quieter with a per-layer `info` filter below.
     // `RUST_LOG` overrides both, so an operator can still dial either up or down.
-    let global_filter =
-        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-            tracing_subscriber::EnvFilter::new(format!(
-                "info,rayfish=debug,{}",
-                rayfish::QUIET_HOT_PATH_LOGS
-            ))
-        });
+    let global_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(rayfish::DEFAULT_LOG_FILTER));
     let console_filter =
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
             tracing_subscriber::EnvFilter::new(format!("info,{}", rayfish::QUIET_HOT_PATH_LOGS))
@@ -310,11 +305,8 @@ mod tests {
     /// the relay and IP submodules and the rest of iroh still log at info.
     #[test]
     fn default_filter_quiets_only_the_send_span() {
-        let filter = tracing_subscriber::EnvFilter::try_new(format!(
-            "info,rayfish=debug,{}",
-            rayfish::QUIET_HOT_PATH_LOGS
-        ))
-        .expect("default directives parse");
+        let filter = tracing_subscriber::EnvFilter::try_new(rayfish::DEFAULT_LOG_FILTER)
+            .expect("default directives parse");
         let subscriber = tracing_subscriber::registry().with(filter);
         tracing::subscriber::with_default(subscriber, || {
             assert!(!enabled!(target: "iroh::socket::transports", Level::INFO));
