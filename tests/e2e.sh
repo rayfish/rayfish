@@ -55,7 +55,8 @@
 #
 # Env overrides: REGION/SIZE/IMAGE/DO_SSH_KEYS (droplet provision); E2E_DOCKER_*
 # (docker provision, see tests/lib/docker.sh); SSH_KEY, KEEP_STATE (run);
-# E2E_AUTO_TEARDOWN (auto-teardown after run; Docker also dumps failure diagnostics).
+# E2E_AUTO_TEARDOWN (destroy the fleet after run, also on failure or Ctrl-C;
+# default 1 for digitalocean and boat, which bill while up, 0 for docker).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -77,8 +78,15 @@ fi
 # Exported: the `all` path re-invokes this script per scenario, and a plain shell
 # variable would silently drop back to digitalocean halfway through.
 export E2E_BACKEND="${E2E_BACKEND:-digitalocean}"
+# Droplets and Boat VMs bill while they run, so a run destroys them unless asked
+# to keep them (E2E_AUTO_TEARDOWN=0). Docker keeps its fleet for inspection.
+if [[ "$E2E_BACKEND" == docker ]]; then
+  export E2E_AUTO_TEARDOWN="${E2E_AUTO_TEARDOWN:-0}"
+else
+  export E2E_AUTO_TEARDOWN="${E2E_AUTO_TEARDOWN:-1}"
+fi
 
-usage(){ sed -n '2,56p' "$0" | sed 's/^#\( \|$\)//'; exit "${1:-0}"; }
+usage(){ sed -n '2,59p' "$0" | sed 's/^#\( \|$\)//'; exit "${1:-0}"; }
 
 # Scenarios the docker backend cannot run faithfully (see tests/e2e/README.md).
 DOCKER_UNSUPPORTED=(exit-node reliability bench)
@@ -280,8 +288,10 @@ case "$action" in
   teardown)
     ( teardown ) ;;
   run)
-    if [[ "${E2E_AUTO_TEARDOWN:-0}" == "1" ]]; then
+    if [[ "$E2E_AUTO_TEARDOWN" == "1" ]]; then
       # Guarded lifecycle: provisioning + scenario run + diagnostics + teardown.
+      # An interrupted run still destroys what it created.
+      trap 'echo ">> Interrupted: tearing down $scenario..." >&2; ( teardown ) || true; exit 130' INT TERM
       # Provisioning runs in a subshell with `set -e` isolated from conditional
       # contexts (which suppress errexit in Bash), while allowing the parent
       # to capture the exit status without exiting.
@@ -306,6 +316,7 @@ case "$action" in
         echo ">> Scenario $scenario failed (exit code $run_status)."
         dump_diagnostics "$scenario" || true
       fi
+      trap - INT TERM
       echo ">> Auto-teardown for $scenario (E2E_AUTO_TEARDOWN=1)..."
       teardown_status=0
       set +e

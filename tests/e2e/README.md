@@ -164,8 +164,8 @@ against a direct-public-IP baseline that on one host is the same bridge.
 | Var | Default | Meaning |
 |-----|---------|---------|
 | `E2E_BACKEND` | `digitalocean` | `digitalocean`, `boat` or `docker` |
-| `E2E_AUTO_TEARDOWN` | `0` | `1` tears down the active backend's fleet after `run`; intended for unattended CI. Docker failures dump diagnostics first; with DigitalOcean this destroys the provisioned droplets. Default `0` preserves the fleet for interactive inspection. |
-| `REGION` | `fra1` | droplet region (provision) |
+| `E2E_AUTO_TEARDOWN` | `1`, `0` on docker | `1` destroys the fleet after `run`, also when the scenario fails or is interrupted with Ctrl-C. Docker failures dump diagnostics first. `0` keeps the fleet for inspection; tear it down with `tests/e2e.sh <scenario> teardown`. |
+| `REGION` | `ams3` | droplet region (provision) |
 | `SIZE` | `s-1vcpu-1gb` | droplet size slug (provision) |
 | `IMAGE` | `ubuntu-22-04-x64` | droplet image slug (provision) |
 | `DO_SSH_KEYS` | every key on the account | comma-separated key ids/fingerprints (provision) |

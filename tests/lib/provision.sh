@@ -15,7 +15,7 @@
 # docker backend writes `docker` there and each backend refuses the other's file.
 
 do_provision(){
-  local REGION="${REGION:-fra1}"
+  local REGION="${REGION:-ams3}"
   local SIZE="${SIZE:-s-1vcpu-1gb}"
   local IMAGE="${IMAGE:-ubuntu-22-04-x64}"
 

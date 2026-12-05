@@ -32,7 +32,7 @@ IP (the multi-homed-peer model). The test pings and `ray send`s between srv-c an
 
 ```bash
 tests/e2e.sh device-cert            # provision (if needed) + deploy + pair + create/join + assert
-tests/e2e.sh device-cert provision  # just create 3 Ubuntu droplets in fra1
+tests/e2e.sh device-cert provision  # just create 3 Ubuntu droplets in ams3
 tests/e2e.sh device-cert teardown   # destroy the instances when done (manual)
 ```
 
@@ -64,7 +64,7 @@ can also invoke `tests/e2e/device-cert/run.sh` directly once `.servers` exists.
 
 | Var      | Default      | Meaning                         |
 |----------|--------------|---------------------------------|
-| `REGION` | `fra1`       | droplet region                  |
+| `REGION` | `ams3`       | droplet region                  |
 | `SIZE`   | `s-1vcpu-1gb` | droplet size slug              |
 | `IMAGE`  | `ubuntu-22-04-x64` | droplet image slug        |
 | `SSH_KEY`| `~/.ssh/id_ed25519` | private key for `root@<ip>` |
