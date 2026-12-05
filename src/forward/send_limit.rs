@@ -33,8 +33,9 @@
 //! - Packets up to [`SMALL_PACKET`] bytes skip the drop law. A flood takes
 //!   CoDel's drops in proportion to its packets: without this, pings sharing a
 //!   link with a 150 Mbit/s UDP flood into 100 Mbit/s lost 22-30%.
-//! - While more arrives than drains for [`OVERLOAD_INTERVALS`] in a row, a
-//!   packet that would wait longer than [`MAX_SOJOURN`] is dropped. CoDel's
+//! - While more arrives than drains for [`OVERLOAD_INTERVALS`] in a row,
+//!   without a pause in arrivals, a packet that would wait longer than
+//!   [`MAX_SOJOURN`] is dropped. CoDel's
 //!   drop rate ramps up too slowly for a flood, which kept the buffer full.
 //!   This wait is the arriving packet's, from the queue and the drain rate; a
 //!   cap on the head's wait reacts a whole sojourn late and emptied the
@@ -148,6 +149,11 @@ struct Load {
     since_us: u64,
     offered: u64,
     departed: u64,
+    /// When a packet was last offered, and the longest gap between two in
+    /// this interval. A flood never pauses; TCP does, between bursts and after
+    /// a loss, and the cap's own drops must not keep it overloaded.
+    last_offer_us: u64,
+    max_gap_us: u64,
     /// Intervals in a row that offered more than [`OVERLOAD_PERCENT`].
     streak: u8,
 }
@@ -155,6 +161,9 @@ struct Load {
 /// Offered over departed bytes in an interval, in percent, above which it
 /// counts as overloaded: the excess was dropped or added to the queue.
 const OVERLOAD_PERCENT: u64 = 110;
+/// A gap between offered packets longer than this share of an interval, in
+/// percent, means the sender paused: the interval is not overloaded.
+const MAX_GAP_PERCENT: u64 = 25;
 /// Overloaded intervals in a row before the cap holds.
 const OVERLOAD_INTERVALS: u8 = 3;
 
@@ -202,7 +211,8 @@ struct Window {
 }
 
 impl Window {
-    fn update(&mut self, path: PathSample, now_us: u64, interval_us: u64) {
+    /// Folds in a sample; true when it is from a new path.
+    fn update(&mut self, path: PathSample, now_us: u64, interval_us: u64) -> bool {
         let cwnd = path.cwnd;
         if self.path != Some(path.id) {
             // A new connection, or a new path such as the move from a relay to
@@ -216,11 +226,13 @@ impl Window {
                 peak: cwnd,
                 growing: true,
             };
-            return;
+            return true;
         }
         if cwnd < self.last {
-            // A cut ends any growth at once; the next interval starts here.
+            // A cut ends any growth at once; the next interval starts here,
+            // and growing back to where it was cut from is not new.
             self.growing = false;
+            self.peak = self.peak.max(self.last);
             self.since = cwnd.max(1);
             self.since_us = now_us;
         } else if now_us.saturating_sub(self.since_us) >= interval_us {
@@ -231,6 +243,7 @@ impl Window {
             self.since_us = now_us;
         }
         self.last = cwnd;
+        false
     }
 }
 
@@ -272,11 +285,11 @@ impl SendLimit {
         let now_us = micros(now.saturating_duration_since(self.epoch));
         let queued = u64::try_from(queued).unwrap_or(u64::MAX);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.read_path(now_us, path);
+        state.update_load(queued, now_us);
         state.offered = state
             .offered
             .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
-        state.read_path(now_us, path);
-        state.update_load(queued, now_us);
         if full {
             return false;
         }
@@ -302,7 +315,20 @@ impl State {
         self.path_read_us = Some(now_us);
         if let Some(path) = path() {
             self.interval_us = micros(path.rtt.clamp(MIN_INTERVAL, MAX_INTERVAL));
-            self.window.update(path, now_us, self.interval_us);
+            if self.window.update(path, now_us, self.interval_us) {
+                // Drain rate, load and drop state belonged to the old path.
+                self.busy = None;
+                self.load = Load {
+                    since_us: now_us,
+                    offered: self.offered,
+                    departed: self.load.departed,
+                    last_offer_us: now_us,
+                    ..Load::default()
+                };
+                self.first_above_us = None;
+                self.dropping = false;
+                self.count = 0;
+            }
         }
     }
 
@@ -365,19 +391,29 @@ impl State {
         }
     }
 
+    /// Closes the load interval if it is over, before the packet arriving at
+    /// `now_us` is counted.
     fn update_load(&mut self, queued: u64, now_us: u64) {
-        if now_us.saturating_sub(self.load.since_us) < self.interval_us {
+        let gap = now_us.saturating_sub(self.load.last_offer_us);
+        self.load.last_offer_us = now_us;
+        self.load.max_gap_us = self.load.max_gap_us.max(gap);
+        let elapsed = now_us.saturating_sub(self.load.since_us);
+        if elapsed < self.interval_us {
             return;
         }
         let departed = self.admitted.saturating_sub(queued);
         let offered = self.offered.saturating_sub(self.load.offered);
         let drained = departed.saturating_sub(self.load.departed);
-        let overloaded =
-            u128::from(offered) * 100 > u128::from(drained) * u128::from(OVERLOAD_PERCENT);
+        let overloaded = elapsed < self.interval_us.saturating_mul(2)
+            && u128::from(self.load.max_gap_us) * 100
+                < u128::from(self.interval_us) * u128::from(MAX_GAP_PERCENT)
+            && u128::from(offered) * 100 > u128::from(drained) * u128::from(OVERLOAD_PERCENT);
         self.load = Load {
             since_us: now_us,
             offered: self.offered,
             departed,
+            last_offer_us: now_us,
+            max_gap_us: 0,
             streak: if overloaded {
                 self.load.streak.saturating_add(1)
             } else {
@@ -724,6 +760,43 @@ mod tests {
     }
 
     #[test]
+    fn the_cap_lets_go_of_bursty_tcp_after_a_flood() {
+        let mut link = Link::new(120.0);
+        link.rtt = Some(Duration::from_millis(145));
+        // A flood arms the cap.
+        link.send(15_000_000, 180.0);
+        assert!(!link.drops.is_empty());
+        // Then Cubic: 2 MB bursts in 80 ms, idle for the rest of the RTT. The
+        // first may be cut; within a few RTTs none are.
+        for _ in 0..3 {
+            link.send(2_000_000, 200.0);
+            link.wait(65_000.0);
+        }
+        let before = link.drops.len();
+        for _ in 0..10 {
+            link.send(2_000_000, 200.0);
+            link.wait(65_000.0);
+        }
+        assert_eq!(link.drops.len(), before, "{:?}", &link.drops[before..]);
+    }
+
+    #[test]
+    fn idle_ends_an_overload() {
+        let mut link = Link::new(100.0);
+        link.rtt = Some(MIN_INTERVAL);
+        link.send(15_000_000, 150.0);
+        link.wait(10e6);
+        // Sparse packets after the idle never count as a flood.
+        let before = link.drops.len();
+        for size in [60, 200, 1_200, 1_200] {
+            link.wait(150_000.0);
+            link.offer(size);
+        }
+        assert_eq!(link.limit.state.lock().unwrap().load.streak, 0);
+        assert_eq!(link.drops.len(), before);
+    }
+
+    #[test]
     fn small_packets_get_through_a_flood() {
         let mut link = Link::new(100.0);
         link.rtt = Some(MIN_INTERVAL);
@@ -764,8 +837,9 @@ mod tests {
         let mut link = Link::new(10.0);
         link.rtt = Some(MIN_INTERVAL);
         link.cwnd = 64 * 1024;
+        link.inject(20_000.0);
         link.send(2_000_000, 10.0);
-        link.wait(10_000.0);
+        assert!(link.queued > MIN_BACKLOG as f64, "{}", link.queued);
         // A 64 KB offload batch arrives at once: its head has not waited, so
         // none of it is tail-dropped, though the batch takes 52 ms to drain.
         let before = link.drops.len();
