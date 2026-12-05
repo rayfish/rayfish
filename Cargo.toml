@@ -79,7 +79,7 @@ otel = [
 
 [dependencies]
 ray-proto = { path = "ray-proto", version = "0.1.22" }
-base64 = { version = "0.22", optional = true }
+base64 = { version = "0.23", optional = true }
 anyhow = "1"
 thiserror = "2"
 hickory-resolver = { version = "0.26.1", features = ["https-ring", "webpki-roots"] }
@@ -98,13 +98,13 @@ clap_complete = { version = "4.6.9", features = ["unstable-dynamic"] }
 # (src/ratelimit.rs). One per control-listener task; no shared state.
 ratelimit = "2.0.0"
 dashmap = "6"
-dirs = "6.0.0"
+dirs = "7.0.0"
 futures = "0.3"
 iroh = { version = "1.6", features = ["metrics", "unstable-custom-transports", "unstable-net-report"] }
 iroh-tor-transport = { version = "0.1", optional = true }
 iroh-metrics = { version = "1.0.2", features = ["service", "metrics"] }
 iroh-dns = "1.6"
-iroh-blobs = { version = "0.103.1", default-features = false, features = ["fs-store"] }
+iroh-blobs = { version = "0.105.0", default-features = false, features = ["fs-store"] }
 iroh-mdns-address-lookup = "0.6.1"
 n0-mainline = "0.8"
 humansize = "2"
@@ -124,27 +124,27 @@ tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter", "registry"] }
 tracing-appender = "0.2"
-opentelemetry = { version = "0.32", optional = true }
-opentelemetry_sdk = { version = "0.32", features = ["rt-tokio"], optional = true }
-opentelemetry-otlp = { version = "0.32", default-features = false, features = [
+opentelemetry = { version = "0.33", optional = true }
+opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"], optional = true }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = [
     "trace",
     "http-proto",
     "reqwest-client",
 ], optional = true }
-tracing-opentelemetry = { version = "0.33", optional = true }
+tracing-opentelemetry = { version = "0.34", optional = true }
 tar = "0.4"
 flate2 = "1"
 serde = { version = "1", features = ["derive"] }
 strum = { version = "0.28", features = ["derive"] }
 serde_json = "1"
 serde_yml = "0.0.13"
-toml = "1.1"
+toml = "1.2"
 # Format-agnostic config loading for `ray apply` specs (YAML/TOML/JSON by
 # extension). Read-only; `--dry-run`/`--example` output uses serde_yml.
 config = { version = "0.15", default-features = false, features = ["yaml", "toml"] }
 url = "2"
 hex = "0.4.3"
-simple-dns = "0.11"
+simple-dns = "0.13"
 smol_str = { version = "0.3.6", features = ["serde"] }
 arc-swap = "1.9.1"
 qr2term = "0.3.3"
@@ -198,7 +198,7 @@ hyper = { version = "1", features = ["client", "server", "http1"], optional = tr
 hyper-util = { version = "0.1", features = ["tokio"], optional = true }
 http-body-util = { version = "0.1", optional = true }
 smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv6", "socket-tcp"], optional = true }
-rtnetlink = "0.21.0"
+rtnetlink = "0.24.0"
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 # Watch /etc/resolv.conf for trampling (NetworkManager/dhclient) in direct mode
 # so we re-assert in ~ms instead of polling. `stream` gives a tokio-driven
@@ -207,8 +207,8 @@ inotify = { version = "0.11", default-features = false, features = ["stream"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tracing-oslog = "0.3"
-system-configuration = "0.7"
-core-foundation = "0.9"
+system-configuration = "0.8"
+core-foundation = "0.10"
 
 [target.'cfg(unix)'.dependencies]
 # PTY allocation + passwd lookup are Unix-only SSH shell dependencies.

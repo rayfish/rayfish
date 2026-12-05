@@ -31,7 +31,7 @@ tokio-util = { version = "0.7", features = ["codec"] }
 
 [target.'cfg(unix)'.dependencies]
 # SCM_RIGHTS fd passing for `SendFileFd` (sendmsg/recvmsg with ancillary data).
-nix = { version = "0.30", features = ["socket", "uio"] }
+nix = { version = "0.32", features = ["socket", "uio"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [

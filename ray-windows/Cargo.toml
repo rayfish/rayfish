@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
-dirs = "6"
+dirs = "7"
 eframe = { version = "0.33.3", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "x11"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 ray-proto = { path = "../ray-proto" }
