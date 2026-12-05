@@ -58,6 +58,8 @@ use std::collections::VecDeque;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use iroh::endpoint::PathId;
+
 /// Queueing delay the buffer may hold for longer than an interval.
 const TARGET: Duration = Duration::from_millis(5);
 /// Longest wait admitted while more arrives than drains. CoDel's drop rate
@@ -93,6 +95,7 @@ const GROWING_PERCENT: u64 = 150;
 /// What the selected path reports, read once per [`PATH_EVERY`].
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PathSample {
+    pub(crate) id: PathId,
     pub(crate) rtt: Duration,
     /// QUIC congestion window, bytes.
     pub(crate) cwnd: u64,
@@ -187,6 +190,8 @@ struct Delay {
 /// and a flood would keep the buffer full behind that sawtooth.
 #[derive(Debug, Default)]
 struct Window {
+    /// The path these are for; `None` before the first sample.
+    path: Option<PathId>,
     last: u64,
     /// The window at `since_us`, compared once an interval has passed.
     since: u64,
@@ -197,11 +202,14 @@ struct Window {
 }
 
 impl Window {
-    fn update(&mut self, cwnd: u64, now_us: u64, interval_us: u64) {
-        if self.since == 0 {
-            // A new connection is in slow start: count it as growing until a
+    fn update(&mut self, path: PathSample, now_us: u64, interval_us: u64) {
+        let cwnd = path.cwnd;
+        if self.path != Some(path.id) {
+            // A new connection, or a new path such as the move from a relay to
+            // a direct one, is in slow start: count it as growing until a
             // whole interval shows otherwise.
             *self = Self {
+                path: Some(path.id),
                 last: cwnd,
                 since: cwnd.max(1),
                 since_us: now_us,
@@ -294,7 +302,7 @@ impl State {
         self.path_read_us = Some(now_us);
         if let Some(path) = path() {
             self.interval_us = micros(path.rtt.clamp(MIN_INTERVAL, MAX_INTERVAL));
-            self.window.update(path.cwnd, now_us, self.interval_us);
+            self.window.update(path, now_us, self.interval_us);
         }
     }
 
@@ -327,12 +335,20 @@ impl State {
             busy.prev = busy.cur;
             busy.cur = now;
         }
-        let elapsed = now_us.saturating_sub(busy.prev.at_us);
-        let drained = departed.saturating_sub(busy.prev.admitted);
-        let tail = (elapsed >= micros(PATH_EVERY) && drained > 0).then(|| {
-            let wait = u128::from(queued) * u128::from(elapsed) / u128::from(drained);
-            u64::try_from(wait).unwrap_or(u64::MAX)
-        });
+        // The wait at the slower of the two rates: after a window cut the
+        // older checkpoint still averages in the faster drain before it.
+        let busy = *busy;
+        let tail = [busy.prev, busy.cur]
+            .into_iter()
+            .filter_map(|from| {
+                let elapsed = now_us.saturating_sub(from.at_us);
+                let drained = departed.saturating_sub(from.admitted);
+                (elapsed >= micros(PATH_EVERY) && drained > 0).then(|| {
+                    let wait = u128::from(queued) * u128::from(elapsed) / u128::from(drained);
+                    u64::try_from(wait).unwrap_or(u64::MAX)
+                })
+            })
+            .max();
         Delay { head, tail }
     }
 
@@ -445,6 +461,7 @@ mod tests {
         drain: f64,
         rtt: Option<Duration>,
         cwnd: u64,
+        path: PathId,
         drops: Vec<Duration>,
     }
 
@@ -459,6 +476,7 @@ mod tests {
                 drain: mbit / 8.0,
                 rtt: None,
                 cwnd: 16 * 1024 * 1024,
+                path: PathId::ZERO,
                 drops: Vec::new(),
             }
         }
@@ -471,6 +489,7 @@ mod tests {
         fn offer(&mut self, size: usize) -> bool {
             let space = CAPACITY.saturating_sub(self.queued.round() as usize);
             let path = self.rtt.map(|rtt| PathSample {
+                id: self.path,
                 rtt,
                 cwnd: self.cwnd,
             });
@@ -766,6 +785,25 @@ mod tests {
         link.cwnd = 64 * 1024;
         // The first packet comes long after the limit was made.
         link.wait(5e6);
+        link.inject(300_000.0);
+        for _ in 0..3 {
+            link.send(1_250_000, 100.0);
+            link.cwnd *= 2;
+        }
+        assert!(link.drops.is_empty(), "{:?}", link.drops);
+    }
+
+    #[test]
+    fn a_new_path_counts_as_growing() {
+        let mut link = Link::new(100.0);
+        link.rtt = Some(MIN_INTERVAL);
+        // A relay path that has opened its window and settled.
+        link.cwnd = 1024 * 1024;
+        link.send(1_250_000, 100.0);
+        link.send(1_250_000, 100.0);
+        // The direct path starts over from a small window, behind a queue.
+        link.path = PathId::from(1u32);
+        link.cwnd = 14 * 1024;
         link.inject(300_000.0);
         for _ in 0..3 {
             link.send(1_250_000, 100.0);
