@@ -46,6 +46,11 @@ use std::time::{Duration, Instant};
 
 /// Queueing delay the buffer may hold for longer than an interval.
 const TARGET: Duration = Duration::from_millis(5);
+/// Queueing delay never admitted once the QUIC window has stopped growing.
+/// CoDel ramps its drops up slowly, which suits TCP but lets an unresponsive
+/// flood keep the whole buffer full; this caps that wait. A local burst drains
+/// at noq's own speed and a growing window is exempt, so neither reaches it.
+const MAX_SOJOURN: Duration = Duration::from_millis(25);
 /// Shortest interval: CoDel's default, for paths with a short RTT.
 const MIN_INTERVAL: Duration = Duration::from_millis(100);
 /// Longest interval. The smoothed RTT includes the bottleneck queue, so it
@@ -244,11 +249,14 @@ impl SendLimit {
         if now_us < first_above {
             return true;
         }
-        // Above target for a whole interval, but the QUIC window is still
-        // opening: the queue drains as it grows, and a drop would only end the
-        // inner flows' slow start early.
+        // Above target, but the QUIC window is still opening: the queue
+        // drains as it grows, and a drop would only end the inner flows' slow
+        // start early.
         if self.cwnd_growing.load(RELAXED) {
             return true;
+        }
+        if self.waits_longer_than(queued, MAX_SOJOURN) {
+            return false;
         }
         if !self.dropping.load(RELAXED) {
             if self
@@ -287,15 +295,18 @@ impl SendLimit {
     /// rate yet, no: a sample comes within [`RATE_WINDOW`], well inside an
     /// interval, and guessing low would drop on a fast link.
     fn above_target(&self, queued: usize) -> bool {
-        if queued < MIN_BACKLOG {
-            return false;
-        }
+        queued >= MIN_BACKLOG && self.waits_longer_than(queued, TARGET)
+    }
+
+    /// Whether `queued` bytes take longer than `wait` to drain; no while the
+    /// drain rate is unknown.
+    fn waits_longer_than(&self, queued: usize, wait: Duration) -> bool {
         let rate = self.rate();
         if rate == 0 {
             return false;
         }
-        let target_bytes = u128::from(rate) * u128::from(micros(TARGET)) / 1_000_000;
-        u128::try_from(queued).unwrap_or(u128::MAX) > target_bytes
+        let bytes = u128::from(rate) * u128::from(micros(wait)) / 1_000_000;
+        u128::try_from(queued).unwrap_or(u128::MAX) > bytes
     }
 
     fn micros(&self, now: Instant) -> u64 {
@@ -501,6 +512,16 @@ mod tests {
             link.send(900_000, 40_000.0);
         }
         assert!(link.drops.is_empty(), "{:?}", link.drops);
+    }
+
+    #[test]
+    fn an_unresponsive_flood_waits_at_most_the_cap() {
+        let mut link = Link::new(100.0);
+        link.rtt = Some(MIN_INTERVAL);
+        // 150 Mbit/s offered into a 100 Mbit/s drain for two seconds.
+        link.send(37_500_000, 150.0);
+        // 25 ms at 100 Mbit/s is 312.5 KB; the full buffer would be 84 ms.
+        assert!(link.queued <= 320_000.0, "{}", link.queued);
     }
 
     #[test]
