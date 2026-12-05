@@ -59,10 +59,7 @@ use futures::SinkExt;
 #[cfg(not(target_os = "android"))]
 use futures::StreamExt;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-use libc::{
-    AF_SYSTEM, CTLIOCGINFO, F_DUPFD_CLOEXEC, c_char, ctl_info, fcntl, getpeername, ioctl, sockaddr,
-    sockaddr_ctl, socklen_t,
-};
+use libc::{AF_SYSTEM, F_DUPFD_CLOEXEC, c_char, fcntl, getpeername, ioctl, sockaddr, socklen_t};
 #[cfg(not(target_os = "android"))]
 use tun_rs::AsyncDevice;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -366,6 +363,41 @@ pub fn open_packet_tunnel() -> Result<(TunReader, TunWriter)> {
     let device = unsafe { AsyncDevice::from_fd(raw_fd) }.context("open packet tunnel utun fd")?;
     Ok(split_device(device, TUN_MTU))
 }
+
+/// `struct ctl_info` from `<sys/kern_control.h>`. libc declares it for macOS only,
+/// but iOS has the same kernel ABI and needs it to find the utun fd.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[repr(C)]
+#[allow(dead_code)] // Mirrors the C layout; not every field is read.
+struct ctl_info {
+    ctl_id: u32,
+    ctl_name: [c_char; 96],
+}
+
+/// `struct sockaddr_ctl` from `<sys/kern_control.h>`, see [`ctl_info`].
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[repr(C)]
+#[allow(dead_code)] // Mirrors the C layout; not every field is read.
+struct sockaddr_ctl {
+    sc_len: u8,
+    sc_family: u8,
+    ss_sysaddr: u16,
+    sc_id: u32,
+    sc_unit: u32,
+    sc_reserved: [u32; 5],
+}
+
+/// `_IOWR('N', 3, struct ctl_info)`.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const CTLIOCGINFO: libc::c_ulong = 0xc0644e03;
+
+// The macOS build checks the copies against libc's declarations.
+#[cfg(target_os = "macos")]
+const _: () = {
+    assert!(size_of::<ctl_info>() == size_of::<libc::ctl_info>());
+    assert!(size_of::<sockaddr_ctl>() == size_of::<libc::sockaddr_ctl>());
+    assert!(CTLIOCGINFO == libc::CTLIOCGINFO);
+};
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 fn packet_tunnel_fd() -> Result<OwnedFd> {
