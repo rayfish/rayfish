@@ -32,6 +32,8 @@ final class RayfishMenu: NSObject, NSMenuDelegate {
         // A custom menu view preserves the real switch; SwiftUI menu toggles become checkmarks.
         let view = NSHostingView(rootView: RayfishConnectionSwitch(controller: controller))
         view.frame.size = view.fittingSize
+        // Stretch with the menu so the switch stays at its right edge.
+        view.autoresizingMask = [.width]
         header.view = view
         header.identifier = .init("connection")
         update(menu)
@@ -74,7 +76,8 @@ final class RayfishMenu: NSObject, NSMenuDelegate {
                     let members = status.networks.filter {
                         $0.group?.caseInsensitiveCompare(groupName) == .orderedSame
                     }
-                    let groupEntry = item("\(groupName) (\(members.count))", id: "group:\(groupName)")
+                    let groupEntry = item("\(menuName(groupName)) (\(members.count))", id: "group:\(groupName)")
+                    groupEntry.toolTip = groupName
                     groupEntry.isEnabled = true
                     let groupMenu = NSMenu()
                     groupMenu.autoenablesItems = false
@@ -108,9 +111,9 @@ final class RayfishMenu: NSObject, NSMenuDelegate {
             choices.addItem(direct)
             for network in status.exitNodes where !network.available.isEmpty {
                 choices.addItem(separator("exit-network:\(network.network)"))
-                choices.addItem(item(network.network, id: "exit-label:\(network.network)"))
+                choices.addItem(item(menuName(network.network), id: "exit-label:\(network.network)"))
                 for peer in network.available where !network.refused.contains(peer) {
-                    let entry = item("  \(peer)", action: #selector(selectExitNode(_:)),
+                    let entry = item("  \(menuName(peer))", action: #selector(selectExitNode(_:)),
                                      id: "exit:\(network.network):\(peer)")
                     entry.representedObject = ExitNodeChoice(network: network.network, peer: peer)
                     entry.isEnabled = !controller.isLoading
@@ -175,14 +178,16 @@ final class RayfishMenu: NSObject, NSMenuDelegate {
     }
 
     private func networkMenuItem(_ network: ProviderNetwork) -> NSMenuItem {
-        let entry = item("\(network.name) (\(network.peers.count) devices)", id: "network:\(network.name)")
+        let count = network.peers.count == 1 ? "1 device" : "\(network.peers.count) devices"
+        let entry = item("\(menuName(network.name)) (\(count))", id: "network:\(network.name)")
+        entry.toolTip = network.name
         entry.isEnabled = true
         let peers = NSMenu()
         peers.autoenablesItems = false
         peers.addItem(item("\(network.hostname).\(network.name).ray", id: "hostname"))
         peers.addItem(separator("hostname-end"))
         for peer in network.peers {
-            let peerEntry = item("\(peer.hostname) (\(peer.state))", action: #selector(copyAddress(_:)), id: "peer:\(peer.ipv6)")
+            let peerEntry = item("\(menuName(peer.hostname)) (\(peer.state))", action: #selector(copyAddress(_:)), id: "peer:\(peer.ipv6)")
             peerEntry.representedObject = peer.domain(in: network.name)
             peerEntry.toolTip = "Copy \(peer.domain(in: network.name))"
             peerEntry.image = NSImage(systemSymbolName: peer.state == "idle" ? "circle" : "circle.fill",
@@ -192,6 +197,17 @@ final class RayfishMenu: NSObject, NSMenuDelegate {
         entry.submenu = peers
         return entry
     }
+
+    // Long names widen the whole menu; keep both ends so similar names stay distinct.
+    static let maxNameLength = 28
+
+    static func menuName(_ name: String) -> String {
+        guard name.count > maxNameLength else { return name }
+        let tail = (maxNameLength - 3) / 2
+        return "\(name.prefix(maxNameLength - 3 - tail))...\(name.suffix(tail))"
+    }
+
+    private func menuName(_ name: String) -> String { Self.menuName(name) }
 
     private func separator(_ id: String) -> NSMenuItem {
         let item = NSMenuItem.separator()
@@ -258,6 +274,6 @@ private struct RayfishConnectionSwitch: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .frame(width: 300)
+        .frame(minWidth: 300, maxWidth: .infinity)
     }
 }

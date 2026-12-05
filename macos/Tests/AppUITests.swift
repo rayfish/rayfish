@@ -114,6 +114,21 @@ struct AppUITests {
         precondition(row("Connection Issue: Open Rayfish", in: menu)?.toolTip == "Test connection issue")
         print("PASS: peer updates preserve submenu and row identity")
 
+        let longName = "a-very-long-network-name-for-two-machines"
+        controller.status!.networks.append(
+            ProviderNetwork(name: longName, hostname: "local-device", ipv6: "287::1", role: "member", peers: [
+                ProviderPeer(hostname: "only", ipv6: "278::3", state: "idle", latencyMs: nil, isOwnDevice: false)
+            ])
+        )
+        drainTrackingUpdates()
+        let longRow = row("network:\(longName)", in: menu)!
+        precondition(longRow.title == "a-very-long-n...two-machines (1 device)")
+        precondition(longRow.toolTip == longName)
+        precondition(RayfishMenu.menuName("short") == "short")
+        controller.status!.networks.removeLast()
+        drainTrackingUpdates()
+        print("PASS: long network names are shortened in the menu")
+
         controller.status!.networkGroups = [
             ProviderNetworkGroup(name: "Personal", createdAt: 100),
             ProviderNetworkGroup(name: "Company A", createdAt: 200),
