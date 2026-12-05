@@ -19,25 +19,26 @@
 //! The delay is the head's sojourn time, as in CoDel. The buffer never reports
 //! arrival times, but it is FIFO: the bytes that have left it are all bytes
 //! admitted minus those it holds now, so the head is the byte at that offset,
-//! and a mark every [`MARK_EVERY`] records when each offset arrived. An earlier
-//! version divided the queue by a measured drain rate instead. QUIC sends in
-//! bursts per ACK, so the rate read high and the delay low: under a 150 Mbit/s
-//! UDP flood into 100 Mbit/s, pings waited about 60 ms in the buffer against
-//! a 25 ms cap.
+//! and a mark every [`MARK_EVERY`] records when each offset arrived.
 //!
-//! Three exceptions keep it from dropping what TCP needs:
+//! Three additions keep it from dropping what TCP needs and from letting a
+//! flood through:
 //!
-//! - While the QUIC window grows by half or more per interval, nothing is
-//!   dropped: the queue waits for slow start to open the window, not for the
-//!   network, and a drop would end the inner flows' slow start early. Without
-//!   this a fresh 145 ms connection lost about a quarter of its throughput.
+//! - While the QUIC window opens into sizes it has not had before, by half or
+//!   more per interval, CoDel does not drop: the queue waits for slow start,
+//!   not for the network, and a drop would end the inner flows' slow start
+//!   early. Without this a fresh 145 ms connection lost about a quarter of its
+//!   throughput. Regrowth after a cut does not count, or a flood would keep
+//!   the buffer full behind the controller's sawtooth.
 //! - Packets up to [`SMALL_PACKET`] bytes skip the drop law. A flood takes
-//!   CoDel's drops in proportion to its packets; without this, pings sharing
-//!   the link with one lost 22-30% against 0.3% with a byte-sized tail drop,
-//!   which always has room for a small packet.
-//! - Once the first drop has had an interval to work, anything arriving behind
-//!   a head that has waited longer than [`MAX_SOJOURN`] is dropped, as an
-//!   unresponsive flood would otherwise hold the whole buffer.
+//!   CoDel's drops in proportion to its packets: without this, pings sharing a
+//!   link with a 150 Mbit/s UDP flood into 100 Mbit/s lost 22-30%.
+//! - While more arrives than drains for [`OVERLOAD_INTERVALS`] in a row, a
+//!   packet that would wait longer than [`MAX_SOJOURN`] is dropped. CoDel's
+//!   drop rate ramps up too slowly for a flood, which kept the buffer full.
+//!   This wait is the arriving packet's, from the queue and the drain rate; a
+//!   cap on the head's wait reacts a whole sojourn late and emptied the
+//!   buffer before it let anything in again.
 //!
 //! Why not a size limit: an earlier version tail-dropped above 5 ms of the
 //! measured send rate, at least 128 KiB. On a 145 ms RTT link (about
@@ -88,8 +89,7 @@ const MAX_MARKS: usize = 2_048;
 const MIN_BACKLOG: usize = 1_500;
 /// QUIC window growth over one interval, in percent, above which the queue
 /// is waiting for the window to open rather than for a full network. Slow
-/// start at least doubles it per interval (the interval is at least an RTT);
-/// the controller's cautious growth near its delay target stays well below.
+/// start at least doubles it per interval (the interval is at least an RTT).
 const GROWING_PERCENT: u64 = 150;
 
 /// What the selected path reports, read once per [`PATH_EVERY`].
