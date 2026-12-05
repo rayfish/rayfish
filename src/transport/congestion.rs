@@ -193,8 +193,8 @@ pub(crate) struct LossTolerant {
     last_delay_cut: Option<Instant>,
     /// When queueing delay last rose above target, if it is still there.
     above_target_since: Option<Instant>,
-    /// When the first ACK frame arrived; its acks carry no RTT sample.
-    first_ack: Option<Instant>,
+    /// Whether an ACK frame has ended, so noq's RTT estimate holds a sample.
+    rtt_sampled: bool,
 }
 
 /// Windowed minimum of the smoothed RTT, kept in two [`BASE_RTT_EPOCH`]
@@ -217,7 +217,11 @@ impl BaseRtt {
 
     /// Records a sample and returns the base RTT.
     fn update(&mut self, now: Instant, sample: Duration) -> Duration {
-        if now.saturating_duration_since(self.epoch_start) >= BASE_RTT_EPOCH {
+        let elapsed = now.saturating_duration_since(self.epoch_start);
+        if elapsed >= BASE_RTT_EPOCH * 2 {
+            // Idle past both buckets: neither minimum is recent.
+            *self = Self::new(now, sample);
+        } else if elapsed >= BASE_RTT_EPOCH {
             self.previous = self.current;
             self.current = sample;
             self.epoch_start = now;
@@ -237,7 +241,7 @@ impl LossTolerant {
             base_rtt: None,
             last_delay_cut: None,
             above_target_since: None,
-            first_ack: None,
+            rtt_sampled: false,
         }
     }
 
@@ -277,10 +281,10 @@ impl LossTolerant {
         srtt: Duration,
     ) {
         // noq calls `on_ack` before it folds the ACK frame into its RTT
-        // estimate, so the acks of the first frame still carry the configured
-        // initial RTT. Taken as the base, a low one would read as a standing
-        // queue on every later ack.
-        if *self.first_ack.get_or_insert(now) == now {
+        // estimate, so until a frame has ended (`on_end_acks`) the RTT is the
+        // configured initial one. Taken as the base, a low one would read as
+        // a standing queue on every later ack.
+        if !self.rtt_sampled {
             self.grow(acked, app_limited);
             return;
         }
@@ -324,7 +328,7 @@ impl Controller for LossTolerant {
 
     fn on_congestion_event(
         &mut self,
-        _now: Instant,
+        now: Instant,
         _sent: Instant,
         is_persistent_congestion: bool,
         is_ecn: bool,
@@ -335,7 +339,23 @@ impl Controller for LossTolerant {
             self.window = self.minimum_window();
         } else if is_ecn {
             self.window = (self.window / 2).max(self.minimum_window());
+        } else {
+            return;
         }
+        // The window just shrank for this queue: a delay cut must wait for
+        // packets sent after it, and for the queue to persist again.
+        self.last_delay_cut = Some(now);
+        self.above_target_since = None;
+    }
+
+    fn on_end_acks(
+        &mut self,
+        _now: Instant,
+        _in_flight: u64,
+        _app_limited: bool,
+        _largest_packet_num_acked: Option<u64>,
+    ) {
+        self.rtt_sampled = true;
     }
 
     fn on_mtu_update(&mut self, new_mtu: u16) {
@@ -443,8 +463,7 @@ mod tests {
     /// rather than a sample.
     fn controller_at(t0: Instant) -> LossTolerant {
         let mut cc = controller();
-        let first = t0 - Duration::from_micros(1);
-        ack_rtt(&mut cc, first, first, 0, Duration::from_millis(333));
+        cc.on_end_acks(t0, 0, false, None);
         cc
     }
 
@@ -523,7 +542,8 @@ mod tests {
         let mut cc = controller();
         // The first frame still carries an initial RTT far below the path's.
         ack_rtt(&mut cc, t0, t0, 1_000_000, Duration::from_millis(5));
-        ack_rtt(&mut cc, t0, t0, 1_000, Duration::from_millis(5));
+        ack_rtt(&mut cc, t0, t0 + BASE, 1_000, Duration::from_millis(5));
+        cc.on_end_acks(t0 + BASE, 0, false, None);
         let before = cc.window();
         for i in 1..10 {
             let at = t0 + BASE * i;
@@ -539,6 +559,25 @@ mod tests {
         let longer = BASE * 3;
         assert_eq!(base.update(t0 + BASE_RTT_EPOCH, longer), BASE);
         assert_eq!(base.update(t0 + BASE_RTT_EPOCH * 2, longer), longer);
+        // After a long idle gap both buckets are stale.
+        let mut base = BaseRtt::new(t0, BASE);
+        assert_eq!(base.update(t0 + BASE_RTT_EPOCH * 6, longer), longer);
+    }
+
+    #[test]
+    fn an_ecn_cut_counts_as_the_delay_cut() {
+        let t0 = Instant::now();
+        let mut cc = grown(t0);
+        let before = cc.window();
+        let late = BASE + Duration::from_millis(30);
+        let t1 = t0 + Duration::from_millis(100);
+        ack_rtt(&mut cc, t0, t1, 0, late);
+        let t2 = t1 + BASE;
+        cc.on_congestion_event(t2, t0, false, true, 1_200, 0);
+        assert_eq!(cc.window(), before / 2);
+        // Same queue, a packet sent before the ECN cut: no second cut.
+        ack_rtt(&mut cc, t1, t2 + Duration::from_millis(1), 0, late);
+        assert_eq!(cc.window(), before / 2);
     }
 
     #[test]
