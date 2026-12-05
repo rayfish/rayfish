@@ -1125,6 +1125,7 @@ async fn send_routed(
                 paths.iter().find(|p| p.is_selected()).map(|p| {
                     let stats = p.stats();
                     send_limit::PathSample {
+                        id: p.id(),
                         rtt: stats.rtt,
                         cwnd: stats.cwnd,
                     }
