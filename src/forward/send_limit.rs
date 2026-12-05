@@ -154,14 +154,19 @@ struct Delay {
     tail: Option<u64>,
 }
 
-/// Whether the QUIC window is opening. While it grows, the queue waits for the
-/// window (slow start), not for the network, so CoDel does not drop.
+/// Whether the QUIC window is opening into sizes it has not had before. While
+/// it grows, the queue waits for the window (slow start), not for the network,
+/// so CoDel does not drop. Regrowth after a cut does not count: the controller
+/// doubles the window per RTT back toward its delay target after every cut,
+/// and a flood would keep the buffer full behind that sawtooth.
 #[derive(Debug, Default)]
 struct Window {
     last: u64,
     /// The window at `since_us`, compared once an interval has passed.
     since: u64,
     since_us: u64,
+    /// The largest window at the end of an interval.
+    peak: u64,
     growing: bool,
 }
 
@@ -174,6 +179,7 @@ impl Window {
                 last: cwnd,
                 since: cwnd.max(1),
                 since_us: now_us,
+                peak: cwnd,
                 growing: true,
             };
             return;
@@ -184,8 +190,9 @@ impl Window {
             self.since = cwnd.max(1);
             self.since_us = now_us;
         } else if now_us.saturating_sub(self.since_us) >= interval_us {
-            self.growing =
-                u128::from(cwnd) * 100 >= u128::from(self.since) * u128::from(GROWING_PERCENT);
+            self.growing = cwnd > self.peak
+                && u128::from(cwnd) * 100 >= u128::from(self.since) * u128::from(GROWING_PERCENT);
+            self.peak = self.peak.max(cwnd);
             self.since = cwnd.max(1);
             self.since_us = now_us;
         }
@@ -579,6 +586,28 @@ mod tests {
         for _ in 0..1_000 {
             link.send(PACKET * 10, 150.0);
             worst = worst.max(link.delay());
+        }
+        assert!(worst <= MAX_SOJOURN + MARK_EVERY * 2, "{worst:?}");
+    }
+
+    #[test]
+    fn regrowth_after_a_cut_does_not_hold_drops_back() {
+        let mut link = Link::new(100.0);
+        link.rtt = Some(MIN_INTERVAL);
+        // A flood behind the delay controller's sawtooth: a 30% cut every
+        // 150 ms, then the window doubles back over 50 ms.
+        let mut worst = Duration::ZERO;
+        for step in 0..400 {
+            link.cwnd = match step % 15 {
+                0 => 358 * 1024,
+                1..=4 => 358 * 1024 * (4 + step % 15) / 4,
+                _ => 716 * 1024,
+            };
+            // 10 ms of the flood.
+            link.send(187_500, 150.0);
+            if step > 100 {
+                worst = worst.max(link.delay());
+            }
         }
         assert!(worst <= MAX_SOJOURN + MARK_EVERY * 2, "{worst:?}");
     }
