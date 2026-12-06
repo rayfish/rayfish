@@ -37,6 +37,18 @@ enum Telemetry {
             options.enableAutoPerformanceTracing = false
             options.enableAppHangTracking = false
             options.enableSwizzling = false
+            // Watchdog termination tracking is the remaining trigger for
+            // SentryFramesTracker (a per-frame CADisplayLink) and also starts
+            // the ANR polling thread. The packet tunnel extension has no
+            // UIApplication lifecycle: it never receives
+            // willResignActiveNotification to pause the display link (~73
+            // wakeups/s while idle) and never receives
+            // didBecomeActiveNotification, so SentryWatchdogTerminationLogic
+            // can never report tunnel OOM kills anyway. Keep it enabled in the
+            // main app where UIApplication lifecycle notifications work.
+            if isExtension {
+                options.enableWatchdogTerminationTracking = false
+            }
             options.initialScope = { scope in
                 scope.setTag(value: Preferences.installId, key: "install_id")
                 return scope
@@ -91,6 +103,10 @@ enum Telemetry {
         guard !logs.isEmpty else { return }
         scope.addAttachment(Attachment(data: Data(logs.utf8), filename: "rayfish-logs.txt",
                                        contentType: "text/plain"))
+    }
+
+    private static var isExtension: Bool {
+        Bundle.main.bundleURL.pathExtension == "appex"
     }
 
     private static func info(_ key: String) -> String? {
