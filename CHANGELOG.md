@@ -4,6 +4,33 @@ All notable changes to Rayfish are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.21] - 2026-12-06
+
+### Changed
+
+- Android: the Join button on a network invitation shows a spinner while the join is in progress.
+- iOS: joining with a code keeps the sheet open with a spinner until the join finishes.
+- Updated the networking stack to iroh 1.6.
+- A custom relay URL with a path, such as `https://relay.example.com/prefix`, is now read as `https://relay.example.com/prefix/`, so the relay's own paths go under that prefix.
+- macOS: the Join button on a network invitation shows a spinner while the join is in progress.
+
+### Fixed
+
+- Checking for updates during a release build no longer fails with an error before all platform assets and macOS appcasts are uploaded.
+- The macOS menu bar menu shortens long network and device names, so the connection switch stays aligned at the right edge.
+- The macOS menu says "1 device" instead of "1 devices".
+
+### Security
+
+- A device removed with `ray unpair` on one network can no longer regain its owner's identity, and the firewall and SSH rights that come with it, by joining or reconnecting to another network on the same coordinator.
+- Windows: the service now limits how many local connections and `ray logs` streams it serves at once, and gives up on a client that stops reading its reply, as it already did on Linux and macOS. A local user could otherwise tie up the service with connections it never finished.
+
+### Performance
+
+- Lower latency under load: when a transfer fills a slow link, Rayfish now notices the queue building and backs off instead of filling it. On a 100 Mbit/s link with 40 ms round trip, ping during a download dropped from about 200 ms to about 50 ms at nearly the same speed.
+- Traffic that does not slow down, such as a UDP flood, no longer fills the send queue for everything else. With a 150 Mbit/s flood on a 100 Mbit/s link, ping lost about 4% instead of 40% and waited about 140 ms instead of 820 ms.
+- Less CPU per packet: the daemon no longer records a log span for every UDP packet it sends. On a 2-vCPU server this raised throughput by about 11% and cut CPU per Gbit/s by about 13%.
+
 ## [0.5.20] - 2026-12-01
 
 ### Added
@@ -3453,6 +3480,7 @@ First public release.
 - **Optional transports / export**: `--features tor` (Tor transport) and
   `--features otel` (OTLP span export).
 
+[0.5.21]: https://github.com/rayfish/rayfish/releases/tag/v0.5.21
 [0.5.20]: https://github.com/rayfish/rayfish/releases/tag/v0.5.20
 [0.5.19]: https://github.com/rayfish/rayfish/releases/tag/v0.5.19
 [0.5.18]: https://github.com/rayfish/rayfish/releases/tag/v0.5.18
