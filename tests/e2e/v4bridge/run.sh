@@ -166,6 +166,23 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+step "5b. ray v4-bridge names the port and the source address the service saw"
+# The service logs each client address first. A bridged connection arrives
+# from the host's own IPv4 address, and an allowlist built from `ray v4-bridge`
+# only works if it names that same address.
+V4B_JSON="$(on "$B" 'ray v4-bridge --json' 2>/dev/null | strip)"
+echo "$V4B_JSON" | jq -e --argjson p "$V4_PORT" \
+  '.enabled and .running and (.ports | index($p) != null)' >/dev/null 2>&1 \
+  && pass "ray v4-bridge lists $V4_PORT as bridged" \
+  || fail "ray v4-bridge does not list $V4_PORT: $V4B_JSON"
+HOST_V4="$(echo "$V4B_JSON" | jq -r '.host_v4 // "none"' 2>/dev/null)"
+SEEN="$(on "$B" "awk '/GET/ {ip=\$1} END {print ip}' /tmp/v4br_$V4_PORT.log" 2>/dev/null \
+  | strip | tr -d '[:space:]')"
+[[ -n "$SEEN" && "$SEEN" == "$HOST_V4" ]] \
+  && pass "the service saw $SEEN, the source ray v4-bridge reports" \
+  || fail "the service saw '$SEEN' but ray v4-bridge reports '$HOST_V4'"
+
+# ---------------------------------------------------------------------------
 step "6. a loopback-only service is not bridged, even with its port allowed"
 # Binding 127.0.0.1 is a deliberate choice to stay off the network. The firewall
 # rule below removes the only other reason a probe could fail, so a CLOSED here

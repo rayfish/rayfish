@@ -4,7 +4,7 @@ use std::fmt;
 #[cfg(unix)]
 use std::io::{IoSlice, IoSliceMut};
 use std::marker::PhantomData;
-use std::net::Ipv6Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
@@ -229,6 +229,8 @@ pub enum IpcMessage {
     ExitNodeStatus {
         network: Option<String>,
     },
+    /// Read the IPv4 listener bridge's state (`ray v4-bridge`, open read).
+    V4BridgeShow,
     SetHostname {
         network: String,
         hostname: String,
@@ -702,6 +704,8 @@ pub enum IpcMessage {
     ExitNodeState {
         networks: Vec<ExitNodeStatusView>,
     },
+    /// IPv4 listener bridge state (reply to `V4BridgeShow`).
+    V4BridgeState(V4BridgeView),
     FileList {
         files: Vec<PendingFileInfo>,
         /// Outbound sends queued for delivery (peer offline). Absent on daemons
@@ -824,6 +828,25 @@ pub struct FirewallRuleView {
 pub struct SshAllowView {
     pub peer: String,
     pub users: Vec<String>,
+}
+
+/// The IPv4 listener bridge as shown by `ray v4-bridge`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct V4BridgeView {
+    /// The `v4-bridge` setting.
+    pub enabled: bool,
+    /// Whether the bridge is up: enabled, with the data plane up.
+    pub running: bool,
+    /// The host address bridged connections dial the local service from, so
+    /// the source address that service sees. `None` while not running, before
+    /// the first scan, and on a host with no IPv4 address but loopback.
+    pub host_v4: Option<Ipv4Addr>,
+    /// The ports bridged onto the mesh address, ascending.
+    pub ports: Vec<u16>,
+    /// The macOS app's launchd helper runs the bridge in its own process, so
+    /// `host_v4` and `ports` are not known to the daemon.
+    #[serde(default)]
+    pub in_app_helper: bool,
 }
 
 /// Exit-node state for one network as shown by `ray exit-node status`.
@@ -2429,6 +2452,7 @@ mod tests {
                 peer: None,
             },
             IpcMessage::ExitNodeStatus { network: None },
+            IpcMessage::V4BridgeShow,
         ] {
             let decoded = roundtrip(&req);
             assert_eq!(format!("{req:?}"), format!("{decoded:?}"));
@@ -2465,6 +2489,32 @@ mod tests {
                 // `using: gw` reads as a tunnel that is carrying traffic.
                 assert!(networks[0].not_in_effect.is_some());
             }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn v4_bridge_state_roundtrips() {
+        let view = V4BridgeView {
+            enabled: true,
+            running: true,
+            host_v4: Some(Ipv4Addr::new(192, 168, 1, 10)),
+            ports: vec![80, 5432, 8080],
+            in_app_helper: false,
+        };
+        match roundtrip(&IpcMessage::V4BridgeState(view.clone())) {
+            IpcMessage::V4BridgeState(decoded) => assert_eq!(decoded, view),
+            other => panic!("wrong variant: {other:?}"),
+        }
+        let idle = V4BridgeView {
+            enabled: false,
+            running: false,
+            host_v4: None,
+            ports: Vec::new(),
+            in_app_helper: false,
+        };
+        match roundtrip(&IpcMessage::V4BridgeState(idle.clone())) {
+            IpcMessage::V4BridgeState(decoded) => assert_eq!(decoded, idle),
             other => panic!("wrong variant: {other:?}"),
         }
     }

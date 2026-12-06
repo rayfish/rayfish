@@ -408,6 +408,40 @@ async fn wait_for_len(sink: &Arc<Mutex<Vec<Vec<u8>>>>, want: usize) -> bool {
 }
 
 #[cfg(feature = "desktop")]
+fn v4_bridge_token(daemon: &Daemon) -> Option<CancellationToken> {
+    daemon
+        .v4_bridge
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|bridge| bridge.token.clone())
+}
+
+/// `(enabled, running)` as `ray v4-bridge` reads them over IPC.
+#[cfg(feature = "desktop")]
+async fn v4_bridge_view(daemon: &Arc<Daemon>) -> (bool, bool) {
+    match daemon
+        .handle_authorized_request(IpcMessage::V4BridgeShow, None, Vec::new())
+        .await
+    {
+        IpcMessage::V4BridgeState(view) => {
+            // An external TUN on macOS hands the bridge to the app's helper.
+            assert_eq!(
+                view.in_app_helper,
+                cfg!(target_os = "macos") && view.running,
+                "only the macOS helper hides the bridge's details"
+            );
+            if !view.running {
+                assert_eq!(view.host_v4, None);
+                assert!(view.ports.is_empty());
+            }
+            (view.enabled, view.running)
+        }
+        other => panic!("wrong reply: {other:?}"),
+    }
+}
+
+#[cfg(feature = "desktop")]
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn external_tun_v4_bridge_follows_settings_and_tunnel_lifetime() {
@@ -432,11 +466,12 @@ async fn external_tun_v4_bridge_follows_settings_and_tunnel_lifetime() {
                 FakeTunWriter::default(),
             )
             .await;
-        let mut token = daemon.v4_bridge_token.lock().unwrap().clone();
+        let mut token = v4_bridge_token(&daemon);
         assert_eq!(token.is_some(), enabled, "startup follows the setting");
         if let Some(token) = &token {
             assert!(!token.is_cancelled(), "the bridge is running");
         }
+        assert_eq!(v4_bridge_view(&daemon).await, (enabled, enabled));
 
         if enabled {
             assert!(daemon.v4_bridge_config_set("off").is_ok());
@@ -446,14 +481,21 @@ async fn external_tun_v4_bridge_follows_settings_and_tunnel_lifetime() {
                     .expect("the bridge was running")
                     .is_cancelled()
             );
-            assert!(daemon.v4_bridge_token.lock().unwrap().is_none());
+            assert!(v4_bridge_token(&daemon).is_none());
+            assert_eq!(v4_bridge_view(&daemon).await, (false, false));
             assert!(daemon.v4_bridge_config_set("on").is_ok());
-            token = daemon.v4_bridge_token.lock().unwrap().clone();
+            token = v4_bridge_token(&daemon);
             assert!(!token.as_ref().expect("the bridge restarted").is_cancelled());
+            assert_eq!(v4_bridge_view(&daemon).await, (true, true));
         }
 
         daemon.detach_tun();
-        assert!(daemon.v4_bridge_token.lock().unwrap().is_none());
+        assert!(v4_bridge_token(&daemon).is_none());
+        assert_eq!(
+            v4_bridge_view(&daemon).await,
+            (enabled, false),
+            "enabled but stopped with the data plane"
+        );
         if let Some(token) = token {
             assert!(token.is_cancelled(), "disconnect stops the bridge");
         }

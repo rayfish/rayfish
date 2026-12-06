@@ -827,7 +827,7 @@ async fn build_daemon_inner(
         #[cfg(all(target_os = "macos", feature = "desktop"))]
         app_ssh_helper: AtomicBool::new(false),
         #[cfg(feature = "desktop")]
-        v4_bridge_token: Mutex::new(None),
+        v4_bridge: Mutex::new(None),
         #[cfg(target_os = "linux")]
         tun_watch_token: Mutex::new(None),
     });

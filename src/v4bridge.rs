@@ -51,6 +51,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use tokio::io::copy_bidirectional;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
@@ -110,7 +111,30 @@ enum PortState {
 pub struct V4Bridge {
     v6: Ipv6Addr,
     ssh_port: Option<u16>,
+    state: Arc<V4BridgeState>,
+}
+
+/// What a running bridge is doing, for `ray v4-bridge`: the address bridged
+/// connections dial from, which is the source a bridged service sees, and the
+/// ports held on the mesh address. Written by the bridge's own scan loop, so it
+/// reads what the bridge uses rather than a second guess at it.
+#[derive(Default)]
+pub struct V4BridgeState {
     host: Arc<HostV4>,
+    ports: ArcSwap<BTreeSet<u16>>,
+}
+
+impl V4BridgeState {
+    /// The host address bridged connections dial, or `None` before the first
+    /// scan and on a host with no IPv4 address but loopback.
+    pub fn host_v4(&self) -> Option<Ipv4Addr> {
+        self.host.get()
+    }
+
+    /// The ports bound on the mesh address, ascending.
+    pub fn ports(&self) -> Vec<u16> {
+        self.ports.load().iter().copied().collect()
+    }
 }
 
 impl V4Bridge {
@@ -118,8 +142,13 @@ impl V4Bridge {
         Self {
             v6,
             ssh_port: None,
-            host: Arc::default(),
+            state: Arc::default(),
         }
+    }
+
+    /// The live state of this bridge once spawned.
+    pub fn state(&self) -> Arc<V4BridgeState> {
+        Arc::clone(&self.state)
     }
 
     #[cfg(any(target_os = "macos", all(unix, test)))]
@@ -142,11 +171,7 @@ impl V4Bridge {
             loop {
                 // The ports we hold on the mesh address, so the enumeration can
                 // tell our own listeners from a service's.
-                let ours: BTreeSet<u16> = ports
-                    .iter()
-                    .filter(|(_, state)| matches!(state, PortState::Bound(_)))
-                    .map(|(port, _)| *port)
-                    .collect();
+                let ours = bound(&ports);
                 let ssh_port = self.ssh_port.unwrap_or_else(forward::ssh_port);
                 // Reading `/proc/net/tcp*` (or running `netstat`) blocks, and
                 // so does listing the host's addresses.
@@ -158,7 +183,7 @@ impl V4Bridge {
                 .await;
                 let found = match scan {
                     Ok((found, host)) => {
-                        self.host.set(host);
+                        self.state.host.set(host);
                         if host.is_none() && !no_host {
                             info!(
                                 "v4 bridge: this host has no IPv4 address but loopback, \
@@ -240,7 +265,7 @@ impl V4Bridge {
             spawn_port(
                 port,
                 listener,
-                Upstream::HostAddress(self.host.clone()),
+                Upstream::HostAddress(Arc::clone(&self.state.host)),
                 token.clone(),
             );
             ports.insert(port, PortState::Bound(token));
@@ -249,7 +274,17 @@ impl V4Bridge {
                 "v4 bridge: IPv4-only listener now reachable on the mesh address"
             );
         }
+        self.state.ports.store(Arc::new(bound(ports)));
     }
+}
+
+/// The ports with a listener up on the mesh address.
+fn bound(ports: &HashMap<u16, PortState>) -> BTreeSet<u16> {
+    ports
+        .iter()
+        .filter(|(_, state)| matches!(state, PortState::Bound(_)))
+        .map(|(port, _)| *port)
+        .collect()
 }
 
 /// The next listen-change trigger, or a future that never completes on a host
@@ -1088,5 +1123,52 @@ tcp6       0      0  {MESH}.4000            *.*                    LISTEN
             .await
             .expect("cancellation must close the upstream")
             .expect("the echo task must finish");
+    }
+
+    /// `ray v4-bridge` reads the ports a pass actually bound, not the ones it
+    /// wanted: a port something else holds is not reachable through us.
+    #[tokio::test]
+    async fn the_state_lists_only_the_ports_bound_on_the_mesh_address() {
+        let bridge = V4Bridge::new(Ipv6Addr::LOCALHOST);
+        let state = bridge.state();
+        assert_eq!(state.host_v4(), None, "no scan has run");
+        assert!(state.ports().is_empty());
+
+        let taken = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).expect("hold a port");
+        let taken = taken.local_addr().expect("address").port();
+        let free = |_| {
+            std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0))
+                .and_then(|l| l.local_addr())
+                .expect("claim a port")
+                .port()
+        };
+        let mut want: Vec<u16> = (0..2).map(free).collect();
+        want.sort_unstable();
+
+        let token = CancellationToken::new();
+        let mut ports = HashMap::new();
+        let found = want.iter().copied().chain([taken]).collect();
+        bridge.reconcile(&found, &mut ports, &token);
+        assert_eq!(state.ports(), want, "sorted, and without the taken port");
+
+        bridge.reconcile(&BTreeSet::new(), &mut ports, &token);
+        assert!(state.ports().is_empty(), "unbound ports leave the list");
+        token.cancel();
+    }
+
+    /// The address shown is the one bridged connections dial.
+    #[test]
+    fn the_state_reports_the_address_the_bridge_dials() {
+        let bridge = V4Bridge::new(MESH);
+        let state = bridge.state();
+        let lan = Ipv4Addr::new(192, 168, 1, 10);
+        state.host.set(Some(lan));
+        assert_eq!(state.host_v4(), Some(lan));
+        assert_eq!(
+            Upstream::HostAddress(Arc::clone(&state.host)).resolve(),
+            Some(lan)
+        );
+        state.host.set(None);
+        assert_eq!(state.host_v4(), None);
     }
 }

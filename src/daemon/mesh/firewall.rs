@@ -702,6 +702,39 @@ impl Daemon {
         )))
     }
 
+    /// The IPv4 listener bridge's setting and, while it runs, the address and
+    /// ports it is bridging, read from the bridge itself.
+    pub(crate) fn v4_bridge_show(&self) -> IpcMessage {
+        let enabled = config::load().map(|c| c.v4_bridge).unwrap_or(true);
+        let idle = ray_proto::ipc::V4BridgeView {
+            enabled,
+            running: false,
+            host_v4: None,
+            ports: Vec::new(),
+            in_app_helper: false,
+        };
+        #[cfg(feature = "desktop")]
+        let view = match self.v4_bridge.lock().unwrap().as_ref() {
+            None => idle,
+            Some(bridge) => match &bridge.state {
+                Some(state) => ray_proto::ipc::V4BridgeView {
+                    running: true,
+                    host_v4: state.host_v4(),
+                    ports: state.ports(),
+                    ..idle
+                },
+                None => ray_proto::ipc::V4BridgeView {
+                    running: true,
+                    in_app_helper: true,
+                    ..idle
+                },
+            },
+        };
+        #[cfg(not(feature = "desktop"))]
+        let view = idle;
+        IpcMessage::V4BridgeState(view)
+    }
+
     /// Write the `v4-bridge` setting and make the running bridge follow it.
     ///
     /// A plain config write would leave the listeners up until the next restart,

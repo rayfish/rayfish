@@ -828,16 +828,25 @@ pub struct Daemon {
     /// Only an OS-owned macOS tunnel delegates SSH to the app's launchd helper.
     #[cfg(all(target_os = "macos", feature = "desktop"))]
     app_ssh_helper: AtomicBool,
-    /// Cancellation token for the IPv4 listener bridge (`None` when off / on
-    /// standby). Same shape and same reason as `ssh_token`: it binds the mesh
-    /// address, so it lives and dies with the data plane. See
-    /// [`crate::v4bridge`].
+    /// The running IPv4 listener bridge (`None` when off / on standby). Same
+    /// shape and same reason as `ssh_token`: it binds the mesh address, so it
+    /// lives and dies with the data plane. See [`crate::v4bridge`].
     #[cfg(feature = "desktop")]
-    v4_bridge_token: Mutex<Option<CancellationToken>>,
+    v4_bridge: Mutex<Option<RunningV4Bridge>>,
     /// Stops the watcher that restores the TUN's link, address and route while
     /// the data plane is up (see `tun::spawn_repair_watcher`).
     #[cfg(target_os = "linux")]
     tun_watch_token: Mutex<Option<CancellationToken>>,
+}
+
+/// A started IPv4 listener bridge, as [`Daemon`] holds it.
+#[cfg(feature = "desktop")]
+struct RunningV4Bridge {
+    /// Cancelling it stops the bridge and every listener it opened.
+    token: CancellationToken,
+    /// What it is bridging, or `None` when the macOS app's launchd helper runs
+    /// it in another process.
+    state: Option<Arc<crate::v4bridge::V4BridgeState>>,
 }
 
 impl Drop for Daemon {

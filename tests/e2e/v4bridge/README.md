@@ -14,6 +14,7 @@ table and a real peer to test at all.
 | 3 | **The firewall is upstream of the bridge**: with the listener demonstrably up, a probe against a deny-by-default port still reads CLOSED. The bridge is not a way around `ray firewall`. |
 | 4 | **The headline**: once the port is allowed, `srv-a` reaches an IPv4-only service at `srv-b`'s mesh address. This is what did not work before. |
 | 5 | The bridge **carries a payload**, not just the handshake: HTTP 200 with a body, by mesh IP and by `.ray` name (Magic DNS + bridge together). |
+| 5b | **`ray v4-bridge --json`** lists the bridged port, and its `host_v4` is the client address the service logged for the bridged request. |
 | 6 | A **`127.0.0.1` service is never bridged**, even with its port allowed. Binding loopback is a choice to stay local, and the allow rule removes the only other reason the probe could fail. |
 | 7 | **No flap across rescans.** A bridged port is itself an IPv6 listener on the mesh address; a scan that does not recognise its own socket unbinds and rebinds it every cycle. That shipped once and left every bridged port answering half the time, which a single probe passes straight through. |
 | 8-9 | The bridge **follows the service**: stop it and the port is released, start it and the port comes back. |

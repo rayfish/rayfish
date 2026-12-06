@@ -24,6 +24,7 @@ impl Daemon {
                 | IpcMessage::FirewallPending { .. }
                 | IpcMessage::FirewallSshShow
                 | IpcMessage::ExitNodeStatus { .. }
+                | IpcMessage::V4BridgeShow
                 | IpcMessage::ListFiles
                 | IpcMessage::Connections
                 | IpcMessage::Invitations
@@ -663,6 +664,7 @@ impl Daemon {
                 self.reconcile_exit_node(resp).await
             }
             IpcMessage::ExitNodeStatus { network } => self.registry.exit_node_status(network),
+            IpcMessage::V4BridgeShow => self.v4_bridge_show(),
             IpcMessage::SetHostname { network, hostname } => {
                 reply(self.set_hostname(&network, &hostname).await)
             }
@@ -999,6 +1001,15 @@ mod tests {
         ] {
             assert!(!Daemon::is_open_read(&request));
         }
+    }
+
+    /// A service owner checking which source address to allowlist need not be
+    /// root to ask.
+    #[test]
+    fn v4_bridge_show_is_an_open_read() {
+        assert!(Daemon::is_open_read(&IpcMessage::V4BridgeShow));
+        assert!(Daemon::check_authorized(&IpcMessage::V4BridgeShow, None).is_none());
+        assert!(rootless_request_supported(&IpcMessage::V4BridgeShow));
     }
 
     /// Like `ray firewall show`, a test only reads the rules, so any local user

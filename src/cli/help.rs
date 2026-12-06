@@ -68,7 +68,10 @@ const ROOT: Groups = &[
         &["connect", "pair", "unpair", "machines", "controller"],
     ),
     ("Files", &["send", "files"]),
-    ("Policy", &["firewall", "ssh", "exit-node", "apply"]),
+    (
+        "Policy",
+        &["firewall", "ssh", "exit-node", "v4-bridge", "apply"],
+    ),
     (
         "Service",
         &[
@@ -451,6 +454,7 @@ mod tests {
             vec!["ray", "firewall", "show", "--json"],
             vec!["ray", "pair", "list", "--json"],
             vec!["ray", "exit-node", "status", "--json"],
+            vec!["ray", "v4-bridge", "--json"],
             vec!["ray", "firewall", "test", "laptop", "tcp:22", "--json"],
         ] {
             assert!(

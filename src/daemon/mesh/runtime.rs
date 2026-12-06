@@ -1202,27 +1202,36 @@ impl Daemon {
         if crate::instance::is_rootless() {
             return;
         }
-        let mut guard = self.v4_bridge_token.lock().unwrap();
+        let mut guard = self.v4_bridge.lock().unwrap();
         if guard.is_some() {
             return;
         }
         let token = CancellationToken::new();
-        *guard = Some(token.clone());
-        drop(guard);
         let my_v6 = derive_ipv6(&self.transport.identity.local_identity());
         #[cfg(target_os = "macos")]
         if self.app_ssh_helper.load(Ordering::SeqCst) {
+            *guard = Some(RunningV4Bridge {
+                token: token.clone(),
+                state: None,
+            });
+            drop(guard);
             crate::ssh::app_helper::spawn_v4_bridge(my_v6, token);
             return;
         }
-        crate::v4bridge::V4Bridge::new(my_v6).spawn(token);
+        let bridge = crate::v4bridge::V4Bridge::new(my_v6);
+        *guard = Some(RunningV4Bridge {
+            token: token.clone(),
+            state: Some(bridge.state()),
+        });
+        drop(guard);
+        bridge.spawn(token);
     }
 
     /// Stop the IPv4 listener bridge if running. Idempotent.
     #[cfg(feature = "desktop")]
     pub(crate) fn stop_v4_bridge(&self) {
-        if let Some(t) = self.v4_bridge_token.lock().unwrap().take() {
-            t.cancel();
+        if let Some(bridge) = self.v4_bridge.lock().unwrap().take() {
+            bridge.token.cancel();
         }
     }
 

@@ -142,6 +142,7 @@ fn json_requested(command: &Command) -> bool {
         | Command::Firewall { json, .. }
         | Command::Ssh { json, .. }
         | Command::ExitNode { json, .. }
+        | Command::V4Bridge { json }
         | Command::Mdns { json, .. }
         | Command::Dns { json, .. }
         | Command::Files { json, .. }
@@ -407,6 +408,7 @@ async fn run() -> Result<()> {
         Command::Firewall { action, json: _ } => ipc_firewall(action).await,
         Command::Ssh { action, json: _ } => ipc_firewall_ssh(action).await,
         Command::ExitNode { action, json: _ } => ipc_exit_node(action).await,
+        Command::V4Bridge { json: _ } => ipc_v4_bridge().await,
         Command::Apply {
             spec,
             prune,

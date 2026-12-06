@@ -480,6 +480,17 @@ pub(crate) enum Command {
         #[arg(long, global = true)]
         json: bool,
     },
+    /// Show the IPv4 listener bridge's source address and ports
+    ///
+    /// The source address is what a bridged service sees as the client's
+    /// address, for its own IP allowlist. Turn the bridge on or off with
+    /// `ray config set v4-bridge on|off`.
+    #[command(name = "v4-bridge")]
+    V4Bridge {
+        /// Emit machine-readable JSON instead of styled text
+        #[arg(long, global = true)]
+        json: bool,
+    },
     /// Reconcile trusted networks against a deploy spec file
     ///
     /// Creates missing trusted networks, publishes idempotent firewall
