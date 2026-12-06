@@ -15,7 +15,10 @@ use crossterm::{
     style::Print,
     terminal,
 };
-use ray_proto::ipc::FirewallRuleView;
+use ray_proto::{
+    firewall::{Direction, Protocol},
+    ipc::FirewallRuleView,
+};
 
 use super::{layout, style};
 
@@ -39,10 +42,15 @@ impl Resolution {
     }
 }
 
-/// Run the picker over `rules`. Returns `None` if the user aborted (Ctrl-C): no
-/// changes should be sent. Returns an empty resolution if the user quit without
-/// deciding anything.
-pub fn run(network: &str, rules: &[FirewallRuleView]) -> Result<Option<Resolution>> {
+/// Run the picker over `rules`. `names[i]` is the machine `rules[i].peer`
+/// resolves to, for display only: the resolution carries the rules unchanged.
+/// Returns `None` if the user aborted (Ctrl-C): no changes should be sent.
+/// Returns an empty resolution if the user quit without deciding anything.
+pub fn run(
+    network: &str,
+    rules: &[FirewallRuleView],
+    names: &[String],
+) -> Result<Option<Resolution>> {
     let mut decisions = vec![Decision::Undecided; rules.len()];
     let mut idx = 0usize;
     let mut out = stderr();
@@ -51,7 +59,7 @@ pub fn run(network: &str, rules: &[FirewallRuleView]) -> Result<Option<Resolutio
     let mut prev_lines = 0usize;
     let outcome = (|| -> Result<Option<()>> {
         loop {
-            let frame = render(network, rules, &decisions, idx);
+            let frame = render(network, rules, names, &decisions, idx);
             if prev_lines > 0 {
                 queue!(
                     out,
@@ -129,6 +137,7 @@ pub fn run(network: &str, rules: &[FirewallRuleView]) -> Result<Option<Resolutio
 fn render(
     network: &str,
     rules: &[FirewallRuleView],
+    names: &[String],
     decisions: &[Decision],
     cursor: usize,
 ) -> String {
@@ -141,39 +150,45 @@ fn render(
         let (mark_plain, mark_styled) = match decisions[i] {
             Decision::Accept => ("✓", style::check()),
             Decision::Deny => ("✗", style::cross()),
-            Decision::Undecided => (" ", " ".to_string()),
+            Decision::Undecided => ("·", style::faint("·")),
         };
-        let port = r.port.as_str();
-        let sugg = r
-            .suggested_by
-            .as_ref()
-            .map(|s| format!("·{}·", style::printable(s)))
-            .unwrap_or_default();
-        let peer = style::printable(&r.peer);
+        let action = r.action.to_string();
+        let way = match r.direction {
+            Direction::In => "from",
+            Direction::Out => "to",
+        };
+        let id = style::printable(&r.peer).to_string();
+        let name = names
+            .get(i)
+            .map(|n| style::printable(n).to_string())
+            .unwrap_or_else(|| id.clone());
+        let (machine, id_note) = if r.peer == "any" || r.peer == "*" {
+            ("any machine".to_string(), String::new())
+        } else if name == id {
+            ("unknown machine".to_string(), id)
+        } else {
+            (name, id)
+        };
+        let traffic = traffic(r);
         rows.push(vec![
             layout::Cell::new(pointer, style::rose(pointer)),
             layout::Cell::new(mark_plain, mark_styled),
-            layout::Cell::new(
-                r.direction.to_string(),
-                style::faint(&r.direction.to_string()),
-            ),
-            layout::Cell::new(r.action.to_string(), action_styled(&r.action.to_string())),
-            layout::Cell::new(
-                r.protocol.to_string(),
-                style::value(&r.protocol.to_string()),
-            ),
-            layout::Cell::right(port, style::value(port)),
-            layout::Cell::new(peer.to_string(), style::value(&peer)),
-            layout::Cell::new(r.network.clone(), style::faint(&r.network)),
-            layout::Cell::new(sugg.clone(), style::faint(&sugg)),
+            layout::Cell::new(action.clone(), action_styled(&action)),
+            layout::Cell::new(way, style::faint(way)),
+            layout::Cell::new(machine.clone(), style::bold(&machine)),
+            layout::Cell::new(id_note.clone(), style::faint(&id_note)),
+            layout::Cell::new(traffic.clone(), style::value(&traffic)),
         ]);
     }
 
+    let count = match rules.len() {
+        1 => "1 firewall rule".to_string(),
+        n => format!("{n} firewall rules"),
+    };
     let header = format!(
-        "  {} {}    {}",
+        "  {} {}",
         style::bold(network),
-        style::faint(&format!("suggests {} rules", rules.len())),
-        style::faint("↑↓ move · enter accept · d deny · a all · q done"),
+        style::faint(&format!("suggests {count}")),
     );
     let table = layout::columns(&rows, 2);
     let table = table
@@ -182,12 +197,24 @@ fn render(
         .collect::<Vec<_>>()
         .join("\r\n");
     let footer = format!(
-        "  {} accepted · {} denied",
+        "  {} accepted · {} denied\r\n  {}",
         style::green(&n_accept.to_string()),
         style::red(&n_deny.to_string()),
+        style::faint("↑↓ move · enter accept · d deny · a accept all · q done"),
     );
     // Trailing newline so cursor-line math (counting '\n') is stable.
     format!("{header}\r\n\r\n{table}\r\n\r\n{footer}\r\n")
+}
+
+/// What a rule matches, in words: `all traffic`, `tcp 22`, `udp any port`.
+fn traffic(r: &FirewallRuleView) -> String {
+    match (r.protocol, r.port.as_str()) {
+        (Protocol::Any, "*") => "all traffic".to_string(),
+        (Protocol::Any, port) => format!("port {port}"),
+        (Protocol::Icmp, _) => "icmp".to_string(),
+        (proto, "*") => format!("{proto} any port"),
+        (proto, port) => format!("{proto} {port}"),
+    }
 }
 
 fn action_styled(action: &str) -> String {
@@ -195,5 +222,45 @@ fn action_styled(action: &str) -> String {
         style::red(action)
     } else {
         style::green(action)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ray_proto::firewall::Action;
+
+    use super::*;
+
+    fn rule(peer: &str, protocol: Protocol, port: &str) -> FirewallRuleView {
+        FirewallRuleView {
+            direction: Direction::In,
+            action: Action::Allow,
+            protocol,
+            port: port.to_string(),
+            peer: peer.to_string(),
+            network: "work".to_string(),
+            suggested_by: Some("work".to_string()),
+        }
+    }
+
+    #[test]
+    fn rows_name_the_machine_and_the_traffic() {
+        let rules = [
+            rule("6b188505b0", Protocol::Any, "*"),
+            rule("a5c332c6a6", Protocol::Tcp, "22"),
+            rule("any", Protocol::Udp, "*"),
+        ];
+        let names = [
+            "build-box".to_string(),
+            "a5c332c6a6".to_string(),
+            "any".to_string(),
+        ];
+        let frame = render("work", &rules, &names, &[Decision::Undecided; 3], 0);
+        let lines: Vec<&str> = frame.split("\r\n").collect();
+        assert!(lines[0].contains("suggests 3 firewall rules"));
+        assert!(lines[2].contains("build-box") && lines[2].contains("all traffic"));
+        assert!(lines[2].contains("6b188505b0"));
+        assert!(lines[3].contains("unknown machine") && lines[3].contains("tcp 22"));
+        assert!(lines[4].contains("any machine") && lines[4].contains("udp any port"));
     }
 }

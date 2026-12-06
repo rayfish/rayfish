@@ -634,19 +634,40 @@ pub(crate) async fn ipc_firewall_pending(network: &str) -> Result<()> {
         ipc::IpcMessage::FirewallPendingResponse { rules, .. } => rules,
         other => fail_reply("firewall pending", other),
     };
+    // Name each rule's machine as `ray firewall show` does; JSON keeps the
+    // short id. The rules themselves keep it too: the daemon matches on it.
+    let status = match json_enabled() {
+        true => None,
+        false => ipc_status_full().await.ok(),
+    };
+    let names: Vec<String> = rules
+        .iter()
+        .map(|r| match &status {
+            Some((self_id, networks)) => firewall_peer_name(r, self_id, networks),
+            None => r.peer.clone(),
+        })
+        .collect();
 
     // JSON and non-interactive output stop before the picker can mutate rules.
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     if !use_pending_picker(json_enabled(), rules.is_empty(), interactive) {
+        let named: Vec<_> = rules
+            .iter()
+            .zip(&names)
+            .map(|(r, name)| ipc::FirewallRuleView {
+                peer: name.clone(),
+                ..r.clone()
+            })
+            .collect();
         printout(&PendingFirewallOutput {
             network,
-            rules: &rules,
+            rules: &named,
         })?;
         return Ok(());
     }
 
     // Interactive picker → resolve the user's per-rule decisions.
-    let Some(resolution) = picker::run(network, &rules)? else {
+    let Some(resolution) = picker::run(network, &rules, &names)? else {
         // Ctrl-C: leave the queue untouched.
         return Ok(());
     };
