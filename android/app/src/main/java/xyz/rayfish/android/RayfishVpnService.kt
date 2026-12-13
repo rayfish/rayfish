@@ -426,6 +426,31 @@ class RayfishVpnService : VpnService() {
                 .addAddress(meshV6, 128)
                 .addRoute("200::", 7)
 
+            // **Load-bearing.** Since Q a VPN is metered by default, whatever it
+            // runs over, so with the tunnel up every app sees a metered network
+            // even on Wi-Fi, and Wi-Fi-only work (app updates, backups) stalls.
+            // `false` means "metered if an underlying network is", not "force
+            // unmetered": mobile data stays metered. The underlying list stays
+            // null, which on Q+ means "track the system default network". That
+            // is right because this app is excluded from its own tunnel, so the
+            // iroh sockets ride that default network. If the core ever binds
+            // sockets to a specific Network, call setUnderlyingNetworks with it
+            // as well.
+            //
+            // Q+ only, by choice. Below Q the VPN still reads as metered:
+            // - P (28) derives meteredness from the underlying networks, but a
+            //   null list counts as "unknown" and so as metered, with no
+            //   fallback to the default network. Fixing it would mean tracking
+            //   the default network ourselves and passing it to
+            //   setUnderlyingNetworks on every change.
+            // - O (26-27) never sets NOT_METERED on a VPN at all (AOSP
+            //   b/16207332), and no API changes that. The legacy
+            //   isActiveNetworkMetered() / getActiveNetworkInfo() calls already
+            //   report the underlying network there.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                builder.setMetered(false)
+            }
+
             // **Load-bearing on an IPv4-only network.** Chromium and bionic both
             // gate AAAA lookups on an IPv6 reachability probe: a UDP connect() to
             // a fixed global address, which needs a route but sends no packet.
