@@ -1,6 +1,7 @@
 //! macOS daemon exit-client firewall. NetworkExtension owns its own settings.
 
 use super::*;
+use std::net::SocketAddr;
 
 const CLIENT_ANCHOR: &str = "com.apple/rayfish_exit_client";
 
