@@ -344,7 +344,9 @@ pub(crate) async fn ipc_connect(peer: &str, hostname: Option<String>) -> Result<
 pub(crate) async fn ipc_connections(action: Option<ConnectAction>) -> Result<()> {
     match action.unwrap_or(ConnectAction::List) {
         ConnectAction::List => ipc_connections_list().await,
-        ConnectAction::Approve { id } => ipc_connections_approve(&id).await,
+        ConnectAction::Approve { id } => {
+            ipc_mutate(ipc::IpcMessage::ApproveConnection { id }).await
+        }
         ConnectAction::Deny { id } => ipc_mutate(ipc::IpcMessage::ConnectDeny { id }).await,
     }
 }
@@ -359,10 +361,6 @@ pub(crate) async fn ipc_connections_list() -> Result<()> {
         other => fail_reply("error", other),
     }
     Ok(())
-}
-
-pub(crate) async fn ipc_connections_approve(id: &str) -> Result<()> {
-    ipc_mutate(ipc::IpcMessage::ApproveConnection { id: id.to_string() }).await
 }
 
 /// `ray mdns scan`: the rayfish nodes mDNS has seen on this LAN.

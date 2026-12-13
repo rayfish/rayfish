@@ -211,22 +211,17 @@ impl DisplayOut for FirewallTestOutput {
 }
 
 pub(crate) async fn ipc_firewall(action: FirewallAction) -> Result<()> {
-    if let FirewallAction::Suggest {
-        network,
-        subject,
-        allow,
-        deny,
-    } = action
-    {
-        return ipc_firewall_suggest(&network, &subject, allow, deny).await;
-    }
-    if let FirewallAction::Pending { network } = action {
-        return ipc_firewall_pending(&network).await;
-    }
-    if let FirewallAction::Ssh { action } = action {
-        return ipc_firewall_ssh(action).await;
-    }
-    let req = to_ipc(action)?;
+    let req = match action {
+        FirewallAction::Suggest {
+            network,
+            subject,
+            allow,
+            deny,
+        } => return ipc_firewall_suggest(&network, &subject, allow, deny).await,
+        FirewallAction::Pending { network } => return ipc_firewall_pending(&network).await,
+        FirewallAction::Ssh { action } => return ipc_firewall_ssh(action).await,
+        action => to_ipc(action)?,
+    };
     if let ipc::IpcMessage::FirewallTest {
         direction,
         protocol,
@@ -405,7 +400,7 @@ fn to_ipc(action: FirewallAction) -> Result<ipc::IpcMessage> {
             network,
             key: Some(NetworkKey::AutoAcceptFirewall),
         },
-        // Handled above by early return (need extra round trips / interaction).
+        // Handled by `ipc_firewall` (need extra round trips / interaction).
         FirewallAction::Suggest { .. }
         | FirewallAction::Pending { .. }
         | FirewallAction::Ssh { .. } => unreachable!(),

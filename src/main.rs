@@ -237,7 +237,9 @@ async fn run() -> Result<()> {
         Command::Leave { name, delegate } => match delegate {
             Some(machine) => {
                 let network = ipc::NetworkName::new(name);
-                ipc_delegated_leave(&machine, &network).await
+                let message = ipc_delegated_leave_request(&machine, &network).await?;
+                println!("{}", style::printable_lines(&message));
+                Ok(())
             }
             None => ipc_leave(&name).await,
         },
@@ -272,14 +274,16 @@ async fn run() -> Result<()> {
                 }
                 let network = ipc::NetworkName::new(network_key);
                 let hostname = hostname.map(|value| value.parse()).transpose()?;
-                ipc_delegated_join(
+                let message = ipc_delegated_join_request(
                     &machine,
                     &network,
                     hostname,
                     auto_accept_firewall,
                     !no_auto_accept_files,
                 )
-                .await
+                .await?;
+                println!("{}", style::printable_lines(&message));
+                Ok(())
             }
             None => {
                 ipc_join(
@@ -390,8 +394,8 @@ async fn run() -> Result<()> {
             }
         },
         Command::Connections { action, json: _ } => ipc_connections(action).await,
-        Command::Block { peer } => ipc_block(&peer).await,
-        Command::Unblock { peer } => ipc_unblock(&peer).await,
+        Command::Block { peer } => edit_peer_list(ipc::GlobalKey::Blocked, &peer, false).await,
+        Command::Unblock { peer } => edit_peer_list(ipc::GlobalKey::Blocked, &peer, true).await,
         Command::Blocked { json: _ } => ipc_blocked().await,
         Command::Ping {
             peer,
@@ -599,37 +603,9 @@ pub(crate) fn uid_for_user(user: &str) -> Option<u32> {
     #[cfg(windows)]
     return user.parse::<u32>().ok();
     #[cfg(unix)]
-    {
-        use std::{ffi::CString, mem::zeroed, ptr::null_mut};
-        let cname = CString::new(user).ok()?;
-        // getpwnam_r, not getpwnam, for the same reason rayfish_gid uses
-        // getgrnam_r: the legacy call's answer lives in a process-wide buffer
-        // that any other lookup is allowed to move or free mid-read, which
-        // corrupts the heap on musl when callers run concurrently.
-        let mut buf_len = 4096;
-        loop {
-            let mut buf = vec![0u8; buf_len];
-            let mut pwbuf: libc::passwd = unsafe { zeroed() };
-            let mut result: *mut libc::passwd = null_mut();
-            let rc = unsafe {
-                libc::getpwnam_r(
-                    cname.as_ptr(),
-                    &mut pwbuf,
-                    buf.as_mut_ptr().cast(),
-                    buf.len(),
-                    &mut result,
-                )
-            };
-            if rc == libc::ERANGE {
-                buf_len *= 2;
-                continue;
-            }
-            if rc == 0 && !result.is_null() {
-                return Some(unsafe { (*result).pw_uid });
-            }
-            return user.parse::<u32>().ok();
-        }
-    }
+    return uzers::get_user_by_name(user)
+        .map(|u| u.uid())
+        .or_else(|| user.parse::<u32>().ok());
 }
 
 /// `ray set-operator <user>`: authorize a local user to run mutating ray
@@ -657,10 +633,6 @@ async fn cmd_set_operator(user: &str) -> Result<()> {
         ipc_mutate(ipc::IpcMessage::SetOperator { uid }).await
     }
 }
-
-// ---------------------------------------------------------------------------
-// IPC client commands (require daemon running)
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

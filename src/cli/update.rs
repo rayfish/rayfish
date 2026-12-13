@@ -164,18 +164,7 @@ pub(crate) async fn cmd_update(
         release_asset_name(std::env::consts::OS, std::env::consts::ARCH)?
     };
 
-    // reqwest is built with `rustls-no-provider`, so it relies on a process-level
-    // default CryptoProvider. Install ring (already in the tree via iroh) before
-    // building the client. `install_default` errors only if one is already set
-    // (harmless here), so ignore it. rustls deprecates ring for lacking
-    // post-quantum key exchange, but iroh uses it too.
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
-    let client = Client::builder()
-        .user_agent(concat!("ray/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .context("failed to build HTTP client")?;
+    let client = rayfish::update::build_http_client()?;
 
     // Authenticate the api.github.com calls below when a token is available so
     // repeated `ray update` runs don't trip the 60/hr-per-IP anonymous limit.
@@ -239,8 +228,7 @@ pub(crate) async fn cmd_update(
     // Fetch the published checksum sidecar first (it is tiny) so the swap
     // decision (especially the nightly checksum compare) can run before
     // downloading the whole binary.
-    let base = format!("https://github.com/{REPO_SLUG}/releases/download/{tag}");
-    let bin_url = format!("{base}/{asset}");
+    let bin_url = rayfish::update::asset_download_url(&tag, &asset);
     let spinner = progress::spinner("checking for updates…");
     let expected = fetch_checksum(&client, &tag, &asset).await?;
     spinner.finish_and_clear();
@@ -256,12 +244,14 @@ pub(crate) async fn cmd_update(
     } else {
         Some(fetch_version_manifest(&client, &tag, &asset).await?)
     };
+    let running_matches = || {
+        std::env::current_exe()
+            .and_then(std::fs::read)
+            .is_ok_and(|bytes| sha256_hex(&bytes) == expected)
+    };
     #[cfg(windows)]
     let up_to_date = if nightly {
-        match std::env::current_exe().and_then(std::fs::read) {
-            Ok(bytes) => sha256_hex(&bytes) == expected,
-            Err(_) => false,
-        }
+        running_matches()
     } else {
         let installed = installed_msi_version()?;
         installed.as_deref() == target_identity.as_deref()
@@ -270,10 +260,7 @@ pub(crate) async fn cmd_update(
     let up_to_date = if pinned_tag.is_some() {
         latest == current
     } else if nightly {
-        match std::env::current_exe().and_then(std::fs::read) {
-            Ok(bytes) => sha256_hex(&bytes) == expected,
-            Err(_) => false,
-        }
+        running_matches()
     } else {
         !version_is_newer(latest, current)
     };
@@ -391,10 +378,6 @@ async fn download_verify_and_install(
     #[cfg(windows)]
     {
         if target_identity.is_none() {
-            anyhow::ensure!(
-                installed_msi_version()?.is_none(),
-                "Windows desktop installations track stable releases only; use the published nightly executable separately"
-            );
             let service_installed = service_unit_exists();
             if service_installed {
                 anyhow::ensure!(

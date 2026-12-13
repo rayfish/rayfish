@@ -5,7 +5,6 @@
 //! the TTY check so piped/captured output can still be colorized on request.
 
 use std::borrow::Cow;
-use std::fmt;
 use std::fmt::Write;
 use std::io::IsTerminal;
 use std::sync::OnceLock;
@@ -89,45 +88,10 @@ fn is_bidi(c: char) -> bool {
 }
 
 fn paint(code: &'static str, s: &str) -> String {
-    Styled { code, value: s }.to_string()
-}
-
-struct Styled<'a> {
-    code: &'static str,
-    value: &'a str,
-}
-
-impl fmt::Display for Styled<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if is_enabled() {
-            write!(f, "\x1b[{}m{}\x1b[0m", self.code, self.value)
-        } else {
-            f.write_str(self.value)
-        }
-    }
-}
-
-/// Returns a green terminal value that writes directly to a formatter.
-pub fn green_display(value: &str) -> impl fmt::Display + '_ {
-    Styled {
-        code: "38;5;42",
-        value,
-    }
-}
-
-/// Returns a faint terminal value that writes directly to a formatter.
-pub fn faint_display(value: &str) -> impl fmt::Display + '_ {
-    Styled {
-        code: "38;5;240",
-        value,
-    }
-}
-
-/// Returns a red terminal value that writes directly to a formatter.
-pub fn red_display(value: &str) -> impl fmt::Display + '_ {
-    Styled {
-        code: "38;5;203",
-        value,
+    if is_enabled() {
+        format!("\x1b[{code}m{s}\x1b[0m")
+    } else {
+        s.to_string()
     }
 }
 
@@ -138,7 +102,7 @@ pub fn rose(s: &str) -> String {
 }
 /// Success / live / online. emerald-400-ish.
 pub fn green(s: &str) -> String {
-    green_display(s).to_string()
+    paint("38;5;42", s)
 }
 /// Secondary labels (IPv4 / IPv6 / join). zinc-500-ish.
 pub fn label(s: &str) -> String {
@@ -146,7 +110,7 @@ pub fn label(s: &str) -> String {
 }
 /// Tertiary, easy-to-ignore text (comments, hints). zinc-600-ish.
 pub fn faint(s: &str) -> String {
-    faint_display(s).to_string()
+    paint("38;5;240", s)
 }
 /// Primary value text: theme-adaptive default foreground (not bold).
 pub fn value(s: &str) -> String {
@@ -158,7 +122,7 @@ pub fn bold(s: &str) -> String {
 }
 /// Warning / loss. red-400-ish.
 pub fn red(s: &str) -> String {
-    red_display(s).to_string()
+    paint("38;5;203", s)
 }
 
 /// A filled status dot, colored by liveness.

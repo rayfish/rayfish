@@ -189,25 +189,6 @@ pub(crate) async fn ipc_enroll_controller(ticket: &ipc::EnrollmentTicket) -> Res
     .await
 }
 
-pub(crate) async fn ipc_delegated_join(
-    machine: &ipc::ManagedMachineSelector,
-    network: &ipc::NetworkName,
-    hostname: Option<ipc::MachineHostname>,
-    auto_accept_firewall: bool,
-    auto_accept_files: bool,
-) -> Result<()> {
-    let message = ipc_delegated_join_request(
-        machine,
-        network,
-        hostname,
-        auto_accept_firewall,
-        auto_accept_files,
-    )
-    .await?;
-    println!("{}", style::printable_lines(&message));
-    Ok(())
-}
-
 pub(crate) async fn ipc_delegated_join_request(
     machine: &ipc::ManagedMachineSelector,
     network: &ipc::NetworkName,
@@ -224,15 +205,6 @@ pub(crate) async fn ipc_delegated_join_request(
     })
     .await?;
     result_message(response)
-}
-
-pub(crate) async fn ipc_delegated_leave(
-    machine: &ipc::ManagedMachineSelector,
-    network: &ipc::NetworkName,
-) -> Result<()> {
-    let message = ipc_delegated_leave_request(machine, network).await?;
-    println!("{}", style::printable_lines(&message));
-    Ok(())
 }
 
 pub(crate) async fn ipc_delegated_leave_request(

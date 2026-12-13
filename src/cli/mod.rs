@@ -1,6 +1,6 @@
-//! CLI command handlers, split by domain. `main.rs` (the binary crate root)
-//! holds the clap definitions, `main` dispatch, tracing/panic plumbing, and the
-//! shared presentation helpers; the per-command handlers live here.
+//! CLI command handlers, split by domain, plus the clap definitions (`args`)
+//! and process setup (`startup`). `main.rs` (the binary crate root) holds `main`
+//! dispatch and the shared `--json` output helpers.
 //!
 //! Each submodule opens with `use crate::*;` to inherit the crate-root imports
 //! and helpers, and this module flattens them back out with `pub use <m>::*;`.
@@ -12,7 +12,7 @@
 //!
 //! `complete` is the one exception: its contents are generic names (`networks`,
 //! `peers`, `aliases`) that would collide the moment they were flattened, and
-//! the clap attributes in `main.rs` read better qualified anyway
+//! the clap attributes in `args.rs` read better qualified anyway
 //! (`#[arg(add = complete::networks())]`), so the module itself is what's
 //! exported.
 

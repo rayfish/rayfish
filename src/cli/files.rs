@@ -323,14 +323,24 @@ pub(crate) async fn peer_list(key: GlobalKey) -> Result<Vec<String>> {
         .collect())
 }
 
-/// `ray files auto-accept list`: a JSON array, or one peer per line.
+/// `ray files auto-accept list` and `ray blocked`: a JSON array, or one peer per
+/// line, with `empty` printed in place of an empty list.
 #[derive(serde::Serialize)]
 #[serde(transparent)]
-struct PeerListOutput(Vec<String>);
+pub(crate) struct PeerListOutput {
+    pub(crate) peers: Vec<String>,
+    #[serde(skip)]
+    pub(crate) empty: Option<&'static str>,
+}
 
 impl DisplayOut for PeerListOutput {
     fn print_human(&self) {
-        for peer in &self.0 {
+        if self.peers.is_empty()
+            && let Some(empty) = self.empty
+        {
+            println!("{empty}");
+        }
+        for peer in &self.peers {
             println!("{peer}");
         }
     }
@@ -399,7 +409,10 @@ pub(crate) async fn ipc_files(action: Option<FilesAction>) -> Result<()> {
         return match action {
             crate::FilesAutoAcceptAction::Add { peer } => edit_peer_list(key, peer, false).await,
             crate::FilesAutoAcceptAction::Remove { peer } => edit_peer_list(key, peer, true).await,
-            crate::FilesAutoAcceptAction::List => printout(&PeerListOutput(peer_list(key).await?)),
+            crate::FilesAutoAcceptAction::List => printout(&PeerListOutput {
+                peers: peer_list(key).await?,
+                empty: None,
+            }),
         };
     }
     match &action {
@@ -528,17 +541,16 @@ pub(crate) fn format_size(bytes: u64) -> String {
     humansize::format_size(bytes, humansize::BINARY)
 }
 
-// ---------------------------------------------------------------------------
-// Device pairing
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn files_settings_reads_serialize_for_json() {
-        let peers = PeerListOutput(vec!["laptop".into()]);
+        let peers = PeerListOutput {
+            peers: vec!["laptop".into()],
+            empty: None,
+        };
         assert_eq!(
             serde_json::to_value(&peers).unwrap(),
             serde_json::json!(["laptop"])

@@ -239,10 +239,6 @@ pub(crate) async fn cmd_pair_restore(
     ipc_mutate(ipc::IpcMessage::RestoreIdentity { backup, password }).await
 }
 
-// ---------------------------------------------------------------------------
-// Service install/uninstall
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;

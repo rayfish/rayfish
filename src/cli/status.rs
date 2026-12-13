@@ -2,24 +2,20 @@
 //! (`table`, `print_error`, …): status, down, report, set-hostname.
 
 use std::collections::HashMap;
-use std::fmt;
 
 use iroh::EndpointId;
 
 use crate::*;
 
-struct ManagedMachineStateOutput(ipc::ManagedMachineState);
-
-impl fmt::Display for ManagedMachineStateOutput {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let value = <&str>::from(self.0);
-        match self.0 {
-            ipc::ManagedMachineState::Online => style::green_display(value).fmt(f),
-            ipc::ManagedMachineState::Offline | ipc::ManagedMachineState::Unknown => {
-                style::faint_display(value).fmt(f)
-            }
-            ipc::ManagedMachineState::Unauthorized => style::red_display(value).fmt(f),
+/// A managed machine's state, colored by liveness.
+fn managed_machine_state(state: ipc::ManagedMachineState) -> String {
+    let value = <&str>::from(state);
+    match state {
+        ipc::ManagedMachineState::Online => style::green(value),
+        ipc::ManagedMachineState::Offline | ipc::ManagedMachineState::Unknown => {
+            style::faint(value)
         }
+        ipc::ManagedMachineState::Unauthorized => style::red(value),
     }
 }
 
@@ -444,7 +440,7 @@ impl DisplayOut for StatusOutput<'_> {
             println!("  {}", style::faint("managed machines:"));
             for machine in self.machines {
                 let short_id = machine.identity.fmt_short().to_string();
-                let state = ManagedMachineStateOutput(machine.state);
+                let state = managed_machine_state(machine.state);
                 println!(
                     "    {}  {}  {}",
                     style::value(machine.hostname.as_ref()),
