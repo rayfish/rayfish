@@ -125,42 +125,6 @@ impl Recipient {
             },
         }
     }
-
-    /// How far the destination directory is trusted. Root may name any
-    /// directory: it could write there anyway. A directory root configured
-    /// is trusted as long as nobody redirected it with a link.
-    #[cfg(unix)]
-    fn dir_trust(&self) -> receive_dest::DirTrust {
-        use receive_dest::DirTrust;
-        let uid = self.owner.map(|(uid, _)| uid).filter(|&uid| uid != 0);
-        match (self.caller_chose_dir, uid) {
-            (true, Some(uid)) => DirTrust::Owner(uid),
-            (true, None) => DirTrust::Any,
-            (false, uid) => DirTrust::Configured(uid),
-        }
-    }
-}
-
-/// A received file with every byte written, still under its temporary name.
-struct Written {
-    staged: receive_dest::Staged,
-    dir: PathBuf,
-}
-
-impl Written {
-    /// Move the file to its name, or a numbered variant when that is taken,
-    /// and return the path it was saved under. `before_rename` is told each
-    /// name just before the file is moved to it.
-    async fn commit(
-        self,
-        before_rename: impl FnMut(&str) + Send + 'static,
-    ) -> std::io::Result<PathBuf> {
-        let Written { staged, dir } = self;
-        let name = tokio::task::spawn_blocking(move || staged.commit(before_rename))
-            .await
-            .map_err(std::io::Error::other)??;
-        Ok(dir.join(name))
-    }
 }
 
 /// Upper bound on one background offer dial. `Endpoint::connect` retries
@@ -344,8 +308,7 @@ impl Drop for ReceiveOfferGuard {
             active.retain(|entry| entry.offer_id != self.offer_id);
             make_room(&mut queue, &self.store);
             queue.push(file);
-            let durable: Vec<_> = queue.iter().chain(active.iter()).cloned().collect();
-            if let Err(error) = save_pending_files(&durable) {
+            if let Err(error) = save_pending_files(&queue, &active) {
                 tracing::warn!(%error, "could not persist restored file offer");
             }
             self.transfers.changed();
@@ -515,14 +478,16 @@ fn note_saving_as(
         return;
     };
     accepted.saved_as = Some(name.to_string());
-    let durable: Vec<_> = pending.iter().chain(active.iter()).cloned().collect();
-    if let Err(error) = save_pending_files(&durable) {
+    if let Err(error) = save_pending_files(&pending, &active) {
         tracing::warn!(%error, "could not note the name a received file is saved under");
     }
 }
 
-fn save_pending_files(pending: &[PendingFile]) -> Result<(), String> {
-    save_json_list(pending_files_path(), pending)
+/// Save the queue and the receives under way, which is everything a restart
+/// needs to find again.
+fn save_pending_files(pending: &[PendingFile], active: &[PendingFile]) -> Result<(), String> {
+    let durable: Vec<_> = pending.iter().chain(active).cloned().collect();
+    save_json_list(pending_files_path(), &durable)
 }
 
 /// An open pairing session: the secret the ticket carries, and when it opened.
@@ -822,7 +787,9 @@ impl FileService {
                     },
                 ),
                 control::ControlMsg::FileCompleted { offer_id } => {
-                    match self.record_remote_completion(remote_id, offer_id) {
+                    match self
+                        .record_remote_outcome(remote_id, offer_id, |t, id| t.finish(id, true))
+                    {
                         Ok(()) => FileOfferOutcome {
                             offer_id,
                             reply: control::FileReply::Received,
@@ -835,7 +802,9 @@ impl FileService {
                     }
                 }
                 control::ControlMsg::FileDeclined { offer_id, reason } => {
-                    match self.record_remote_decline(remote_id, offer_id, reason) {
+                    match self.record_remote_outcome(remote_id, offer_id, |t, id| {
+                        t.fail_receive(id, reason)
+                    }) {
                         Ok(()) => FileOfferOutcome {
                             offer_id,
                             reply: control::FileReply::Received,
@@ -925,8 +894,7 @@ impl FileService {
         }
         let id = file.id;
         queue.push(file);
-        let durable: Vec<_> = queue.iter().chain(active.iter()).cloned().collect();
-        if let Err(error) = save_pending_files(&durable) {
+        if let Err(error) = save_pending_files(&queue, &active) {
             queue.pop();
             return FileOfferOutcome::declined(
                 offer_id,
@@ -1088,45 +1056,6 @@ impl FileService {
         outcome
             .await
             .unwrap_or_else(|_| op_err("the receive stopped before reporting a result"))
-    }
-
-    /// Write a fetched blob for `file_name` into `dir` for `recipient`,
-    /// under a temporary name until [`Written::commit`] gives it its own.
-    ///
-    /// Streamed from the blob store rather than read whole: `get_bytes` holds
-    /// the entire file in memory, which on a phone sharing a video is a kill.
-    /// Not `export` either, which writes through the path and so follows
-    /// whatever link sits there; see [`receive_dest`]. Dropped partway, by a
-    /// cancel or a failed write, the temporary file is removed.
-    async fn write_received(
-        &self,
-        hash: iroh_blobs::Hash,
-        dir: PathBuf,
-        file_name: &str,
-        temp: dest_name::TempName,
-        recipient: Recipient,
-    ) -> std::io::Result<Written> {
-        use tokio::io::AsyncWriteExt;
-
-        let name = file_name.to_string();
-        let (dir, (staged, file)) = tokio::task::spawn_blocking(move || {
-            receive_dest::create(&dir, &name, &temp, recipient).map(|created| (dir, created))
-        })
-        .await
-        .map_err(std::io::Error::other)??;
-        let mut reader = tokio::io::BufReader::with_capacity(
-            1 << 20,
-            self.transport.blob_store.blobs().reader(hash),
-        );
-        let mut out = tokio::fs::File::from_std(file);
-        tokio::io::copy_buf(&mut reader, &mut out).await?;
-        out.flush().await?;
-        // On disk before it gets its real name: once it has it, the delivery
-        // is confirmed and the sender drops its copy, so a power loss must
-        // not leave an empty file there instead.
-        out.sync_all().await?;
-        drop(out);
-        Ok(Written { staged, dir })
     }
 
     /// `ray pair list`: enumerate this user's other paired devices as roster
@@ -1328,7 +1257,7 @@ impl FileService {
             let mut outbox = self.outbox.lock().unwrap();
             if outbox.len() >= MAX_PENDING_FILES {
                 drop(outbox);
-                self.transfers.fail_offer(transfer_id);
+                self.transfers.finish(transfer_id, false);
                 self.reclaim_blob(blob_tag);
                 return op_err("file send queue is full; cancel a pending send first");
             }
@@ -1339,7 +1268,7 @@ impl FileService {
                 .lock()
                 .unwrap()
                 .retain(|entry| entry.offer_id != offer_id);
-            self.transfers.fail_offer(transfer_id);
+            self.transfers.finish(transfer_id, false);
             self.reclaim_blob(blob_tag);
             return op_err(format!("could not save queued file offer: {error}"));
         }
@@ -1407,11 +1336,14 @@ impl FileService {
         }
     }
 
-    fn record_remote_decline(
+    /// The recipient settled `offer_id` (completed or declined it): drop the
+    /// send from the outbox and end its transfer with `finish`. A failed save
+    /// puts the send back.
+    fn record_remote_outcome(
         &self,
         peer: EndpointId,
         offer_id: control::FileOfferId,
-        reason: String,
+        finish: impl FnOnce(&transfers::TransferRegistry, u64),
     ) -> Result<(), String> {
         let removed = {
             let mut entries = self.outbox.lock().unwrap();
@@ -1425,30 +1357,7 @@ impl FileService {
                 self.outbox.lock().unwrap().push(entry);
                 return Err(error);
             }
-            self.transfers.decline_offer(entry.transfer_id, reason);
-            self.reclaim_send(&entry);
-        }
-        Ok(())
-    }
-
-    fn record_remote_completion(
-        &self,
-        peer: EndpointId,
-        offer_id: control::FileOfferId,
-    ) -> Result<(), String> {
-        let removed = {
-            let mut entries = self.outbox.lock().unwrap();
-            entries
-                .iter()
-                .position(|entry| entry.peer == peer && entry.offer_id == offer_id)
-                .map(|index| entries.remove(index))
-        };
-        if let Some(entry) = removed {
-            if let Err(error) = self.persist_outbox() {
-                self.outbox.lock().unwrap().push(entry);
-                return Err(error);
-            }
-            self.transfers.finish(entry.transfer_id, true);
+            finish(&self.transfers, entry.transfer_id);
             self.reclaim_send(&entry);
         }
         Ok(())
@@ -1541,13 +1450,17 @@ impl FileService {
                     self.transfers.changed();
                 }
                 Ok(control::FileReply::Completed) => {
-                    if let Err(error) = self.record_remote_completion(peer, entry.offer_id) {
+                    if let Err(error) =
+                        self.record_remote_outcome(peer, entry.offer_id, |t, id| t.finish(id, true))
+                    {
                         tracing::warn!(%error, "could not save completed send");
                         break;
                     }
                 }
                 Ok(control::FileReply::Declined { reason }) => {
-                    if let Err(error) = self.record_remote_decline(peer, entry.offer_id, reason) {
+                    if let Err(error) = self.record_remote_outcome(peer, entry.offer_id, |t, id| {
+                        t.fail_receive(id, reason)
+                    }) {
                         tracing::warn!(%error, "could not save declined send");
                         break;
                     }
@@ -1684,7 +1597,7 @@ impl FileService {
         };
         match removed {
             Some(entry) => {
-                self.transfers.fail_offer(entry.transfer_id);
+                self.transfers.finish(entry.transfer_id, false);
                 self.save_outbox();
                 self.reclaim_send(&entry);
                 Ok(Done(format!(
@@ -1808,34 +1721,15 @@ impl FileService {
         let Some(file) = pending.iter().find(|file| file.id == id) else {
             return op_err(format!("no pending file with id {id}"));
         };
-        {
-            let mut declines = self.declines.lock().unwrap();
-            if declines.len() >= MAX_PENDING_FILES {
-                if let Some(index) = declines.iter().position(|entry| entry.delivered) {
-                    declines.remove(index);
-                } else {
-                    return op_err("file decline queue is full; retry after peers reconnect");
-                }
-            }
-            declines.push(FileDecision {
-                accepted: false,
-                peer: file.from,
-                offer_id: file.offer_id,
-                delivered: false,
-            });
-        }
-        if let Err(error) = self.save_declines() {
-            self.declines
-                .lock()
-                .unwrap()
-                .retain(|entry| entry.peer != file.from || entry.offer_id != file.offer_id);
-            return op_err(format!("could not save file decline: {error}"));
+        match self.record_decision(file, false) {
+            Ok(()) => {}
+            Err(None) => return op_err("file decline queue is full; retry after peers reconnect"),
+            Err(Some(error)) => return op_err(format!("could not save file decline: {error}")),
         }
         let file =
             take_pending(&mut pending, id).expect("the offer remains locked until it is taken");
         let active = self.active_files.lock().unwrap();
-        let durable: Vec<_> = pending.iter().chain(active.iter()).cloned().collect();
-        if let Err(error) = save_pending_files(&durable) {
+        if let Err(error) = save_pending_files(&pending, &active) {
             tracing::warn!(%error, "could not persist removed incoming file");
         }
         drop(active);
@@ -1853,19 +1747,28 @@ impl FileService {
     }
 
     fn record_completed_offer(&self, file: &PendingFile) -> Result<(), String> {
+        self.record_decision(file, true)
+            .map_err(|error| error.unwrap_or_else(|| "file decision queue is full".to_string()))
+    }
+
+    /// Queue the decision on `file` for its sender, dropping a delivered one
+    /// when the queue is full, and save it. `Err(None)` when every queued
+    /// decision is still undelivered; `Err(Some(error))` when the save failed,
+    /// which takes the decision back out.
+    fn record_decision(&self, file: &PendingFile, accepted: bool) -> Result<(), Option<String>> {
         {
             let mut decisions = self.declines.lock().unwrap();
             if decisions.len() >= MAX_PENDING_FILES {
                 let index = decisions
                     .iter()
                     .position(|entry| entry.delivered)
-                    .ok_or_else(|| "file decision queue is full".to_string())?;
+                    .ok_or(None)?;
                 decisions.remove(index);
             }
             decisions.push(FileDecision {
                 peer: file.from,
                 offer_id: file.offer_id,
-                accepted: true,
+                accepted,
                 delivered: false,
             });
         }
@@ -1874,7 +1777,7 @@ impl FileService {
                 .lock()
                 .unwrap()
                 .retain(|entry| entry.peer != file.from || entry.offer_id != file.offer_id);
-            return Err(error);
+            return Err(Some(error));
         }
         Ok(())
     }
@@ -2612,10 +2515,12 @@ mod tests {
         service.note_send_completed(hash, peer);
         assert_eq!(service.outbox.lock().unwrap().len(), 2);
         service
-            .record_remote_decline(peer, first_offer, "recipient declined the file".into())
+            .record_remote_outcome(peer, first_offer, |t, id| {
+                t.fail_receive(id, "recipient declined the file".into())
+            })
             .unwrap();
         service
-            .record_remote_completion(peer, second_offer)
+            .record_remote_outcome(peer, second_offer, |t, id| t.finish(id, true))
             .unwrap();
         assert!(service.outbox.lock().unwrap().is_empty());
         let entries = service.transfers.list();

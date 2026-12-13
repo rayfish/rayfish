@@ -38,12 +38,11 @@
 use bytes::Bytes;
 use iroh_metrics::service::MetricsServer;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::File;
 #[cfg(unix)]
-use std::fs::OpenOptions;
+use std::fs::File;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(unix)]
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -158,21 +157,6 @@ impl PeerIdentity {
             Self::Windows { sid, .. } => ReportRequester::Windows { sid: sid.clone() },
         }
     }
-}
-
-/// Who asked for a diagnostics bundle, in whatever form the platform can hand a
-/// file to.
-///
-/// The bundle packs the root daemon's `rayfish=debug` logs, peer ids and mesh
-/// addresses, and `IpcMessage::Report` sits in the open-reads tier, so it is
-/// created readable by nobody and then opened to exactly this caller: chowned on
-/// Unix, granted read by SID on Windows. Not a `(u32, u32)`, because the two
-/// platforms do not agree on what identifies a caller.
-pub(crate) enum ReportRequester {
-    #[cfg(unix)]
-    Unix { uid: u32, gid: u32 },
-    #[cfg(windows)]
-    Windows { sid: String },
 }
 
 // `Daemon`'s IPC operations are split by domain into the `mesh/` submodule;

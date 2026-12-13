@@ -207,16 +207,6 @@ where
     }
 }
 
-/// Wait for the queued frames to run, then whether any of them registered the
-/// peer, so a registration just before the connection drops is not missed.
-async fn drain_lanes<R>(
-    lanes: SerialLanes<EndpointId, LaneFrame, R>,
-    registered_rx: &mut mpsc::UnboundedReceiver<()>,
-) -> bool {
-    lanes.finish().await;
-    registered_rx.try_recv().is_ok()
-}
-
 /// One network-scoped control frame, queued on its network's lane.
 struct LaneFrame {
     net: EndpointId,
@@ -442,16 +432,14 @@ impl MeshConnection {
                     }
                     tracing::info!(peer = %self.peer_id.fmt_short(), "closing idle connection (on-demand teardown)");
                     self.conn.close(VarInt::from_u32(forward::IDLE_CODE), b"idle");
-                    reader.abort();
                     self.registry.transport.stats.record_idle_teardown();
-                    registered |= drain_lanes(lanes, &mut registered_rx).await;
                     // We close, so our own loop only ever sees `LocallyClosed`, never
                     // our IDLE_CODE. Report `Idle` explicitly so the supervisor removes
                     // the peer and does not reconnect, matching the remote (which does
                     // see IDLE_CODE). The link re-forms lazily on the next packet.
-                    if registered {
-                        self.report_disconnect(forward::CloseReason::Idle).await;
-                    }
+                    let reason = forward::CloseReason::Idle;
+                    self.wind_down(&reader, lanes, &mut registered_rx, registered, reason)
+                        .await;
                     return;
                 }
                 r = self.conn.accept_bi() => r,
@@ -460,11 +448,9 @@ impl MeshConnection {
                 Ok(pair) => pair,
                 // Connection closed. Tear down the reader and report the drop.
                 Err(e) => {
-                    reader.abort();
-                    registered |= drain_lanes(lanes, &mut registered_rx).await;
-                    if registered {
-                        self.report_disconnect(close_reason(&e)).await;
-                    }
+                    let reason = close_reason(&e);
+                    self.wind_down(&reader, lanes, &mut registered_rx, registered, reason)
+                        .await;
                     return;
                 }
             };
@@ -500,14 +486,11 @@ impl MeshConnection {
                     tracing::warn!(peer = %self.peer_id.fmt_short(), "control-plane flood; closing connection");
                     self.conn
                         .close(VarInt::from_u32(forward::ABUSE_CODE), b"control flood");
-                    reader.abort();
-                    registered |= drain_lanes(lanes, &mut registered_rx).await;
                     // A flood close is not a graceful leave, so the supervisor
                     // treats it as a transient drop and reconnects.
-                    if registered {
-                        self.report_disconnect(forward::CloseReason::Transient)
-                            .await;
-                    }
+                    let reason = forward::CloseReason::Transient;
+                    self.wind_down(&reader, lanes, &mut registered_rx, registered, reason)
+                        .await;
                     return;
                 }
             }
@@ -701,6 +684,24 @@ impl MeshConnection {
         let _ = open_and_send(&self.conn, None, &ControlMsg::NotSupported { msg_kind }).await;
     }
 
+    /// Stop the data reader, wait for the queued frames to run, and report the
+    /// drop with `reason` if the peer was registered on this connection. A
+    /// frame that registers the peer just before the connection drops counts.
+    async fn wind_down<R>(
+        &self,
+        reader: &JoinHandle<()>,
+        lanes: SerialLanes<EndpointId, LaneFrame, R>,
+        registered_rx: &mut mpsc::UnboundedReceiver<()>,
+        registered: bool,
+        reason: forward::CloseReason,
+    ) {
+        reader.abort();
+        lanes.finish().await;
+        if registered_rx.try_recv().is_ok() || registered {
+            self.report_disconnect(reason).await;
+        }
+    }
+
     /// Report this connection's drop to the daemon-wide supervisor. The peer's
     /// mesh address is derived from its identity, so it needs no roster lookup;
     /// `conn_stable_id` lets the supervisor's ABA guard ignore this event if the
@@ -725,27 +726,14 @@ impl MeshConnection {
 /// [`forward::KICK_CODE`] is the peer removing us from its view, and anything else
 /// (idle timeout, reset, local flood close) is a transient drop.
 fn close_reason(e: &ConnectionError) -> forward::CloseReason {
-    match e {
-        ConnectionError::ApplicationClosed(ac)
-            if ac.error_code == VarInt::from_u32(forward::LEAVE_CODE) =>
-        {
-            forward::CloseReason::Left
-        }
-        ConnectionError::ApplicationClosed(ac)
-            if ac.error_code == VarInt::from_u32(forward::KICK_CODE) =>
-        {
-            forward::CloseReason::Kicked
-        }
-        ConnectionError::ApplicationClosed(ac)
-            if ac.error_code == VarInt::from_u32(forward::IDLE_CODE) =>
-        {
-            forward::CloseReason::Idle
-        }
-        ConnectionError::ApplicationClosed(ac)
-            if ac.error_code == VarInt::from_u32(forward::REPLACED_CONNECTION_CODE) =>
-        {
-            forward::CloseReason::Replaced
-        }
+    let ConnectionError::ApplicationClosed(ac) = e else {
+        return forward::CloseReason::Transient;
+    };
+    match u32::try_from(ac.error_code.into_inner()) {
+        Ok(forward::LEAVE_CODE) => forward::CloseReason::Left,
+        Ok(forward::KICK_CODE) => forward::CloseReason::Kicked,
+        Ok(forward::IDLE_CODE) => forward::CloseReason::Idle,
+        Ok(forward::REPLACED_CONNECTION_CODE) => forward::CloseReason::Replaced,
         _ => forward::CloseReason::Transient,
     }
 }

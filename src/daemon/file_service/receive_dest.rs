@@ -128,6 +128,18 @@ pub(super) enum DirTrust {
     Configured(Option<u32>),
 }
 
+/// How far the destination directory is trusted. Root may name any
+/// directory: it could write there anyway. A directory root configured
+/// is trusted as long as nobody redirected it with a link.
+fn dir_trust(recipient: &Recipient) -> DirTrust {
+    let uid = recipient.owner.map(|(uid, _)| uid).filter(|&uid| uid != 0);
+    match (recipient.caller_chose_dir, uid) {
+        (true, Some(uid)) => DirTrust::Owner(uid),
+        (true, None) => DirTrust::Any,
+        (false, uid) => DirTrust::Configured(uid),
+    }
+}
+
 /// Check, without creating anything, that a file for `recipient` could be
 /// saved in `dir`: the part of it that exists passes the same check a write
 /// does, and the rest is plain names. Lets an accept be refused before the
@@ -135,7 +147,7 @@ pub(super) enum DirTrust {
 /// too long for the filesystem is cut to fit ([`fitted_name`]).
 pub(super) fn check(dir: &Path, _file_name: &str, recipient: &Recipient) -> io::Result<()> {
     let path = &absolute(dir)?;
-    let trust = recipient.dir_trust();
+    let trust = dir_trust(recipient);
     let found = find_existing(path, trust)?;
     missing_names(path, found.existing)?;
     check_dir(&found.dir, trust, found.link_free, path)
@@ -175,7 +187,7 @@ fn open_dir(path: &Path, recipient: &Recipient) -> io::Result<OwnedFd> {
     // A relative path means the daemon's working directory, as it always has;
     // the walk below needs the absolute form to find an existing ancestor.
     let path = &absolute(path)?;
-    let trust = recipient.dir_trust();
+    let trust = dir_trust(recipient);
     // Nothing is created until the deepest existing directory has passed the
     // check, so a refused request leaves no trace on disk.
     let Existing {
@@ -237,22 +249,7 @@ fn walk_without_links(path: &Path) -> io::Result<Option<(OwnedFd, usize)>> {
 /// Whether `name` in `dir` is a symbolic link.
 fn is_link_at(dir: &OwnedFd, name: &OsStr) -> io::Result<bool> {
     let c = c_name(name)?;
-    // SAFETY: an all-zero `stat` is a valid value for the out-parameter.
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `dir` is an open directory descriptor, `c` a valid
-    // NUL-terminated string and `st` a writable `stat` for the call.
-    let rc = unsafe {
-        libc::fstatat(
-            dir.as_raw_fd(),
-            c.as_ptr(),
-            &mut st,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(st.st_mode & libc::S_IFMT == libc::S_IFLNK)
+    Ok(lstat_at(dir, &c)?.st_mode & libc::S_IFMT == libc::S_IFLNK)
 }
 
 /// `mkdirat` one component, handing it to `owner` when this call created it.
@@ -386,21 +383,7 @@ fn create_temp(
 /// failed. Anything else there the daemon did not make, and it is left alone.
 /// The unlink removes the entry itself, never what a link points at.
 fn remove_leftover(dir: &OwnedFd, name: &CStr, owner: Option<(u32, u32)>) -> io::Result<()> {
-    // SAFETY: an all-zero `stat` is a valid value for the out-parameter.
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `dir` is an open directory descriptor, `name` a valid
-    // NUL-terminated string and `st` a writable `stat` for the call.
-    let rc = unsafe {
-        libc::fstatat(
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            &mut st,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let st = lstat_at(dir, name)?;
     // SAFETY: geteuid cannot fail and touches no memory.
     let daemon = unsafe { libc::geteuid() };
     let ours = st.st_uid == daemon || owner.is_some_and(|(uid, _)| st.st_uid == uid);
@@ -531,6 +514,15 @@ fn unsupported(e: &io::Error) -> bool {
 
 /// Whether anything, a dangling link included, is at `name` in `dir`.
 fn exists_at(dir: &OwnedFd, name: &CStr) -> io::Result<bool> {
+    match lstat_at(dir, name) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// `fstatat` of `name` in `dir`, not following a link there.
+fn lstat_at(dir: &OwnedFd, name: &CStr) -> io::Result<libc::stat> {
     // SAFETY: an all-zero `stat` is a valid value for the out-parameter.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `dir` is an open directory descriptor, `name` a valid
@@ -543,14 +535,10 @@ fn exists_at(dir: &OwnedFd, name: &CStr) -> io::Result<bool> {
             libc::AT_SYMLINK_NOFOLLOW,
         )
     };
-    if rc == 0 {
-        return Ok(true);
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
     }
-    let e = io::Error::last_os_error();
-    if e.kind() == io::ErrorKind::NotFound {
-        return Ok(false);
-    }
-    Err(e)
+    Ok(st)
 }
 
 /// Make a rename in `dir` durable. The file's bytes were synced before the
@@ -637,15 +625,15 @@ mod tests {
 
     #[test]
     fn trust_follows_who_chose_the_directory() {
-        assert_eq!(caller((0, 0)).dir_trust(), DirTrust::Any);
-        assert_eq!(caller((7, 7)).dir_trust(), DirTrust::Owner(7));
-        assert_eq!(configured(None).dir_trust(), DirTrust::Configured(None));
+        assert_eq!(dir_trust(&caller((0, 0))), DirTrust::Any);
+        assert_eq!(dir_trust(&caller((7, 7))), DirTrust::Owner(7));
+        assert_eq!(dir_trust(&configured(None)), DirTrust::Configured(None));
         assert_eq!(
-            configured(Some((0, 0))).dir_trust(),
+            dir_trust(&configured(Some((0, 0)))),
             DirTrust::Configured(None)
         );
         assert_eq!(
-            configured(Some((7, 7))).dir_trust(),
+            dir_trust(&configured(Some((7, 7)))),
             DirTrust::Configured(Some(7))
         );
     }

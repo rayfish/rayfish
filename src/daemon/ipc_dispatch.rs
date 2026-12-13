@@ -225,17 +225,6 @@ impl Daemon {
             .await
     }
 
-    /// Per-network `ray config` setter for an embedder, running the same live
-    /// re-materialization as `NetConfigSet`.
-    pub async fn net_config_set(
-        self: &Arc<Self>,
-        network: &str,
-        key: NetworkKey,
-        value: &str,
-    ) -> OpResult<Done> {
-        self.net_config_apply(network, key, value).await
-    }
-
     /// `ray block <peer>` and friends for an embedder: add or remove exactly
     /// one peer in a peer-list key. Blocking drops what the peer has queued.
     pub async fn edit_peer_list(
@@ -422,8 +411,9 @@ impl Daemon {
 
     /// Apply one per-network setting and persist just that network's file, then
     /// run whatever live re-materialization the key implies (the registry's
-    /// `apply_network` is pure and deliberately does none of it).
-    pub(super) async fn net_config_apply(
+    /// `apply_network` is pure and deliberately does none of it). `NetConfigSet`
+    /// and embedders both come here.
+    pub async fn net_config_set(
         self: &Arc<Self>,
         network: &str,
         key: NetworkKey,
@@ -828,7 +818,7 @@ impl Daemon {
                 network,
                 key,
                 value,
-            } => reply(self.net_config_apply(&network, key, &value).await),
+            } => reply(self.net_config_set(&network, key, &value).await),
             IpcMessage::NetConfigGet { network, key } => self.net_config_get(&network, key),
             IpcMessage::InviteCreate {
                 network,

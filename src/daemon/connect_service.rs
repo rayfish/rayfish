@@ -34,6 +34,23 @@ pub(crate) struct PendingConnect {
     pub(crate) stranger: bool,
 }
 
+/// Wait, bounded, for the dialer to close after a final reply: dropping the
+/// connection sooner can reset the stream before the reply is read.
+async fn linger(conn: &Connection) {
+    let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+}
+
+/// Send a final `reply`, then [`linger`] if it went out.
+async fn reply_and_linger(
+    conn: &Connection,
+    send: &mut iroh::endpoint::SendStream,
+    reply: &control::ConnectMsg,
+) {
+    if control::send_framed(send, reply).await.is_ok() {
+        linger(conn).await;
+    }
+}
+
 /// Make room for a connect request from `incoming`: once the requests that
 /// `counts` selects reach `cap`, drop the oldest of them and return its id. A
 /// no-op (returns `None`) when `incoming` is already queued (a re-dial must not
@@ -587,16 +604,9 @@ impl ConnectService {
     async fn send_denial(conn: &Connection, reason: &str) {
         if let Ok(Ok((mut send, _recv))) =
             tokio::time::timeout(CONNECT_READ_TIMEOUT, conn.accept_bi()).await
-            && control::send_framed(
-                &mut send,
-                &control::ConnectMsg::Denied {
-                    reason: reason.to_string(),
-                },
-            )
-            .await
-            .is_ok()
         {
-            let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+            let reason = reason.to_string();
+            reply_and_linger(conn, &mut send, &control::ConnectMsg::Denied { reason }).await;
         }
     }
 
@@ -649,8 +659,7 @@ impl ConnectService {
             }
         };
         self.pending_connects
-            .iter()
-            .find(|request| request.from_endpoint == identity)
+            .get(&identity)
             .map(|request| request.value().clone())
             .ok_or_else(|| format!("pending connection request '{selector}' disappeared"))
     }
@@ -693,17 +702,9 @@ impl ConnectService {
                 // Gate again: a block or policy change made while this dialer
                 // held its stream open must apply to what it sends.
                 let Some(class) = self.admitted(remote_id) else {
-                    if control::send_framed(
-                        &mut send,
-                        &control::ConnectMsg::Denied {
-                            reason: "recipient refuses connections from this peer".to_string(),
-                        },
-                    )
-                    .await
-                    .is_ok()
-                    {
-                        let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
-                    }
+                    let reason = "recipient refuses connections from this peer".to_string();
+                    let denied = control::ConnectMsg::Denied { reason };
+                    reply_and_linger(&conn, &mut send, &denied).await;
                     return;
                 };
                 let stranger = class == inbound::Inbound::Stranger;
@@ -728,9 +729,7 @@ impl ConnectService {
                             control::ConnectMsg::Denied { reason }
                         }
                     };
-                    if control::send_framed(&mut send, &reply).await.is_ok() {
-                        let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
-                    }
+                    reply_and_linger(&conn, &mut send, &reply).await;
                     return;
                 }
                 if let control::ConnectMsg::Request {
@@ -750,7 +749,8 @@ impl ConnectService {
                             },
                         )
                         .await;
-                        let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+                        // Lingers even when the denial could not be sent.
+                        linger(&conn).await;
                         return;
                     }
                     let ConnectDecision { reply, rejection } =
@@ -775,7 +775,7 @@ impl ConnectService {
                                 .remove_if(&remote_id, |_, remembered| *remembered == rejection);
                         }
                     }
-                    let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+                    linger(&conn).await;
                 } else {
                     tracing::warn!(peer = %remote_id.fmt_short(), "unexpected connect message type");
                 }

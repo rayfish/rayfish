@@ -235,8 +235,7 @@ impl FileService {
 
             let mut active = self.active_files.lock().unwrap();
             active.push(file.clone());
-            let durable: Vec<_> = pending.iter().chain(active.iter()).cloned().collect();
-            if let Err(error) = save_pending_files(&durable) {
+            if let Err(error) = save_pending_files(&pending, &active) {
                 tracing::warn!(%error, "could not save accepted file; it will not resume after a restart");
             }
             (file, saved_as)
@@ -385,8 +384,7 @@ impl FileService {
         let pending = self.pending_files.lock().unwrap();
         let mut active = self.active_files.lock().unwrap();
         active.retain(|entry| entry.offer_id != offer_id);
-        let durable: Vec<_> = pending.iter().chain(active.iter()).cloned().collect();
-        if let Err(error) = save_pending_files(&durable) {
+        if let Err(error) = save_pending_files(&pending, &active) {
             tracing::warn!(%error, "could not persist completed incoming file");
         }
     }
@@ -629,6 +627,45 @@ impl FileService {
             .await
             .map_err(|e| format!("write failed: {e}"))
     }
+
+    /// Write a fetched blob for `file_name` into `dir` for `recipient`,
+    /// under a temporary name until [`Written::commit`] gives it its own.
+    ///
+    /// Streamed from the blob store rather than read whole: `get_bytes` holds
+    /// the entire file in memory, which on a phone sharing a video is a kill.
+    /// Not `export` either, which writes through the path and so follows
+    /// whatever link sits there; see [`receive_dest`]. Dropped partway, by a
+    /// cancel or a failed write, the temporary file is removed.
+    async fn write_received(
+        &self,
+        hash: iroh_blobs::Hash,
+        dir: PathBuf,
+        file_name: &str,
+        temp: dest_name::TempName,
+        recipient: Recipient,
+    ) -> std::io::Result<Written> {
+        use tokio::io::AsyncWriteExt;
+
+        let name = file_name.to_string();
+        let (dir, (staged, file)) = tokio::task::spawn_blocking(move || {
+            receive_dest::create(&dir, &name, &temp, recipient).map(|created| (dir, created))
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+        let mut reader = tokio::io::BufReader::with_capacity(
+            1 << 20,
+            self.transport.blob_store.blobs().reader(hash),
+        );
+        let mut out = tokio::fs::File::from_std(file);
+        tokio::io::copy_buf(&mut reader, &mut out).await?;
+        out.flush().await?;
+        // On disk before it gets its real name: once it has it, the delivery
+        // is confirmed and the sender drops its copy, so a power loss must
+        // not leave an empty file there instead.
+        out.sync_all().await?;
+        drop(out);
+        Ok(Written { staged, dir })
+    }
 }
 
 /// `24 hours`, `2 minutes` or `1 second`: the largest unit that measures
@@ -651,6 +688,28 @@ enum Received {
     Written(Written),
     /// Already saved here by an earlier run that stopped before recording it.
     Saved(PathBuf),
+}
+
+/// A received file with every byte written, still under its temporary name.
+struct Written {
+    staged: receive_dest::Staged,
+    dir: PathBuf,
+}
+
+impl Written {
+    /// Move the file to its name, or a numbered variant when that is taken,
+    /// and return the path it was saved under. `before_rename` is told each
+    /// name just before the file is moved to it.
+    async fn commit(
+        self,
+        before_rename: impl FnMut(&str) + Send + 'static,
+    ) -> std::io::Result<PathBuf> {
+        let Written { staged, dir } = self;
+        let name = tokio::task::spawn_blocking(move || staged.commit(before_rename))
+            .await
+            .map_err(std::io::Error::other)??;
+        Ok(dir.join(name))
+    }
 }
 
 /// The file an earlier run of this receive saved, if it got as far as the

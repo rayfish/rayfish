@@ -148,35 +148,20 @@ impl TransferRegistry {
     /// The display label is always the resolved peer id's short form, matching
     /// `register_receive`, not whatever string the caller typed at the CLI.
     pub fn register_send(&self, peer: EndpointId, filename: String, size: u64, hash: Hash) -> u64 {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let mut entries = self.entries.lock().unwrap();
-        prune_finished(&mut entries, Instant::now());
-        entries.insert(
-            id,
-            Entry {
-                info: TransferInfo {
-                    id,
-                    outgoing: true,
-                    peer: peer.fmt_short().to_string(),
-                    filename,
-                    size,
-                    transferred: 0,
-                    state: TransferState::Offered,
-                    destination: None,
-                    error: None,
-                },
-                send: Some(SendKey { hash, peer }),
-                finished_at: None,
-                interrupted_at: None,
-            },
-        );
-        self.changed();
-        id
+        let label = peer.fmt_short().to_string();
+        self.insert(label, filename, size, Some(SendKey { hash, peer }))
     }
 
     /// An incoming transfer we drive ourselves, so it is moving from the start.
     pub fn register_receive(&self, peer: String, filename: String, size: u64) -> u64 {
+        self.insert(peer, filename, size, None)
+    }
+
+    /// A new transfer: outgoing (and only offered so far) when it has a
+    /// `send` key, otherwise an incoming one already moving.
+    fn insert(&self, peer: String, filename: String, size: u64, send: Option<SendKey>) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let outgoing = send.is_some();
         let mut entries = self.entries.lock().unwrap();
         prune_finished(&mut entries, Instant::now());
         entries.insert(
@@ -184,16 +169,20 @@ impl TransferRegistry {
             Entry {
                 info: TransferInfo {
                     id,
-                    outgoing: false,
+                    outgoing,
                     peer,
                     filename,
                     size,
                     transferred: 0,
-                    state: TransferState::Transferring,
+                    state: if outgoing {
+                        TransferState::Offered
+                    } else {
+                        TransferState::Transferring
+                    },
                     destination: None,
                     error: None,
                 },
-                send: None,
+                send,
                 finished_at: None,
                 interrupted_at: None,
             },
@@ -245,7 +234,7 @@ impl TransferRegistry {
     /// A receive gave up, with the reason shown next to the failure. Also a
     /// recipient's explicit refusal of an offer, which is terminal and cannot be
     /// revived by a pull.
-    fn fail_receive(&self, id: u64, reason: String) {
+    pub(crate) fn fail_receive(&self, id: u64, reason: String) {
         self.with_entry(id, |e| {
             finish_entry(e, false);
             e.info.error = Some(reason);
@@ -261,17 +250,6 @@ impl TransferRegistry {
             e.info.destination = Some(destination.to_path_buf());
             finish_entry(e, true);
         });
-    }
-
-    /// An outgoing offer failed before the peer could ever pull it, or was
-    /// dropped from the queue.
-    pub fn fail_offer(&self, id: u64) {
-        self.finish(id, false);
-    }
-
-    /// A recipient's explicit refusal is terminal and cannot be revived by a pull.
-    pub(crate) fn decline_offer(&self, id: u64, reason: String) {
-        self.fail_receive(id, reason);
     }
 
     /// Cancel an outgoing offer or pull. Returns the blob identity so the
@@ -708,15 +686,15 @@ mod tests {
 
     #[test]
     fn a_started_event_does_not_revive_an_offer_path_failure() {
-        // `send_file` calls `fail_offer` (not `finish`) when the dial, `open_bi`,
-        // or the offer message itself fails: the peer never received the offer,
+        // `send_file` calls `finish(id, false)` when the dial, `open_bi`, or
+        // the offer message itself fails: the peer never received the offer,
         // so there is no pull to retry. A later Started for the same (hash, peer)
         // must not revive it, or the sender would show a false Done for a send
         // whose offer never got out.
         let reg = TransferRegistry::new();
         let a = peer(1);
         let id = reg.register_send(a, "photo.jpg".into(), 100, hash(1));
-        reg.fail_offer(id);
+        reg.finish(id, false);
         assert_eq!(reg.list()[0].state, TransferState::Failed);
 
         // Somehow (a coincidental resend under the same hash, say) a Started

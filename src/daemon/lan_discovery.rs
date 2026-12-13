@@ -8,7 +8,11 @@
 //! A sighting is not a relationship. Being in this map grants a peer nothing:
 //! it only means the LAN told us the peer exists and where to reach it.
 
-use super::*;
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use dashmap::DashMap;
+use iroh::EndpointId;
 
 /// One node seen on the LAN, as last advertised over mDNS.
 #[derive(Clone)]

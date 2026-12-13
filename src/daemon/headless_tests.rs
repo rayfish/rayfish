@@ -151,7 +151,7 @@ async fn embedder_config_set_blocks_unblocks_and_sets_inbound() {
     );
 }
 
-/// `net_config_apply` gates on the network's presence ON DISK, not in the
+/// `net_config_set` gates on the network's presence ON DISK, not in the
 /// live network map: the old `NetworkRegistry::contains` check it replaced
 /// gated on the live map instead, so a saved-but-inactive network used to
 /// error here. That drift was reviewed and kept deliberately (the daemon
@@ -160,7 +160,7 @@ async fn embedder_config_set_blocks_unblocks_and_sets_inbound() {
 /// change to that gate is a deliberate decision, not an accident.
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn net_config_apply_gates_on_the_network_existing_on_disk() {
+async fn net_config_set_gates_on_the_network_existing_on_disk() {
     let env = config::TestConfigDir::new();
     let _tmp = &env.dir;
 
@@ -171,7 +171,7 @@ async fn net_config_apply_gates_on_the_network_existing_on_disk() {
 
     // No network saved yet: not-found, matching the old live-map check.
     let msg = daemon
-        .net_config_apply("gaming", NetworkKey::AutoAcceptFiles, "off")
+        .net_config_set("gaming", NetworkKey::AutoAcceptFiles, "off")
         .await;
     assert!(
         matches!(&msg, Err(error) if error.message().contains("not found")),
@@ -184,12 +184,12 @@ async fn net_config_apply_gates_on_the_network_existing_on_disk() {
     config::save_network(&config::empty_network_config("gaming")).unwrap();
 
     let msg = daemon
-        .net_config_apply("gaming", NetworkKey::AutoAcceptFiles, "off")
+        .net_config_set("gaming", NetworkKey::AutoAcceptFiles, "off")
         .await;
     assert!(msg.is_ok(), "{msg:?}");
 
     let msg = daemon
-        .net_config_apply("gaming", NetworkKey::EphemeralTtl, "3599")
+        .net_config_set("gaming", NetworkKey::EphemeralTtl, "3599")
         .await;
     assert!(
         matches!(&msg, Err(error)

@@ -278,28 +278,23 @@ impl ConnectService {
             now_secs(),
             class == Inbound::Stranger,
         );
-        let mut refusal = None;
-        let edited = self
+        let received = self
             .edit_inbox(|inbox| {
                 let declined = inbox.invitations.iter().any(|entry| {
                     entry.id == offer.id && entry.status == InvitationStatus::Declined
                 });
-                let received = if declined {
+                // The refusal is returned as a value, so the prune is still saved.
+                Ok(if declined {
                     Err(OfferRefusal::Denied(
                         "recipient declined the invitation".to_string(),
                     ))
                 } else {
                     inbox.receive(offer, now_secs())
-                };
-                // The refusal still lets the prune be saved.
-                refusal = received.err();
-                Ok(())
+                })
             })
-            .await;
-        if let Err(error) = edited {
-            return Err(OfferRefusal::Later(error.to_string()));
-        }
-        refusal.map_or(Ok(()), Err)
+            .await
+            .map_err(|error| OfferRefusal::Later(error.to_string()))?;
+        received.map(|_| ())
     }
 
     pub(super) async fn list_invitations(&self) -> OpResult<Vec<InvitationInfo>> {

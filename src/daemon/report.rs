@@ -1,6 +1,26 @@
 //! Diagnostics bundle creation and access control.
 
-use super::*;
+use std::fs::File;
+#[cfg(unix)]
+use std::fs::OpenOptions;
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+
+/// Who asked for a diagnostics bundle, in whatever form the platform can hand a
+/// file to.
+///
+/// The bundle packs the root daemon's `rayfish=debug` logs, peer ids and mesh
+/// addresses, and `IpcMessage::Report` sits in the open-reads tier, so it is
+/// created readable by nobody and then opened to exactly this caller: chowned on
+/// Unix, granted read by SID on Windows. Not a `(u32, u32)`, because the two
+/// platforms do not agree on what identifies a caller.
+pub(crate) enum ReportRequester {
+    #[cfg(unix)]
+    Unix { uid: u32, gid: u32 },
+    #[cfg(windows)]
+    Windows { sid: String },
+}
 
 /// Read the most recent rolling log files from [`crate::logdir::log_dir`],
 /// newest first, capped at 3 MB total so report bundles stay small. Returns

@@ -29,7 +29,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::LanPeers;
+use super::lan_discovery::LanPeers;
 use crate::AsyncMutex;
 use crate::config;
 
