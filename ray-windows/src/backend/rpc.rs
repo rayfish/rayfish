@@ -13,10 +13,10 @@ use tokio::time::{Instant, sleep, timeout};
 use tokio_util::codec::Framed;
 
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
+// DNS cleanup during disconnect can outlast one Windows subprocess deadline.
+// Keep waiting for the result instead of reporting a failure while the service
+// is still stopping.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
-// DNS cleanup can outlast one Windows subprocess deadline. Keep waiting for
-// the result instead of reporting a failure while the service is still stopping.
-const DISCONNECT_TIMEOUT: Duration = COMMAND_TIMEOUT;
 const STARTUP_GRACE: Duration = Duration::from_secs(3);
 
 pub(super) struct Client {
@@ -53,12 +53,7 @@ impl Client {
         let request = with_download_directory(request, || {
             dirs::download_dir().or_else(|| dirs::home_dir().map(|home| home.join("Downloads")))
         })?;
-        let duration = if matches!(request, IpcMessage::Down) {
-            DISCONNECT_TIMEOUT
-        } else {
-            COMMAND_TIMEOUT
-        };
-        render(self.request(request, cancelled, duration)?)
+        render(self.request(request, cancelled, COMMAND_TIMEOUT)?)
     }
 
     fn request(
@@ -220,7 +215,6 @@ fn render(response: IpcMessage) -> Result<String> {
             }
             Ok(lines.join("\n"))
         }
-        IpcMessage::Error { message } => bail!("{message}"),
         // Do not format an arbitrary reply with Debug: it may contain credentials.
         _ => bail!("The Rayfish service returned an unexpected response for this operation."),
     }
@@ -526,16 +520,12 @@ mod tests {
                 message: "VPN on standby".into(),
             })
         };
-        let response = checked_request(cleanup, &cancelled, DISCONNECT_TIMEOUT)
+        let response = checked_request(cleanup, &cancelled, COMMAND_TIMEOUT)
             .await
             .unwrap();
         assert!(matches!(response, IpcMessage::Ok { .. }));
-        let stalled = checked_request(
-            pending::<Result<IpcMessage>>(),
-            &cancelled,
-            DISCONNECT_TIMEOUT,
-        )
-        .await;
+        let stalled =
+            checked_request(pending::<Result<IpcMessage>>(), &cancelled, COMMAND_TIMEOUT).await;
         assert!(
             stalled
                 .unwrap_err()

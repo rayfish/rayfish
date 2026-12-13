@@ -295,44 +295,25 @@ impl eframe::App for WindowsApp {
                 self.dashboard.error = Some(format!("{error:#}"));
             }
         }
+        let active = self
+            .dashboard
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.status.active);
         let state = if self.dashboard.status_error.is_some() {
             "Service unavailable"
         } else if self.dashboard.snapshot.is_none() {
             "Connecting to service..."
+        } else if active {
+            "Connected"
         } else {
-            self.dashboard
-                .snapshot
-                .as_ref()
-                .map_or("Service unreachable", |snapshot| {
-                    if snapshot.status.active {
-                        "Connected"
-                    } else {
-                        "Standby"
-                    }
-                })
+            "Standby"
         };
         self.state_item.set_text(format!("Rayfish: {state}"));
         self.connection_item
-            .set_text(if self.dashboard.snapshot.is_none() {
-                "Connect"
-            } else if self
-                .dashboard
-                .snapshot
-                .as_ref()
-                .is_some_and(|snapshot| snapshot.status.active)
-            {
-                "Disconnect"
-            } else {
-                "Connect"
-            });
-        self.connection_item.set_enabled(
-            !self.dashboard.busy
-                || self
-                    .dashboard
-                    .snapshot
-                    .as_ref()
-                    .is_some_and(|snapshot| snapshot.status.active),
-        );
+            .set_text(if active { "Disconnect" } else { "Connect" });
+        self.connection_item
+            .set_enabled(!self.dashboard.busy || active);
         ctx.request_repaint_after(REFRESH_INTERVAL);
     }
 }

@@ -243,6 +243,16 @@ pub(crate) enum SshAccounts {
 impl SshAccounts {
     pub const ALL: [Self; 3] = [Self::Specific, Self::NonAdministrator, Self::All];
 
+    pub fn of(users: &[String]) -> Self {
+        if users.iter().any(|user| user == "*") {
+            Self::All
+        } else if users.is_empty() {
+            Self::NonAdministrator
+        } else {
+            Self::Specific
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Specific => "Specific accounts",
@@ -288,13 +298,7 @@ impl SshEditor {
             } else {
                 SshPeerScope::Specific
             },
-            accounts: if rule.users.contains(&"*".to_owned()) {
-                SshAccounts::All
-            } else if rule.users.is_empty() {
-                SshAccounts::NonAdministrator
-            } else {
-                SshAccounts::Specific
-            },
+            accounts: SshAccounts::of(&rule.users),
             usernames: rule
                 .users
                 .iter()

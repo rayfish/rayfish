@@ -49,7 +49,6 @@ impl Status {
                     files: pending_files,
                 },
             }),
-            IpcMessage::Error { message } => bail!(message),
             _ => bail!("The daemon returned an unexpected status response."),
         }
     }
@@ -114,7 +113,6 @@ impl Firewall {
                 pending_rules: BTreeMap::new(),
                 auto_accept_firewall: BTreeMap::new(),
             }),
-            IpcMessage::Error { message } => bail!(message),
             _ => bail!("The daemon returned an unexpected firewall response."),
         }
     }
@@ -123,7 +121,6 @@ impl Firewall {
 pub(crate) fn pending_rules_from_response(response: IpcMessage) -> Result<Vec<FirewallRuleView>> {
     match response {
         IpcMessage::FirewallPendingResponse { rules, .. } => Ok(rules),
-        IpcMessage::Error { message } => bail!(message),
         _ => bail!("The daemon returned an unexpected pending firewall rules response."),
     }
 }
@@ -137,7 +134,6 @@ pub(crate) fn auto_accept_firewall_from_response(response: IpcMessage) -> Result
                     "on" | "true" | "yes" | "1"
                 )
         })),
-        IpcMessage::Error { message } => bail!(message),
         _ => bail!("The daemon returned an unexpected network settings response."),
     }
 }
@@ -177,7 +173,6 @@ impl SshState {
                     })
                     .collect(),
             }),
-            IpcMessage::Error { message } => bail!(message),
             _ => bail!("The daemon returned an unexpected SSH settings response."),
         }
     }
@@ -189,7 +184,6 @@ pub(crate) fn config_from_response(response: IpcMessage) -> Result<Map<String, V
             .into_iter()
             .map(|(key, value)| (key, Value::String(value)))
             .collect()),
-        IpcMessage::Error { message } => bail!(message),
         _ => bail!("The daemon returned an unexpected settings response."),
     }
 }
@@ -328,12 +322,7 @@ mod tests {
     }
 
     #[test]
-    fn service_errors_remain_service_errors_instead_of_json_failures() {
-        let error = Status::from_response(IpcMessage::Error {
-            message: "Example service refused the request.".into(),
-        })
-        .unwrap_err();
-        assert_eq!(error.to_string(), "Example service refused the request.");
+    fn unexpected_status_responses_are_errors() {
         assert!(
             Status::from_response(IpcMessage::Ok {
                 message: "example".into()
@@ -458,11 +447,6 @@ mod tests {
         .unwrap();
         assert!(!state.enabled);
         assert!(state.rules.is_empty());
-        let error = SshState::from_response(IpcMessage::Error {
-            message: "Example SSH settings read failed.".into(),
-        })
-        .unwrap_err();
-        assert_eq!(error.to_string(), "Example SSH settings read failed.");
         let unexpected = SshState::from_response(IpcMessage::PairingTicket {
             ticket: "example-secret".into(),
         })
