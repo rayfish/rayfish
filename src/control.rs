@@ -450,7 +450,6 @@ struct ControlFrameRef<'a> {
 /// Encode a network-scoped mesh control message as a length-prefixed msgpack
 /// [`ControlFrame`]. `net` is the network public key the message pertains to
 /// (`None` for connection-level messages like [`ControlMsg::NetworkHandles`]).
-/// The same bytes [`send_msg`] writes.
 pub fn encode_msg(net: Option<EndpointId>, msg: &ControlMsg) -> Vec<u8> {
     let frame = ControlFrameRef { net, msg };
     let body = rmp_serde::to_vec(&frame).expect("serialize control frame");
@@ -535,16 +534,20 @@ pub async fn send_msg(
     net: Option<EndpointId>,
     msg: &ControlMsg,
 ) -> Result<()> {
-    // `send_framed` finishes the stream so the FIN flushes the message. The
-    // protocol sends exactly one message per bidirectional stream (the reader
-    // does `accept_bi`, then `recv_msg`, in a loop), so finishing is always
+    let data = encode_msg(net, msg);
+    stream
+        .write_all(&data)
+        .await
+        .context("send control message")?;
+    // Finish the stream so the FIN flushes the message. The protocol sends
+    // exactly one message per bidirectional stream (the reader does
+    // `accept_bi`, then `recv_msg`, in a loop), so finishing here is always
     // correct. Without it, dropping the `SendStream` resets it (RESET_STREAM)
     // and the peer loses any data not yet acknowledged, e.g. roster broadcasts
     // sent over a persistent connection. (Delivery before a *connection* drop
     // still needs the caller to wait on `conn.closed()`.)
-    send_framed(stream, &ControlFrameRef { net, msg })
-        .await
-        .context("send control message")
+    let _ = stream.finish();
+    Ok(())
 }
 
 /// Read one mesh control message off a stream, discarding the frame envelope.
