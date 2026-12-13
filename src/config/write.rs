@@ -146,10 +146,6 @@ pub(super) fn sync_dir(dir: &Path) -> Result<()> {
         .with_context(|| format!("syncing {}", dir.display()))
 }
 
-pub(super) fn write_atomic(path: &Path, contents: &str, secret: bool) -> Result<()> {
-    write_file(path, contents.as_bytes(), secret)
-}
-
 pub fn restrict_perms(path: &Path, secret: bool) {
     #[cfg(all(windows, test))]
     let _ = (path, secret);

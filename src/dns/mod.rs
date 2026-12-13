@@ -340,7 +340,7 @@ async fn handle_ptr_query(
     }
 
     // In our range (200::/7) but not found: NXDOMAIN.
-    if (ip.segments()[0] & 0xFE00) == 0x0200 {
+    if crate::membership::is_overlay_ip(IpAddr::V6(ip)) {
         tracing::info!(ip = %ip, "DNS PTR NXDOMAIN (our range)");
         return Some(make_nxdomain(packet));
     }

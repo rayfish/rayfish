@@ -34,10 +34,7 @@ impl AuditLog {
 
     fn write_entry(&self, event: &str, peer_ip: Ipv6Addr, endpoint_id: &str) {
         use std::io::Write;
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let timestamp = crate::membership::now_secs();
         let line = format!("{timestamp}\t{event}\t{peer_ip}\t{endpoint_id}\n");
         if let Ok(mut f) = self.file.lock() {
             let _ = f.write_all(line.as_bytes());

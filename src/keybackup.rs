@@ -65,11 +65,6 @@ fn derive(password: &str, salt: &[u8]) -> Result<[u8; 32]> {
     Ok(derived)
 }
 
-/// Encrypt `key` under `password` and return the base58 backup code.
-pub fn encrypt(key: &SecretKey, password: &str) -> Result<String> {
-    encrypt_bytes(&MAGIC_V1, &key.to_bytes(), password)
-}
-
 fn encrypt_bytes(magic: &[u8; 4], plaintext: &[u8], password: &str) -> Result<String> {
     if password.is_empty() {
         bail!("password cannot be empty");
@@ -95,15 +90,11 @@ fn encrypt_bytes(magic: &[u8; 4], plaintext: &[u8], password: &str) -> Result<St
     Ok(bs58::encode(&blob).into_string())
 }
 
-/// Decrypt a base58 backup code produced by [`encrypt`].
+/// Decrypt a password-encrypted backup code.
 ///
 /// A wrong password and a corrupted blob are the same error on purpose: the
 /// AEAD cannot tell them apart, and pretending otherwise would invite a caller
 /// to treat one as retryable.
-pub fn decrypt(code: &str, password: &str) -> Result<SecretKey> {
-    Ok(decrypt_backup(code, password)?.secret_key)
-}
-
 pub fn decrypt_backup(code: &str, password: &str) -> Result<RestoredBackup> {
     decrypt_backup_inner(code, Some(password))
 }
@@ -240,10 +231,7 @@ pub fn restore_metadata(backup: &RestoredBackup, same_identity: bool) -> Result<
         // Validate all names before replacing any saved config. This also rejects
         // path components that could escape the per-network directory.
         let _ = config::load_network(&net.name)?;
-        anyhow::ensure!(
-            net.network_public_key.is_some() || net.network_secret_key.is_some(),
-            "backup network has no key"
-        );
+        anyhow::ensure!(net.key().is_some(), "backup network has no key");
     }
     if !same_identity {
         for old in config::load()?.networks {
@@ -303,6 +291,15 @@ pub struct Backup {
 mod tests {
     use super::*;
     use crate::config::CONFIG_ENV_LOCK;
+
+    /// A key-only `enc1` backup, the format older builds wrote.
+    fn encrypt(key: &SecretKey, password: &str) -> Result<String> {
+        encrypt_bytes(&MAGIC_V1, &key.to_bytes(), password)
+    }
+
+    fn decrypt(code: &str, password: &str) -> Result<SecretKey> {
+        Ok(decrypt_backup(code, password)?.secret_key)
+    }
 
     #[test]
     fn round_trip() {

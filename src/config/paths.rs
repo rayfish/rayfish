@@ -258,10 +258,7 @@ pub(super) fn platform_config_dir() -> Result<PathBuf> {
 /// is the daemon's job, and a reader that does it can end up reporting the
 /// directory it just made as the daemon's config.
 pub fn config_dir() -> Result<PathBuf> {
-    let dir = match effective_override() {
-        Some(dir) => dir,
-        None => platform_config_dir()?,
-    };
+    let dir = config_dir_for_read()?;
     ensure_dir(&dir)?;
     Ok(dir)
 }

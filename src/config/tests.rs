@@ -505,9 +505,9 @@ fn an_interrupted_rename_is_finished_from_its_intent() {
         let ledger = crate::invite::ledger_path_in(dir, "homelab");
         std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
         std::fs::write(&ledger, "# homelab's invites\n").unwrap();
-        write_atomic(
+        write_file(
             &dir.join(RENAME_INTENT_FILE),
-            &::toml::to_string(&intent).unwrap(),
+            ::toml::to_string(&intent).unwrap().as_bytes(),
             false,
         )
         .unwrap();

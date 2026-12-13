@@ -15,7 +15,7 @@ use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 // Only the test-only `CONFIG_ENV_LOCK` holds one.
 #[cfg(test)]
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use iroh::{EndpointId, SecretKey};
@@ -35,7 +35,7 @@ pub(crate) mod destruction;
 mod write;
 
 pub use write::{restrict_perms, write_file};
-use write::{sync_dir, sync_file_and_parent, write_atomic};
+use write::{sync_dir, sync_file_and_parent};
 
 pub mod settings;
 
@@ -50,7 +50,7 @@ pub use schema::*;
 //                                        hostname), owner-only
 //   <config_dir>/networks/<name>.toml   one NetworkConfig each, secret-bearing
 //
-// All writes go through `write_atomic` (temp file in the same dir + rename), so
+// All writes go through `write_file` (temp file in the same dir + rename), so
 // a concurrent reader never observes a torn file. This replaces the old single
 // `networks.toml` whose non-atomic full-file rewrites raced under concurrent
 // load-modify-save and silently dropped networks.
@@ -373,7 +373,7 @@ fn save_settings_in(dir: &Path, config: &AppConfig) -> Result<()> {
     let path = dir.join(SETTINGS_FILE);
     let contents = settings_toml(config)?;
     // Owner-only: it names the operator and trusted peers.
-    write_atomic(&path, &contents, true)
+    write_file(&path, contents.as_bytes(), true)
 }
 
 /// The `settings.toml` projection of `config`, serialized. Also the change
@@ -424,11 +424,7 @@ fn remove_pending_join_in(dir: &Path, network_key: &str) -> Result<()> {
 
 /// Current wall-clock time as whole seconds since the Unix epoch.
 pub fn now_unix_secs() -> UnixTimestampSecs {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    UnixTimestampSecs::from_secs(secs)
+    UnixTimestampSecs::from_secs(crate::membership::now_secs())
 }
 
 /// Validate a local network group name: trimmed, non-empty, <= 64 chars, no
@@ -661,23 +657,24 @@ pub fn save_network(net: &NetworkConfig) -> Result<()> {
     save_network_unlocked(&dir, net)
 }
 
+/// Where the config directory `dir` keeps one network's config.
+fn network_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join(NETWORKS_SUBDIR).join(format!("{name}.toml"))
+}
+
 /// Caller holds [`NETWORK_CONFIG_LOCK`] when this runs in production.
 fn save_network_unlocked(dir: &Path, net: &NetworkConfig) -> Result<()> {
     validate_net_name(&net.name)?;
-    if let Some(key) = net
-        .network_public_key
-        .or_else(|| net.network_secret_key.as_ref().map(SecretKey::public))
-    {
+    if let Some(key) = net.key() {
         anyhow::ensure!(
             destruction::load_in(dir, key)?.is_none(),
             "network has been destroyed"
         );
     }
-    let ndir = dir.join(NETWORKS_SUBDIR);
-    let path = ndir.join(format!("{}.toml", net.name));
+    let path = network_path(dir, &net.name);
     let contents = toml::to_string_pretty(net).context("serializing network config")?;
     // Secret-bearing: holds the per-network coordinator secret key.
-    write_atomic(&path, &contents, true)
+    write_file(&path, contents.as_bytes(), true)
 }
 
 /// Load a single network's config, if present.
@@ -691,7 +688,7 @@ pub fn load_network(name: &str) -> Result<Option<NetworkConfig>> {
 /// Caller holds [`NETWORK_CONFIG_LOCK`] when this runs in production.
 fn load_network_unlocked(dir: &Path, name: &str) -> Result<Option<NetworkConfig>> {
     validate_net_name(name)?;
-    let path = dir.join(NETWORKS_SUBDIR).join(format!("{name}.toml"));
+    let path = network_path(dir, name);
     if !path.exists() {
         return Ok(None);
     }
@@ -729,7 +726,7 @@ fn update_network_in(
         // A prior atomic write may have installed this exact file and then
         // reported an ambiguous parent-directory sync failure. A no-op retry is
         // still a durability barrier, not merely a serialization optimization.
-        let path = dir.join(NETWORKS_SUBDIR).join(format!("{name}.toml"));
+        let path = network_path(dir, name);
         sync_file_and_parent(&path)?;
     }
     Ok(Some(net))
@@ -813,7 +810,7 @@ pub fn sync_deletions() -> Result<()> {
 /// Caller holds [`NETWORK_CONFIG_LOCK`] when this runs in production.
 fn delete_network_unlocked(dir: &Path, name: &str) -> Result<bool> {
     validate_net_name(name)?;
-    let path = dir.join(NETWORKS_SUBDIR).join(format!("{name}.toml"));
+    let path = network_path(dir, name);
     match std::fs::remove_file(&path) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -873,14 +870,14 @@ fn rename_network_in(dir: &Path, from: &str, to: &str) -> Result<Option<NetworkC
         "network config {from:?} contains mismatched name {:?}",
         net.name
     );
-    let target = dir.join(NETWORKS_SUBDIR).join(format!("{to}.toml"));
+    let target = network_path(dir, to);
     anyhow::ensure!(!target.exists(), "a network is already saved as {to:?}");
     let intent = RenameIntent {
         from: from.to_string(),
         to: to.to_string(),
     };
     let contents = toml::to_string(&intent).context("serializing rename intent")?;
-    write_atomic(&dir.join(RENAME_INTENT_FILE), &contents, false)?;
+    write_file(&dir.join(RENAME_INTENT_FILE), contents.as_bytes(), false)?;
     finish_rename_unlocked(dir, &intent)
 }
 
@@ -925,8 +922,8 @@ fn finish_rename_unlocked(dir: &Path, intent: &RenameIntent) -> Result<Option<Ne
     validate_net_name(from)?;
     validate_net_name(to)?;
     let ndir = dir.join(NETWORKS_SUBDIR);
-    let source = ndir.join(format!("{from}.toml"));
-    let target = ndir.join(format!("{to}.toml"));
+    let source = network_path(dir, from);
+    let target = network_path(dir, to);
     if source.exists() {
         if target.exists() {
             return Ok(None);
@@ -977,6 +974,7 @@ fn clear_rename_intent_in(dir: &Path) -> Result<()> {
 
 /// Add or update a network in the config. If a network with the same name
 /// already exists, it is replaced.
+#[cfg(test)]
 pub fn upsert_network(config: &mut AppConfig, network: NetworkConfig) {
     if let Some(existing) = config.networks.iter_mut().find(|n| n.name == network.name) {
         *existing = network;
@@ -986,6 +984,7 @@ pub fn upsert_network(config: &mut AppConfig, network: NetworkConfig) {
 }
 
 /// Remove a network by name. Returns true if it was found and removed.
+#[cfg(test)]
 pub fn remove_network(config: &mut AppConfig, name: &str) -> bool {
     let before = config.networks.len();
     config.networks.retain(|n| n.name != name);

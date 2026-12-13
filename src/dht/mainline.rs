@@ -15,8 +15,12 @@ use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 use tokio_util::task::AbortOnDropHandle;
 
-use super::{PUBLISH_TIMEOUT, RESOLVE_TIMEOUT};
 use crate::config::ServerOverride;
+
+/// Bound each discovery backend so an unreachable server cannot stall a join.
+pub(super) const RESOLVE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Bound publication for the publishers and admissions that wait for it.
+pub(super) const PUBLISH_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug)]
 pub(crate) struct Mainline(watch::Receiver<Option<Dht>>);

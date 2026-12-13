@@ -166,7 +166,7 @@ impl DnsService {
         let upstreams = config::resolve_upstreams(&dns_override, c.captured_upstreams());
         #[cfg(target_os = "linux")]
         let search_handle = c.search_handle();
-        let fallbacks = c.fallback_upstreams();
+        let fallbacks = c.captured_upstreams();
         // Sharing the file with another mesh means the stub has its resolver
         // listed after ours, so a name outside `.ray` can be declined and the
         // stub will ask it directly. Both halves are required: somebody to
@@ -531,7 +531,7 @@ impl DnsService {
                         // cancelled us, so drop the configuration on the floor
                         // rather than pointing a downed data plane's DNS at us.
                         if token.is_cancelled() {
-                            let _ = dns_config::revert(c.as_ref()).await;
+                            let _ = c.revert().await;
                             return;
                         }
                         me.adopt_configurator(c, &tun_name).await;
@@ -585,7 +585,7 @@ impl DnsService {
         self.resolver.set_defer_off_mesh(false);
         let configurator = self.configurator.lock().unwrap().take();
         if let Some(configurator) = configurator
-            && let Err(e) = dns_config::revert(configurator.as_ref()).await
+            && let Err(e) = configurator.revert().await
         {
             tracing::warn!(error = %e, "failed to revert DNS configuration");
         }
@@ -756,7 +756,7 @@ mod tests {
             fn shared_resolver(&self) -> Option<Ipv4Addr> {
                 self.shared
             }
-            fn fallback_upstreams(&self) -> Vec<IpAddr> {
+            fn captured_upstreams(&self) -> Vec<IpAddr> {
                 self.fallbacks.clone()
             }
         }
@@ -765,7 +765,7 @@ mod tests {
         use dns_config::DnsConfigurator;
         let defers = |shared, fallbacks: Vec<IpAddr>| {
             let b = Backend { shared, fallbacks };
-            b.shared_resolver().is_some() && !b.fallback_upstreams().is_empty()
+            b.shared_resolver().is_some() && !b.captured_upstreams().is_empty()
         };
 
         assert!(defers(Some(theirs), vec![IpAddr::V4(theirs)]));

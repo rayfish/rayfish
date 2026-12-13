@@ -8,11 +8,75 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use anyhow::{Result, bail};
-use iroh::EndpointId;
+use iroh::{EndpointId, SecretKey, Signature};
 use ray_proto::SuggestedFirewall;
 use serde::{Deserialize, Serialize};
 
-use crate::control::DeviceCert;
+/// Certificate proving a device belongs to a user identity.
+///
+/// The user's private key signs the device's public key. Any peer can verify
+/// the binding using only the user's public key.
+///
+/// Revocation is per device. `ray unpair`, or the device's own request to its
+/// primary, adds the device key to the primary's `revoked_devices`, and from
+/// there to the nullifier set of every network the primary coordinates, which
+/// rides the network-key-signed blob. Verifiers reject a certificate whose
+/// device key a network nullifies; certificates of the devices kept are
+/// untouched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceCert {
+    pub user_identity: EndpointId,
+    pub device_key: EndpointId,
+    /// The pairing's generation, covered by the signature. A primary signs each
+    /// pairing of a device one generation above the last it gave that device
+    /// (`AppConfig::device_generations`), so a notice or request about an
+    /// earlier pairing is told apart from the current one. A device paired
+    /// before pairings were numbered, or by an older primary, holds the legacy
+    /// `cert_generation`, normally `0`, left from an earlier scheme that revoked
+    /// every device at once by raising a published floor.
+    #[serde(default)]
+    pub generation: u64,
+    pub signature: Signature,
+}
+
+impl DeviceCert {
+    /// Bytes the signature covers. For `generation == 0` this is the device key
+    /// alone, exactly the pre-epoch scheme, so certs issued before this field
+    /// existed (deserialized as generation 0) still verify. For `generation > 0`
+    /// the little-endian generation is appended, binding it into the signature.
+    fn signing_bytes(device_pubkey: &EndpointId, generation: u64) -> Vec<u8> {
+        let mut bytes = device_pubkey.as_bytes().to_vec();
+        if generation > 0 {
+            bytes.extend_from_slice(&generation.to_le_bytes());
+        }
+        bytes
+    }
+
+    pub fn create(user_secret: &SecretKey, device_pubkey: &EndpointId, generation: u64) -> Self {
+        let signature = user_secret.sign(&Self::signing_bytes(device_pubkey, generation));
+        Self {
+            user_identity: user_secret.public(),
+            device_key: *device_pubkey,
+            generation,
+            signature,
+        }
+    }
+
+    pub fn verify(&self) -> bool {
+        self.user_identity
+            .verify(
+                &Self::signing_bytes(&self.device_key, self.generation),
+                &self.signature,
+            )
+            .is_ok()
+    }
+}
+
+/// Hex blake3 of a secret: the canonical `secret_hash` form the ledger stores
+/// and the form gossiped to co-coordinators (as UTF-8 bytes on the wire).
+pub(crate) fn hash_secret(secret: &[u8]) -> String {
+    blake3::hash(secret).to_hex().to_string()
+}
 
 /// Current Unix time in whole seconds (0 if the clock predates the epoch).
 /// Shared clock source for `Member::last_seen` stamping and the ephemeral pruner.
@@ -584,7 +648,7 @@ impl ReusableKey {
     /// (hex `blake3(secret)`) and the entry. `created`/`ttl_secs` are Unix seconds;
     /// the raw secret is the caller's to encode into the join code and discard.
     pub fn from_secret(secret: &[u8], created: u64, ttl_secs: u64) -> (String, ReusableKey) {
-        let hash = crate::invite::hash_secret(secret);
+        let hash = hash_secret(secret);
         let id = hash[..8].to_string();
         (
             hash,
@@ -598,22 +662,34 @@ impl ReusableKey {
     }
 }
 
+/// The one item whose id is `id` or starts with it. `what` names the kind of
+/// item in the errors for no match and for more than one.
+pub(crate) fn find_by_id_prefix<'a, T>(
+    items: impl IntoIterator<Item = (T, &'a str)>,
+    id: &str,
+    what: &str,
+) -> Result<T> {
+    let mut found = None;
+    for (item, item_id) in items {
+        if item_id.starts_with(id) {
+            if found.is_some() {
+                bail!("ambiguous {what} id '{id}'");
+            }
+            found = Some(item);
+        }
+    }
+    let Some(item) = found else {
+        bail!("no {what} matching '{id}'");
+    };
+    Ok(item)
+}
+
 /// Revoke a reusable key by id (exact match, or unambiguous prefix), setting its
 /// `revoked` flag. A revoked key stays in the blob (so the revocation is part of
 /// the signed content and propagates) but admits no one.
 pub fn revoke_reusable(keys: &mut BTreeMap<String, ReusableKey>, id: &str) -> Result<()> {
-    let mut matching_hash = None;
-    for (hash, key) in keys.iter() {
-        if key.id.starts_with(id) {
-            if matching_hash.is_some() {
-                bail!("ambiguous reusable key id '{id}'");
-            }
-            matching_hash = Some(hash.clone());
-        }
-    }
-    let Some(hash) = matching_hash else {
-        bail!("no reusable key matching '{id}'");
-    };
+    let candidates = keys.iter().map(|(hash, key)| (hash, key.id.as_str()));
+    let hash = find_by_id_prefix(candidates, id, "reusable key")?.clone();
     keys.get_mut(&hash)
         .expect("hash came from this map")
         .revoked = true;
@@ -629,7 +705,7 @@ pub fn validate_reusable_key<'a>(
     secret: &[u8],
     now: u64,
 ) -> Option<&'a ReusableKey> {
-    let hash = crate::invite::hash_secret(secret);
+    let hash = hash_secret(secret);
     let key = keys.get(&hash)?;
     if key.revoked || now >= key.expires {
         return None;

@@ -42,7 +42,7 @@ pub fn set_operator_sid(sid: &str) -> Result<()> {
     let dir = config_dir()?;
     let _lock = lock_operator(&dir)?;
     let path = dir.join(OPERATOR_SID_FILE);
-    write_atomic(&path, &format!("{sid}\n"), true)
+    write_file(&path, format!("{sid}\n").as_bytes(), true)
 }
 
 /// Atomically record the first Windows operator without replacing an existing
@@ -99,7 +99,7 @@ pub fn replace_operator_sid_if_matches(expected: &str, replacement: Option<&str>
         return Ok(false);
     }
     match replacement {
-        Some(sid) => write_atomic(&path, &format!("{sid}\n"), true)?,
+        Some(sid) => write_file(&path, format!("{sid}\n").as_bytes(), true)?,
         None => std::fs::remove_file(&path).context("remove compensated operator SID")?,
     }
     Ok(true)

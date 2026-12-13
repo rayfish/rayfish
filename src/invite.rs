@@ -28,6 +28,8 @@ use crate::membership::now_secs;
 use ray_proto::invite::MAX_CODE_LEN;
 pub use ray_proto::invite::{DecodedInvite, SECRET_LEN, decode_invite_code, encode_invite_code};
 
+pub(crate) use crate::membership::hash_secret;
+
 /// Lifecycle state of a single invite.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InviteStatus {
@@ -152,12 +154,6 @@ pub struct InviteView {
 pub struct InviteStore {
     path: PathBuf,
     invites: Vec<Invite>,
-}
-
-/// Hex blake3 of a secret: the canonical `secret_hash` form the ledger stores
-/// and the form gossiped to co-coordinators (as UTF-8 bytes on the wire).
-pub(crate) fn hash_secret(secret: &[u8]) -> String {
-    blake3::hash(secret).to_hex().to_string()
 }
 
 /// Generate a fresh random invite secret.
@@ -352,6 +348,7 @@ impl InviteStore {
 
     /// Recipients with a live delivery that has not been acknowledged yet
     /// and that can receive one.
+    #[cfg(test)]
     pub fn pending_deliveries(&self) -> Vec<EndpointId> {
         let now = now_secs();
         self.invites
@@ -406,18 +403,8 @@ impl InviteStore {
 
     /// Revoke an unused invite by id (exact match, or unambiguous prefix).
     pub fn revoke(&mut self, id: &str) -> Result<()> {
-        let mut matching_idx = None;
-        for (idx, invite) in self.invites.iter().enumerate() {
-            if invite.id.starts_with(id) {
-                if matching_idx.is_some() {
-                    bail!("ambiguous invite id '{id}'");
-                }
-                matching_idx = Some(idx);
-            }
-        }
-        let Some(idx) = matching_idx else {
-            bail!("no invite matching '{id}'");
-        };
+        let candidates = (self.invites.iter().enumerate()).map(|(idx, i)| (idx, i.id.as_str()));
+        let idx = crate::membership::find_by_id_prefix(candidates, id, "invite")?;
         if matches!(self.invites[idx].status, InviteStatus::Redeemed { .. }) {
             bail!("cannot revoke an already-used invite");
         }

@@ -6,74 +6,15 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result};
+use iroh::EndpointId;
 use iroh::endpoint::{RecvStream, SendStream};
-use iroh::{EndpointId, SecretKey, Signature};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 use crate::invite::InviteCode;
+pub use crate::membership::DeviceCert;
 use crate::membership::{ApprovedList, ExitFamilies, MemberList};
 use ray_proto::ipc::NetworkName;
-
-/// Certificate proving a device belongs to a user identity.
-///
-/// The user's private key signs the device's public key. Any peer can verify
-/// the binding using only the user's public key.
-///
-/// Revocation is per device. `ray unpair`, or the device's own request to its
-/// primary, adds the device key to the primary's `revoked_devices`, and from
-/// there to the nullifier set of every network the primary coordinates, which
-/// rides the network-key-signed blob. Verifiers reject a certificate whose
-/// device key a network nullifies; certificates of the devices kept are
-/// untouched.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeviceCert {
-    pub user_identity: EndpointId,
-    pub device_key: EndpointId,
-    /// The pairing's generation, covered by the signature. A primary signs each
-    /// pairing of a device one generation above the last it gave that device
-    /// (`AppConfig::device_generations`), so a notice or request about an
-    /// earlier pairing is told apart from the current one. A device paired
-    /// before pairings were numbered, or by an older primary, holds the legacy
-    /// `cert_generation`, normally `0`, left from an earlier scheme that revoked
-    /// every device at once by raising a published floor.
-    #[serde(default)]
-    pub generation: u64,
-    pub signature: Signature,
-}
-
-impl DeviceCert {
-    /// Bytes the signature covers. For `generation == 0` this is the device key
-    /// alone, exactly the pre-epoch scheme, so certs issued before this field
-    /// existed (deserialized as generation 0) still verify. For `generation > 0`
-    /// the little-endian generation is appended, binding it into the signature.
-    fn signing_bytes(device_pubkey: &EndpointId, generation: u64) -> Vec<u8> {
-        let mut bytes = device_pubkey.as_bytes().to_vec();
-        if generation > 0 {
-            bytes.extend_from_slice(&generation.to_le_bytes());
-        }
-        bytes
-    }
-
-    pub fn create(user_secret: &SecretKey, device_pubkey: &EndpointId, generation: u64) -> Self {
-        let signature = user_secret.sign(&Self::signing_bytes(device_pubkey, generation));
-        Self {
-            user_identity: user_secret.public(),
-            device_key: *device_pubkey,
-            generation,
-            signature,
-        }
-    }
-
-    pub fn verify(&self) -> bool {
-        self.user_identity
-            .verify(
-                &Self::signing_bytes(&self.device_key, self.generation),
-                &self.signature,
-            )
-            .is_ok()
-    }
-}
 
 /// One of the primary's networks, shared during pairing so the new device can
 /// auto-join it. `network_key` is the network public key (bare room id) as a
@@ -509,6 +450,7 @@ struct ControlFrameRef<'a> {
 /// Encode a network-scoped mesh control message as a length-prefixed msgpack
 /// [`ControlFrame`]. `net` is the network public key the message pertains to
 /// (`None` for connection-level messages like [`ControlMsg::NetworkHandles`]).
+/// The same bytes [`send_msg`] writes.
 pub fn encode_msg(net: Option<EndpointId>, msg: &ControlMsg) -> Vec<u8> {
     let frame = ControlFrameRef { net, msg };
     let body = rmp_serde::to_vec(&frame).expect("serialize control frame");
@@ -593,20 +535,16 @@ pub async fn send_msg(
     net: Option<EndpointId>,
     msg: &ControlMsg,
 ) -> Result<()> {
-    let data = encode_msg(net, msg);
-    stream
-        .write_all(&data)
+    // `send_framed` finishes the stream so the FIN flushes the message. The
+    // protocol sends exactly one message per bidirectional stream (the reader
+    // does `accept_bi`, then `recv_msg`, in a loop), so finishing is always
+    // correct. Without it, dropping the `SendStream` resets it (RESET_STREAM)
+    // and the peer loses any data not yet acknowledged, e.g. roster broadcasts
+    // sent over a persistent connection. (Delivery before a *connection* drop
+    // still needs the caller to wait on `conn.closed()`.)
+    send_framed(stream, &ControlFrameRef { net, msg })
         .await
-        .context("send control message")?;
-    // Finish the stream so the FIN flushes the message. The protocol sends
-    // exactly one message per bidirectional stream (the reader does
-    // `accept_bi → recv_msg` in a loop), so finishing here is always correct.
-    // Without it, dropping the `SendStream` resets it (RESET_STREAM) and the
-    // peer loses any data not yet acknowledged, e.g. roster broadcasts sent
-    // over a persistent connection. (Delivery before a *connection* drop still
-    // needs the caller to wait on `conn.closed()`.)
-    let _ = stream.finish();
-    Ok(())
+        .context("send control message")
 }
 
 /// Read one mesh control message off a stream, discarding the frame envelope.
@@ -701,6 +639,7 @@ pub fn decode_pairing_ticket(s: &str) -> Result<(EndpointId, [u8; 32])> {
 mod tests {
     use super::*;
     use crate::membership::{Member, test_id, test_key};
+    use iroh::SecretKey;
 
     #[test]
     fn test_roundtrip_join_approved() {

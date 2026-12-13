@@ -136,7 +136,11 @@ pub trait DnsConfigurator: Send + Sync {
     fn name(&self) -> &'static str;
     /// Return the upstream DNS servers, of either family, captured from the
     /// system before rayfish overwrote resolv.conf. Seeds the resolver's
-    /// forwarder. Default: empty (split-DNS configurators don't capture).
+    /// forwarder. A backend that owns resolv.conf also lists them after ours,
+    /// so the host still resolves names if our resolver stops answering, and
+    /// so the stub has somewhere to go when we decline; the re-assert loop
+    /// rewrites the same list.
+    /// Default: empty (split-DNS configurators don't capture).
     fn captured_upstreams(&self) -> Vec<IpAddr> {
         Vec::new()
     }
@@ -161,14 +165,6 @@ pub trait DnsConfigurator: Send + Sync {
     fn search_handle(&self) -> Option<SearchDomains> {
         None
     }
-    /// The resolvers listed after ours in resolv.conf (direct mode only), so the
-    /// host still resolves names if our resolver stops answering, and so the
-    /// stub has somewhere to go when we decline. Threaded into the re-assert
-    /// loop so a trample-repair rewrites the same file we installed.
-    /// Default: empty (split-DNS backends don't write the file).
-    fn fallback_upstreams(&self) -> Vec<IpAddr> {
-        Vec::new()
-    }
     /// The other mesh's resolver, when this backend is sharing
     /// `/etc/resolv.conf` with one.
     ///
@@ -179,11 +175,6 @@ pub trait DnsConfigurator: Send + Sync {
     fn shared_resolver(&self) -> Option<Ipv4Addr> {
         None
     }
-}
-
-/// Revert a DNS configuration.
-pub async fn revert(configurator: &dyn DnsConfigurator) -> Result<()> {
-    configurator.revert().await
 }
 
 /// `mesh_v6` is this node's mesh IPv6: macOS publishes it as the address of the

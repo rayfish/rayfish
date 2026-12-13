@@ -20,12 +20,7 @@ const PKARR_RELAY_URL: &str = "https://dns.iroh.link/pkarr";
 
 pub(crate) mod destruction;
 pub(crate) mod mainline;
-use mainline::Mainline;
-
-/// Bound each discovery backend so an unreachable server cannot stall a join.
-const RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
-/// Bound publication for the publishers and admissions that wait for it.
-const PUBLISH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+use mainline::{Mainline, PUBLISH_TIMEOUT, RESOLVE_TIMEOUT};
 
 /// Resolve the pkarr relay URL for one daemon from its startup configuration.
 pub fn pkarr_relay_url(o: &crate::config::ServerOverride) -> Url {

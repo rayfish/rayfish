@@ -187,10 +187,6 @@ impl DnsConfigurator for IllumosResolvConf {
         self.captured_upstreams.clone()
     }
 
-    fn fallback_upstreams(&self) -> Vec<IpAddr> {
-        self.captured_upstreams.clone()
-    }
-
     async fn set_search_domains(&self, domains: &[SearchDomain], _tun_name: &str) -> Result<()> {
         let merged = merge_search(&self.captured_search, domains);
         *self.search.lock().unwrap() = merged.clone();

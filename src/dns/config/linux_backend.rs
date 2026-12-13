@@ -1447,7 +1447,7 @@ pub(super) struct DirectResolvConf {
     /// the file we render and the forwarder we seed read this afterwards.
     ///
     /// Both families, IPv4 first and each in the file's order: this is also
-    /// the list rendered after ours (see [`DnsConfigurator::fallback_upstreams`]).
+    /// the list rendered after ours (see [`DnsConfigurator::captured_upstreams`]).
     captured_upstreams: Arc<ArcSwap<Vec<IpAddr>>>,
     /// The search domains the file already had. Kept separately from the live
     /// list so a later join/leave re-merges against the host's own domains
@@ -1799,7 +1799,7 @@ impl DnsConfigurator for DirectResolvConf {
              not a verdict about NetworkManager"
         );
         // Keep what the probe just learned, for the same reason the `Degraded`
-        // arm below does: this set is what `fallback_upstreams` renders into the file and
+        // arm below does: this set is what `apply` renders into the file and
         // what `adopt_configurator` seeds the forwarder with, and a server that
         // has stopped answering costs a full lookup timeout in either.
         if before.len() != captured.len() {
@@ -1818,7 +1818,7 @@ impl DnsConfigurator for DirectResolvConf {
             NmQuietOutcome::Proceed => {
                 NM_ABORTS.store(0, AtomicOrdering::Relaxed);
             }
-            // Narrowed, not just reported: this set is what `fallback_upstreams` renders
+            // Narrowed, not just reported: this set is what `apply` renders
             // into the file and what `adopt_configurator` seeds the forwarder
             // with, and a dead server in either costs a full lookup timeout per
             // off-mesh name. The capture in `new` probed for exactly this reason;
@@ -1870,7 +1870,7 @@ impl DnsConfigurator for DirectResolvConf {
             }
         }
         let new_content =
-            render_direct_resolv_conf(&self.search.load(), &self.fallback_upstreams());
+            render_direct_resolv_conf(&self.search.load(), &self.captured_upstreams());
         if let Err(e) = write_resolv_file(path, new_content.as_bytes()) {
             // The file is still the host's (the write renames into place, so a
             // failure leaves it as it was), but NetworkManager is quieted and a
@@ -1888,7 +1888,7 @@ impl DnsConfigurator for DirectResolvConf {
             return Err(anyhow::Error::new(e).context("writing /etc/resolv.conf"));
         }
         tracing::info!(
-            upstreams = ?self.fallback_upstreams(),
+            upstreams = ?self.captured_upstreams(),
             "configured /etc/resolv.conf directly (fallback); verified upstream resolvers"
         );
         Ok(())
@@ -1931,19 +1931,13 @@ impl DnsConfigurator for DirectResolvConf {
         }
         write_resolv_file(
             path,
-            render_direct_resolv_conf(&self.search.load(), &self.fallback_upstreams()).as_bytes(),
+            render_direct_resolv_conf(&self.search.load(), &self.captured_upstreams()).as_bytes(),
         )
         .context("writing search domains to /etc/resolv.conf")
     }
 
     fn search_handle(&self) -> Option<SearchDomains> {
         Some(Arc::clone(&self.search))
-    }
-
-    /// The upstreams written into resolv.conf after ours, so the host keeps
-    /// resolving if our resolver stops answering: the captured ones.
-    fn fallback_upstreams(&self) -> Vec<IpAddr> {
-        self.captured_upstreams()
     }
 
     fn shared_resolver(&self) -> Option<Ipv4Addr> {
