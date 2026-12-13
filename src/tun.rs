@@ -75,12 +75,12 @@ use tun_rs::async_framed::{BytesCodec, DeviceFramedRead};
 /// The packet's allocation passes directly to the forwarding loop and transport.
 ///
 /// Contract: an empty packet means "no packet this time, retry". End-of-stream
-/// must surface as `Err`, never as a stream of empty packets, or `run_mesh`
-/// would busy-spin. A packet the device delivered but the reader could not
+/// must surface as `Err`, never as a stream of empty packets, or the forwarding
+/// loop would busy-spin. A packet the device delivered but the reader could not
 /// decode surfaces as [`UnreadablePacket`], and the loop keeps reading. Any
 /// other error stops the loop.
 ///
-/// **`read_packet` MUST be cancel-safe.** `run_mesh` races it in a `select!` against
+/// **`read_packet` MUST be cancel-safe.** The forwarding loop races it in a `select!` against
 /// dial-completion and shutdown, so the future can be dropped before it resolves.
 /// A dropped read must leave the reader ready for the next call. Readers should
 /// keep their receive allocation internally until a complete packet is ready.
@@ -180,7 +180,7 @@ fn configure_mtu(preferred: u16, mut set: impl FnMut(u16) -> Result<(), IoError>
     }
 }
 
-/// Read half of the TUN device. Owned by [`forward::run_mesh`].
+/// Read half of the TUN device. Owned by [`crate::forward::MeshForwarder::run`].
 #[cfg(not(target_os = "android"))]
 pub struct TunReader {
     #[cfg(not(target_os = "macos"))]

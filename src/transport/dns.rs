@@ -8,6 +8,7 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use hickory_resolver::Resolver as HickoryResolver;
 use hickory_resolver::config::{CLOUDFLARE, GOOGLE, NameServerConfig, QUAD9, ResolverConfig};
+use hickory_resolver::lookup::Lookup;
 use hickory_resolver::net::runtime::{
     RuntimeProvider, TokioRuntimeProvider, iocompat::AsyncIoTokioAsStd,
 };
@@ -96,35 +97,19 @@ impl Resolver for UnderlayResolver {
     fn lookup_ipv4(&self, host: String) -> BoxFuture<'static, Result<BoxIter<Ipv4Addr>, DnsError>> {
         let resolver = self.resolver.clone();
         Box::pin(async move {
-            let Some(lookup) = answered(resolver.ipv4_lookup(host).await)? else {
-                return Ok(Box::new(std::iter::empty()) as BoxIter<_>);
-            };
-            let addresses: Vec<_> = lookup
-                .answers()
-                .iter()
-                .filter_map(|r| match &r.data {
-                    RData::A(ip) => Some(ip.0),
-                    _ => None,
-                })
-                .collect();
-            Ok(Box::new(addresses.into_iter()) as BoxIter<_>)
+            answers(resolver.ipv4_lookup(host).await, |data| match data {
+                RData::A(ip) => Some(ip.0),
+                _ => None,
+            })
         })
     }
     fn lookup_ipv6(&self, host: String) -> BoxFuture<'static, Result<BoxIter<Ipv6Addr>, DnsError>> {
         let resolver = self.resolver.clone();
         Box::pin(async move {
-            let Some(lookup) = answered(resolver.ipv6_lookup(host).await)? else {
-                return Ok(Box::new(std::iter::empty()) as BoxIter<_>);
-            };
-            let addresses: Vec<_> = lookup
-                .answers()
-                .iter()
-                .filter_map(|r| match &r.data {
-                    RData::AAAA(ip) => Some(ip.0),
-                    _ => None,
-                })
-                .collect();
-            Ok(Box::new(addresses.into_iter()) as BoxIter<_>)
+            answers(resolver.ipv6_lookup(host).await, |data| match data {
+                RData::AAAA(ip) => Some(ip.0),
+                _ => None,
+            })
         })
     }
     fn lookup_txt(
@@ -133,18 +118,10 @@ impl Resolver for UnderlayResolver {
     ) -> BoxFuture<'static, Result<BoxIter<TxtRecordData>, DnsError>> {
         let resolver = self.resolver.clone();
         Box::pin(async move {
-            let Some(lookup) = answered(resolver.txt_lookup(host).await)? else {
-                return Ok(Box::new(std::iter::empty()) as BoxIter<_>);
-            };
-            let records: Vec<_> = lookup
-                .answers()
-                .iter()
-                .filter_map(|r| match &r.data {
-                    RData::TXT(txt) => Some(TxtRecordData::from(txt.txt_data.to_vec())),
-                    _ => None,
-                })
-                .collect();
-            Ok(Box::new(records.into_iter()) as BoxIter<_>)
+            answers(resolver.txt_lookup(host).await, |data| match data {
+                RData::TXT(txt) => Some(TxtRecordData::from(txt.txt_data.to_vec())),
+                _ => None,
+            })
         })
     }
     fn clear_cache(&self) {
@@ -165,18 +142,29 @@ impl Resolver for UnderlayResolver {
     }
 }
 
-/// iroh's own resolver answers NODATA with no records and NXDOMAIN with
-/// [`DnsError::NxDomain`], so a caller can tell an answer from a failure.
-/// Hickory reports both as errors; this sorts them the same way.
-fn answered<L>(result: Result<L, NetError>) -> Result<Option<L>, DnsError> {
+/// The records `pick` takes from a lookup's answers. iroh's own resolver
+/// answers NODATA with no records and NXDOMAIN with [`DnsError::NxDomain`], so
+/// a caller can tell an answer from a failure. Hickory reports both as errors;
+/// this sorts them the same way.
+fn answers<T: Send + 'static>(
+    result: Result<Lookup, NetError>,
+    pick: impl Fn(&RData) -> Option<T>,
+) -> Result<BoxIter<T>, DnsError> {
     match result {
-        Ok(lookup) => Ok(Some(lookup)),
+        Ok(lookup) => {
+            let records: Vec<T> = lookup
+                .answers()
+                .iter()
+                .filter_map(|r| pick(&r.data))
+                .collect();
+            Ok(Box::new(records.into_iter()))
+        }
         Err(NetError::Dns(HickoryDnsError::NoRecordsFound(records)))
             if records.response_code == ResponseCode::NXDomain =>
         {
             Err(n0_error::e!(DnsError::NxDomain))
         }
-        Err(NetError::Dns(HickoryDnsError::NoRecordsFound(_))) => Ok(None),
+        Err(NetError::Dns(HickoryDnsError::NoRecordsFound(_))) => Ok(Box::new(std::iter::empty())),
         Err(error) => Err(AnyError::from_std(error).into()),
     }
 }

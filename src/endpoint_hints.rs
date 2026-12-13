@@ -143,6 +143,11 @@ impl WarmLookup {
         let mut hints = self.snapshot(now);
         update(&mut hints, now);
         prune(&mut hints, now);
+        self.persist(hints)
+    }
+
+    /// Writes `hints` to disk, then adopts what was saved. Callers hold `updates`.
+    fn persist(&self, hints: Vec<EndpointHint>) -> Result<()> {
         let saved = config::update_settings(|cfg| {
             cfg.endpoint_hints = hints;
             Ok(())
@@ -195,14 +200,7 @@ impl WarmLookup {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .retain(keep);
-        let now = now()?;
-        let hints = self.snapshot(now);
-        let saved = config::update_settings(|cfg| {
-            cfg.endpoint_hints = hints;
-            Ok(())
-        })?;
-        *self.hints.write().unwrap_or_else(|e| e.into_inner()) = saved.endpoint_hints;
-        Ok(())
+        self.persist(self.snapshot(now()?))
     }
 
     #[cfg(test)]

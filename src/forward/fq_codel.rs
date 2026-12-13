@@ -235,17 +235,7 @@ async fn send_packet(
                 biased;
                 _ = conn.closed() => return Err(DropReason::NoPeer),
                 _ = &mut pause => break,
-                incoming = rx.recv() => {
-                    let Some(incoming) = incoming else {
-                        return Err(DropReason::NoPeer);
-                    };
-                    queue.enqueue(incoming);
-                    incoming_batch += 1;
-                    if incoming_batch == INGRESS_BATCH {
-                        incoming_batch = 0;
-                        tokio::task::yield_now().await;
-                    }
-                },
+                incoming = rx.recv() => accept(queue, incoming, &mut incoming_batch).await?,
             }
         }
     }
@@ -262,21 +252,30 @@ async fn send_packet(
                     result.map_err(|_| DropReason::SendFailure)?;
                     break;
                 },
-                incoming = rx.recv() => {
-                    let Some(incoming) = incoming else {
-                        return Err(DropReason::NoPeer);
-                    };
-                    queue.enqueue(incoming);
-                    incoming_batch += 1;
-                    if incoming_batch == INGRESS_BATCH {
-                        incoming_batch = 0;
-                        tokio::task::yield_now().await;
-                    }
-                },
+                incoming = rx.recv() => accept(queue, incoming, &mut incoming_batch).await?,
             }
         }
     }
     Ok(SendOutcome::Sent)
+}
+
+/// Queues a packet that arrived while `send_packet` waits on QUIC,
+/// yielding every `INGRESS_BATCH` arrivals. `None` means the channel closed.
+async fn accept(
+    queue: &mut Queue,
+    incoming: Option<Packet>,
+    batch: &mut usize,
+) -> Result<(), DropReason> {
+    let Some(incoming) = incoming else {
+        return Err(DropReason::NoPeer);
+    };
+    queue.enqueue(incoming);
+    *batch += 1;
+    if *batch == INGRESS_BATCH {
+        *batch = 0;
+        tokio::task::yield_now().await;
+    }
+    Ok(())
 }
 
 /// How full the scheduler lets QUIC's datagram queue get, from the rate the

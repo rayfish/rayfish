@@ -131,11 +131,11 @@ async fn watch(
                 _ = tokio::time::sleep(SETTLE) => {}
             }
             while messages.try_recv().is_ok() {}
-            if token.is_cancelled() || !active.load(Ordering::SeqCst) {
+            let stopped = || token.is_cancelled() || !active.load(Ordering::SeqCst);
+            if stopped() {
                 continue;
             }
             tracing::warn!(tun = %tun_name, "TUN lost its link, address or route; restoring");
-            let stopped = || token.is_cancelled() || !active.load(Ordering::SeqCst);
             tokio::select! {
                 biased;
                 _ = token.cancelled() => return Ok(()),

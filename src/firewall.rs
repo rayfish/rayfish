@@ -4,7 +4,7 @@
 //!
 //! This firewall only inspects **IP packets carried inside the VPN** (datagrams
 //! read from the TUN device on the outbound side, and QUIC datagrams from peers
-//! on the inbound side, see `forward::run_mesh` / `forward::evaluate_inbound`).
+//! on the inbound side, see `forward::MeshForwarder::run` / `forward::evaluate_inbound`).
 //!
 //! The rayfish/iroh **control plane** (`Welcome`, `MemberSync`, `BlobUpdated`,
 //! `MeshHello`, …) travels over QUIC *bidirectional streams*,
@@ -88,10 +88,12 @@ mod packet;
 #[cfg(test)]
 pub(crate) use packet::IPV6_AH;
 pub(crate) use packet::IPV6_FRAGMENT;
+pub(crate) use packet::is_icmp_echo_reply;
 pub use packet::{
     FragmentKey, IPV6_EXTENSION_HEADERS, Ipv6Fragment, PacketInfo, is_link_scoped_v6,
     parse_ipv6_fragment, parse_packet_info,
 };
+use packet::{is_icmp, is_icmp_echo_request};
 
 // Direction / Protocol / Action live in `ray-proto` so the IPC layer carries them
 // typed (not stringified); re-exported here so the daemon keeps its original
@@ -900,22 +902,6 @@ fn protocol_matches(filter: Protocol, ip_proto: u8) -> bool {
         Protocol::Udp => ip_proto == 17,
         Protocol::Icmp => ip_proto == 1 || ip_proto == 58, // ICMPv4 + ICMPv6
     }
-}
-
-/// ICMP (v4) and ICMPv6 protocol numbers.
-fn is_icmp(proto: u8) -> bool {
-    proto == 1 || proto == 58
-}
-
-/// True when an ICMP echo request starts a flow we expect a reply for.
-fn is_icmp_echo_request(proto: u8, icmp_type: u8) -> bool {
-    (proto == 1 && icmp_type == 8) || (proto == 58 && icmp_type == 128)
-}
-
-/// True when an ICMP echo reply can be treated as return traffic. Also tells
-/// the Android forwarder that a kernel reply to a remote ping is not local demand.
-pub(crate) fn is_icmp_echo_reply(proto: u8, icmp_type: u8) -> bool {
-    (proto == 1 && icmp_type == 0) || (proto == 58 && icmp_type == 129)
 }
 
 /// Whether conntrack may admit `info` inbound as return traffic: any TCP or UDP

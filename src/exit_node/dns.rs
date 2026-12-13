@@ -17,7 +17,7 @@ pub(super) const PUBLIC_FALLBACK_DNS_V6: [Ipv6Addr; 2] = [
 /// Use reachable public resolvers by default. Captured LAN resolvers must not
 /// send exit traffic outside the tunnel. Explicit replacement remains authoritative:
 /// when none of its servers is reachable, lookups fail rather than go elsewhere.
-pub(super) fn tunnel_upstreams(
+pub fn tunnel_upstreams(
     carries: ExitFamilies,
     configured: &crate::config::ServerOverride,
 ) -> Vec<SocketAddr> {

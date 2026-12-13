@@ -6,7 +6,21 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use super::{is_icmp, is_icmp_echo_reply, is_icmp_echo_request};
+/// ICMP (v4) and ICMPv6 protocol numbers.
+pub(super) fn is_icmp(proto: u8) -> bool {
+    proto == 1 || proto == 58
+}
+
+/// True when an ICMP echo request starts a flow we expect a reply for.
+pub(super) fn is_icmp_echo_request(proto: u8, icmp_type: u8) -> bool {
+    (proto == 1 && icmp_type == 8) || (proto == 58 && icmp_type == 128)
+}
+
+/// True when an ICMP echo reply can be treated as return traffic. Also tells
+/// the Android forwarder that a kernel reply to a remote ping is not local demand.
+pub(crate) fn is_icmp_echo_reply(proto: u8, icmp_type: u8) -> bool {
+    (proto == 1 && icmp_type == 0) || (proto == 58 && icmp_type == 129)
+}
 
 #[derive(Clone, Copy)]
 pub struct PacketInfo {

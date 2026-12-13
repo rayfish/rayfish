@@ -912,6 +912,7 @@ impl PeerTable {
     /// True if the stored connection for the peer at `ip` is the one identified
     /// by `stable_id`. Lets a disconnect consumer tell a live connection from a
     /// stale one before acting on a whole-peer removal.
+    #[cfg(test)]
     pub fn conn_is_current(&self, ip: &Ipv6Addr, stable_id: usize) -> bool {
         self.peers
             .get(ip)

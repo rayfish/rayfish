@@ -82,16 +82,7 @@ impl RosterRouteMap {
     }
 
     pub fn remove_network(&self, network: &str) {
-        let network = SmolStr::new(network);
-        let affected: Vec<Ipv6Addr> = self
-            .peers
-            .iter()
-            .filter(|entry| entry.networks.contains(&network))
-            .map(|entry| *entry.key())
-            .collect();
-        for ipv6 in affected {
-            self.drop_network(&ipv6, &network);
-        }
+        self.sync_network(network, &[]);
     }
 
     pub fn sync_add(&self, network: &str, ipv6: Ipv6Addr, endpoint_id: EndpointId) {

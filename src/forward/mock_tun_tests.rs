@@ -905,7 +905,7 @@ async fn ipv4_exit_packets_carry_the_wire_address_on_the_mesh_only() {
             tun_tx: &h.tun_tx,
         };
         let info = firewall::parse_packet_info(&syn).expect("valid SYN");
-        send_over_route(&ctx, &route, &info, syn.clone()).await;
+        send_routed(&ctx, &route, &info, syn.clone(), Admission::Firewall).await;
         let on_wire = checksummed_tcp_v4(ipv4::WIRE_CLIENT_ADDR, internet, 50000, 443, 2);
         h.receive_peer(0, &on_wire).await;
 

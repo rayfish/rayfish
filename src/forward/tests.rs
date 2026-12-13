@@ -256,7 +256,7 @@ async fn v5_connection_sends_only_whole_packets() {
     };
     let small = Bytes::from(make_tcp_packet_between(a_ip, b_ip, 22));
     let info = firewall::parse_packet_info(&small).unwrap();
-    send_over_route(&ctx, &route, &info, small.clone()).await;
+    send_routed(&ctx, &route, &info, small.clone(), Admission::Firewall).await;
     let wire = timeout(Duration::from_secs(5), recv.read_datagram())
         .await
         .unwrap()
@@ -267,7 +267,7 @@ async fn v5_connection_sends_only_whole_packets() {
     large.resize(1280, 0);
     large[4..6].copy_from_slice(&1240u16.to_be_bytes());
     let info = firewall::parse_packet_info(&large).unwrap();
-    send_over_route(&ctx, &route, &info, Bytes::from(large)).await;
+    send_routed(&ctx, &route, &info, Bytes::from(large), Admission::Firewall).await;
     let reply = feedback_rx.try_recv().expect("v5 sends a local PTB");
     assert_eq!(reply[40], 2);
     assert_eq!(
@@ -384,7 +384,7 @@ async fn check_fragmented_tcp(packet_len: usize, cc: QuicEngine) {
     packet[56..58].copy_from_slice(&checksum.to_be_bytes());
     let packet = Bytes::from(packet);
     let info = firewall::parse_packet_info(&packet).unwrap();
-    send_over_route(&ctx, &route, &info, packet.clone()).await;
+    send_routed(&ctx, &route, &info, packet.clone(), Admission::Firewall).await;
     assert_eq!(
         timeout(Duration::from_secs(5), tun_rx.recv())
             .await
@@ -435,7 +435,7 @@ async fn check_fragmented_tcp(packet_len: usize, cc: QuicEngine) {
     assert_eq!(feedback_rx.try_recv().expect("local SSH reset"), reset);
     sender_peers.add(b_ip, send.clone(), b.id(), "z-allowed");
     receiver_peers.remove_peer_from_network(&a_ip, "z-allowed");
-    send_over_route(&ctx, &route, &info, packet.clone()).await;
+    send_routed(&ctx, &route, &info, packet.clone(), Admission::Firewall).await;
     timeout(Duration::from_secs(5), async {
         while stats.drop_count(DropReason::Firewall) == 0 {
             tokio::task::yield_now().await;
@@ -455,7 +455,7 @@ async fn check_fragmented_tcp(packet_len: usize, cc: QuicEngine) {
         // A smaller receive limit takes effect even on an already-cached
         // route. Feedback reaches the local host without sending the packet.
         sender_peers.note_receive_mtu(&b.id(), &send, crate::tun::MIN_TUN_MTU);
-        send_over_route(&ctx, &route, &info, packet.clone()).await;
+        send_routed(&ctx, &route, &info, packet.clone(), Admission::Firewall).await;
         let reply = feedback_rx
             .try_recv()
             .expect("local PTB for a smaller peer");
@@ -496,7 +496,7 @@ async fn check_fragmented_tcp(packet_len: usize, cc: QuicEngine) {
         smaller[56..58].copy_from_slice(&checksum.to_be_bytes());
         let smaller = Bytes::from(smaller);
         let info = firewall::parse_packet_info(&smaller).unwrap();
-        send_over_route(&ctx, &route, &info, smaller.clone()).await;
+        send_routed(&ctx, &route, &info, smaller.clone(), Admission::Firewall).await;
         assert_eq!(
             timeout(Duration::from_secs(5), tun_rx.recv())
                 .await

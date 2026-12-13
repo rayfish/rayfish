@@ -1,7 +1,7 @@
 //! Mesh packet forwarding between TUN device and peer QUIC connections.
 //!
 //! Three concurrent tasks handle the data plane:
-//! - [`run_mesh`]: reads outgoing packets from TUN, routes to correct peer via [`PeerTable`]
+//! - [`MeshForwarder::run`]: reads outgoing packets from TUN, routes to correct peer via [`PeerTable`]
 //! - [`spawn_peer_reader`]: one per peer, reads incoming datagrams and forwards to TUN writer
 //! - [`spawn_tun_writer`]: single task, writes incoming packets to the TUN device
 
@@ -735,14 +735,7 @@ impl<R: crate::tun::TunRead> MeshForwarder<R> {
                     dst_ip: IpAddr::V4(ipv4::WIRE_CLIENT_ADDR),
                     ..info
                 };
-                let ctx = SendCtx {
-                    active: &active,
-                    firewall: &firewall,
-                    peers: &peers,
-                    stats: &stats,
-                    tun_tx: &tun_tx,
-                };
-                send_over_route(&ctx, &route, &info, pkt).await;
+                send_routed(&ctx, &route, &info, pkt, Admission::Firewall).await;
                 continue;
             }
             if is_magic_dns(&info) {
@@ -825,7 +818,7 @@ impl<R: crate::tun::TunRead> MeshForwarder<R> {
 
                 continue;
             };
-            send_over_route(&ctx, &route, &info, pkt).await;
+            send_routed(&ctx, &route, &info, pkt, Admission::Firewall).await;
         }
     }
 }
@@ -870,7 +863,7 @@ fn resolve_send_route(peers: &PeerTable, exit: &ExitClient, dst: IpAddr) -> Opti
 /// Flush packets buffered while a peer's on-demand connection came up. On success
 /// each is re-routed and sent over the now-live connection (its route may differ
 /// per packet, so look it up fresh); on failure they are dropped. Called by
-/// [`run_mesh`] when a dial completes.
+/// [`MeshForwarder::run`] when a dial completes.
 async fn flush_or_drop(
     ctx: &SendCtx<'_>,
     exit: &ExitClient,
@@ -901,7 +894,7 @@ async fn flush_or_drop(
             ctx.stats.record_drop(DropReason::NoPeer);
             continue;
         };
-        send_over_route(ctx, &route, &info, pkt).await;
+        send_routed(ctx, &route, &info, pkt, Admission::Firewall).await;
     }
 }
 
@@ -1083,20 +1076,9 @@ async fn prepare_datagrams(
     }
 }
 
-/// Firewall-check an outbound packet already routed to `route`, then send it as a
-/// whole packet or fragments. Shared by [`run_mesh`] and the on-demand flush of packets
-/// buffered while a peer connection was established.
-pub(crate) async fn send_over_route(
-    ctx: &SendCtx<'_>,
-    route: &PeerRoute,
-    info: &firewall::PacketInfo,
-    pkt: Bytes,
-) {
-    send_routed(ctx, route, info, pkt, Admission::Firewall).await;
-}
-
-/// [`send_over_route`] with the admission spelled out. True when the packet
-/// was handed on (sent or queued), false when it was refused or did not fit.
+/// Admit an outbound packet already routed to `route`, then send it as a whole
+/// packet or fragments. True when the packet was handed on (sent or queued),
+/// false when it was refused or did not fit.
 async fn send_routed(
     ctx: &SendCtx<'_>,
     route: &PeerRoute,

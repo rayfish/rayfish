@@ -22,7 +22,7 @@
 
 use crate::membership::ExitFamilies;
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 #[cfg(target_os = "macos")]
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -50,6 +50,7 @@ pub mod ipv4;
 mod policy;
 #[cfg(test)]
 use dns::PUBLIC_FALLBACK_DNS_V6;
+pub use dns::tunnel_upstreams;
 pub use policy::is_transitable;
 
 /// Linux fwmark set on iroh's own sockets (via the forked
@@ -596,22 +597,6 @@ impl ExitServer {
     }
 }
 
-/// Whether an exit node will transit a packet to `dst`. An exit node is an
-/// *internet* gateway, so it forwards to globally-routable addresses only.
-///
-/// Everything the gateway can reach but the internet cannot is refused: its own
-/// loopback, its private LAN (RFC 1918 / unique-local), link-local (which on a
-/// cloud host includes `169.254.169.254`, the instance metadata service handing
-/// out credentials), multicast, and the unspecified/broadcast addresses. Without
-/// this, permitting a peer to route out through us would silently also hand it the
-/// inside of our network and our cloud identity. Reaching a gateway's LAN is a
-/// separate capability (a subnet router), not something an exit-node offer should
-/// imply.
-///
-/// The overlay's own ranges are refused too. The data path never asks about them
-/// (it routes an overlay destination to its peer long before considering transit),
-/// but this is the whole answer to "may we forward this?", so it should not depend
-/// on its caller having already checked.
 /// Every address configured on this host's interfaces, asked of the OS
 /// (`ip -o addr` on Linux, `ifconfig -a` on the BSDs). Best-effort: an empty set
 /// on failure, which only costs the self-address transit refusal its input (the
@@ -807,15 +792,6 @@ impl ExitClient {
             other => other.clone(),
         });
     }
-}
-
-/// Select DNS upstreams reachable through the exit. Explicit replacements stay
-/// authoritative; unavailable families are blocked instead of leaving directly.
-pub fn tunnel_upstreams(
-    carries: ExitFamilies,
-    configured: &crate::config::ServerOverride,
-) -> Vec<SocketAddr> {
-    dns::tunnel_upstreams(carries, configured)
 }
 
 /// This node's exit-node state as the inbound data path needs it: the gateway allow
@@ -1051,6 +1027,7 @@ pub fn teardown_client_routing(_tun_name: Option<&str>) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::SocketAddr;
 
     fn strs(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
