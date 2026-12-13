@@ -87,8 +87,8 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{debug, info, warn};
 
 use crate::daemon::NetworkRegistry;
+use authz::{SshAuthorization, UserPolicy, peer_policy};
 pub use authz::{SshAuthz, new_authz};
-use authz::{UserPolicy, peer_policy};
 use host_keys::{load_host_key, sftp_subsystem_command};
 use login::{LoginInfo, resolve_login};
 use protocol::server_config;
@@ -257,12 +257,6 @@ fn disable_nagle(stream: &TcpStream) {
     }
 }
 
-struct SshAuthorization {
-    user_identity: EndpointId,
-    policy: UserPolicy,
-    banner: Option<String>,
-}
-
 /// What every accepted connection needs from the server.
 struct ConnContext {
     config: Arc<Config>,
@@ -311,12 +305,8 @@ async fn handle_conn(stream: TcpStream, peer: SocketAddr, conn: ConnContext) {
             debug!(%src, "mesh SSH: connection from unknown mesh IP, dropping");
             return;
         };
-        let (user_identity, _, policy, banner) = peer_policy(&registry, &authz, peer_id);
-        let authorization = SshAuthorization {
-            user_identity,
-            policy,
-            banner,
-        };
+        let networks = registry.authorization_networks(peer_id);
+        let authorization = peer_policy(&registry, &authz, peer_id, &networks);
         (slots::Source::Peer(peer_id), authorization)
     };
     let Some(_source_slot) = slots.claim(source) else {

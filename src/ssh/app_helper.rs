@@ -264,13 +264,14 @@ fn grant_for(
         });
     }
     let peer = registry.peers.identity_for_ip(&source)?;
-    let (user, _, policy, banner) = peer_policy(registry, authz, peer);
-    tracing::debug!(%client, peer = %user.fmt_short(), authorized = policy.authorized(),
-        "macOS app SSH authorization");
+    let networks = registry.authorization_networks(peer);
+    let authorization = peer_policy(registry, authz, peer, &networks);
+    tracing::debug!(%client, peer = %authorization.user_identity.fmt_short(),
+        authorized = authorization.policy.authorized(), "macOS app SSH authorization");
     Some(Grant {
-        user,
-        policy,
-        banner,
+        user: authorization.user_identity,
+        policy: authorization.policy,
+        banner: authorization.banner,
         mesh_port: crate::forward::ssh_port(),
     })
 }

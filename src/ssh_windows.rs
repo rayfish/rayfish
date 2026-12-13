@@ -144,11 +144,12 @@ async fn accept_connections(listener: TcpListener, context: ConnectionContext) {
                 let IpAddr::V6(ip) = source.ip() else { continue };
                 if ip == context.registry.transport.identity.local_ipv6() { continue; }
                 let Some(peer) = context.registry.peers.identity_for_ip(&ip) else { continue };
-                let (user, networks, policy, _) = peer_policy(&context.registry, &context.authz, peer);
+                let networks = context.registry.authorization_networks(peer);
                 if networks.is_empty() { continue; }
                 let Some(slot) = context.slots.claim(slots::Source::Peer(peer)) else { continue };
+                let authorization = peer_policy(&context.registry, &context.authz, peer, &networks);
                 let config = Arc::clone(&context.config);
-                let handler = SshHandler::new(policy, user, context.limits.clone(), context.cancel.child_token());
+                let handler = SshHandler::new(authorization.policy, authorization.user_identity, context.limits.clone(), context.cancel.child_token());
                 connections.spawn(async move {
                     let (_total, _source) = (total, slot);
                     if let Err(error) = serve(config, stream, handler).await {

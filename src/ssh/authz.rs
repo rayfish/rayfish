@@ -98,24 +98,39 @@ pub(super) fn resolve_user_policy(
     resolve_user_policy_with_hostnames(authz, user, networks, &|_, _| None)
 }
 
-/// A mesh peer's user identity, the networks it shares with this node, the
-/// login policy its grants there give it, and the banner that explains a
-/// refusal.
+/// Who a mesh SSH connection logs in as, what its grants allow, and the banner
+/// that explains a refusal.
+pub(super) struct SshAuthorization {
+    pub(super) user_identity: EndpointId,
+    pub(super) policy: UserPolicy,
+    #[cfg_attr(
+        windows,
+        allow(dead_code, reason = "Windows SSH builds its own banner")
+    )]
+    pub(super) banner: Option<String>,
+}
+
+/// Resolve a mesh peer's user identity and the login policy its grants on
+/// `networks` (the networks it shares with this node) give it.
 pub(super) fn peer_policy(
     registry: &NetworkRegistry,
     authz: &SshAuthz,
     peer: EndpointId,
-) -> (EndpointId, Vec<SmolStr>, UserPolicy, Option<String>) {
+    networks: &[SmolStr],
+) -> SshAuthorization {
     let user = registry.device_user_map.resolve(&peer);
-    let networks = registry.authorization_networks(peer);
     let resolve = |network: &str, hostname: &str| {
         registry
             .resolve_peer_in_network(network, hostname)
             .map(|id| registry.device_user_map.resolve(&id))
     };
-    let policy = resolve_user_policy_with_hostnames(authz, &user, &networks, &resolve);
-    let banner = auth_banner(&policy, &user, &networks);
-    (user, networks, policy, banner)
+    let policy = resolve_user_policy_with_hostnames(authz, &user, networks, &resolve);
+    let banner = auth_banner(&policy, &user, networks);
+    SshAuthorization {
+        user_identity: user,
+        policy,
+        banner,
+    }
 }
 
 fn resolve_user_policy_with_hostnames(
