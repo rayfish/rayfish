@@ -5,10 +5,10 @@
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle as StdOwnedHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
 use anyhow::{Context, Result};
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, LocalFree};
+use windows_sys::Win32::Foundation::{GetLastError, HANDLE, LocalFree};
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
     CheckTokenMembership, CreateWellKnownSid, DuplicateToken, GetTokenInformation,
@@ -33,7 +33,7 @@ pub(crate) struct WindowsPeerIdentity {
 /// the pipe at `SECURITY_IDENTIFICATION`, so this token identifies the caller
 /// but cannot be used to act as them.
 pub(crate) struct ClientToken {
-    handle: StdOwnedHandle,
+    handle: OwnedHandle,
     sid: String,
 }
 
@@ -53,19 +53,20 @@ impl ClientToken {
     /// This process's own user as a named-pipe caller would appear, for tests.
     #[cfg(test)]
     pub(crate) fn current_user() -> Option<Self> {
-        let token = process_token(TOKEN_DUPLICATE | TOKEN_QUERY)?;
-        let sid = token_sid(token.0)?;
+        let owned = process_token(TOKEN_DUPLICATE | TOKEN_QUERY)?;
+        let token = owned.as_raw_handle();
+        let sid = token_sid(token)?;
         let mut duplicate = std::ptr::null_mut();
         // SAFETY: `token` is open with TOKEN_DUPLICATE and `duplicate` is a
         // writable out-pointer for the new handle.
-        if unsafe { DuplicateToken(token.0, SecurityIdentification, &mut duplicate) } == 0
+        if unsafe { DuplicateToken(token, SecurityIdentification, &mut duplicate) } == 0
             || duplicate.is_null()
         {
             return None;
         }
         // SAFETY: `DuplicateToken` succeeded, so `duplicate` is a handle
         // nothing else owns.
-        let handle = unsafe { StdOwnedHandle::from_raw_handle(duplicate) };
+        let handle = unsafe { OwnedHandle::from_raw_handle(duplicate) };
         Some(Self { handle, sid })
     }
 }
@@ -75,14 +76,6 @@ impl fmt::Debug for ClientToken {
         f.debug_struct("ClientToken")
             .field("sid", &self.sid)
             .finish_non_exhaustive()
-    }
-}
-
-struct OwnedHandle(HANDLE);
-
-impl Drop for OwnedHandle {
-    fn drop(&mut self) {
-        unsafe { CloseHandle(self.0) };
     }
 }
 
@@ -178,24 +171,28 @@ fn process_token(access: u32) -> Option<OwnedHandle> {
     {
         return None;
     }
-    Some(OwnedHandle(token))
+    // SAFETY: OpenProcessToken succeeded, so `token` is a handle nothing else owns.
+    Some(unsafe { OwnedHandle::from_raw_handle(token) })
 }
 
 pub fn current_user_sid() -> Option<String> {
-    process_token(TOKEN_QUERY).and_then(|token| token_sid(token.0))
+    process_token(TOKEN_QUERY).and_then(|token| token_sid(token.as_raw_handle()))
 }
 
 pub fn is_current_process_elevated_admin() -> bool {
-    let Some(token) = process_token(TOKEN_DUPLICATE) else {
+    let Some(owned) = process_token(TOKEN_DUPLICATE) else {
         return false;
     };
+    let token = owned.as_raw_handle();
     let mut impersonation = std::ptr::null_mut();
-    if unsafe { DuplicateToken(token.0, SecurityIdentification, &mut impersonation) } == 0
+    if unsafe { DuplicateToken(token, SecurityIdentification, &mut impersonation) } == 0
         || impersonation.is_null()
     {
         return false;
     }
-    token_is_admin(OwnedHandle(impersonation).0)
+    // SAFETY: DuplicateToken succeeded, so `impersonation` is ours alone.
+    let impersonation = unsafe { OwnedHandle::from_raw_handle(impersonation) };
+    token_is_admin(impersonation.as_raw_handle())
 }
 
 pub fn account_sid(account: &OsStr) -> Result<String> {
@@ -264,7 +261,7 @@ pub(crate) fn named_pipe_client_identity(pipe: HANDLE) -> Result<WindowsPeerIden
     );
     // SAFETY: `OpenThreadToken` succeeded, so `token` is a valid handle that
     // nothing else owns; the `OwnedHandle` closes it exactly once.
-    let token = unsafe { StdOwnedHandle::from_raw_handle(token) };
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
     let raw = token.as_raw_handle();
     let sid = token_sid(raw).context("named-pipe client token has no SID")?;
     Ok(WindowsPeerIdentity {
@@ -350,15 +347,16 @@ mod tests {
 
     #[test]
     fn process_token_can_be_duplicated_for_membership_checks() {
-        let token = process_token(TOKEN_DUPLICATE).expect("current process token");
+        let owned = process_token(TOKEN_DUPLICATE).expect("current process token");
+        let token = owned.as_raw_handle();
         let mut duplicate = std::ptr::null_mut();
         assert_ne!(
-            unsafe { DuplicateToken(token.0, SecurityIdentification, &mut duplicate) },
+            unsafe { DuplicateToken(token, SecurityIdentification, &mut duplicate) },
             0,
             "DuplicateToken failed with Win32 error {}",
             unsafe { GetLastError() }
         );
         assert!(!duplicate.is_null());
-        drop(OwnedHandle(duplicate));
+        drop(unsafe { OwnedHandle::from_raw_handle(duplicate) });
     }
 }

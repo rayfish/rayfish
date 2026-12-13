@@ -71,45 +71,31 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream as St
 use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use iroh::EndpointId;
 use pty_process::Size;
-#[cfg(test)]
-use russh::keys::Algorithm;
-#[cfg(test)]
-use russh::keys::PrivateKey;
 use russh::server::{Auth, ChannelOpenHandle, Config, Handle, Handler, Msg, Session};
 use russh::{Channel, ChannelId, ChannelOpenFailure, Sig};
-#[cfg(test)]
-use smol_str::SmolStr;
 use tokio::io::{AsyncRead, AsyncWrite};
-#[cfg(test)]
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-#[cfg(test)]
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{debug, info, warn};
 
 use crate::daemon::NetworkRegistry;
-#[cfg(test)]
-use authz::resolve_user_policy;
 pub use authz::{SshAuthz, new_authz};
-use authz::{UserPolicy, auth_banner, resolve_user_policy_with_hostnames};
-#[cfg(test)]
-use host_keys::{host_key_paths, parse_hostkey_paths, parse_sftp_subsystem};
+use authz::{UserPolicy, peer_policy};
 use host_keys::{load_host_key, sftp_subsystem_command};
 use login::{LoginInfo, resolve_login};
 use protocol::server_config;
-use session::{Exit, SessionSpec, run_pipe_session, run_pty_session, signal_number};
+use session::{
+    ChildProc, Exit, Origin, PtyReq, SessionSpec, run_pipe_session, run_pty_session, signal_number,
+};
 use session_env::env_accepted;
-#[cfg(test)]
-use session_env::{prepare_pts, tty_name};
 
 // The port a stock `ssh` client targets (`ssh user@host.ray`) and the internal
 // port the embedded server actually binds. Both live in `crate::forward` (the
@@ -120,8 +106,6 @@ use session_env::{prepare_pts, tty_name};
 // binds `SSH_LISTEN_PORT` and translates the port in the forwarding path instead
 // of an OS-firewall redirect. Re-exported here so the public path stays stable.
 pub(crate) use crate::forward::SSH_LISTEN_PORT;
-#[cfg(test)]
-use crate::forward::SSH_PORT;
 
 /// Reverse forwards (`ssh -R`, TCP and unix socket together) one connection
 /// may hold at once.
@@ -327,16 +311,7 @@ async fn handle_conn(stream: TcpStream, peer: SocketAddr, conn: ConnContext) {
             debug!(%src, "mesh SSH: connection from unknown mesh IP, dropping");
             return;
         };
-        let user_identity = registry.device_user_map.resolve(&peer_id);
-        let networks = registry.authorization_networks(peer_id);
-        let resolve = |network: &str, hostname: &str| {
-            registry
-                .resolve_peer_in_network(network, hostname)
-                .map(|id| registry.device_user_map.resolve(&id))
-        };
-        let policy =
-            resolve_user_policy_with_hostnames(&authz, &user_identity, &networks, &resolve);
-        let banner = auth_banner(&policy, &user_identity, &networks);
+        let (user_identity, _, policy, banner) = peer_policy(&registry, &authz, peer_id);
         let authorization = SshAuthorization {
             user_identity,
             policy,
@@ -431,39 +406,6 @@ async fn serve(config: Arc<Config>, stream: TcpStream, handler: SshHandler, grac
     }
 }
 
-/// Where a connection came from and where it landed, as the client sees it.
-/// Feeds `SSH_CONNECTION` / `SSH_CLIENT` and the origin `login(1)` records.
-#[derive(Clone, Copy)]
-struct Origin {
-    client: SocketAddr,
-    server: SocketAddr,
-}
-
-impl Origin {
-    /// The two variables every sshd sets, so a session can tell it is remote
-    /// and from where. Same field order as OpenSSH.
-    fn env(&self) -> [(String, String); 2] {
-        let (c, s) = (self.client, self.server);
-        [
-            (
-                "SSH_CONNECTION".to_string(),
-                format!("{} {} {} {}", c.ip(), c.port(), s.ip(), s.port()),
-            ),
-            (
-                "SSH_CLIENT".to_string(),
-                format!("{} {} {}", c.ip(), c.port(), s.port()),
-            ),
-        ]
-    }
-}
-
-/// A requested pseudo-terminal's initial geometry and terminal type.
-struct PtyReq {
-    term: String,
-    col: u16,
-    row: u16,
-}
-
 /// State for one session channel. A connection carries many of them: OpenSSH's
 /// `ControlMaster` (and every IDE or tool that multiplexes over one connection)
 /// opens a channel per command, several of them at a time. None of this can
@@ -491,46 +433,6 @@ struct ChannelState {
     /// Cancelled before sending our close, since russh does not call
     /// `channel_close` for an acknowledgement of a server-initiated close.
     finished: CancellationToken,
-}
-
-/// A handle for signalling the process behind a session channel. The pid is
-/// published by the session task once it has spawned, so a `signal` request
-/// that arrives first finds 0 and is dropped rather than hitting some unrelated
-/// process.
-#[derive(Clone)]
-struct ChildProc {
-    pid: Arc<AtomicU32>,
-    /// A PTY child is a session leader, so its pid is also its process group
-    /// and the signal goes to the whole foreground job, like a terminal's
-    /// ^C. A pipe child shares this daemon's group: signal the process alone.
-    process_group: bool,
-}
-
-impl ChildProc {
-    fn new(process_group: bool) -> Self {
-        Self {
-            pid: Arc::new(AtomicU32::new(0)),
-            process_group,
-        }
-    }
-
-    /// Send `sig` to the child, or do nothing if it has not started (or has
-    /// already been reaped, in which case the pid is cleared).
-    fn signal(&self, sig: i32) {
-        let pid = self.pid.load(Ordering::Relaxed);
-        if pid == 0 {
-            return;
-        }
-        let target = if self.process_group {
-            -(pid as i32)
-        } else {
-            pid as i32
-        };
-        // SAFETY: a plain kill(2); an already-exited pid fails with ESRCH.
-        unsafe {
-            libc::kill(target, sig);
-        }
-    }
 }
 
 /// Per-connection SSH handler. The peer's login policy is precomputed from its
@@ -984,15 +886,13 @@ impl Handler for SshHandler {
         port: u32,
         _session: &mut Session,
     ) -> Result<bool, Self::Error> {
-        match self.forwards.remove(&(address.to_string(), port)) {
-            Some(token) => {
-                token.cancel();
-                Ok(true)
-            }
-            // Not ours to cancel: say so instead of reporting a success the
-            // client would read as "the port is free now".
-            None => Ok(false),
-        }
+        // Not ours to cancel: say so instead of reporting a success the client
+        // would read as "the port is free now".
+        Ok(self
+            .forwards
+            .remove(&(address.to_string(), port))
+            .inspect(CancellationToken::cancel)
+            .is_some())
     }
 
     async fn streamlocal_forward(
@@ -1082,13 +982,11 @@ impl Handler for SshHandler {
         socket_path: &str,
         _session: &mut Session,
     ) -> Result<bool, Self::Error> {
-        match self.socket_forwards.remove(socket_path) {
-            Some(token) => {
-                token.cancel();
-                Ok(true)
-            }
-            None => Ok(false),
-        }
+        Ok(self
+            .socket_forwards
+            .remove(socket_path)
+            .inspect(CancellationToken::cancel)
+            .is_some())
     }
 
     async fn agent_request(

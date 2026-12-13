@@ -1,6 +1,6 @@
 //! Process setup shared by PTY and pipe SSH sessions.
 
-use std::ffi::{CStr, OsString};
+use std::ffi::OsString;
 use std::io::{Error, ErrorKind};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
@@ -11,8 +11,6 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 #[cfg(target_os = "linux")]
 use std::time::Duration;
-
-use anyhow::Result;
 
 use super::login::LoginInfo;
 #[cfg(target_os = "linux")]
@@ -226,7 +224,7 @@ fn is_executable(path: &Path) -> bool {
 /// the child only makes the raw set*id calls and checks they took effect.
 pub(super) fn drop_privs(
     info: &LoginInfo,
-) -> Result<impl FnMut() -> std::io::Result<()> + Send + Sync + 'static> {
+) -> impl FnMut() -> std::io::Result<()> + Send + Sync + 'static {
     let (uid, gid) = (info.uid, info.gid);
     let already_dropped =
         uid != 0 && unsafe { libc::geteuid() } == uid && unsafe { libc::getegid() } == gid;
@@ -235,7 +233,7 @@ pub(super) fn drop_privs(
     } else {
         info.groups.clone()
     };
-    Ok(move || {
+    move || {
         if already_dropped {
             return Ok(());
         }
@@ -260,54 +258,6 @@ pub(super) fn drop_privs(
             }
         }
         Ok(())
-    })
-}
-
-/// The user's group list (primary group included), as `initgroups` would set.
-pub(super) fn group_list(name: &CStr, gid: u32) -> Result<Vec<libc::gid_t>> {
-    // The kernel's NGROUPS_MAX on Linux; far beyond any real account.
-    const MAX_GROUPS: usize = 65_536;
-    let mut capacity = 64usize;
-    loop {
-        let mut count = capacity as libc::c_int;
-        #[cfg(target_os = "macos")]
-        let (result, mut groups) = {
-            let mut groups = vec![0 as libc::c_int; capacity];
-            // SAFETY: `groups` holds `count` entries and outlives the call.
-            let result = unsafe {
-                libc::getgrouplist(
-                    name.as_ptr(),
-                    gid as libc::c_int,
-                    groups.as_mut_ptr(),
-                    &mut count,
-                )
-            };
-            let groups: Vec<libc::gid_t> = groups.into_iter().map(|g| g as libc::gid_t).collect();
-            (result, groups)
-        };
-        #[cfg(not(target_os = "macos"))]
-        let (result, mut groups) = {
-            let mut groups = vec![0 as libc::gid_t; capacity];
-            // SAFETY: `groups` holds `count` entries and outlives the call.
-            let result =
-                unsafe { libc::getgrouplist(name.as_ptr(), gid, groups.as_mut_ptr(), &mut count) };
-            (result, groups)
-        };
-        if result >= 0 {
-            groups.truncate(count.max(0) as usize);
-            // macOS setgroups rejects more than NGROUPS_MAX (16) entries;
-            // initgroups truncates the same way. The primary group is first.
-            #[cfg(target_os = "macos")]
-            groups.truncate(16);
-            return Ok(groups);
-        }
-        drop(groups);
-        anyhow::ensure!(
-            capacity < MAX_GROUPS,
-            "user is in more than {MAX_GROUPS} groups"
-        );
-        // glibc reports the size it needs; other libcs only say "too small".
-        capacity = (count.max(0) as usize).max(capacity * 2).min(MAX_GROUPS);
     }
 }
 
@@ -342,8 +292,6 @@ pub(super) fn session_dir(home: &Path) -> &Path {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::CString;
-
     use super::*;
 
     #[test]
@@ -394,14 +342,5 @@ mod tests {
                 "echo hi",
             ]
         );
-    }
-
-    #[test]
-    fn group_list_includes_the_primary_group() {
-        let name = uzers::get_current_username().expect("test runs as a named user");
-        let name = CString::new(name.into_encoded_bytes()).expect("user names have no NUL");
-        let gid = uzers::get_current_gid();
-        let groups = group_list(&name, gid).expect("group lookup succeeds");
-        assert!(groups.contains(&gid));
     }
 }

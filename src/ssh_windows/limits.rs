@@ -6,6 +6,8 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tokio_util::task::TaskTracker;
 
+const MAX_LOGONS: usize = 8;
+
 #[derive(Clone)]
 pub(super) struct SshLimits {
     pub logons: Arc<Semaphore>,
@@ -15,7 +17,7 @@ pub(super) struct SshLimits {
 impl Default for SshLimits {
     fn default() -> Self {
         Self {
-            logons: Arc::new(Semaphore::new(super::MAX_LOGONS)),
+            logons: Arc::new(Semaphore::new(MAX_LOGONS)),
             sessions: Arc::new(Semaphore::new(64)),
         }
     }

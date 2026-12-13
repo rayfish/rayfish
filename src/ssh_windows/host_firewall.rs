@@ -27,7 +27,7 @@ pub(super) async fn ensure_listener_access(addrs: &[IpAddr]) -> Result<()> {
         .map(|addr| quote(&addr.to_string()))
         .collect::<Vec<_>>()
         .join(",");
-    let port = super::SSH_LISTEN_PORT;
+    let port = crate::forward::SSH_LISTEN_PORT;
     let script = format!(
         "$ErrorActionPreference='Stop'; \
          $name='Rayfish-Mesh-SSH'; \

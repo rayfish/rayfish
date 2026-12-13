@@ -1,6 +1,7 @@
 //! Hidden, bounded subprocess execution for Windows platform adapters.
 
 use std::ffi::OsStr;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
@@ -26,38 +27,33 @@ const WINDOWS_CREATION_FLAGS: u32 = CREATE_NO_WINDOW | CREATE_SUSPENDED;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 
-struct KillOnCloseJob(HANDLE);
-
-// Kernel handles may be transferred between threads; this wrapper owns the
-// handle and closes it exactly once.
-unsafe impl Send for KillOnCloseJob {}
+/// Closing the last job handle terminates the full assigned process tree.
+struct KillOnCloseJob(OwnedHandle);
 
 impl KillOnCloseJob {
     fn new() -> Result<Self> {
-        // SAFETY: null security/name creates an unnamed job; the returned handle
-        // is owned by this wrapper and closed in Drop.
+        // SAFETY: null security/name creates an unnamed job.
         let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if handle.is_null() {
             return Err(std::io::Error::last_os_error()).context("create Windows Job Object");
         }
+        // SAFETY: CreateJobObjectW succeeded, so the handle is ours alone.
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
         // SAFETY: the zeroed structure is a valid baseline and the API reads
         // exactly the size supplied below.
         let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         let configured = unsafe {
             SetInformationJobObject(
-                handle,
+                handle.as_raw_handle(),
                 JobObjectExtendedLimitInformation,
                 std::ptr::from_ref(&limits).cast(),
                 std::mem::size_of_val(&limits) as u32,
             )
         };
         if configured == 0 {
-            let error = std::io::Error::last_os_error();
-            unsafe {
-                CloseHandle(handle);
-            }
-            return Err(error).context("configure kill-on-close Windows Job Object");
+            return Err(std::io::Error::last_os_error())
+                .context("configure kill-on-close Windows Job Object");
         }
         Ok(Self(handle))
     }
@@ -67,20 +63,11 @@ impl KillOnCloseJob {
             .raw_handle()
             .context("Windows child has no process handle")? as HANDLE;
         // SAFETY: both handles are live for this call and ownership is retained.
-        if unsafe { AssignProcessToJobObject(self.0, process) } == 0 {
+        if unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), process) } == 0 {
             return Err(std::io::Error::last_os_error())
                 .context("assign Windows process to kill-on-close Job Object");
         }
         Ok(())
-    }
-}
-
-impl Drop for KillOnCloseJob {
-    fn drop(&mut self) {
-        // Closing the last job handle terminates the full assigned process tree.
-        unsafe {
-            CloseHandle(self.0);
-        }
     }
 }
 

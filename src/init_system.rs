@@ -218,10 +218,8 @@ impl InitSystem {
 
 /// Run a command, reporting a non-zero exit but not treating it as fatal.
 fn run(program: &str, args: &[&str]) {
-    match Command::new(program).args(args).status() {
-        Ok(status) if status.success() => {}
-        Ok(status) => eprintln!("warning: {program} {} exited with {status}", args.join(" ")),
-        Err(e) => eprintln!("warning: failed to run {program}: {e}"),
+    if let Err(e) = run_checked(program, args) {
+        eprintln!("warning: {e:#}");
     }
 }
 

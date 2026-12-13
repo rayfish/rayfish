@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, c_void};
 use std::io::Error as IoError;
 use std::mem::{size_of, size_of_val, zeroed};
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::abort;
 use std::ptr::{null, null_mut};
@@ -26,8 +26,8 @@ use tokio::time::{interval, timeout};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, GENERIC_READ, GENERIC_WRITE, GetLastError,
-    HANDLE, INVALID_HANDLE_VALUE, LUID, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LUID, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, GetTokenInformation, ImpersonateSelf, IsWellKnownSid,
@@ -49,11 +49,11 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::Pipes::DisconnectNamedPipe;
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
-    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
-    GetCurrentThread, GetExitCodeProcess, InitializeProcThreadAttributeList,
-    LPPROC_THREAD_ATTRIBUTE_LIST, OpenThreadToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentThread,
+    GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    OpenThreadToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+    PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
+    UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{LoadUserProfileW, PROFILEINFOW, UnloadUserProfile};
 
@@ -88,46 +88,6 @@ pub(super) struct SessionSpec {
     pub command: Option<String>,
     pub terminal: Option<TerminalSize>,
     pub env: Vec<(String, String)>,
-}
-
-struct OwnedHandle(HANDLE);
-
-// SAFETY: The wrapper owns a kernel handle. Its APIs permit cross-thread use;
-// ownership keeps CloseHandle from racing a borrowed handle operation.
-unsafe impl Send for OwnedHandle {}
-// SAFETY: Shared operations query kernel objects; mutation is synchronized by
-// the Windows APIs, and closing requires exclusive ownership of this wrapper.
-unsafe impl Sync for OwnedHandle {}
-
-impl Drop for OwnedHandle {
-    fn drop(&mut self) {
-        // SAFETY: This wrapper owns the live handle.
-        unsafe {
-            CloseHandle(self.0);
-        }
-    }
-}
-
-impl OwnedHandle {
-    fn duplicate(handle: HANDLE) -> Result<Self> {
-        let mut duplicate = null_mut();
-        // SAFETY: The source belongs to this process and the output is writable.
-        if unsafe {
-            DuplicateHandle(
-                GetCurrentProcess(),
-                handle,
-                GetCurrentProcess(),
-                &mut duplicate,
-                0,
-                0,
-                DUPLICATE_SAME_ACCESS,
-            )
-        } == 0
-        {
-            return Err(IoError::last_os_error()).context("duplicating an SSH pipe handle");
-        }
-        Ok(Self(duplicate))
-    }
 }
 
 struct PipePair {
@@ -174,13 +134,17 @@ async fn pipe(parent_reads: bool) -> Result<PipePair> {
         if child == INVALID_HANDLE_VALUE {
             return Err(IoError::last_os_error()).context("opening the child SSH I/O pipe");
         }
-        OwnedHandle(child)
+        // SAFETY: CreateFileW succeeded, so `child` is a handle nothing else owns.
+        unsafe { OwnedHandle::from_raw_handle(child) }
     };
     parent
         .connect()
         .await
         .context("connecting the private SSH I/O pipe")?;
-    let control = OwnedHandle::duplicate(parent.as_raw_handle() as HANDLE)?;
+    let control = parent
+        .as_handle()
+        .try_clone_to_owned()
+        .context("duplicating an SSH pipe handle")?;
     Ok(PipePair {
         parent,
         child,
@@ -264,7 +228,8 @@ impl ProfilePrivileges {
         {
             return Err(IoError::last_os_error()).context("opening SSH profile privileges");
         }
-        let token = OwnedHandle(token);
+        // SAFETY: OpenThreadToken succeeded, so `token` is a handle nothing else owns.
+        let token = unsafe { OwnedHandle::from_raw_handle(token) };
         for name in [SE_BACKUP_NAME, SE_RESTORE_NAME] {
             let mut luid = LUID::default();
             // SAFETY: Names are static, terminated Windows privilege names.
@@ -281,7 +246,14 @@ impl ProfilePrivileges {
             // SAFETY: The owned token and privilege structure are live. Even
             // success may report ERROR_NOT_ALL_ASSIGNED through GetLastError.
             let ok = unsafe {
-                AdjustTokenPrivileges(token.0, 0, &privileges, 0, null_mut(), null_mut())
+                AdjustTokenPrivileges(
+                    token.as_raw_handle(),
+                    0,
+                    &privileges,
+                    0,
+                    null_mut(),
+                    null_mut(),
+                )
             };
             // SAFETY: Read the immediately preceding API's thread-local error.
             let error = unsafe { GetLastError() };
@@ -471,9 +443,6 @@ struct PseudoConsole {
     output: OwnedHandle,
 }
 
-// SAFETY: A single owner performs console operations on the cleanup worker.
-unsafe impl Send for PseudoConsole {}
-
 impl PseudoConsole {
     fn finish(mut self) {
         // SAFETY: Output is drained concurrently. The session owns a duplicate
@@ -491,7 +460,7 @@ impl Drop for PseudoConsole {
             // SAFETY: On startup failure no drain task exists. Disconnecting
             // output first prevents ClosePseudoConsole from waiting forever.
             unsafe {
-                DisconnectNamedPipe(self.output.0);
+                DisconnectNamedPipe(self.output.as_raw_handle());
                 ClosePseudoConsole(self.handle);
             }
         }
@@ -505,10 +474,6 @@ struct Process {
     console: Option<PseudoConsole>,
     profile: Profile,
 }
-
-// SAFETY: Process/Job handles are thread-safe and ConPTY operations are serialized
-// by the single session owner. Profile unloading occurs on the cleanup worker.
-unsafe impl Send for Process {}
 
 impl Process {
     fn spawn(
@@ -543,14 +508,15 @@ impl Process {
             "Could not create the SSH process job: {}",
             IoError::last_os_error()
         );
-        let job = OwnedHandle(job);
+        // SAFETY: CreateJobObjectW succeeded, so `job` is a handle nothing else owns.
+        let job = unsafe { OwnedHandle::from_raw_handle(job) };
         // SAFETY: This POD limit structure accepts zero initialization.
         let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         // SAFETY: The job and correctly sized limit structure are live.
         if unsafe {
             SetInformationJobObject(
-                job.0,
+                job.as_raw_handle(),
                 JobObjectExtendedLimitInformation,
                 (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
                 u32::try_from(size_of_val(&limits))?,
@@ -560,11 +526,20 @@ impl Process {
             return Err(IoError::last_os_error()).context("configuring the SSH process job");
         }
         let console = if let Some(size) = spec.terminal {
-            let control = OwnedHandle::duplicate(controls[1].0)?;
+            let control = controls[1]
+                .try_clone()
+                .context("duplicating an SSH pipe handle")?;
             let mut handle = 0;
             // SAFETY: ConPTY receives synchronous child pipe ends and a writable handle.
-            let result =
-                unsafe { CreatePseudoConsole(size.coord()?, input.0, output.0, 0, &mut handle) };
+            let result = unsafe {
+                CreatePseudoConsole(
+                    size.coord()?,
+                    input.as_raw_handle(),
+                    output.as_raw_handle(),
+                    0,
+                    &mut handle,
+                )
+            };
             ensure!(
                 result >= 0,
                 "Could not create the SSH pseudoconsole (HRESULT {result:#x})."
@@ -578,9 +553,9 @@ impl Process {
         };
         let mut attributes = Attributes::new(1)?;
         let handles = [
-            input.0,
-            output.0,
-            error.as_ref().map_or(output.0, |handle| handle.0),
+            input.as_raw_handle(),
+            output.as_raw_handle(),
+            error.as_ref().unwrap_or(&output).as_raw_handle(),
         ];
         if let Some(console) = &console {
             attributes.update(
@@ -603,8 +578,8 @@ impl Process {
         // standard handles let the pseudoconsole provide its own console I/O.
         startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
         if console.is_none() {
-            startup.StartupInfo.hStdInput = input.0;
-            startup.StartupInfo.hStdOutput = output.0;
+            startup.StartupInfo.hStdInput = input.as_raw_handle();
+            startup.StartupInfo.hStdOutput = output.as_raw_handle();
             startup.StartupInfo.hStdError = handles[2];
         }
         let mut info = PROCESS_INFORMATION::default();
@@ -636,25 +611,30 @@ impl Process {
         {
             return Err(IoError::last_os_error()).context("creating the SSH user's process");
         }
-        let process = OwnedHandle(info.hProcess);
-        let thread = OwnedHandle(info.hThread);
+        // SAFETY: CreateProcessAsUserW succeeded, so both handles are ours alone.
+        let (process, thread) = unsafe {
+            (
+                OwnedHandle::from_raw_handle(info.hProcess),
+                OwnedHandle::from_raw_handle(info.hThread),
+            )
+        };
         // SAFETY: The child is suspended and has not executed user code.
-        if unsafe { AssignProcessToJobObject(job.0, process.0) } == 0 {
+        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) } == 0 {
             let failure = IoError::last_os_error();
             // SAFETY: This owns the suspended child; no user code has run.
             unsafe {
-                TerminateProcess(process.0, 1);
-                WaitForSingleObject(process.0, 5000);
+                TerminateProcess(process.as_raw_handle(), 1);
+                WaitForSingleObject(process.as_raw_handle(), 5000);
             }
             return Err(failure).context("assigning the SSH process to its job");
         }
         // SAFETY: The owned initial thread is suspended and now belongs to the job.
-        if unsafe { ResumeThread(thread.0) } == u32::MAX {
+        if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
             let error = IoError::last_os_error();
             // SAFETY: No child instruction has executed; this owns its job.
             unsafe {
-                TerminateJobObject(job.0, 1);
-                WaitForSingleObject(process.0, 5000);
+                TerminateJobObject(job.as_raw_handle(), 1);
+                WaitForSingleObject(process.as_raw_handle(), 5000);
             }
             return Err(error).context("starting the SSH user's process");
         }
@@ -669,12 +649,12 @@ impl Process {
 
     fn exit_code(&self) -> Result<Option<u32>> {
         // SAFETY: A zero-time wait queries the owned process without blocking.
-        match unsafe { WaitForSingleObject(self.handle.0, 0) } {
+        match unsafe { WaitForSingleObject(self.handle.as_raw_handle(), 0) } {
             WAIT_TIMEOUT => Ok(None),
             WAIT_OBJECT_0 => {
                 let mut code = 0;
                 // SAFETY: The process is signaled and code is writable.
-                if unsafe { GetExitCodeProcess(self.handle.0, &mut code) } == 0 {
+                if unsafe { GetExitCodeProcess(self.handle.as_raw_handle(), &mut code) } == 0 {
                     return Err(IoError::last_os_error())
                         .context("reading SSH process exit status");
                 }
@@ -699,7 +679,7 @@ impl Process {
     fn terminate(&self) {
         // SAFETY: This owns the job; terminating it includes all descendants.
         unsafe {
-            TerminateJobObject(self.job.0, 1);
+            TerminateJobObject(self.job.as_raw_handle(), 1);
         }
     }
 
@@ -721,7 +701,7 @@ impl Process {
             // has the size required for this information class.
             if unsafe {
                 QueryInformationJobObject(
-                    self.job.0,
+                    self.job.as_raw_handle(),
                     JobObjectBasicAccountingInformation,
                     (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
                     u32::try_from(size_of_val(&accounting))?,
@@ -812,7 +792,7 @@ fn disconnect(pipes: &[OwnedHandle]) {
         // SAFETY: These are duplicates of this session's named pipe server
         // ends. Disconnection intentionally releases pending I/O at shutdown.
         unsafe {
-            DisconnectNamedPipe(pipe.0);
+            DisconnectNamedPipe(pipe.as_raw_handle());
         }
     }
 }
@@ -869,7 +849,7 @@ pub(super) async fn run_session(
     // ClosePseudoConsole running on the cleanup worker.
     let shutdown_pipes = controls
         .iter()
-        .map(|pipe| OwnedHandle::duplicate(pipe.0))
+        .map(|pipe| pipe.try_clone().context("duplicating an SSH pipe handle"))
         .collect::<Result<Vec<_>>>()?;
     let creating_cancel = cancel.clone();
     let process = spawn_blocking(move || {
@@ -1026,10 +1006,16 @@ mod tests {
         } = pipe(true).await.unwrap();
         let mut flags = 0;
         // SAFETY: Both owned handles are live and flags is writable.
-        assert_ne!(unsafe { GetHandleInformation(child.0, &mut flags) }, 0);
+        assert_ne!(
+            unsafe { GetHandleInformation(child.as_raw_handle(), &mut flags) },
+            0
+        );
         assert_ne!(flags & HANDLE_FLAG_INHERIT, 0);
         // The shutdown duplicate must never reach a child process.
-        assert_ne!(unsafe { GetHandleInformation(control.0, &mut flags) }, 0);
+        assert_ne!(
+            unsafe { GetHandleInformation(control.as_raw_handle(), &mut flags) },
+            0
+        );
         assert_eq!(flags & HANDLE_FLAG_INHERIT, 0);
         let data = vec![0, 0xff, b'\r', b'\n', 0x80, 0, 7];
         let expected = data.clone();
@@ -1040,7 +1026,7 @@ mod tests {
             // and count is writable. The short write fits the pipe's buffer.
             let ok = unsafe {
                 WriteFile(
-                    handle.0,
+                    handle.as_raw_handle(),
                     data.as_ptr(),
                     u32::try_from(data.len()).unwrap(),
                     &mut count,

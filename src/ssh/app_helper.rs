@@ -45,7 +45,7 @@ use super::{
     serve, server_config,
 };
 #[cfg(target_os = "macos")]
-use super::{SshAuthz, auth_banner, load_host_key, resolve_user_policy_with_hostnames};
+use super::{SshAuthz, load_host_key, peer_policy};
 #[cfg(target_os = "macos")]
 use crate::daemon::NetworkRegistry;
 
@@ -264,15 +264,7 @@ fn grant_for(
         });
     }
     let peer = registry.peers.identity_for_ip(&source)?;
-    let user = registry.device_user_map.resolve(&peer);
-    let networks = registry.authorization_networks(peer);
-    let resolve = |network: &str, hostname: &str| {
-        registry
-            .resolve_peer_in_network(network, hostname)
-            .map(|id| registry.device_user_map.resolve(&id))
-    };
-    let policy = resolve_user_policy_with_hostnames(authz, &user, &networks, &resolve);
-    let banner = auth_banner(&policy, &user, &networks);
+    let (user, _, policy, banner) = peer_policy(registry, authz, peer);
     tracing::debug!(%client, peer = %user.fmt_short(), authorized = policy.authorized(),
         "macOS app SSH authorization");
     Some(Grant {

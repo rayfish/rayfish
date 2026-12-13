@@ -44,7 +44,7 @@ use tokio_util::task::TaskTracker;
 use tracing::{debug, warn};
 
 use crate::daemon::NetworkRegistry;
-use authz::{UserPolicy, resolve_user_policy_with_hostnames};
+use authz::{UserPolicy, peer_policy};
 use limits::{SessionTasks, SshLimits};
 use login::{LoginInfo, resolve_login};
 use process::{SessionSpec, TerminalSize, run_session};
@@ -57,7 +57,6 @@ const MAX_CONNECTIONS: usize = 128;
 const MAX_CONNECTIONS_PER_SOURCE: usize = 16;
 const MAX_CHANNELS: usize = 32;
 const MAX_FORWARDED: usize = 64;
-const MAX_LOGONS: usize = 8;
 const LOGIN_GRACE: Duration = Duration::from_secs(60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -145,15 +144,9 @@ async fn accept_connections(listener: TcpListener, context: ConnectionContext) {
                 let IpAddr::V6(ip) = source.ip() else { continue };
                 if ip == context.registry.transport.identity.local_ipv6() { continue; }
                 let Some(peer) = context.registry.peers.identity_for_ip(&ip) else { continue };
-                let networks = context.registry.authorization_networks(peer);
+                let (user, networks, policy, _) = peer_policy(&context.registry, &context.authz, peer);
                 if networks.is_empty() { continue; }
                 let Some(slot) = context.slots.claim(slots::Source::Peer(peer)) else { continue };
-                let user = context.registry.device_user_map.resolve(&peer);
-                let resolve = |network: &str, hostname: &str| {
-                    context.registry.resolve_peer_in_network(network, hostname)
-                        .map(|id| context.registry.device_user_map.resolve(&id))
-                };
-                let policy = resolve_user_policy_with_hostnames(&context.authz, &user, &networks, &resolve);
                 let config = Arc::clone(&context.config);
                 let handler = SshHandler::new(policy, user, context.limits.clone(), context.cancel.child_token());
                 connections.spawn(async move {
@@ -764,38 +757,6 @@ fn terminal_size(cols: u32, rows: u32) -> Option<TerminalSize> {
         .ok()
         .filter(|size| *size > 0 && *size <= i16::MAX as u16)?;
     Some(TerminalSize { cols, rows })
-}
-
-#[cfg(test)]
-async fn serve_test_connection(
-    stream: TcpStream,
-    allowed_user: &str,
-    authorized: bool,
-    cancel: CancellationToken,
-) -> Result<()> {
-    use russh::keys::{Algorithm, PrivateKey};
-    use std::sync::Once;
-    static LOGGING: Once = Once::new();
-    LOGGING.call_once(|| {
-        // Other tests may have installed the process logger already.
-        if tracing_subscriber::fmt()
-            .with_env_filter("rayfish::ssh=debug")
-            .with_test_writer()
-            .try_init()
-            .is_err()
-        {
-            debug!("SSH test logging is already configured");
-        }
-    });
-    let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
-        .context("generating test host key")?;
-    let mut policy = UserPolicy::default();
-    if authorized {
-        policy.add(&[allowed_user.to_owned()]);
-    }
-    let peer = iroh::SecretKey::from([7; 32]).public();
-    let handler = SshHandler::new(policy, peer, SshLimits::default(), cancel);
-    serve(Arc::new(server_config(key)), stream, handler).await
 }
 
 #[cfg(test)]

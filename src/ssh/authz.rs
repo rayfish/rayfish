@@ -7,6 +7,8 @@ use arc_swap::ArcSwap;
 use iroh::EndpointId;
 use smol_str::SmolStr;
 
+use crate::daemon::NetworkRegistry;
+
 pub type SshAuthz = Arc<ArcSwap<HashMap<String, Vec<crate::config::SshRule>>>>;
 
 pub fn new_authz() -> SshAuthz {
@@ -96,7 +98,27 @@ pub(super) fn resolve_user_policy(
     resolve_user_policy_with_hostnames(authz, user, networks, &|_, _| None)
 }
 
-pub(super) fn resolve_user_policy_with_hostnames(
+/// A mesh peer's user identity, the networks it shares with this node, the
+/// login policy its grants there give it, and the banner that explains a
+/// refusal.
+pub(super) fn peer_policy(
+    registry: &NetworkRegistry,
+    authz: &SshAuthz,
+    peer: EndpointId,
+) -> (EndpointId, Vec<SmolStr>, UserPolicy, Option<String>) {
+    let user = registry.device_user_map.resolve(&peer);
+    let networks = registry.authorization_networks(peer);
+    let resolve = |network: &str, hostname: &str| {
+        registry
+            .resolve_peer_in_network(network, hostname)
+            .map(|id| registry.device_user_map.resolve(&id))
+    };
+    let policy = resolve_user_policy_with_hostnames(authz, &user, &networks, &resolve);
+    let banner = auth_banner(&policy, &user, &networks);
+    (user, networks, policy, banner)
+}
+
+fn resolve_user_policy_with_hostnames(
     authz: &SshAuthz,
     user: &EndpointId,
     networks: &[SmolStr],

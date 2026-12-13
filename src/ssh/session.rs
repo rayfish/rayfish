@@ -4,10 +4,11 @@
 //! the caller has sent the process's exit status or signal.
 
 use std::future::Future;
+use std::net::SocketAddr;
 use std::os::fd::AsFd;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -23,7 +24,79 @@ use super::login::LoginInfo;
 use super::session_env::{
     drop_privs, login_env, login_program, prepare_pts, session_dir, shell_launch, tty_name,
 };
-use super::{ChildProc, Origin, PtyReq};
+
+/// Where a connection came from and where it landed, as the client sees it.
+/// Feeds `SSH_CONNECTION` / `SSH_CLIENT` and the origin `login(1)` records.
+#[derive(Clone, Copy)]
+pub(super) struct Origin {
+    pub(super) client: SocketAddr,
+    pub(super) server: SocketAddr,
+}
+
+impl Origin {
+    /// The two variables every sshd sets, so a session can tell it is remote
+    /// and from where. Same field order as OpenSSH.
+    pub(super) fn env(&self) -> [(String, String); 2] {
+        let (c, s) = (self.client, self.server);
+        [
+            (
+                "SSH_CONNECTION".to_string(),
+                format!("{} {} {} {}", c.ip(), c.port(), s.ip(), s.port()),
+            ),
+            (
+                "SSH_CLIENT".to_string(),
+                format!("{} {} {}", c.ip(), c.port(), s.port()),
+            ),
+        ]
+    }
+}
+
+/// A requested pseudo-terminal's initial geometry and terminal type.
+pub(super) struct PtyReq {
+    pub(super) term: String,
+    pub(super) col: u16,
+    pub(super) row: u16,
+}
+
+/// A handle for signalling the process behind a session channel. The pid is
+/// published by the session task once it has spawned, so a `signal` request
+/// that arrives first finds 0 and is dropped rather than hitting some unrelated
+/// process.
+#[derive(Clone)]
+pub(super) struct ChildProc {
+    pid: Arc<AtomicU32>,
+    /// A PTY child is a session leader, so its pid is also its process group
+    /// and the signal goes to the whole foreground job, like a terminal's
+    /// ^C. A pipe child shares this daemon's group: signal the process alone.
+    process_group: bool,
+}
+
+impl ChildProc {
+    pub(super) fn new(process_group: bool) -> Self {
+        Self {
+            pid: Arc::new(AtomicU32::new(0)),
+            process_group,
+        }
+    }
+
+    /// Send `sig` to the child, or do nothing if it has not started (or has
+    /// already been reaped, in which case the pid is cleared).
+    pub(super) fn signal(&self, sig: i32) {
+        let pid = self.pid.load(Ordering::Relaxed);
+        if pid == 0 {
+            return;
+        }
+        let target = if self.process_group {
+            -(pid as i32)
+        } else {
+            pid as i32
+        };
+        // SAFETY: a plain kill(2); an already-exited pid fails with ESRCH.
+        unsafe {
+            libc::kill(target, sig);
+        }
+    }
+}
 
 /// Everything a session runner needs beyond its SSH channel.
 pub(super) struct SessionSpec {
@@ -189,7 +262,7 @@ pub(super) async fn run_pty_session(
         cmd = unsafe { cmd.pre_exec(crate::rlimit::restore_nofile_limit) };
     }
     if drop_in_child {
-        let drop = drop_privs(&info)?;
+        let drop = drop_privs(&info);
         // SAFETY: drops supplementary groups, group, and user before exec.
         cmd = unsafe { cmd.pre_exec(drop) };
     }
@@ -262,7 +335,7 @@ pub(super) async fn run_pipe_session(
         cmd.pre_exec(crate::rlimit::restore_nofile_limit);
     }
     if launch.drop_in_child {
-        let drop = drop_privs(&info)?;
+        let drop = drop_privs(&info);
         // SAFETY: drops supplementary groups, group, and user before exec.
         unsafe {
             cmd.pre_exec(drop);

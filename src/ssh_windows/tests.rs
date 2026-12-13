@@ -19,6 +19,37 @@ use super::*;
 const DEADLINE: Duration = Duration::from_secs(30);
 const MAX_OUTPUT: usize = 128 * 1024;
 
+async fn serve_test_connection(
+    stream: TcpStream,
+    allowed_user: &str,
+    authorized: bool,
+    cancel: CancellationToken,
+) -> Result<()> {
+    use russh::keys::{Algorithm, PrivateKey};
+    use std::sync::Once;
+    static LOGGING: Once = Once::new();
+    LOGGING.call_once(|| {
+        // Other tests may have installed the process logger already.
+        if tracing_subscriber::fmt()
+            .with_env_filter("rayfish::ssh=debug")
+            .with_test_writer()
+            .try_init()
+            .is_err()
+        {
+            debug!("SSH test logging is already configured");
+        }
+    });
+    let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
+        .context("generating test host key")?;
+    let mut policy = UserPolicy::default();
+    if authorized {
+        policy.add(&[allowed_user.to_owned()]);
+    }
+    let peer = iroh::SecretKey::from([7; 32]).public();
+    let handler = SshHandler::new(policy, peer, SshLimits::default(), cancel);
+    serve(Arc::new(server_config(key)), stream, handler).await
+}
+
 struct AcceptTestHost {
     forwarded: Option<mpsc::Sender<Channel<ClientMsg>>>,
 }
