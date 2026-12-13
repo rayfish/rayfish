@@ -609,8 +609,12 @@ impl NetworkState {
     /// to [`Self::converged_hash`] and the other kept reading the snapshot's,
     /// which is our own re-encoding and need not equal what the publisher wrote.
     /// A member whose bytes differ then treats every poll as a change, forever.
+    ///
+    /// The network-key-signed pkarr record is the sole authority: `signed` is the
+    /// hash it commits to. Peer control messages (`MemberSync`, `BlobUpdated`) are
+    /// payload-free triggers, so no peer-supplied value is ever fetched or applied.
     pub(crate) fn needs_reconverge(&self, signed: blake3::Hash) -> bool {
-        crate::membership::trusted_reconverge_hash(self.converged_hash, signed).is_some()
+        self.converged_hash != Some(signed)
     }
 }
 
@@ -651,15 +655,15 @@ pub struct NetworkHandle {
 /// process and the handles for the currently-active networks. See the
 /// module-level docs for the two-lifecycle model.
 /// Handles for the packet-forwarding tasks a [`Daemon::attach_tun`] call
-/// spawns (the TUN writer and the `run_mesh` reader loop), plus a dedicated
+/// spawns (the TUN writer and the `MeshForwarder::run` reader loop), plus a dedicated
 /// cancellation token so the data plane can be stopped independently of a full
 /// daemon shutdown (used by [`Daemon::detach_tun`] / `ray-mobile`'s `down`).
 struct TunTasks {
-    /// Cancels the `run_mesh` reader loop without touching `shutdown_token`.
+    /// Cancels the `MeshForwarder::run` reader loop without touching `shutdown_token`.
     cancel: CancellationToken,
     /// The TUN writer task (`spawn_tun_writer`).
     writer: JoinHandle<()>,
-    /// The `run_mesh` reader loop task.
+    /// The `MeshForwarder::run` reader loop task.
     mesh: JoinHandle<()>,
     #[cfg(any(target_os = "android", target_os = "ios"))]
     idle_transport: JoinHandle<()>,
@@ -983,7 +987,7 @@ impl Daemon {
 
     /// Attach a packet interface to a headless [`DaemonState`] and start the data
     /// plane's forwarding tasks: the TUN writer (`spawn_tun_writer`) and the mesh
-    /// forwarding loop (`run_mesh`, reading `reader` and using the state's
+    /// forwarding loop (`MeshForwarder::run`, reading `reader` and using the state's
     /// peers/firewall/stats/resolver).
     ///
     /// A fresh `tun_tx`/`tun_rx` channel is created on every call: the new
@@ -1063,7 +1067,7 @@ impl Daemon {
         // Self-healing: if `attach_tun` is called twice without an intervening
         // `detach_tun`, stop the previous data plane before installing the new
         // one. `JoinHandle::drop` detaches rather than aborts, so without this
-        // the old writer + `run_mesh` loop would keep running forever on the old
+        // the old writer + `MeshForwarder::run` loop would keep running forever on the old
         // fds (a leak of two live mesh loops). On the normal detach->attach path
         // `detach_tun` already took the old tasks, so `replace` returns `None`.
         let new_tasks = TunTasks {
@@ -1128,7 +1132,7 @@ impl Daemon {
 
     /// Part of the embedding API (used by `ray-mobile`'s `down`): stop the
     /// packet-forwarding data plane started by [`attach_tun`] (the TUN writer and
-    /// the `run_mesh` reader loop) WITHOUT tearing down the control plane. The
+    /// the `MeshForwarder::run` reader loop) WITHOUT tearing down the control plane. The
     /// iroh endpoint and every network connection stay live, so the node remains
     /// reachable to peers and keeps receiving roster/blob updates; only local
     /// packet forwarding over the attached interface stops. Cancelling the loop's

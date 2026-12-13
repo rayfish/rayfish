@@ -75,7 +75,7 @@ pub async fn run_daemon(token: CancellationToken, stats: Arc<ForwardMetrics>) ->
     let daemon = build_daemon(token.clone(), stats, overrides).await?;
 
     // Attach the real OS TUN device: create it, record its name, and spawn the
-    // writer + `run_mesh` forwarding loop. On Android the packet interface is a
+    // writer + `MeshForwarder::run` forwarding loop. On Android the packet interface is a
     // `VpnService` fd attached later by `ray-mobile` via `attach_tun`, and on iOS
     // the NetworkExtension utun, so this is skipped there.
     #[cfg(not(embedded_tun))]
@@ -556,7 +556,7 @@ async fn build_daemon_inner(
     // Placeholder sender whose receiver is dropped immediately: no real channel
     // exists until `attach_tun` creates one and swaps it in. `attach_tun`
     // (desktop: once at boot; mobile: on each `up()`) recreates the channel, spawns
-    // the TUN writer + `run_mesh` forwarding loop, and stores the live sender here.
+    // the TUN writer + `MeshForwarder::run` forwarding loop, and stores the live sender here.
     let tun_tx = {
         let (placeholder_tx, _placeholder_rx) = mpsc::channel::<Bytes>(1);
         Arc::new(arc_swap::ArcSwap::from_pointee(placeholder_tx))

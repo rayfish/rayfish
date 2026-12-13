@@ -3,7 +3,7 @@
 //! This module (`mod.rs`) is the roster responder: it answers A, AAAA, PTR, and
 //! SOA queries for peer names. The resolver is reached via a magic IP
 //! (`MAGIC_DNS_V4` = 100.100.100.53) routed through the TUN, no host-level port
-//! 53 bind is made: `forward::run_mesh` intercepts UDP DNS packets destined for
+//! 53 bind is made: `forward::MeshForwarder::run` intercepts UDP DNS packets destined for
 //! the magic IP and hands them to [`resolver::Resolver`], which calls
 //! [`handle_query_with_short_names`] and forwards whatever it declines to the system upstreams.
 //!

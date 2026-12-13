@@ -102,7 +102,7 @@ impl TunRead for AndroidTunReader {
                 // read() == 0 on a stream fd means end-of-stream: the VpnService
                 // descriptor was revoked/closed. Per the `TunRead` contract this
                 // MUST be an error, never a perpetual `Ok(0)` (which would make
-                // `run_mesh` busy-spin at 100% CPU).
+                // `MeshForwarder::run` busy-spin at 100% CPU).
                 Ok(Ok(0)) => bail!("android tun fd reached EOF (revoked or closed)"),
                 Ok(Ok(n)) => {
                     // SAFETY: the kernel initialised exactly `n` spare bytes.

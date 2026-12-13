@@ -376,10 +376,10 @@ impl crate::tun::TunWrite for FakeTunWriter {
     }
 }
 
-/// In-memory TUN reader that never yields a packet, so `run_mesh` parks in
+/// In-memory TUN reader that never yields a packet, so `MeshForwarder::run` parks in
 /// its read and only exits when its task is cancelled/aborted. It carries an
 /// `Arc<()>` liveness token: the reader is owned solely by the spawned
-/// `run_mesh` future, so the token's strong count drops back to the caller's
+/// `MeshForwarder::run` future, so the token's strong count drops back to the caller's
 /// single reference the moment that task's future is dropped on abort. That
 /// makes "the old data plane was torn down" directly observable.
 struct FakeTunReader {
@@ -532,7 +532,7 @@ async fn attach_tun_is_self_healing_on_reattach_and_double_attach() {
     }
 
     // Poll until `token`'s strong count falls back to 1 (only this test
-    // holds it), i.e. the `run_mesh` task that owned the matching reader was
+    // holds it), i.e. the `MeshForwarder::run` task that owned the matching reader was
     // dropped. Bounded so a leak fails fast instead of hanging.
     async fn wait_for_reader_dropped(token: &Arc<()>) -> bool {
         for _ in 0..400 {
@@ -602,7 +602,7 @@ async fn attach_tun_is_self_healing_on_reattach_and_double_attach() {
     //    previous data plane (writer2's mesh loop + writer) must be aborted,
     //    not leaked. Observe both halves of "no two live data planes":
     //    - writer3 receives the packet (the cell now routes to writer3), and
-    //    - reader2's `run_mesh` task was dropped (`alive2` count back to 1),
+    //    - reader2's `MeshForwarder::run` task was dropped (`alive2` count back to 1),
     //      which without the self-healing guard would leak and stay at 2.
     let writer3 = FakeTunWriter::default();
     let sink3 = Arc::clone(&writer3.written);
