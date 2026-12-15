@@ -655,19 +655,23 @@ where
     result
 }
 
-/// Re-assigns our own IPv6 `/128` to the TUN. The address is set once at device
-/// creation, but Linux flushes an interface's global IPv6 addresses when the link
-/// goes down (`keep_addr_on_down` defaults to 0) and never restores them, while
-/// IPv4 addresses survive. Without this, a `down`/`up` cycle leaves the node with
-/// a working IPv4 overlay and a silently dead IPv6 one: it still routes `200::/7`
-/// into the TUN, but owns no address in it, so peers get no answer. Must run after
-/// [`set_link_up`]; idempotent (netlink `replace`), safe on every `up` cycle.
+/// Assign our IPv6 `/128` at creation and again on activation in case Linux
+/// flushed it on link-down. [`route_peer_range`] installs the peer route.
+///
+/// Without CONFIG_IPV6_MULTIPLE_TABLES, the automatic prefix route and the
+/// local host route share a table and the same /128. Replacing the address
+/// can then delete the local route, losing all replies including Magic DNS.
 #[cfg(target_os = "linux")]
 pub async fn ensure_ipv6_addr(tun_name: &str, v6: Ipv6Addr) -> Result<()> {
+    use rtnetlink::packet_route::address::{AddressAttribute, AddressFlags};
+
     with_tun_link(tun_name, async |handle, index| {
-        handle
-            .address()
-            .add(index, IpAddr::V6(v6), 128)
+        let mut request = handle.address().add(index, IpAddr::V6(v6), 128);
+        request
+            .message_mut()
+            .attributes
+            .push(AddressAttribute::Flags(AddressFlags::Noprefixroute));
+        request
             .replace()
             .execute()
             .await
@@ -1178,6 +1182,34 @@ impl TunWrite for TunWriter {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires root, /dev/net/tun, iproute2, and an isolated network namespace"]
+    async fn repeated_ipv6_assignment_keeps_only_the_local_host_route() {
+        let dev = tun_rs::DeviceBuilder::new()
+            .name("addr-test")
+            .mtu(super::MIN_TUN_MTU)
+            .offload(false)
+            .build_async()
+            .unwrap();
+        let name = dev.name().unwrap();
+        let addr = "206::123".parse().unwrap();
+        // Creation assigns the address before link-up, activation repeats it.
+        super::configure_linux_tun(&name, addr).await.unwrap();
+        super::ensure_ipv6_addr(&name, addr).await.unwrap();
+
+        let output = std::process::Command::new("ip")
+            .args(["-j", "-6", "route", "show", "table", "all", "exact"])
+            .arg(format!("{addr}/128"))
+            .args(["dev", &name])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let routes: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(routes.len(), 1, "{routes:?}");
+        assert_eq!(routes[0]["type"], "local", "{routes:?}");
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     #[ignore = "requires root, /dev/net/tun, iproute2, and an isolated network namespace"]
