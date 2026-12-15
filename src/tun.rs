@@ -1186,6 +1186,25 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires root, /dev/net/tun, iproute2, and an isolated network namespace"]
     async fn repeated_ipv6_assignment_keeps_only_the_local_host_route() {
+        #[track_caller]
+        fn assert_only_local_route(name: &str, addr: std::net::Ipv6Addr) {
+            let output = std::process::Command::new("ip")
+                .args(["-j", "-6", "route", "show", "table", "all", "exact"])
+                .arg(format!("{addr}/128"))
+                .args(["dev", name])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "ip -6 route failed ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let routes: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(routes.len(), 1, "{routes:?}");
+            assert_eq!(routes[0]["type"], "local", "{routes:?}");
+        }
+
         let dev = tun_rs::DeviceBuilder::new()
             .name("addr-test")
             .mtu(super::MIN_TUN_MTU)
@@ -1196,18 +1215,10 @@ mod tests {
         let addr = "206::123".parse().unwrap();
         // Creation assigns the address before link-up, activation repeats it.
         super::configure_linux_tun(&name, addr).await.unwrap();
-        super::ensure_ipv6_addr(&name, addr).await.unwrap();
+        assert_only_local_route(&name, addr);
 
-        let output = std::process::Command::new("ip")
-            .args(["-j", "-6", "route", "show", "table", "all", "exact"])
-            .arg(format!("{addr}/128"))
-            .args(["dev", &name])
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        let routes: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(routes.len(), 1, "{routes:?}");
-        assert_eq!(routes[0]["type"], "local", "{routes:?}");
+        super::ensure_ipv6_addr(&name, addr).await.unwrap();
+        assert_only_local_route(&name, addr);
     }
 
     #[cfg(target_os = "linux")]
