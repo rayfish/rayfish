@@ -1213,7 +1213,7 @@ mod tests {
             .unwrap();
         let name = dev.name().unwrap();
         let addr = "206::123".parse().unwrap();
-        // Creation assigns the address before link-up, activation repeats it.
+        // Assign the address at creation, then replace it on activation.
         super::configure_linux_tun(&name, addr).await.unwrap();
         assert_only_local_route(&name, addr);
 
