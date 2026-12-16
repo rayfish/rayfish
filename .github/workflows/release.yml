@@ -1,7 +1,7 @@
 name: Release
 
 # Continuous releases: pushing a tag like `v0.1.0` cuts a release with
-# Linux, macOS, Android, and Windows assets. Can also be run manually from the
+# Linux (binaries, .deb, .rpm), macOS, Android, and Windows assets. Can also be run manually from the
 # Actions tab.
 on:
   push:
@@ -171,6 +171,28 @@ jobs:
           files: |
             ${{ matrix.name }}
             ${{ matrix.name }}.sha256
+
+      # The .deb and .rpm wrap the static musl binary, so one package runs on
+      # every glibc, old RHEL and Debian included.
+      - name: Build Linux packages
+        if: contains(matrix.target, 'musl')
+        env:
+          RELEASE_TAG: ${{ needs.create-release.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          bash scripts/install-nfpm.sh
+          PATH="$HOME/.local/bin:$PATH" scripts/build-linux-packages.sh \
+            "target/$TARGET/release/ray" "$RELEASE_TAG" "${TARGET%%-*}" linux-packages
+
+      - name: Upload Linux packages
+        if: contains(matrix.target, 'musl')
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ needs.create-release.outputs.tag }}
+          make_latest: false
+          files: linux-packages/*
 
   macos-app:
     needs: create-release

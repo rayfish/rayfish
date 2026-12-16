@@ -31,6 +31,17 @@ const EXE_PLACEHOLDER: &str = "/usr/local/bin/ray";
 const SYSTEMD_UNIT: &str = "/etc/systemd/system/rayfish.service";
 const INITD_SCRIPT: &str = "/etc/init.d/rayfish";
 
+/// Where the .deb and .rpm install the binary.
+const PACKAGED_EXE: &str = "/usr/bin/ray";
+
+/// Where the .deb and .rpm install their systemd unit. The package manager
+/// owns this file, so `ray` never writes or deletes it. `/lib` covers Debian
+/// hosts that have not merged `/usr`.
+const PACKAGED_UNITS: [&str; 2] = [
+    "/usr/lib/systemd/system/rayfish.service",
+    "/lib/systemd/system/rayfish.service",
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::Display)]
 pub enum InitSystem {
     #[strum(to_string = "systemd")]
@@ -75,7 +86,7 @@ impl InitSystem {
     /// left behind by a previous install): teardown has to act on the file that
     /// is really there, not on the one the current init would have written.
     pub fn installed() -> Option<Self> {
-        if Path::new(SYSTEMD_UNIT).exists() {
+        if Path::new(SYSTEMD_UNIT).exists() || packaged_unit_exists() {
             return Some(Self::Systemd);
         }
         if Path::new(INITD_SCRIPT).exists() {
@@ -110,6 +121,13 @@ impl InitSystem {
     /// Write (or refresh) the service definition, pointing it at `exe`.
     /// Idempotent, so it is safe on every `ray up`.
     pub fn install_unit(self, exe: &str) -> Result<()> {
+        if self == Self::Systemd && defers_to_package(exe, packaged_unit_exists()) {
+            // The package's unit already runs this binary. A copy in /etc
+            // would shadow it and outlive the package when it is removed.
+            remove_if_present(Path::new(SYSTEMD_UNIT))?;
+            run("systemctl", &["daemon-reload"]);
+            return Ok(());
+        }
         let path = self.unit_path();
         std::fs::write(path, self.template().replace(EXE_PLACEHOLDER, exe))
             .with_context(|| format!("failed to write {}", path.display()))?;
@@ -123,6 +141,16 @@ impl InitSystem {
                 std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
                     .with_context(|| format!("failed to chmod {}", path.display()))?;
             }
+        }
+        Ok(())
+    }
+
+    /// Delete the service definition `ray` wrote, if there is one. A unit
+    /// installed by the .deb or .rpm stays: removing the package removes it.
+    pub fn remove_unit(self) -> Result<()> {
+        remove_if_present(self.unit_path())?;
+        if self == Self::Systemd {
+            run("systemctl", &["daemon-reload"]);
         }
         Ok(())
     }
@@ -216,6 +244,27 @@ impl InitSystem {
     }
 }
 
+/// Whether the .deb or .rpm installed a systemd unit on this host.
+pub fn packaged_unit_exists() -> bool {
+    PACKAGED_UNITS.iter().any(|path| Path::new(path).exists())
+}
+
+/// Whether `ray up` should leave the service definition to the package: only
+/// when the package's unit exists and points at the binary that is running.
+/// A `ray` installed elsewhere still gets its own unit in /etc.
+fn defers_to_package(exe: &str, packaged_unit: bool) -> bool {
+    packaged_unit && exe == PACKAGED_EXE
+}
+
+fn remove_if_present(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("failed to remove {}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Run a command, reporting a non-zero exit but not treating it as fatal.
 fn run(program: &str, args: &[&str]) {
     if let Err(e) = run_checked(program, args) {
@@ -274,6 +323,23 @@ mod tests {
                 init
             );
         }
+    }
+
+    #[test]
+    fn only_the_packaged_binary_defers_to_the_packaged_unit() {
+        assert!(defers_to_package("/usr/bin/ray", true));
+        assert!(!defers_to_package("/usr/bin/ray", false));
+        assert!(!defers_to_package("/usr/local/bin/ray", true));
+    }
+
+    #[test]
+    fn removing_a_missing_unit_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rayfish.service");
+        assert!(remove_if_present(&path).is_ok());
+        std::fs::write(&path, "").unwrap();
+        assert!(remove_if_present(&path).is_ok());
+        assert!(!path.exists());
     }
 
     #[test]

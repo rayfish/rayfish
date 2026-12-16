@@ -1,0 +1,31 @@
+# nfpm config for the .deb and .rpm. Build them with
+# scripts/build-linux-packages.sh, which stages the files named below.
+name: rayfish
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+version_schema: semver
+section: net
+priority: optional
+maintainer: Dario <dario@rayfish.xyz>
+vendor: Rayfish
+homepage: https://rayfish.xyz
+license: MPL-2.0
+description: |
+  P2P mesh VPN over iroh.
+  Connects machines by cryptographic identity, not IP address.
+
+contents:
+  - src: target/linux-package/ray
+    dst: /usr/bin/ray
+    file_info:
+      mode: 0755
+  - src: target/linux-package/rayfish.service
+    dst: /usr/lib/systemd/system/rayfish.service
+    file_info:
+      mode: 0644
+
+scripts:
+  postinstall: packaging/linux/postinstall.sh
+  preremove: packaging/linux/preremove.sh
+  postremove: packaging/linux/postremove.sh

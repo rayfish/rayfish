@@ -569,11 +569,13 @@ pub(crate) fn cmd_uninstall_service() -> Result<()> {
         match InitSystem::installed() {
             Some(init) => {
                 init.disable();
-                std::fs::remove_file(init.unit_path())?;
-                if init == InitSystem::Systemd {
-                    run_cmd("systemctl", &["daemon-reload"]);
-                }
+                init.remove_unit()?;
                 println!("Removed {} service.", init);
+                if init == InitSystem::Systemd && rayfish::init_system::packaged_unit_exists() {
+                    println!(
+                        "Its unit file belongs to the rayfish package; remove the package to delete it."
+                    );
+                }
             }
             None => println!("Service not installed."),
         }

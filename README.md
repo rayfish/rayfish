@@ -59,6 +59,17 @@ curl -fsSL https://rayfish.xyz/install.sh | sh
 sudo ray up
 ```
 
+Debian, Ubuntu, Fedora and RHEL can install a package instead:
+
+```bash
+# Debian, Ubuntu (use aarch64 on ARM)
+curl -fsSLO https://github.com/rayfish/rayfish/releases/latest/download/ray-linux-x86_64.deb
+sudo apt install ./ray-linux-x86_64.deb
+# Fedora, RHEL
+sudo dnf install https://github.com/rayfish/rayfish/releases/latest/download/ray-linux-x86_64.rpm
+sudo ray up
+```
+
 The script installs the CLI and background service on Linux and macOS. See the
 [installation guide](https://rayfish.xyz/docs/02-getting-started) for platform
 details, updates, and building from source. All binaries and checksums are on the
