@@ -38,14 +38,6 @@ uniffi::setup_scaffolding!();
 const START_TIMEOUT: Duration = Duration::from_secs(45);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn connection_issue_priority(issue: ConnectionIssue) -> u8 {
-    match issue {
-        ConnectionIssue::HighLatency => 1,
-        ConnectionIssue::PacketLoss => 2,
-        ConnectionIssue::SendQueue => 3,
-    }
-}
-
 #[derive(Debug, Error, uniffi::Error)]
 pub enum AppleError {
     #[error("node not started")]
@@ -80,7 +72,6 @@ pub struct NodeStatus {
     pub ssh: NodeSshStatus,
     pub services: NodeServiceStatus,
     pub exit_nodes: Vec<ExitNodeNetwork>,
-    pub connection_warning: Option<String>,
     pub file_auto_accept_peers: Vec<String>,
     pub inbound: NodeInboundStatus,
 }
@@ -270,6 +261,8 @@ pub struct Peer {
     pub state: String,
     pub latency_ms: Option<u32>,
     pub is_own_device: bool,
+    /// Short description of a connection quality problem, shown as a tooltip.
+    pub connection_issue: Option<String>,
 }
 
 #[derive(uniffi::Record)]
@@ -535,33 +528,6 @@ impl Node {
             quic_fq_codel: settings.quic_engine == QuicEngine::FqCodel,
         };
         let ipv6 = membership::derive_ipv6(&endpoint_id).to_string();
-        let connection_warning = networks
-            .iter()
-            .flat_map(|network| &network.peers)
-            .filter_map(|peer| {
-                peer.connection
-                    .as_ref()
-                    .and_then(|connection| connection.quality_issue)
-                    .map(|issue| {
-                        let name = peer
-                            .hostname
-                            .clone()
-                            .unwrap_or_else(|| peer.endpoint_id.fmt_short().to_string());
-                        let detail = match issue {
-                            ConnectionIssue::HighLatency => "has high latency",
-                            ConnectionIssue::PacketLoss => "is losing packets",
-                            ConnectionIssue::SendQueue => "cannot accept traffic fast enough",
-                        };
-                        (
-                            connection_issue_priority(issue),
-                            format!(
-                                "Connection to {name} {detail}. Rayfish traffic may be delayed."
-                            ),
-                        )
-                    })
-            })
-            .max_by_key(|(priority, _)| *priority)
-            .map(|(_, warning)| warning);
         let networks = networks
             .into_iter()
             .map(|network| {
@@ -593,9 +559,23 @@ impl Node {
                                 .unwrap_or_else(|| peer.state.to_string()),
                             latency_ms: peer
                                 .connection
+                                .as_ref()
                                 .and_then(|connection| connection.rtt_ms)
                                 .map(|latency| latency.round() as u32),
                             is_own_device: peer.is_own_device,
+                            connection_issue: peer
+                                .connection
+                                .and_then(|connection| connection.quality_issue)
+                                .map(|issue| {
+                                    match issue {
+                                        ConnectionIssue::HighLatency => "High latency",
+                                        ConnectionIssue::PacketLoss => "Losing packets",
+                                        ConnectionIssue::SendQueue => {
+                                            "Cannot accept traffic fast enough"
+                                        }
+                                    }
+                                    .to_string()
+                                }),
                         })
                         .collect(),
                     pending_suggestions,
@@ -624,7 +604,6 @@ impl Node {
             ssh,
             services,
             exit_nodes,
-            connection_warning,
             file_auto_accept_peers: settings
                 .file_auto_accept_peers
                 .iter()

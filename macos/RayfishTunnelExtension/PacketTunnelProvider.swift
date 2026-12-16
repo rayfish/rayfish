@@ -456,7 +456,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                             state: peer.state,
                             latencyMs: peer.latencyMs,
                             isOwnDevice: peer.isOwnDevice,
-                            identity: peer.identity
+                            identity: peer.identity,
+                            connectionIssue: peer.connectionIssue
                         )
                     },
                     pendingSuggestions: Int(network.pendingSuggestions),
@@ -489,7 +490,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             sshEnabled: status.ssh.enabled,
             sshRules: status.ssh.rules.map { ProviderSSHRule(network: $0.network, peer: $0.peer, users: $0.users) },
             fileAutoAcceptPeers: status.fileAutoAcceptPeers,
-            connectionWarning: status.connectionWarning,
             quicFqCodel: status.services.quicFqCodel,
             inboundPolicy: providerPolicy(status.inbound.policy),
             blocked: status.inbound.blocked,

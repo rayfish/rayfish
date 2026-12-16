@@ -2603,20 +2603,18 @@ public struct NodeStatus {
     public var ssh: NodeSshStatus
     public var services: NodeServiceStatus
     public var exitNodes: [ExitNodeNetwork]
-    public var connectionWarning: String?
     public var fileAutoAcceptPeers: [String]
     public var inbound: NodeInboundStatus
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(mesh: NodeMeshStatus, requests: NodeRequestStatus, files: [IncomingFile], ssh: NodeSshStatus, services: NodeServiceStatus, exitNodes: [ExitNodeNetwork], connectionWarning: String?, fileAutoAcceptPeers: [String], inbound: NodeInboundStatus) {
+    public init(mesh: NodeMeshStatus, requests: NodeRequestStatus, files: [IncomingFile], ssh: NodeSshStatus, services: NodeServiceStatus, exitNodes: [ExitNodeNetwork], fileAutoAcceptPeers: [String], inbound: NodeInboundStatus) {
         self.mesh = mesh
         self.requests = requests
         self.files = files
         self.ssh = ssh
         self.services = services
         self.exitNodes = exitNodes
-        self.connectionWarning = connectionWarning
         self.fileAutoAcceptPeers = fileAutoAcceptPeers
         self.inbound = inbound
     }
@@ -2647,9 +2645,6 @@ extension NodeStatus: Equatable, Hashable {
         if lhs.exitNodes != rhs.exitNodes {
             return false
         }
-        if lhs.connectionWarning != rhs.connectionWarning {
-            return false
-        }
         if lhs.fileAutoAcceptPeers != rhs.fileAutoAcceptPeers {
             return false
         }
@@ -2666,7 +2661,6 @@ extension NodeStatus: Equatable, Hashable {
         hasher.combine(ssh)
         hasher.combine(services)
         hasher.combine(exitNodes)
-        hasher.combine(connectionWarning)
         hasher.combine(fileAutoAcceptPeers)
         hasher.combine(inbound)
     }
@@ -2687,7 +2681,6 @@ public struct FfiConverterTypeNodeStatus: FfiConverterRustBuffer {
                 ssh: FfiConverterTypeNodeSshStatus.read(from: &buf),
                 services: FfiConverterTypeNodeServiceStatus.read(from: &buf),
                 exitNodes: FfiConverterSequenceTypeExitNodeNetwork.read(from: &buf),
-                connectionWarning: FfiConverterOptionString.read(from: &buf),
                 fileAutoAcceptPeers: FfiConverterSequenceString.read(from: &buf),
                 inbound: FfiConverterTypeNodeInboundStatus.read(from: &buf)
         )
@@ -2700,7 +2693,6 @@ public struct FfiConverterTypeNodeStatus: FfiConverterRustBuffer {
         FfiConverterTypeNodeSshStatus.write(value.ssh, into: &buf)
         FfiConverterTypeNodeServiceStatus.write(value.services, into: &buf)
         FfiConverterSequenceTypeExitNodeNetwork.write(value.exitNodes, into: &buf)
-        FfiConverterOptionString.write(value.connectionWarning, into: &buf)
         FfiConverterSequenceString.write(value.fileAutoAcceptPeers, into: &buf)
         FfiConverterTypeNodeInboundStatus.write(value.inbound, into: &buf)
     }
@@ -2729,16 +2721,24 @@ public struct Peer {
     public var state: String
     public var latencyMs: UInt32?
     public var isOwnDevice: Bool
+    /**
+     * Short description of a connection quality problem, shown as a tooltip.
+     */
+    public var connectionIssue: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(identity: String, hostname: String, ipv6: String, state: String, latencyMs: UInt32?, isOwnDevice: Bool) {
+    public init(identity: String, hostname: String, ipv6: String, state: String, latencyMs: UInt32?, isOwnDevice: Bool,
+        /**
+         * Short description of a connection quality problem, shown as a tooltip.
+         */connectionIssue: String?) {
         self.identity = identity
         self.hostname = hostname
         self.ipv6 = ipv6
         self.state = state
         self.latencyMs = latencyMs
         self.isOwnDevice = isOwnDevice
+        self.connectionIssue = connectionIssue
     }
 }
 
@@ -2767,6 +2767,9 @@ extension Peer: Equatable, Hashable {
         if lhs.isOwnDevice != rhs.isOwnDevice {
             return false
         }
+        if lhs.connectionIssue != rhs.connectionIssue {
+            return false
+        }
         return true
     }
 
@@ -2777,6 +2780,7 @@ extension Peer: Equatable, Hashable {
         hasher.combine(state)
         hasher.combine(latencyMs)
         hasher.combine(isOwnDevice)
+        hasher.combine(connectionIssue)
     }
 }
 
@@ -2794,7 +2798,8 @@ public struct FfiConverterTypePeer: FfiConverterRustBuffer {
                 ipv6: FfiConverterString.read(from: &buf),
                 state: FfiConverterString.read(from: &buf),
                 latencyMs: FfiConverterOptionUInt32.read(from: &buf),
-                isOwnDevice: FfiConverterBool.read(from: &buf)
+                isOwnDevice: FfiConverterBool.read(from: &buf),
+                connectionIssue: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -2805,6 +2810,7 @@ public struct FfiConverterTypePeer: FfiConverterRustBuffer {
         FfiConverterString.write(value.state, into: &buf)
         FfiConverterOptionUInt32.write(value.latencyMs, into: &buf)
         FfiConverterBool.write(value.isOwnDevice, into: &buf)
+        FfiConverterOptionString.write(value.connectionIssue, into: &buf)
     }
 }
 

@@ -151,9 +151,6 @@ private struct ContentView: View {
                     header
                     if let status = controller.status {
                         StatusStrip(controller: controller, status: status)
-                        if let warning = status.connectionWarning {
-                            BannerRow(icon: "wifi.exclamationmark", text: warning, color: RayfishTheme.amber)
-                        }
                     }
                     if let activity = controller.activity {
                         HStack(spacing: 10) {

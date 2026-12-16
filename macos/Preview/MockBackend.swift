@@ -468,7 +468,8 @@ final class MockBackend: TunnelBackend {
                             state: "relay",
                             latencyMs: 38,
                             isOwnDevice: false,
-                            identity: "buildlnx98a41200ffee11"
+                            identity: "buildlnx98a41200ffee11",
+                            connectionIssue: "High latency"
                         ),
                         ProviderPeer(
                             hostname: "iphone",
@@ -536,7 +537,6 @@ final class MockBackend: TunnelBackend {
                 ProviderSSHRule(network: "home-lab", peer: "nas-box", users: ["admin"])
             ],
             fileAutoAcceptPeers: ["nas-box"],
-            connectionWarning: nil,
             quicFqCodel: true,
             inboundPolicy: .known,
             blocked: [],

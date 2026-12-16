@@ -131,7 +131,6 @@ struct ProviderStatus: Codable, Equatable {
     var sshEnabled: Bool? = nil
     var sshRules: [ProviderSSHRule]? = nil
     var fileAutoAcceptPeers: [String]? = nil
-    var connectionWarning: String? = nil
     var quicFqCodel: Bool? = nil
     var inboundPolicy: ProviderInboundPolicy? = nil
     var blocked: [String]? = nil
@@ -256,6 +255,7 @@ struct ProviderPeer: Codable, Equatable, Identifiable {
     var latencyMs: UInt32?
     var isOwnDevice: Bool
     var identity: String? = nil
+    var connectionIssue: String? = nil
 
     var id: String { ipv6 }
 

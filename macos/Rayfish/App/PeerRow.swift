@@ -28,11 +28,17 @@ struct PeerRow: View {
         peer.state == "direct" ? RayfishTheme.green : peer.state == "relay" ? RayfishTheme.amber : RayfishTheme.faint
     }
 
+    private var hostnameColor: Color {
+        if isHovered && !domains.isEmpty { return RayfishTheme.rose }
+        return peer.connectionIssue == nil ? RayfishTheme.ink : RayfishTheme.amber
+    }
+
     var body: some View {
         HStack(spacing: 12) {
             Circle().fill(color).frame(width: 7, height: 7)
             Text(peer.hostname)
-                .foregroundColor(isHovered && !domains.isEmpty ? RayfishTheme.rose : RayfishTheme.ink)
+                .foregroundColor(hostnameColor)
+                .help(peer.connectionIssue ?? "")
                 .lineLimit(1)
                 .frame(minWidth: 120, alignment: .leading)
             if peer.isOwnDevice {
