@@ -4,6 +4,26 @@ All notable changes to Rayfish are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.22] - 2026-12-16
+
+### Added
+
+- Linux: `.deb` and `.rpm` packages for x86_64 and aarch64 on every release. They install `ray` to `/usr/bin` with its systemd unit; upgrading restarts a running daemon, and removing the package stops it.
+- macOS app: a coordinator can right-click a peer and choose "Make coordinator..." to grant it the network key.
+- `ray v4-bridge` shows which ports the IPv4 listener bridge carries and the host IPv4 address bridged connections come from, so a service can allowlist it. `--json` gives the same for scripts.
+
+### Changed
+
+- `ray firewall pending` names the machine each suggested rule applies to, and says what traffic it covers (`all traffic`, `tcp 22`) instead of bare protocol and port columns.
+
+### Fixed
+
+- Space out retries after failed peer handshakes and keep using connected networks when another network times out.
+
+### Performance
+
+- iOS: eliminate excessive idle wakeups and battery drain in the VPN tunnel extension caused by Sentry's background frame and watchdog tracking.
+
 ## [0.5.21] - 2026-12-06
 
 ### Changed
@@ -3480,6 +3500,7 @@ First public release.
 - **Optional transports / export**: `--features tor` (Tor transport) and
   `--features otel` (OTLP span export).
 
+[0.5.22]: https://github.com/rayfish/rayfish/releases/tag/v0.5.22
 [0.5.21]: https://github.com/rayfish/rayfish/releases/tag/v0.5.21
 [0.5.20]: https://github.com/rayfish/rayfish/releases/tag/v0.5.20
 [0.5.19]: https://github.com/rayfish/rayfish/releases/tag/v0.5.19
