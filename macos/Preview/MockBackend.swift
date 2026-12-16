@@ -116,6 +116,10 @@ final class MockBackend: TunnelBackend {
             nextInviteNumber += 1
             inviteCode = "rayfish-preview-invite-\(network)-\(number)"
 
+        case .adminAdd:
+            _ = try required(request.network, "A network name is required.")
+            _ = try required(request.peer, "A peer is required.")
+
         case .leave:
             let network = try required(request.name, "A network name is required.")
             status.networks.removeAll { $0.name == network }

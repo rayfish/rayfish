@@ -518,6 +518,12 @@ public protocol NodeProtocol: AnyObject, Sendable {
      */
     func activate() throws
 
+    /**
+     * Grant the network key to a member, making it a co-coordinator. Queues
+     * when the member is offline.
+     */
+    func adminAdd(network: String, peer: String) throws
+
     func approveConnection(id: String) throws
 
     /**
@@ -731,6 +737,18 @@ open func acceptRequest(network: String, id: String)throws   {try rustCallWithEr
      */
 open func activate()throws   {try rustCallWithError(FfiConverterTypeAppleError_lift) {
     uniffi_ray_apple_fn_method_node_activate(self.uniffiClonePointer(),$0
+    )
+}
+}
+
+    /**
+     * Grant the network key to a member, making it a co-coordinator. Queues
+     * when the member is offline.
+     */
+open func adminAdd(network: String, peer: String)throws   {try rustCallWithError(FfiConverterTypeAppleError_lift) {
+    uniffi_ray_apple_fn_method_node_admin_add(self.uniffiClonePointer(),
+        FfiConverterString.lower(network),
+        FfiConverterString.lower(peer),$0
     )
 }
 }
@@ -3706,6 +3724,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ray_apple_checksum_method_node_activate() != 44063) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_ray_apple_checksum_method_node_admin_add() != 13194) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ray_apple_checksum_method_node_approve_connection() != 5866) {

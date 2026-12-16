@@ -41,6 +41,7 @@ struct ProviderRequest: Codable {
         case renameNetworkGroup
         case deleteNetworkGroup
         case setNetworkGroup
+        case adminAdd
     }
 
     var action: Action

@@ -5,6 +5,7 @@ struct PeerRow: View {
     let domains: [String]
     let copyText: (String, String) -> Void
     var onAddFirewallRule: (() -> Void)? = nil
+    var onMakeCoordinator: (() -> Void)? = nil
     @State private var isHovered: Bool
 
     init(
@@ -12,12 +13,14 @@ struct PeerRow: View {
         domains: [String],
         copyText: @escaping (String, String) -> Void,
         onAddFirewallRule: (() -> Void)? = nil,
+        onMakeCoordinator: (() -> Void)? = nil,
         isHovered: Bool = false
     ) {
         self.peer = peer
         self.domains = domains
         self.copyText = copyText
         self.onAddFirewallRule = onAddFirewallRule
+        self.onMakeCoordinator = onMakeCoordinator
         _isHovered = State(initialValue: isHovered)
     }
 
@@ -106,6 +109,10 @@ struct PeerRow: View {
                 Button("Add firewall rule for \(peer.hostname.isEmpty ? peer.ipv6 : peer.hostname)...") {
                     onAddFirewallRule()
                 }
+            }
+            if let onMakeCoordinator {
+                Divider()
+                Button("Make coordinator...", action: onMakeCoordinator)
             }
         }
     }

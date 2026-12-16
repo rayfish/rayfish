@@ -1025,6 +1025,14 @@ impl Node {
         self.run(|s| async move { s.leave_network(&network).await })
     }
 
+    /// Grant the network key to a member, making it a co-coordinator. Queues
+    /// when the member is offline.
+    pub fn admin_add(&self, network: String, peer: String) -> Result<(), AppleError> {
+        let state = self.state()?;
+        let response = self.runtime.block_on(state.admin_add(&network, &peer));
+        expect_ok(response, "admin grant")
+    }
+
     pub fn set_hostname(&self, network: String, hostname: String) -> Result<(), AppleError> {
         self.run(|s| async move { s.set_hostname(&network, &hostname).await })
     }

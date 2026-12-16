@@ -2282,6 +2282,11 @@ impl Daemon {
     pub async fn leave_network(&self, name: &str) -> OpResult<Done> {
         self.registry.leave_network(name).await
     }
+
+    /// Grant `network`'s key to `peer`, making it a co-coordinator.
+    pub async fn admin_add(&self, network: &str, peer: &str) -> IpcMessage {
+        self.registry.admin_add(network, peer).await
+    }
 }
 
 /// Required setup failures close the forwarding gate before rollback begins.

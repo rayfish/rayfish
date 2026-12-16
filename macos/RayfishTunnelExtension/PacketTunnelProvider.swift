@@ -397,6 +397,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 throw ProviderError.missingNetworkName
             }
             try node.setNetworkGroup(network: network, group: request.group)
+        case .adminAdd:
+            guard let network = request.network, !network.isEmpty, let peer = request.peer, !peer.isEmpty else {
+                throw ProviderError.missingNetworkName
+            }
+            try node.adminAdd(network: network, peer: peer)
         }
         if firewall == nil {
             firewall = try? providerFirewall(node.firewallShow())

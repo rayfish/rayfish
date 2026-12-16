@@ -286,6 +286,11 @@ void uniffi_ray_apple_fn_method_node_accept_request(void*_Nonnull ptr, RustBuffe
 void uniffi_ray_apple_fn_method_node_activate(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_FN_METHOD_NODE_ADMIN_ADD
+#define UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_FN_METHOD_NODE_ADMIN_ADD
+void uniffi_ray_apple_fn_method_node_admin_add(void*_Nonnull ptr, RustBuffer network, RustBuffer peer, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_FN_METHOD_NODE_APPROVE_CONNECTION
 #define UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_FN_METHOD_NODE_APPROVE_CONNECTION
 void uniffi_ray_apple_fn_method_node_approve_connection(void*_Nonnull ptr, RustBuffer id, RustCallStatus *_Nonnull out_status
@@ -792,6 +797,12 @@ uint16_t uniffi_ray_apple_checksum_method_node_accept_request(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_CHECKSUM_METHOD_NODE_ACTIVATE
 #define UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_CHECKSUM_METHOD_NODE_ACTIVATE
 uint16_t uniffi_ray_apple_checksum_method_node_activate(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_CHECKSUM_METHOD_NODE_ADMIN_ADD
+#define UNIFFI_FFIDEF_UNIFFI_RAY_APPLE_CHECKSUM_METHOD_NODE_ADMIN_ADD
+uint16_t uniffi_ray_apple_checksum_method_node_admin_add(void
 
 );
 #endif

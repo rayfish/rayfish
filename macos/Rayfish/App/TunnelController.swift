@@ -405,6 +405,13 @@ final class TunnelController: ObservableObject {
         _ = await perform(ProviderRequest(action: .leave, name: network))
     }
 
+    func makeCoordinator(network: String, peer: String, label: String) async {
+        _ = await perform(
+            ProviderRequest(action: .adminAdd, peer: peer, network: network),
+            toast: "Made \(label) a coordinator of \(network)"
+        )
+    }
+
     func setHostname(network: String, hostname: String) async {
         _ = await perform(ProviderRequest(action: .setHostname, name: network, hostname: hostname))
     }

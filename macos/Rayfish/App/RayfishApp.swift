@@ -503,6 +503,13 @@ private enum GroupEditRequest: Identifiable {
     }
 }
 
+private struct CoordinatorGrant: Identifiable {
+    let network: String
+    let peer: String
+    let label: String
+    var id: String { "\(network)/\(peer)" }
+}
+
 private struct GroupTarget: Identifiable {
     let name: String
     var id: String { name }
@@ -521,6 +528,7 @@ private struct NetworksView: View {
     @State private var assigningGroup: GroupTarget?
     @State private var movingToNewGroup: ProviderNetwork?
     @State private var deletingGroup: GroupTarget?
+    @State private var grantingCoordinator: CoordinatorGrant?
     @State private var searchQuery = ""
     @State private var collapsedNetworks: Set<String> = []
     @State private var collapsedGroups: Set<String> = []
@@ -626,6 +634,17 @@ private struct NetworksView: View {
                 leavingNetwork = nil
             }
         } message: { Text("This Mac will lose access to the network until it joins again.") }
+        .confirmationDialog("Make \(grantingCoordinator?.label ?? "peer") a coordinator?",
+                            isPresented: Binding(get: { grantingCoordinator != nil }, set: { if !$0 { grantingCoordinator = nil } })) {
+            Button("Make coordinator") {
+                if let grant = grantingCoordinator {
+                    Task { await controller.makeCoordinator(network: grant.network, peer: grant.peer, label: grant.label) }
+                }
+                grantingCoordinator = nil
+            }
+        } message: {
+            Text("It gets the network key for \(grantingCoordinator?.network ?? "this network"): it can publish the member list and suggest firewall rules, like this Mac. It cannot be revoked. An offline peer gets it when it next connects.")
+        }
         .confirmationDialog("Delete \"\(deletingGroup?.name ?? "group")\"?",
                             isPresented: Binding(get: { deletingGroup != nil }, set: { if !$0 { deletingGroup = nil } })) {
             Button("Delete group", role: .destructive) {
@@ -863,6 +882,13 @@ private struct NetworksView: View {
                     peer: peer.identity ?? peer.ipv6,
                     lockNetwork: true
                 )
+            },
+            makeCoordinator: { peer in
+                grantingCoordinator = CoordinatorGrant(
+                    network: net.name,
+                    peer: peer.identity ?? peer.ipv6,
+                    label: peer.hostname.isEmpty ? peer.ipv6 : peer.hostname
+                )
             }
         )
         if hasGroups {
@@ -1016,6 +1042,7 @@ private struct NetworkCard: View {
     let moveToNewGroup: () -> Void
     let copyText: (String, String) -> Void
     let addPeerFirewallRule: (ProviderPeer) -> Void
+    let makeCoordinator: (ProviderPeer) -> Void
     @State private var domainHovered = false
 
     private var myDomain: String { "\(network.hostname).\(network.name).ray" }
@@ -1166,7 +1193,8 @@ private struct NetworkCard: View {
                             peer: peer,
                             domains: peer.hostname.isEmpty ? [] : [peer.domain(in: network.name)],
                             copyText: copyText,
-                            onAddFirewallRule: peer.isOwnDevice ? nil : { addPeerFirewallRule(peer) }
+                            onAddFirewallRule: peer.isOwnDevice ? nil : { addPeerFirewallRule(peer) },
+                            onMakeCoordinator: peer.isOwnDevice || network.role != "coordinator" ? nil : { makeCoordinator(peer) }
                         )
                     }
                 }
