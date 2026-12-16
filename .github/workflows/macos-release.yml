@@ -95,8 +95,18 @@ jobs:
           shared-key: macos-app-release-${{ matrix.arch }}
           cache-on-failure: true
 
+      # XcodeGen comes from its release zip: Homebrew has no Intel bottle for
+      # this macOS, and building it from source hung the Intel runner.
       - name: Install build tools
-        run: brew install xcodegen just create-dmg
+        timeout-minutes: 15
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          brew install just create-dmg
+          curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip" \
+            https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
 
       - name: Load published release notes
         if: inputs.release_tag != ''
