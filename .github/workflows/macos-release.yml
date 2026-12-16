@@ -95,18 +95,24 @@ jobs:
           shared-key: macos-app-release-${{ matrix.arch }}
           cache-on-failure: true
 
-      # XcodeGen comes from its release zip: Homebrew has no Intel bottle for
-      # this macOS, and building it from source hung the Intel runner.
+      # Release downloads, not Homebrew: it has no Intel bottles for this
+      # macOS, so it builds from source and its GNU mirrors time out.
       - name: Install build tools
         timeout-minutes: 15
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: '1'
         run: |
-          brew install just create-dmg
-          curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip" \
+          tools="$RUNNER_TEMP/tools"
+          mkdir -p "$tools/bin"
+          curl -fsSL -o "$tools/xcodegen.zip" \
             https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
-          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+          unzip -q "$tools/xcodegen.zip" -d "$tools"
+          arch=$([ "$MACOS_ARCH" = arm64 ] && echo aarch64 || echo x86_64)
+          curl -fsSL https://github.com/casey/just/releases/download/1.59.0/just-1.59.0-$arch-apple-darwin.tar.gz \
+            | tar xz -C "$tools/bin" just
+          curl -fsSL https://github.com/create-dmg/create-dmg/archive/refs/tags/v1.3.0.tar.gz \
+            | tar xz -C "$tools"
+          echo "$tools/xcodegen/bin" >> "$GITHUB_PATH"
+          echo "$tools/bin" >> "$GITHUB_PATH"
+          echo "$tools/create-dmg-1.3.0" >> "$GITHUB_PATH"
 
       - name: Load published release notes
         if: inputs.release_tag != ''
