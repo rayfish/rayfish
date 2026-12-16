@@ -1755,3 +1755,27 @@ fn inbound_tcp_accepted_when_port_explicitly_opened() {
         DropFirewall
     );
 }
+
+#[tokio::test]
+async fn traffic_waits_after_failure_and_rechecks_the_roster() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_endpoint, registry) =
+        crate::daemon::accept_handler_tests::test_registry(tmp.path()).await;
+    let peer = SecretKey::generate().public();
+    let target = RouteTarget {
+        endpoint_id: peer,
+        ipv6: derive_ipv6(&peer),
+        networks: vec!["removed".into()],
+    };
+    let active = AtomicBool::new(true);
+    tokio::time::pause();
+    registry.route_map.sync_add("removed", target.ipv6, peer);
+    registry.reachability.note_fail(peer);
+    let mut retry = std::pin::pin!(dial_for_traffic(&registry, target, &active));
+    assert!(futures::poll!(&mut retry).is_pending());
+    registry.route_map.remove_network("removed");
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(!retry.await);
+    assert_eq!(registry.transport.stats.lazy_dials.get(), 0);
+    tokio::time::resume();
+}

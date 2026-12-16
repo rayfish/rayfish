@@ -33,7 +33,7 @@ use crate::dns;
 use crate::exit_node::{ExitClient, ExitContext, ipv4, is_transitable};
 use crate::firewall::{self, Direction, SharedFirewall};
 use crate::membership::{derive_ipv6, is_overlay_ip};
-use crate::peers::{DeviceUserMap, PeerRoute, PeerTable, SendQueue};
+use crate::peers::{DeviceUserMap, PeerRoute, PeerTable, RouteTarget, SendQueue};
 use crate::stats::{DropReason, ForwardMetrics};
 use frag_verdicts::FragmentVerdicts;
 use lazy_dial::{LazyDialBuffers, MAX_IN_FLIGHT as LAZY_DIAL_MAX_IN_FLIGHT};
@@ -810,8 +810,9 @@ impl<R: crate::tun::TunRead> MeshForwarder<R> {
                 if in_flight.insert(peer) {
                     let reg = Arc::clone(reg);
                     let done = done_tx.clone();
+                    let active = Arc::clone(&active);
                     tokio::spawn(async move {
-                        let connected = reg.dial_target(&target).await;
+                        let connected = dial_for_traffic(&reg, target, &active).await;
                         let _ = done.send((peer, connected)).await;
                     });
                 }
@@ -821,6 +822,30 @@ impl<R: crate::tun::TunRead> MeshForwarder<R> {
             send_routed(&ctx, &route, &info, pkt, Admission::Firewall).await;
         }
     }
+}
+
+/// Keep packets queued during backoff. Explicit probes bypass this delay.
+async fn dial_for_traffic(
+    reg: &Arc<NetworkRegistry>,
+    mut target: RouteTarget,
+    active: &AtomicBool,
+) -> bool {
+    let peer = target.endpoint_id;
+    if let Some(delay) = reg.reachability.retry_delay(&peer, Duration::from_secs(1)) {
+        tokio::select! {
+            _ = reg.shutdown_token.cancelled() => return false,
+            _ = tokio::time::sleep(delay) => {}
+        }
+        // The peer may have left or changed networks while we waited.
+        let Some(fresh) = reg.resolve_route(IpAddr::V6(target.ipv6)) else {
+            return false;
+        };
+        if fresh.endpoint_id != peer {
+            return false;
+        }
+        target = fresh;
+    }
+    active.load(Ordering::Acquire) && reg.dial_target(&target).await
 }
 
 /// The mesh peer an outbound packet is sent to: the destination itself for overlay

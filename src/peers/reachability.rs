@@ -8,22 +8,7 @@ use super::FastDashMap;
 /// Recent dial outcomes used by status and the retry cooldown.
 #[derive(Clone, Default)]
 pub struct Reachability {
-    inner: Arc<FastDashMap<EndpointId, ReachState>>,
-}
-
-#[derive(Clone, Copy, Default)]
-struct ReachState {
-    last_ok: Option<Instant>,
-    last_fail: Option<Instant>,
-}
-
-impl ReachState {
-    fn failing_within(&self, window: Duration) -> bool {
-        match self.last_fail {
-            Some(f) => f.elapsed() < window && self.last_ok.is_none_or(|ok| ok < f),
-            None => false,
-        }
-    }
+    failures: Arc<FastDashMap<EndpointId, Instant>>,
 }
 
 impl Reachability {
@@ -32,17 +17,21 @@ impl Reachability {
     }
 
     pub fn note_ok(&self, id: EndpointId) {
-        self.inner.entry(id).or_default().last_ok = Some(Instant::now());
+        self.failures.remove(&id);
     }
 
     pub fn note_fail(&self, id: EndpointId) {
-        self.inner.entry(id).or_default().last_fail = Some(Instant::now());
+        self.failures.insert(id, Instant::now());
+    }
+
+    pub(crate) fn retry_delay(&self, id: &EndpointId, window: Duration) -> Option<Duration> {
+        let fail = self.failures.get(id)?;
+        let delay = window.saturating_sub(fail.elapsed());
+        (!delay.is_zero()).then_some(delay)
     }
 
     /// Whether the latest recent reachability result is a failure.
     pub fn is_offline(&self, id: &EndpointId, staleness: Duration) -> bool {
-        self.inner
-            .get(id)
-            .is_some_and(|s| s.failing_within(staleness))
+        self.retry_delay(id, staleness).is_some()
     }
 }

@@ -548,7 +548,7 @@ pub(crate) fn hold_network(
     state
 }
 
-async fn test_registry(dir: &std::path::Path) -> (Endpoint, Arc<NetworkRegistry>) {
+pub(crate) async fn test_registry(dir: &std::path::Path) -> (Endpoint, Arc<NetworkRegistry>) {
     let endpoint = sample_test_endpoint().await;
     let registry = registry_on(&endpoint, &dir.join("blobs")).await;
     (endpoint, registry)
@@ -1885,6 +1885,49 @@ async fn reconnect_reuses_the_selected_connection_and_reports_success() {
 }
 
 #[tokio::test]
+async fn refused_hello_delays_traffic_retries_until_recovery() {
+    let lookup = iroh::address_lookup::memory::MemoryLookup::new();
+    let local = loopback_endpoint_on(lookup.clone(), vec![transport::mesh_alpn()]).await;
+    let remote = loopback_endpoint_on(Default::default(), vec![transport::mesh_alpn()]).await;
+    lookup.add_endpoint_info(remote.addr());
+    let tmp = tempfile::tempdir().unwrap();
+    let registry = registry_on(&local, tmp.path()).await;
+    let target = DialTarget {
+        network: "test".into(),
+        network_key: SecretKey::generate().public(),
+    };
+    let id = remote.id();
+    let (connected, _conn) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            registry.dial_peer_once(id, std::slice::from_ref(&target)),
+            async {
+                let conn = remote.accept().await.unwrap().await.unwrap();
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                control::recv_frame(&mut recv).await.unwrap();
+                control::send_msg(
+                    &mut send,
+                    Some(target.network_key),
+                    &ControlMsg::JoinPending,
+                )
+                .await
+                .unwrap();
+                conn
+            }
+        )
+    })
+    .await
+    .unwrap();
+    assert!(!connected);
+    let history = &registry.reachability;
+    let window = Duration::from_secs(1);
+    assert!(history.retry_delay(&id, window).is_some());
+    assert!(history.retry_delay(&id, Duration::ZERO).is_none());
+    assert!(history.retry_delay(&local.id(), window).is_none());
+    history.note_ok(id);
+    assert!(history.retry_delay(&id, window).is_none());
+}
+
+#[tokio::test]
 async fn cancelling_a_second_hello_keeps_the_first_network_connection_driven() {
     let alpn = transport::mesh_alpn();
     let lookup = iroh::address_lookup::memory::MemoryLookup::new();
@@ -1979,8 +2022,15 @@ async fn cancelling_a_second_hello_keeps_the_first_network_connection_driven() {
         .await
         .expect("the first hello completes and the second starts")
         .unwrap();
-    dial.abort();
-    assert!(dial.await.unwrap_err().is_cancelled());
+    tokio::time::pause();
+    tokio::time::advance(MESH_DIAL_TIMEOUT).await;
+    assert!(dial.await.unwrap());
+    tokio::time::resume();
+    assert!(
+        !registry
+            .reachability
+            .is_offline(&remote_id, Duration::from_secs(60))
+    );
     accepting.await.unwrap();
     let peer_ip = derive_ipv6(&remote_id);
     assert!(registry.peers.shares_network_v6(&peer_ip, "net-a"));

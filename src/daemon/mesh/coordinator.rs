@@ -428,30 +428,41 @@ impl NetworkRegistry {
         peer_id: EndpointId,
         targets: &[DialTarget],
     ) -> bool {
-        match tokio::time::timeout(
-            MESH_DIAL_TIMEOUT,
-            self.dial_peer_once_inner(peer_id, targets),
-        )
-        .await
-        {
-            Ok(connected) => connected,
-            Err(_) => {
-                self.reachability.note_fail(peer_id);
-                tracing::debug!(
-                    peer = %peer_id.fmt_short(),
-                    timeout_secs = MESH_DIAL_TIMEOUT.as_secs(),
-                    "mesh dial timed out"
-                );
-                false
-            }
-        }
+        self.dial_peer_with_timeout(peer_id, targets, MESH_DIAL_TIMEOUT)
+            .await
     }
 
-    async fn dial_peer_once_inner(
+    pub(crate) async fn dial_peer_with_timeout(
         self: &Arc<Self>,
         peer_id: EndpointId,
         targets: &[DialTarget],
+        timeout: Duration,
     ) -> bool {
+        if tokio::time::timeout(timeout, self.dial_peer_once_inner(peer_id, targets))
+            .await
+            .is_err()
+        {
+            tracing::debug!(peer = %peer_id.fmt_short(), ?timeout, "mesh dial timed out");
+        }
+        // A later hello can time out after an earlier route is already usable.
+        // A concurrent accept can also win while our own dial fails.
+        let ip = derive_ipv6(&peer_id);
+        let connected = self
+            .peers
+            .conn_for_ip(&ip)
+            .is_some_and(|conn| conn.close_reason().is_none());
+        if connected {
+            self.reachability.note_ok(peer_id);
+        } else {
+            self.reachability.note_fail(peer_id);
+        }
+        connected
+            && targets
+                .iter()
+                .any(|t| self.peers.shares_network_v6(&ip, &t.network))
+    }
+
+    async fn dial_peer_once_inner(self: &Arc<Self>, peer_id: EndpointId, targets: &[DialTarget]) {
         // Derived rather than passed: every caller had it from the same identity,
         // and a parameter that can only ever hold one value is a parameter that
         // can be handed the wrong one.
@@ -487,8 +498,7 @@ impl NetworkRegistry {
                 } else {
                     tracing::debug!(peer = %peer_id.fmt_short(), %error, "dial attempt failed");
                 }
-                self.reachability.note_fail(peer_id);
-                return false;
+                return;
             }
         };
         // Establish each shared network over the one connection. Start a fresh
@@ -500,10 +510,8 @@ impl NetworkRegistry {
                 hostname: outgoing_hostname(&t.network),
                 device_cert: device_cert.clone(),
             };
-            if send_mesh_hello(&conn, t.network_key, &t.network, &hello)
-                .await
-                .is_err()
-            {
+            if let Err(error) = send_mesh_hello(&conn, t.network_key, &t.network, &hello).await {
+                tracing::warn!(peer = %peer_id.fmt_short(), network = %t.network, %error, "mesh hello failed");
                 continue;
             }
             let conn_changed = self.register_peer_conn(&conn, peer_id, &t.network);
@@ -527,11 +535,9 @@ impl NetworkRegistry {
             .conn_for_ip(&peer_ip)
             .filter(|c| c.close_reason().is_none())
         else {
-            return false;
+            return;
         };
-        self.reachability.note_ok(peer_id);
         announce_network_handles(&self.peers, &selected, peer_ip).await;
-        true
     }
 
     /// Reconnect a dropped peer with one dial that re-establishes every network we
