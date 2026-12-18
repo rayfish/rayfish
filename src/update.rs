@@ -26,6 +26,63 @@ use semver::Version;
 /// `install.sh` pulls from).
 pub const REPO_SLUG: &str = "rayfish/rayfish";
 
+/// Message shown when an updater operation is refused inside the macOS app bundle.
+pub const MACOS_APP_UPDATE_HINT: &str = "Rayfish.app manages its own updates. Open Rayfish and choose Check for Updates (or enable automatic updates in Settings).";
+
+/// Whether `path` sits inside a macOS `.app` bundle (`*.app/Contents/MacOS/<bin>`).
+pub fn is_macos_app_bundle_path(path: &Path) -> bool {
+    let Some(macos_dir) = path.parent() else {
+        return false;
+    };
+    if !macos_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("MacOS"))
+    {
+        return false;
+    }
+    let Some(contents_dir) = macos_dir.parent() else {
+        return false;
+    };
+    if !contents_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("Contents"))
+    {
+        return false;
+    }
+    let Some(bundle_dir) = contents_dir.parent() else {
+        return false;
+    };
+    bundle_dir
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+}
+
+/// Whether `exe` (or its canonical target, if symlinked) lives inside a macOS `.app` bundle.
+pub fn is_macos_app_bundle_exe(exe: &Path) -> bool {
+    is_macos_app_bundle_path(exe)
+        || std::fs::canonicalize(exe).is_ok_and(|resolved| is_macos_app_bundle_path(&resolved))
+}
+
+/// Whether this process belongs to the macOS desktop app bundle (either built with
+/// `macos-app` on macOS, or running from a binary inside `*.app/Contents/MacOS/`).
+pub fn running_in_macos_app_bundle() -> bool {
+    #[cfg(all(target_os = "macos", feature = "macos-app"))]
+    {
+        true
+    }
+    #[cfg(all(target_os = "macos", not(feature = "macos-app")))]
+    {
+        std::env::current_exe().is_ok_and(|exe| is_macos_app_bundle_exe(&exe))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// Map the host OS/arch to the release asset name CI publishes
 /// (`ray-{os}-{arch}`, e.g. `ray-linux-x86_64`). Errors on platforms we don't
 /// build binaries for, so the user falls back to building from source.
@@ -807,6 +864,7 @@ pub async fn download_and_swap(
     expected: &str,
     asset: &str,
 ) -> Result<()> {
+    anyhow::ensure!(!running_in_macos_app_bundle(), "{MACOS_APP_UPDATE_HINT}");
     let bytes = download_verified(client, bin_url, expected, asset, "download failed").await?;
 
     let exe = std::env::current_exe().context("failed to determine current executable path")?;
@@ -831,6 +889,11 @@ impl StagedBinary {
                 .with_context(|| format!("failed to resolve {}", exe.display()))?,
             _ => exe.to_path_buf(),
         };
+        #[cfg(target_os = "macos")]
+        anyhow::ensure!(
+            !is_macos_app_bundle_exe(exe) && !is_macos_app_bundle_path(&target),
+            "{MACOS_APP_UPDATE_HINT}"
+        );
         let dir = target
             .parent()
             .context("executable has no parent directory")?;
@@ -1275,5 +1338,56 @@ mod tests {
             let _cleanup = RemoveFileOnDrop(guarded.clone());
         }
         assert!(!guarded.exists());
+    }
+
+    #[test]
+    fn macos_app_bundle_path_detection() {
+        for bundled in [
+            "/Applications/Rayfish.app/Contents/MacOS/ray",
+            "/Users/alice/Applications/Rayfish Beta.app/Contents/MacOS/ray",
+            "/Applications/Rayfish.APP/contents/macos/ray",
+        ] {
+            assert!(
+                is_macos_app_bundle_path(Path::new(bundled)),
+                "expected app bundle path: {bundled}"
+            );
+        }
+
+        for standalone in [
+            "/usr/local/bin/ray",
+            "/opt/homebrew/bin/ray",
+            "/Users/alice/.local/bin/ray",
+            "/Applications/Rayfish.app/ray",
+            "/Applications/Rayfish.app/Contents/Resources/ray",
+            "/Applications/Rayfish/Contents/MacOS/ray",
+            "ray",
+        ] {
+            assert!(
+                !is_macos_app_bundle_path(Path::new(standalone)),
+                "expected standalone path: {standalone}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_app_bundle_exe_follows_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundled = dir
+            .path()
+            .join("Rayfish.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("ray");
+        std::fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+        std::fs::write(&bundled, b"bin").unwrap();
+
+        let link = dir.path().join("ray-link");
+        std::os::unix::fs::symlink(&bundled, &link).unwrap();
+        assert!(is_macos_app_bundle_exe(&link));
+
+        let standalone = dir.path().join("standalone-ray");
+        std::fs::write(&standalone, b"bin").unwrap();
+        assert!(!is_macos_app_bundle_exe(&standalone));
     }
 }

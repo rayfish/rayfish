@@ -7,11 +7,126 @@ use rayfish::config::settings::{apply_firewall, apply_global};
 use rayfish::firewall::FirewallConfig;
 #[cfg(target_os = "linux")]
 use rayfish::init_system::InitSystem;
-#[cfg(target_os = "macos")]
-use std::path::Path;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::process::Command;
 use std::str::FromStr;
+
+/// Message shown when the macOS app CLI cannot reach the app's Network Extension.
+pub(crate) const MACOS_APP_CONNECT_HINT: &str =
+    "Rayfish is not running. Open the Rayfish app and connect the VPN.";
+
+/// Message shown when a standalone system-service command is invoked from the macOS app CLI.
+pub(crate) const MACOS_APP_SERVICE_HINT: &str = "The Rayfish macOS app manages the VPN directly instead of a system service. Open Rayfish to connect or disconnect.";
+
+/// Standard `sudo` `secure_path` directories checked before trusting bare `ray`.
+const SUDO_SAFE_DIRS: &[&str] = &[
+    "/usr/local/sbin",
+    "/usr/local/bin",
+    "/usr/sbin",
+    "/usr/bin",
+    "/sbin",
+    "/bin",
+];
+
+/// Quote one shell token only when it contains whitespace or shell syntax.
+pub(crate) fn shell_quote_arg(value: &str) -> String {
+    if value.is_empty() {
+        return "''".to_string();
+    }
+    let safe = value.chars().all(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '+' | '@' | '=')
+    });
+    if safe {
+        value.to_string()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
+}
+
+fn first_executable_in_dirs(dirs: &[&Path], name: &str) -> Option<PathBuf> {
+    dirs.iter()
+        .map(|dir| dir.join(name))
+        .find(|candidate| is_executable_file(candidate))
+}
+
+fn same_binary(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// Choose `"ray"` when `sudo ray` is guaranteed to invoke `exe` (both under a
+/// standard `secure_path` and under the caller's `PATH`), otherwise shell-quote
+/// `exe`'s absolute path so the printed hint stays runnable even when `ray` is
+/// only a shell alias or lives outside `sudo`'s PATH.
+pub(crate) fn sudo_ray_program_for(
+    exe: &Path,
+    safe_dirs: &[&Path],
+    env_path: Option<&OsStr>,
+) -> String {
+    let exe_text = exe.to_string_lossy();
+    let clean_text = strip_deleted_suffix(&exe_text);
+    let clean_exe = Path::new(clean_text);
+
+    let resolves_in_safe = first_executable_in_dirs(safe_dirs, "ray")
+        .is_some_and(|found| same_binary(&found, clean_exe));
+    let resolves_in_env = env_path.is_none_or(|path| {
+        let dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
+        let refs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
+        first_executable_in_dirs(&refs, "ray").is_none_or(|found| same_binary(&found, clean_exe))
+    });
+
+    if resolves_in_safe && resolves_in_env {
+        "ray".to_string()
+    } else {
+        shell_quote_arg(clean_text)
+    }
+}
+
+/// Format `sudo <ray> <subcommand>` using a runnable path to this binary.
+pub(crate) fn sudo_ray(subcommand: &str) -> String {
+    let program = match std::env::current_exe() {
+        Ok(exe) => {
+            let safe: Vec<&Path> = SUDO_SAFE_DIRS.iter().map(Path::new).collect();
+            let env_path = std::env::var_os("PATH");
+            sudo_ray_program_for(&exe, &safe, env_path.as_deref())
+        }
+        Err(_) => "ray".to_string(),
+    };
+    format!("sudo {program} {subcommand}")
+}
+
+/// Format a runnable `sudo` re-invocation of the current command's arguments.
+#[cfg(unix)]
+fn sudo_current_command() -> String {
+    let args: Vec<String> = std::env::args()
+        .skip(1)
+        .map(|arg| shell_quote_arg(&arg))
+        .collect();
+    if args.is_empty() {
+        sudo_ray("<command>")
+    } else {
+        sudo_ray(&args.join(" "))
+    }
+}
 
 /// A validated assignment using the same keys and values as `ray config set`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +191,10 @@ pub(crate) fn strip_deleted_suffix(path: &str) -> &str {
 /// every `ray up`, keeping the exec path fresh if the binary moves.
 #[allow(unused_variables)]
 pub(crate) fn ensure_service_installed() -> Result<()> {
+    anyhow::ensure!(
+        !rayfish::update::running_in_macos_app_bundle(),
+        "{MACOS_APP_SERVICE_HINT}"
+    );
     let exe = std::env::current_exe()
         .context("failed to determine current executable path")?
         .to_string_lossy()
@@ -171,11 +290,17 @@ pub(crate) async fn cmd_up(
         "rootless instance is not running; start it with ray rootless"
     );
 
+    if rayfish::update::running_in_macos_app_bundle() {
+        eprintln!("{MACOS_APP_CONNECT_HINT}");
+        std::process::exit(1);
+    }
+
     // No daemon reachable, install and start the system service (needs root).
     #[cfg(unix)]
     if unsafe { libc::geteuid() } != 0 {
+        let cmd = sudo_ray("up");
         eprintln!(
-            "rayfish service is not running. Start it with: sudo ray up\n\
+            "rayfish service is not running. Start it with: {cmd}\n\
              (the daemon needs root to install the system service and create the TUN device)"
         );
         std::process::exit(1);
@@ -205,6 +330,10 @@ async fn finish_up(
 /// VPN), we surface the tail of its log so the user knows what went wrong
 /// instead of seeing a cheerful "started" followed by a dead `ray status`.
 pub(crate) async fn install_and_start_service(hostname: Option<String>) -> Result<()> {
+    anyhow::ensure!(
+        !rayfish::update::running_in_macos_app_bundle(),
+        "{MACOS_APP_SERVICE_HINT}"
+    );
     // The Windows counterpart of the `geteuid() != 0` precheck in `cmd_up`, kept
     // here because every caller reaches the SCM through this function. Without
     // it the failure surfaces as a raw access-denied from `OpenSCManager`, which
@@ -233,8 +362,9 @@ pub(crate) async fn install_and_start_service(hostname: Option<String>) -> Resul
         if !init.supervises() {
             println!(
                 "note: {} does not restart the daemon if it exits; \
-                 use `sudo ray start` to bring it back.",
-                init
+                 use `{}` to bring it back.",
+                init,
+                sudo_ray("start"),
             );
         }
     }
@@ -343,9 +473,10 @@ pub(crate) fn require_root() -> Result<()> {
     }
     #[cfg(unix)]
     if unsafe { libc::geteuid() } != 0 {
+        let cmd = sudo_current_command();
         eprintln!(
             "this command manages the system service and needs root.\n\
-             Re-run with: sudo ray <command>"
+             Re-run with: {cmd}"
         );
         std::process::exit(1);
     }
@@ -397,6 +528,10 @@ impl Drop for WindowsOperatorClaim {
 /// immediately before starting the service, so it shares the service's config
 /// dir.
 pub(crate) async fn cmd_install(auto_update: bool) -> Result<()> {
+    anyhow::ensure!(
+        !rayfish::update::running_in_macos_app_bundle(),
+        "{MACOS_APP_SERVICE_HINT}"
+    );
     require_root()?;
     if auto_update {
         // A no-op when it is already on: the update skips the write.
@@ -464,9 +599,13 @@ async fn wait_for_daemon_or_exit(failure: &str) {
 /// service manager (does not rewrite the unit file). Requires root. The daemon
 /// comes back up active.
 pub(crate) async fn cmd_restart() -> Result<()> {
+    anyhow::ensure!(
+        !rayfish::update::running_in_macos_app_bundle(),
+        "{MACOS_APP_SERVICE_HINT}"
+    );
     require_root()?;
     if !service_unit_exists() {
-        eprintln!("rayfish service is not installed. Run: sudo ray up");
+        eprintln!("rayfish service is not installed. Run: {}", sudo_ray("up"));
         std::process::exit(1);
     }
     restart_service_and_wait().await
@@ -480,6 +619,10 @@ pub(crate) async fn cmd_stop() -> Result<()> {
     if rayfish::instance::is_rootless() {
         return ipc_mutate(ipc::IpcMessage::Shutdown).await;
     }
+    anyhow::ensure!(
+        !rayfish::update::running_in_macos_app_bundle(),
+        "{MACOS_APP_SERVICE_HINT}"
+    );
     require_root()?;
     if !service_unit_exists() {
         eprintln!("rayfish service is not installed. Nothing to stop.");
@@ -510,9 +653,13 @@ pub(crate) async fn cmd_stop() -> Result<()> {
 /// the control and data planes on. Requires root.
 #[allow(unreachable_code)]
 pub(crate) async fn cmd_start() -> Result<()> {
+    anyhow::ensure!(
+        !rayfish::update::running_in_macos_app_bundle(),
+        "{MACOS_APP_SERVICE_HINT}"
+    );
     require_root()?;
     if !service_unit_exists() {
-        eprintln!("rayfish service is not installed. Run: sudo ray up");
+        eprintln!("rayfish service is not installed. Run: {}", sudo_ray("up"));
         std::process::exit(1);
     }
 
@@ -571,5 +718,120 @@ mod up_setting_tests {
                 "use either --enable-ssh or --set ssh, not both"
             );
         }
+    }
+
+    #[test]
+    fn shell_quote_arg_quotes_only_when_needed() {
+        assert_eq!(shell_quote_arg("/usr/local/bin/ray"), "/usr/local/bin/ray");
+        assert_eq!(shell_quote_arg("--version"), "--version");
+        assert_eq!(shell_quote_arg(""), "''");
+        assert_eq!(
+            shell_quote_arg("/Applications/My Rayfish.app/Contents/MacOS/ray"),
+            "'/Applications/My Rayfish.app/Contents/MacOS/ray'"
+        );
+        assert_eq!(
+            shell_quote_arg("/Users/o'hara/bin/ray"),
+            "'/Users/o'\\''hara/bin/ray'"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sudo_ray_program_uses_bare_name_only_when_sudo_and_path_resolve_to_exe() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let safe_dir = dir.path().join("usr-local-bin");
+        let user_dir = dir.path().join("user-bin");
+        let spaced_dir = dir.path().join("My Apps");
+        std::fs::create_dir_all(&safe_dir).unwrap();
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::create_dir_all(&spaced_dir).unwrap();
+
+        let make_exec = |path: &Path| {
+            std::fs::write(path, b"#!/bin/sh\n").unwrap();
+            let mut perms = std::fs::metadata(path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(path, perms).unwrap();
+        };
+
+        let safe_ray = safe_dir.join("ray");
+        make_exec(&safe_ray);
+        let safe_dirs = [safe_dir.as_path()];
+
+        // Installed in a standard sudo dir with no shadowing in PATH -> bare `ray`.
+        let path_safe_only = std::env::join_paths([&safe_dir]).unwrap();
+        assert_eq!(
+            sudo_ray_program_for(&safe_ray, &safe_dirs, Some(path_safe_only.as_os_str())),
+            "ray"
+        );
+
+        // Linux ` (deleted)` suffix after self_replace still resolves cleanly.
+        let deleted = PathBuf::from(format!("{} (deleted)", safe_ray.display()));
+        assert_eq!(
+            sudo_ray_program_for(&deleted, &safe_dirs, Some(path_safe_only.as_os_str())),
+            "ray"
+        );
+
+        // Symlink inside safe_dir pointing to the real binary -> bare `ray`.
+        let real_bin = dir.path().join("real-ray");
+        make_exec(&real_bin);
+        let symlink_safe_dir = dir.path().join("symlink-safe-bin");
+        std::fs::create_dir_all(&symlink_safe_dir).unwrap();
+        std::os::unix::fs::symlink(&real_bin, symlink_safe_dir.join("ray")).unwrap();
+        assert_eq!(
+            sudo_ray_program_for(&real_bin, &[symlink_safe_dir.as_path()], None),
+            "ray"
+        );
+
+        // Binary outside sudo safe dirs (e.g. ~/.local/bin or shell alias) -> absolute path.
+        let user_ray = user_dir.join("ray");
+        make_exec(&user_ray);
+        assert_eq!(
+            sudo_ray_program_for(&user_ray, &safe_dirs, Some(path_safe_only.as_os_str())),
+            user_ray.to_string_lossy()
+        );
+
+        // Shadowed earlier in PATH -> use absolute path so `sudo` preserving PATH runs this binary.
+        let shadowed_path = std::env::join_paths([&user_dir, &safe_dir]).unwrap();
+        assert_eq!(
+            sudo_ray_program_for(&safe_ray, &safe_dirs, Some(shadowed_path.as_os_str())),
+            safe_ray.to_string_lossy()
+        );
+
+        // Spaces in path -> single-quoted absolute path.
+        let spaced_ray = spaced_dir.join("ray");
+        make_exec(&spaced_ray);
+        assert_eq!(
+            sudo_ray_program_for(&spaced_ray, &safe_dirs, None),
+            format!("'{}'", spaced_ray.display())
+        );
+    }
+
+    #[cfg(all(target_os = "macos", feature = "macos-app"))]
+    #[tokio::test]
+    async fn macos_app_refuses_service_manager_and_self_update_commands() {
+        for err in [
+            ensure_service_installed().unwrap_err(),
+            cmd_install(false).await.unwrap_err(),
+            cmd_start().await.unwrap_err(),
+            cmd_stop().await.unwrap_err(),
+            cmd_restart().await.unwrap_err(),
+            cmd_uninstall_service().unwrap_err(),
+        ] {
+            assert_eq!(err.to_string(), MACOS_APP_SERVICE_HINT);
+        }
+
+        let err = cmd_update(false, false, false, false, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), rayfish::update::MACOS_APP_UPDATE_HINT);
+        let check_err = cmd_update(false, true, false, false, None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            check_err.to_string(),
+            rayfish::update::MACOS_APP_UPDATE_HINT
+        );
     }
 }

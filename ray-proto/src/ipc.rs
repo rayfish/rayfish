@@ -1939,12 +1939,22 @@ pub fn socket_path() -> PathBuf {
 
 #[cfg(unix)]
 pub async fn connect() -> Result<IpcFramed> {
+    connect_with_context(|| "daemon not running; start it with: sudo ray up".to_string()).await
+}
+
+/// Connect to the daemon socket, using `missing_context` when the socket is
+/// absent or unreachable (rather than refused by permissions).
+#[cfg(unix)]
+pub async fn connect_with_context(missing_context: impl FnOnce() -> String) -> Result<IpcFramed> {
     let path = socket_path();
     let stream = match UnixStream::connect(&path).await {
         Ok(stream) => stream,
         Err(error) => {
-            let context = connect_error_context(&error);
-            return Err(error).context(context);
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                let context = connect_error_context(&error);
+                return Err(error).context(context);
+            }
+            return Err(error).context(missing_context());
         }
     };
     Ok(Framed::new(stream, MsgpackCodec::new()))
@@ -1959,6 +1969,11 @@ fn connect_error_context(error: &std::io::Error) -> &'static str {
     } else {
         "daemon not running; start it with: sudo ray up"
     }
+}
+
+#[cfg(windows)]
+pub async fn connect_with_context(_missing_context: impl FnOnce() -> String) -> Result<IpcFramed> {
+    connect().await
 }
 
 #[cfg(windows)]

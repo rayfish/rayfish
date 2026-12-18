@@ -79,10 +79,15 @@ const ROOT: Groups = &[
             "down",
             #[cfg(target_os = "linux")]
             "rootless",
+            #[cfg(not(all(target_os = "macos", feature = "macos-app")))]
             "start",
+            #[cfg(not(all(target_os = "macos", feature = "macos-app")))]
             "stop",
+            #[cfg(not(all(target_os = "macos", feature = "macos-app")))]
             "restart",
+            #[cfg(not(all(target_os = "macos", feature = "macos-app")))]
             "install",
+            #[cfg(not(all(target_os = "macos", feature = "macos-app")))]
             "uninstall",
             #[cfg(not(all(target_os = "macos", feature = "macos-app")))]
             "set-operator",
@@ -96,6 +101,7 @@ const ROOT: Groups = &[
         "Setup",
         &[
             "config",
+            #[cfg(not(all(target_os = "macos", feature = "macos-app")))]
             "update",
             "completions",
             #[cfg(not(all(target_os = "macos", feature = "macos-app")))]
@@ -253,6 +259,25 @@ mod tests {
             assert_eq!(
                 cmd.find_subcommand(name).is_none(),
                 cfg!(all(target_os = "macos", feature = "macos-app"))
+            );
+        }
+    }
+
+    #[test]
+    fn only_macos_app_builds_hide_service_manager_and_update_commands() {
+        let cmd = command();
+        for name in ["start", "stop", "restart", "install", "uninstall", "update"] {
+            let sub = cmd.find_subcommand(name).unwrap_or_else(|| {
+                panic!("`{name}` should still parse so it can explain app mode")
+            });
+            assert_eq!(
+                sub.is_hide_set(),
+                cfg!(all(target_os = "macos", feature = "macos-app")),
+                "`{name}` visibility mismatch"
+            );
+            assert!(
+                command().try_get_matches_from(["ray", name]).is_ok(),
+                "`ray {name}` should parse"
             );
         }
     }

@@ -190,7 +190,7 @@ async fn ipc_send_file(file: &str, peer: &str) -> Result<()> {
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "file".to_string());
 
-    let mut stream = ipc::connect().await?;
+    let mut stream = connect_daemon().await?;
     ipc::send_with_fd(
         stream.get_ref(),
         &ipc::IpcMessage::SendFileFd {
@@ -247,7 +247,7 @@ async fn ipc_send_file(file: &str, peer: &str) -> Result<()> {
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "file".to_owned());
     let size = metadata.len();
-    let mut stream = ipc::connect().await?;
+    let mut stream = connect_daemon().await?;
     ipc::send(
         &mut stream,
         ipc::IpcMessage::SendFileBegin {
@@ -465,7 +465,7 @@ pub(crate) async fn ipc_files(action: Option<FilesAction>) -> Result<()> {
         _ => {}
     }
 
-    let mut stream = ipc::connect().await?;
+    let mut stream = connect_daemon().await?;
     match action {
         None => {
             ipc::send(&mut stream, ipc::IpcMessage::ListFiles).await?;

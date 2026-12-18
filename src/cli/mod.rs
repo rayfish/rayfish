@@ -64,9 +64,22 @@ pub(crate) use status::*;
 pub(crate) use update::*;
 pub(crate) use v4_bridge::*;
 
+/// Connect to the daemon over IPC, formatting the "not running" error for the
+/// current CLI mode (app bundle vs standalone binary).
+pub(crate) async fn connect_daemon() -> anyhow::Result<ipc::IpcFramed> {
+    ipc::connect_with_context(|| {
+        if rayfish::update::running_in_macos_app_bundle() {
+            MACOS_APP_CONNECT_HINT.to_string()
+        } else {
+            format!("daemon not running; start it with: {}", sudo_ray("up"))
+        }
+    })
+    .await
+}
+
 /// Send one request to the daemon and return its reply.
 pub(crate) async fn ipc_request(request: IpcMessage) -> anyhow::Result<IpcMessage> {
-    let mut stream = ipc::connect().await?;
+    let mut stream = connect_daemon().await?;
     ipc::send(&mut stream, request).await?;
     ipc::recv(&mut stream).await
 }
