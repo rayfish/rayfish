@@ -1,9 +1,9 @@
 //! Inline interactive picker for reviewing suggested firewall rules.
 //!
 //! Drawn with `crossterm` in raw mode but **without** the alternate screen, so
-//! the table renders in place and (once resolved) the daemon's result line stays
+//! the list renders in place and (once resolved) the daemon's result line stays
 //! in scrollback. Only used when stdout is a TTY; non-TTY / `--json` callers use
-//! the static fallback in `main`.
+//! the static fallback in `cli::firewall`.
 
 use std::io::{Write, stderr};
 
@@ -15,12 +15,13 @@ use crossterm::{
     style::Print,
     terminal,
 };
-use ray_proto::{
-    firewall::{Direction, Protocol},
-    ipc::FirewallRuleView,
-};
+use ray_proto::ipc::FirewallRuleView;
+use unicode_width::UnicodeWidthStr;
 
-use super::{layout, style};
+use super::{
+    firewall::{PeerDisplay, action_cell, describe_rule_body, summarize_rules},
+    layout, style,
+};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Decision {
@@ -42,38 +43,40 @@ impl Resolution {
     }
 }
 
-/// Run the picker over `rules`. `names[i]` is the machine `rules[i].peer`
-/// resolves to, for display only: the resolution carries the rules unchanged.
+/// Run the picker over `rules`. `peers[i]` is the display classification for
+/// `rules[i].peer`, for presentation only: the resolution carries the rules
+/// unchanged.
 /// Returns `None` if the user aborted (Ctrl-C): no changes should be sent.
 /// Returns an empty resolution if the user quit without deciding anything.
 pub fn run(
     network: &str,
     rules: &[FirewallRuleView],
-    names: &[String],
+    peers: &[PeerDisplay],
 ) -> Result<Option<Resolution>> {
     let mut decisions = vec![Decision::Undecided; rules.len()];
     let mut idx = 0usize;
     let mut out = stderr();
 
     terminal::enable_raw_mode()?;
-    let mut prev_lines = 0usize;
+    let mut prev_rows = 0usize;
     let outcome = (|| -> Result<Option<()>> {
         loop {
-            let frame = render(network, rules, names, &decisions, idx);
-            if prev_lines > 0 {
+            let rendered = render(network, rules, peers, &decisions, idx);
+            if prev_rows > 0 {
                 queue!(
                     out,
                     cursor::MoveToColumn(0),
-                    cursor::MoveUp(prev_lines as u16)
+                    cursor::MoveUp(prev_rows as u16)
                 )?;
             }
             queue!(
                 out,
                 terminal::Clear(terminal::ClearType::FromCursorDown),
-                Print(&frame)
+                Print(&rendered.styled)
             )?;
             out.flush()?;
-            prev_lines = frame.matches('\n').count();
+            let cols = terminal::size().map(|(w, _)| usize::from(w)).unwrap_or(0);
+            prev_rows = visual_rows(&rendered.plain_lines, cols);
 
             if let Event::Key(k) = event::read()?
                 && k.kind == KeyEventKind::Press
@@ -104,11 +107,11 @@ pub fn run(
 
     // Erase the interactive frame so the caller's result line prints on a clean
     // slate, then restore the terminal regardless of how we exited.
-    if prev_lines > 0 {
+    if prev_rows > 0 {
         let _ = queue!(
             out,
             cursor::MoveToColumn(0),
-            cursor::MoveUp(prev_lines as u16)
+            cursor::MoveUp(prev_rows as u16)
         );
     }
     let _ = queue!(out, terminal::Clear(terminal::ClearType::FromCursorDown));
@@ -134,17 +137,23 @@ pub fn run(
     }
 }
 
+struct RenderedFrame {
+    styled: String,
+    plain_lines: Vec<String>,
+}
+
 fn render(
     network: &str,
     rules: &[FirewallRuleView],
-    names: &[String],
+    peers: &[PeerDisplay],
     decisions: &[Decision],
     cursor: usize,
-) -> String {
+) -> RenderedFrame {
     let n_accept = decisions.iter().filter(|d| **d == Decision::Accept).count();
     let n_deny = decisions.iter().filter(|d| **d == Decision::Deny).count();
 
     let mut rows: Vec<Vec<layout::Cell>> = Vec::with_capacity(rules.len());
+    let mut plain_rows: Vec<Vec<layout::Cell>> = Vec::with_capacity(rules.len());
     for (i, r) in rules.iter().enumerate() {
         let pointer = if i == cursor { "›" } else { " " };
         let (mark_plain, mark_styled) = match decisions[i] {
@@ -152,82 +161,106 @@ fn render(
             Decision::Deny => ("✗", style::cross()),
             Decision::Undecided => ("·", style::faint("·")),
         };
-        let action = r.action.to_string();
-        let way = match r.direction {
-            Direction::In => "from",
-            Direction::Out => "to",
-        };
-        let id = style::printable(&r.peer).to_string();
-        let name = names
+        let peer = peers
             .get(i)
-            .map(|n| style::printable(n).to_string())
-            .unwrap_or_else(|| id.clone());
-        let (machine, id_note) = if r.peer == "any" || r.peer == "*" {
-            ("any machine".to_string(), String::new())
-        } else if name == id {
-            ("unknown machine".to_string(), id)
-        } else {
-            (name, id)
-        };
-        let traffic = traffic(r);
+            .cloned()
+            .unwrap_or_else(|| PeerDisplay::from_resolved(&r.peer, None));
+        let body = describe_rule_body(r, &peer);
+        let action_word = r.action.to_string();
+        plain_rows.push(vec![
+            layout::Cell::plain(pointer),
+            layout::Cell::plain(mark_plain),
+            layout::Cell::plain(action_word),
+            layout::Cell::plain(body.plain.clone()),
+        ]);
         rows.push(vec![
             layout::Cell::new(pointer, style::rose(pointer)),
             layout::Cell::new(mark_plain, mark_styled),
-            layout::Cell::new(action.clone(), action_styled(&action)),
-            layout::Cell::new(way, style::faint(way)),
-            layout::Cell::new(machine.clone(), style::bold(&machine)),
-            layout::Cell::new(id_note.clone(), style::faint(&id_note)),
-            layout::Cell::new(traffic.clone(), style::value(&traffic)),
+            action_cell(r.action),
+            body.into_cell(),
         ]);
     }
 
+    let safe_net = style::printable(network);
     let count = match rules.len() {
         1 => "1 firewall rule".to_string(),
         n => format!("{n} firewall rules"),
     };
-    let header = format!(
+    let header_plain = format!("  {safe_net} suggests {count}");
+    let header_styled = format!(
         "  {} {}",
-        style::bold(network),
+        style::bold(&safe_net),
         style::faint(&format!("suggests {count}")),
     );
-    let table = layout::columns(&rows, 2);
-    let table = table
-        .lines()
-        .map(|l| format!("  {l}"))
-        .collect::<Vec<_>>()
-        .join("\r\n");
-    let footer = format!(
-        "  {} accepted · {} denied\r\n  {}",
+
+    let summary = summarize_rules(rules, peers);
+    let show_summary = summary.len() < rules.len();
+
+    let table_styled = layout::columns(&rows, 2);
+    let table_plain = layout::columns(&plain_rows, 2);
+
+    let footer_counts_plain = format!("  {n_accept} accepted · {n_deny} denied");
+    let footer_counts_styled = format!(
+        "  {} accepted · {} denied",
         style::green(&n_accept.to_string()),
         style::red(&n_deny.to_string()),
-        style::faint("↑↓ move · enter accept · d deny · a accept all · q done"),
     );
-    // Trailing newline so cursor-line math (counting '\n') is stable.
-    format!("{header}\r\n\r\n{table}\r\n\r\n{footer}\r\n")
-}
+    let help = "↑↓ move · enter accept · d deny · a accept all · q done";
+    let footer_help_plain = format!("  {help}");
+    let footer_help_styled = format!("  {}", style::faint(help));
 
-/// What a rule matches, in words: `all traffic`, `tcp 22`, `udp any port`.
-fn traffic(r: &FirewallRuleView) -> String {
-    match (r.protocol, r.port.as_str()) {
-        (Protocol::Any, "*") => "all traffic".to_string(),
-        (Protocol::Any, port) => format!("port {port}"),
-        (Protocol::Icmp, _) => "icmp".to_string(),
-        (proto, "*") => format!("{proto} any port"),
-        (proto, port) => format!("{proto} {port}"),
+    let mut styled_lines = vec![header_styled];
+    let mut plain_lines = vec![header_plain];
+    if show_summary {
+        for item in &summary {
+            styled_lines.push(format!("    {}", item.styled));
+            plain_lines.push(format!("    {}", item.plain));
+        }
+    }
+    styled_lines.push(String::new());
+    plain_lines.push(String::new());
+    for line in table_styled.lines() {
+        styled_lines.push(format!("  {line}"));
+    }
+    for line in table_plain.lines() {
+        plain_lines.push(format!("  {line}"));
+    }
+    styled_lines.push(String::new());
+    plain_lines.push(String::new());
+    styled_lines.push(footer_counts_styled);
+    plain_lines.push(footer_counts_plain);
+    styled_lines.push(footer_help_styled);
+    plain_lines.push(footer_help_plain);
+
+    // Trailing CRLF so cursor-row math matches the number of rendered lines.
+    let styled = format!("{}\r\n", styled_lines.join("\r\n"));
+    RenderedFrame {
+        styled,
+        plain_lines,
     }
 }
 
-fn action_styled(action: &str) -> String {
-    if action == "deny" {
-        style::red(action)
-    } else {
-        style::green(action)
+/// Number of visual terminal rows occupied by `plain_lines` at width `cols`.
+fn visual_rows(plain_lines: &[String], cols: usize) -> usize {
+    if cols == 0 {
+        return plain_lines.len();
     }
+    plain_lines
+        .iter()
+        .map(|line| {
+            let width = UnicodeWidthStr::width(line.as_str());
+            if width == 0 {
+                1
+            } else {
+                (width - 1) / cols + 1
+            }
+        })
+        .sum()
 }
 
 #[cfg(test)]
 mod tests {
-    use ray_proto::firewall::Action;
+    use ray_proto::firewall::{Action, Direction, Protocol};
 
     use super::*;
 
@@ -244,23 +277,64 @@ mod tests {
     }
 
     #[test]
-    fn rows_name_the_machine_and_the_traffic() {
+    fn rows_describe_rules_in_plain_english() {
         let rules = [
-            rule("6b188505b0", Protocol::Any, "*"),
-            rule("a5c332c6a6", Protocol::Tcp, "22"),
+            rule("1122334455", Protocol::Any, "*"),
+            rule("6677889900", Protocol::Tcp, "22"),
             rule("any", Protocol::Udp, "*"),
+            rule("any except build-box", Protocol::Icmp, "*"),
         ];
-        let names = [
-            "build-box".to_string(),
-            "a5c332c6a6".to_string(),
-            "any".to_string(),
+        let peers = [
+            PeerDisplay::from_resolved("1122334455", Some("build-box")),
+            PeerDisplay::from_resolved("6677889900", Some("6677889900")),
+            PeerDisplay::from_resolved("any", Some("any")),
+            PeerDisplay::from_resolved("any except build-box", Some("any except build-box")),
         ];
-        let frame = render("work", &rules, &names, &[Decision::Undecided; 3], 0);
-        let lines: Vec<&str> = frame.split("\r\n").collect();
-        assert!(lines[0].contains("suggests 3 firewall rules"));
-        assert!(lines[2].contains("build-box") && lines[2].contains("all traffic"));
-        assert!(lines[2].contains("6b188505b0"));
-        assert!(lines[3].contains("unknown machine") && lines[3].contains("tcp 22"));
-        assert!(lines[4].contains("any machine") && lines[4].contains("udp any port"));
+        let frame = render("work", &rules, &peers, &[Decision::Undecided; 4], 0);
+        let lines = &frame.plain_lines;
+        assert!(lines[0].contains("suggests 4 firewall rules"));
+        assert!(
+            lines[2]
+                .contains("allow  any protocol on any port from build-box (1122334455) in work")
+        );
+        assert!(
+            lines[3]
+                .contains("allow  tcp traffic on port 22 from unknown peer (6677889900) in work")
+        );
+        assert!(lines[4].contains("allow  udp traffic on any port from all peers in work"));
+        assert!(lines[5].contains("allow  icmp traffic from all peers except build-box in work"));
+    }
+
+    #[test]
+    fn shows_collapsed_summary_when_rules_group_together() {
+        let rules = [
+            rule("1122334455", Protocol::Tcp, "8080"),
+            rule("1122334455", Protocol::Tcp, "1234"),
+            rule("6677889900", Protocol::Tcp, "8080"),
+            rule("6677889900", Protocol::Tcp, "1234"),
+        ];
+        let peers = [
+            PeerDisplay::from_resolved("1122334455", Some("userA")),
+            PeerDisplay::from_resolved("1122334455", Some("userA")),
+            PeerDisplay::from_resolved("6677889900", Some("userB")),
+            PeerDisplay::from_resolved("6677889900", Some("userB")),
+        ];
+        let frame = render("work", &rules, &peers, &[Decision::Undecided; 4], 0);
+        assert!(frame.plain_lines[0].contains("suggests 4 firewall rules"));
+        assert_eq!(
+            frame.plain_lines[1].trim(),
+            "allow tcp traffic on ports 8080, 1234 from userA and userB in work"
+        );
+    }
+
+    #[test]
+    fn visual_rows_accounts_for_line_wrapping() {
+        let lines = vec![
+            "a".repeat(10),
+            "b".repeat(20),
+            "c".repeat(21),
+            String::new(),
+        ];
+        assert_eq!(visual_rows(&lines, 20), 1 + 1 + 2 + 1);
     }
 }

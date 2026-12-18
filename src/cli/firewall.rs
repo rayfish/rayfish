@@ -14,6 +14,8 @@ struct FirewallStateOutput<'a> {
     reject: bool,
     disabled: bool,
     rules: &'a [ipc::FirewallRuleView],
+    #[serde(skip)]
+    peers: &'a [term_firewall::PeerDisplay],
 }
 
 impl DisplayOut for FirewallStateOutput<'_> {
@@ -25,6 +27,7 @@ impl DisplayOut for FirewallStateOutput<'_> {
                 self.reject,
                 self.disabled,
                 self.rules,
+                Some(self.peers),
             )
         );
     }
@@ -105,6 +108,8 @@ impl DisplayOut for SshStateOutput<'_> {
 struct PendingFirewallOutput<'a> {
     network: &'a str,
     rules: &'a [ipc::FirewallRuleView],
+    #[serde(skip)]
+    peers: &'a [term_firewall::PeerDisplay],
 }
 
 impl DisplayOut for PendingFirewallOutput<'_> {
@@ -112,7 +117,10 @@ impl DisplayOut for PendingFirewallOutput<'_> {
         if self.rules.is_empty() {
             println!("\n  {}\n", style::faint("no pending suggested rules"));
         } else {
-            print!("{}", render_firewall_rules(None, false, false, self.rules));
+            print!(
+                "{}",
+                render_pending_rules(self.network, self.rules, self.peers)
+            );
         }
     }
 }
@@ -137,6 +145,8 @@ struct FirewallTestOutput {
     decided_by: &'static str,
     rule_index: Option<usize>,
     rule: Option<ipc::FirewallRuleView>,
+    #[serde(skip)]
+    matched_peer: Option<term_firewall::PeerDisplay>,
     reject: bool,
     return_traffic: bool,
     networks: Vec<String>,
@@ -168,7 +178,12 @@ impl DisplayOut for FirewallTestOutput {
         );
         match (self.rule_index, &self.rule) {
             (Some(index), Some(rule)) => {
-                println!("{}", table(RULE_COLUMNS, vec![rule_row(index, rule)], 2));
+                let peer = self
+                    .matched_peer
+                    .clone()
+                    .unwrap_or_else(|| term_firewall::PeerDisplay::from_resolved(&rule.peer, None));
+                let line = layout::columns(&[rule_row(index, rule, &peer)], 2);
+                println!("{}", indent(&line, 2));
             }
             _ if self.decided_by == "disabled" => println!(
                 "  {}",
@@ -249,21 +264,20 @@ pub(crate) async fn ipc_firewall(action: FirewallAction) -> Result<()> {
             default_outbound,
             reject,
             disabled,
-            mut rules,
+            rules,
         } => {
-            if !json_enabled()
-                && let Ok((self_id, networks)) = ipc_status_full().await
-            {
-                for rule in &mut rules {
-                    rule.peer = firewall_peer_name(rule, &self_id, &networks);
-                }
-            }
+            let status = match json_enabled() {
+                true => None,
+                false => ipc_status_full().await.ok(),
+            };
+            let peers = resolve_firewall_peers(&rules, status.as_ref());
             printout(&FirewallStateOutput {
                 default_inbound,
                 default_outbound,
                 reject,
                 disabled,
                 rules: &rules,
+                peers: &peers,
             })?;
         }
         other => fail_reply("firewall", other),
@@ -279,7 +293,7 @@ async fn ipc_firewall_test(req: ipc::IpcMessage, probe: Probe) -> Result<()> {
             identity,
             action,
             rule_index,
-            mut rule,
+            rule,
             disabled,
             reject,
             return_traffic,
@@ -287,12 +301,14 @@ async fn ipc_firewall_test(req: ipc::IpcMessage, probe: Probe) -> Result<()> {
             connected,
         } => {
             // Name the rule's peer as `ray firewall show` does.
-            if !json_enabled()
-                && let Some(rule) = &mut rule
-                && let Ok((self_id, statuses)) = ipc_status_full().await
+            let matched_peer = if !json_enabled()
+                && let Some(rule) = &rule
             {
-                rule.peer = firewall_peer_name(rule, &self_id, &statuses);
-            }
+                let status = ipc_status_full().await.ok();
+                Some(resolve_firewall_peer(rule, status.as_ref()))
+            } else {
+                None
+            };
             let decided_by = if disabled {
                 "disabled"
             } else if rule.is_some() {
@@ -310,6 +326,7 @@ async fn ipc_firewall_test(req: ipc::IpcMessage, probe: Probe) -> Result<()> {
                 decided_by,
                 rule_index,
                 rule,
+                matched_peer,
                 reject,
                 return_traffic,
                 networks,
@@ -475,14 +492,16 @@ fn render_ssh_state(
     })
 }
 
-/// Resolve within the rule's network, including every device for a user grant.
-/// Keep the short identity if it is unknown or matches more than one identity.
+/// Resolve within the rule's network, including local aliases and every device
+/// for a user grant. Prefer local aliases when present; keep the short identity
+/// if it is unknown or matches more than one identity.
 fn firewall_peer_name(
     rule: &ipc::FirewallRuleView,
     self_id: &EndpointId,
     networks: &[ipc::NetworkStatus],
 ) -> String {
     let mut identities = HashSet::new();
+    let mut aliases = BTreeSet::new();
     let mut names = BTreeSet::new();
     for network in networks {
         if rule.network != "any" && rule.network != network.name {
@@ -492,6 +511,14 @@ fn firewall_peer_name(
             identities.insert(*self_id);
             if let Some(hostname) = &network.my_hostname {
                 names.insert(hostname.as_str());
+            }
+        }
+        for (alias, raw_id) in &network.aliases {
+            if let Ok(identity) = raw_id.parse::<EndpointId>()
+                && rule.peer == identity.fmt_short().to_string()
+            {
+                identities.insert(identity);
+                aliases.insert(alias.as_str());
             }
         }
         for peer in &network.peers {
@@ -508,20 +535,50 @@ fn firewall_peer_name(
             }
         }
     }
-    if identities.len() == 1 && !names.is_empty() {
-        names.into_iter().collect::<Vec<_>>().join(", ")
+    if identities.len() == 1 {
+        if !aliases.is_empty() {
+            aliases.into_iter().collect::<Vec<_>>().join(", ")
+        } else if !names.is_empty() {
+            names.into_iter().collect::<Vec<_>>().join(", ")
+        } else {
+            rule.peer.clone()
+        }
     } else {
         rule.peer.clone()
     }
 }
 
-/// Render a firewall rule table as aligned columns. `default` is the catch-all
-/// action shown as a header (omitted for the pending-suggestions list).
+fn resolve_firewall_peer(
+    rule: &ipc::FirewallRuleView,
+    status: Option<&(EndpointId, Vec<ipc::NetworkStatus>)>,
+) -> term_firewall::PeerDisplay {
+    match status {
+        Some((self_id, networks)) => {
+            let resolved = firewall_peer_name(rule, self_id, networks);
+            term_firewall::PeerDisplay::from_resolved(&rule.peer, Some(&resolved))
+        }
+        None => term_firewall::PeerDisplay::from_resolved(&rule.peer, None),
+    }
+}
+
+fn resolve_firewall_peers(
+    rules: &[ipc::FirewallRuleView],
+    status: Option<&(EndpointId, Vec<ipc::NetworkStatus>)>,
+) -> Vec<term_firewall::PeerDisplay> {
+    rules
+        .iter()
+        .map(|r| resolve_firewall_peer(r, status))
+        .collect()
+}
+
+/// Render firewall posture and rules in plain English. `default` is the
+/// catch-all action shown as a header.
 pub(crate) fn render_firewall_rules(
     default: Option<(firewall::Action, firewall::Action)>,
     reject: bool,
     disabled: bool,
     rules: &[ipc::FirewallRuleView],
+    peers: Option<&[term_firewall::PeerDisplay]>,
 ) -> String {
     let mut out = String::from("\n");
     if default.is_some() {
@@ -565,7 +622,7 @@ pub(crate) fn render_firewall_rules(
         };
         out.push_str(&format!(
             "  {}  {}\n\n",
-            style::label("reject    "),
+            style::label("reject     "),
             reject_styled
         ));
     }
@@ -573,53 +630,85 @@ pub(crate) fn render_firewall_rules(
         out.push_str(&format!("  {}\n", style::faint("(no rules)")));
         return out;
     }
-    let rows = rules
+    let rows: Vec<_> = rules
         .iter()
         .enumerate()
-        .map(|(i, r)| rule_row(i, r))
+        .map(|(i, r)| {
+            let peer = peers
+                .and_then(|list| list.get(i))
+                .cloned()
+                .unwrap_or_else(|| term_firewall::PeerDisplay::from_resolved(&r.peer, None));
+            rule_row(i, r, &peer)
+        })
         .collect();
-    out.push_str(&table(RULE_COLUMNS, rows, 4));
-    out.push('\n');
+    out.push_str(&indent(&layout::columns(&rows, 2), 4));
+    out.push_str("\n\n");
     out
 }
 
-/// The header of a rule table, one column per [`rule_row`] cell.
-const RULE_COLUMNS: &[&str] = &["#", "dir", "action", "proto", "port", "peer", "network", ""];
-
-/// One rule as a table row, numbered `index`, as `ray firewall show` numbers it.
-fn rule_row(index: usize, r: &ipc::FirewallRuleView) -> Vec<layout::Cell> {
-    let direction = r.direction.to_string();
-    let protocol = r.protocol.to_string();
-    let action_s = r.action.to_string();
-    let action = if r.action.is_deny() {
-        style::red(&action_s)
-    } else {
-        style::green(&action_s)
+/// Non-interactive (piped) output for `ray firewall pending`: header, collapsed
+/// summary when multiple rules group together, and the numbered rule lines.
+fn render_pending_rules(
+    network: &str,
+    rules: &[ipc::FirewallRuleView],
+    peers: &[term_firewall::PeerDisplay],
+) -> String {
+    let safe_net = style::printable(network);
+    let count = match rules.len() {
+        1 => "1 firewall rule".to_string(),
+        n => format!("{n} firewall rules"),
     };
-    let suggested_by = r.suggested_by.as_deref().map(style::printable);
-    let sugg = suggested_by
-        .as_ref()
-        .map(|s| style::marker(&format!("suggested by {s}")))
-        .unwrap_or_default();
-    let sugg_plain = suggested_by
-        .as_ref()
-        .map(|s| format!("·suggested by {s}·"))
-        .unwrap_or_default();
-    let peer = style::printable(&r.peer);
-    vec![
-        layout::Cell::new(index.to_string(), style::faint(&index.to_string())),
-        layout::Cell::new(direction.clone(), style::value(&direction)),
-        layout::Cell::new(action_s.clone(), action),
-        layout::Cell::new(protocol.clone(), style::value(&protocol)),
-        layout::Cell::right(r.port.clone(), style::value(&r.port)),
-        layout::Cell::new(peer.to_string(), style::value(&peer)),
-        layout::Cell::new(r.network.clone(), style::faint(&r.network)),
-        layout::Cell::new(sugg_plain, sugg),
-    ]
+    let mut out = format!(
+        "\n  {} {}\n",
+        style::bold(&safe_net),
+        style::faint(&format!("suggests {count}")),
+    );
+    let summary = term_firewall::summarize_rules(rules, peers);
+    if summary.len() < rules.len() {
+        for item in &summary {
+            out.push_str(&format!("    {}\n", item.styled));
+        }
+    }
+    out.push('\n');
+    let rows: Vec<_> = rules
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let peer = peers
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| term_firewall::PeerDisplay::from_resolved(&r.peer, None));
+            rule_row(i, r, &peer)
+        })
+        .collect();
+    out.push_str(&indent(&layout::columns(&rows, 2), 4));
+    out.push_str("\n\n");
+    out
+}
+
+/// One rule as a numbered plain-English row, as `ray firewall show` numbers it.
+fn rule_row(
+    index: usize,
+    r: &ipc::FirewallRuleView,
+    peer: &term_firewall::PeerDisplay,
+) -> Vec<layout::Cell> {
+    let mut cells = vec![
+        layout::Cell::right(index.to_string(), style::faint(&index.to_string())),
+        term_firewall::action_cell(r.action),
+        term_firewall::describe_rule_body(r, peer).into_cell(),
+    ];
+    if let Some(source) = r.suggested_by.as_deref() {
+        let safe = style::printable(source);
+        cells.push(layout::Cell::new(
+            format!("·suggested by {safe}·"),
+            style::marker(&format!("suggested by {safe}")),
+        ));
+    }
+    cells
 }
 
 /// `ray firewall pending`: fetch the queued suggestions, then either run the
-/// interactive picker (TTY) or print a static table (piped / `--json`).
+/// interactive picker (TTY) or print a static list (piped / `--json`).
 pub(crate) async fn ipc_firewall_pending(network: &str) -> Result<()> {
     let pending = ipc_request(ipc::IpcMessage::FirewallPending {
         network: network.to_string(),
@@ -629,40 +718,27 @@ pub(crate) async fn ipc_firewall_pending(network: &str) -> Result<()> {
         ipc::IpcMessage::FirewallPendingResponse { rules, .. } => rules,
         other => fail_reply("firewall pending", other),
     };
-    // Name each rule's machine as `ray firewall show` does; JSON keeps the
+    // Name each rule's peer as `ray firewall show` does; JSON keeps the
     // short id. The rules themselves keep it too: the daemon matches on it.
     let status = match json_enabled() {
         true => None,
         false => ipc_status_full().await.ok(),
     };
-    let names: Vec<String> = rules
-        .iter()
-        .map(|r| match &status {
-            Some((self_id, networks)) => firewall_peer_name(r, self_id, networks),
-            None => r.peer.clone(),
-        })
-        .collect();
+    let peers = resolve_firewall_peers(&rules, status.as_ref());
 
     // JSON and non-interactive output stop before the picker can mutate rules.
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     if !use_pending_picker(json_enabled(), rules.is_empty(), interactive) {
-        let named: Vec<_> = rules
-            .iter()
-            .zip(&names)
-            .map(|(r, name)| ipc::FirewallRuleView {
-                peer: name.clone(),
-                ..r.clone()
-            })
-            .collect();
         printout(&PendingFirewallOutput {
             network,
-            rules: &named,
+            rules: &rules,
+            peers: &peers,
         })?;
         return Ok(());
     }
 
-    // Interactive picker → resolve the user's per-rule decisions.
-    let Some(resolution) = picker::run(network, &rules, &names)? else {
+    // Interactive picker: resolve the user's per-rule decisions.
+    let Some(resolution) = picker::run(network, &rules, &peers)? else {
         // Ctrl-C: leave the queue untouched.
         return Ok(());
     };
@@ -1972,6 +2048,69 @@ networks:
             rule.peer = peer.into();
             assert_eq!(firewall_peer_name(&rule, &self_id, &networks), peer);
         }
+    }
+
+    #[test]
+    fn firewall_peer_names_use_local_aliases() {
+        let self_id = iroh::SecretKey::generate().public();
+        let user_id = iroh::SecretKey::generate().public();
+        let offline_id = iroh::SecretKey::generate().public();
+        let mut n = net(
+            Some("coordinator"),
+            vec![
+                peer("build-box", Some(user_id)),
+                peer("gpu-box", Some(user_id)),
+            ],
+        );
+        n.aliases.insert("alice".into(), user_id.to_string());
+        n.aliases.insert("backup".into(), offline_id.to_string());
+        let networks = [n];
+        let mut rule = ipc::FirewallRuleView {
+            direction: firewall::Direction::In,
+            action: firewall::Action::Allow,
+            protocol: firewall::Protocol::Tcp,
+            port: "22".into(),
+            peer: user_id.fmt_short().to_string(),
+            network: "n".into(),
+            suggested_by: None,
+        };
+        assert_eq!(firewall_peer_name(&rule, &self_id, &networks), "alice");
+        rule.peer = offline_id.fmt_short().to_string();
+        assert_eq!(firewall_peer_name(&rule, &self_id, &networks), "backup");
+    }
+
+    #[test]
+    fn render_pending_rules_includes_collapsed_summary_and_numbered_rows() {
+        style::set_plain(true);
+        let rules = [
+            ipc::FirewallRuleView {
+                direction: firewall::Direction::In,
+                action: firewall::Action::Allow,
+                protocol: firewall::Protocol::Tcp,
+                port: "8080".into(),
+                peer: "aaa".into(),
+                network: "work".into(),
+                suggested_by: Some("work".into()),
+            },
+            ipc::FirewallRuleView {
+                direction: firewall::Direction::In,
+                action: firewall::Action::Allow,
+                protocol: firewall::Protocol::Tcp,
+                port: "1234".into(),
+                peer: "aaa".into(),
+                network: "work".into(),
+                suggested_by: Some("work".into()),
+            },
+        ];
+        let peers = [
+            term_firewall::PeerDisplay::from_resolved("aaa", Some("build-box")),
+            term_firewall::PeerDisplay::from_resolved("aaa", Some("build-box")),
+        ];
+        let out = render_pending_rules("work", &rules, &peers);
+        assert!(out.contains("work suggests 2 firewall rules"));
+        assert!(out.contains("allow tcp traffic on ports 8080, 1234 from build-box in work"));
+        assert!(out.contains("0  allow  tcp traffic on port 8080 from build-box (aaa) in work"));
+        assert!(out.contains("1  allow  tcp traffic on port 1234 from build-box (aaa) in work"));
     }
 
     #[test]

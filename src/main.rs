@@ -1,7 +1,7 @@
 // The daemon's modules live in the `rayfish` library crate (`src/lib.rs`) so
 // integration tests and benchmarks can reach them; this binary is the CLI/IPC
 // client built on top.
-use rayfish::term::{layout, picker, progress, style};
+use rayfish::term::{firewall as term_firewall, layout, picker, progress, style};
 use rayfish::{
     DNS_DOMAIN, apply, config, daemon, firewall, hostname, invite, ipc, logdir, membership,
     onepassword, shutdown, stats,
@@ -1070,19 +1070,15 @@ mod tests {
             false,
             false,
             &rules,
+            None,
         );
         assert!(out.contains("default in   allow"));
         assert!(out.contains("default out  allow"));
-        // Header present, columns aligned: the "action" column header and the
-        // two action values start at the same offset on their lines.
-        let lines: Vec<&str> = out
-            .lines()
-            .filter(|l| l.contains("allow") || l.contains("deny"))
-            .collect();
+        assert!(out.contains("allow  tcp traffic on port 443 from all peers across all networks"));
+        assert!(out.contains("deny   udp traffic on port 53 to abc1 in homelab"));
         assert!(out.contains("·suggested by homelab·"));
         // No ANSI escapes in plain mode.
         assert!(!out.contains('\u{1b}'));
-        assert!(lines.iter().any(|l| l.contains("443")));
     }
 
     #[test]
@@ -1093,6 +1089,7 @@ mod tests {
             false,
             false,
             &[],
+            None,
         );
         assert!(out.contains("default in   deny"));
         assert!(out.contains("default out  allow"));
@@ -1109,6 +1106,7 @@ mod tests {
             false,
             true,
             &[],
+            None,
         );
         assert!(out.contains("disabled"));
         assert!(out.contains("all packets allowed"));
