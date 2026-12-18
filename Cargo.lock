@@ -6325,7 +6325,7 @@ dependencies = [
 
 [[package]]
 name = "rayfish"
-version = "0.5.22"
+version = "0.5.23"
 dependencies = [
  "ahash",
  "anyhow",
