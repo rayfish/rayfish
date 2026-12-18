@@ -107,6 +107,43 @@ pub fn action_cell(action: Action) -> layout::Cell {
     layout::Cell::new(word, styled)
 }
 
+/// Aligned plain-English cells for one rule (without its leading action verb):
+/// `[protocol, (optional) port, direction+peer, network]`.
+///
+/// Pass `include_port = rules.iter().any(|r| r.protocol != Protocol::Icmp)` so
+/// ICMP rows align with TCP/UDP/Any rows while an all-ICMP list skips the empty
+/// port column.
+pub fn describe_rule_cells(
+    rule: &FirewallRuleView,
+    peer: &PeerDisplay,
+    include_port: bool,
+) -> Vec<layout::Cell> {
+    let mut proto = StyledText::default();
+    push_protocol(&mut proto, rule.protocol);
+
+    let mut who = StyledText::default();
+    push_direction_word(&mut who, rule.direction);
+    who.push_plain(" ");
+    push_peer(&mut who, peer);
+
+    let mut net = StyledText::default();
+    push_network_phrase(&mut net, &rule.network);
+
+    let mut cells = Vec::with_capacity(if include_port { 4 } else { 3 });
+    cells.push(proto.into_cell());
+    if include_port {
+        let mut port = StyledText::default();
+        if rule.protocol != Protocol::Icmp {
+            port.push_plain("on ");
+            push_ports(&mut port, &[rule.port.as_str()]);
+        }
+        cells.push(port.into_cell());
+    }
+    cells.push(who.into_cell());
+    cells.push(net.into_cell());
+    cells
+}
+
 /// Plain-English description of a rule without its leading action verb:
 /// `tcp traffic on port 22 from build-box (1122334455) in work`.
 pub fn describe_rule_body(rule: &FirewallRuleView, peer: &PeerDisplay) -> StyledText {
@@ -311,7 +348,7 @@ fn is_any_port(port: &str) -> bool {
     port == "*" || port == "0-65535"
 }
 
-fn push_traffic(out: &mut StyledText, protocol: Protocol, ports: &[&str]) {
+fn push_protocol(out: &mut StyledText, protocol: Protocol) {
     match protocol {
         Protocol::Icmp => {
             out.push_bold("icmp");
@@ -319,14 +356,20 @@ fn push_traffic(out: &mut StyledText, protocol: Protocol, ports: &[&str]) {
         }
         Protocol::Any => {
             out.push_bold("any");
-            out.push_plain(" protocol on ");
-            push_ports(out, ports);
+            out.push_plain(" protocol");
         }
         Protocol::Tcp | Protocol::Udp => {
             out.push_bold(&protocol.to_string());
-            out.push_plain(" traffic on ");
-            push_ports(out, ports);
+            out.push_plain(" traffic");
         }
+    }
+}
+
+fn push_traffic(out: &mut StyledText, protocol: Protocol, ports: &[&str]) {
+    push_protocol(out, protocol);
+    if protocol != Protocol::Icmp {
+        out.push_plain(" on ");
+        push_ports(out, ports);
     }
 }
 
@@ -348,11 +391,17 @@ fn push_ports(out: &mut StyledText, ports: &[&str]) {
     }
 }
 
-fn push_direction(out: &mut StyledText, direction: Direction) {
+fn push_direction_word(out: &mut StyledText, direction: Direction) {
     match direction {
-        Direction::In => out.push_plain(" from "),
-        Direction::Out => out.push_plain(" to "),
+        Direction::In => out.push_plain("from"),
+        Direction::Out => out.push_plain("to"),
     }
+}
+
+fn push_direction(out: &mut StyledText, direction: Direction) {
+    out.push_plain(" ");
+    push_direction_word(out, direction);
+    out.push_plain(" ");
 }
 
 fn push_peer(out: &mut StyledText, peer: &PeerDisplay) {
@@ -378,14 +427,19 @@ fn push_peer(out: &mut StyledText, peer: &PeerDisplay) {
     }
 }
 
-fn push_network(out: &mut StyledText, network: &str) {
+fn push_network_phrase(out: &mut StyledText, network: &str) {
     if network == "any" || network == "*" {
-        out.push_plain(" across ");
+        out.push_plain("across ");
         out.push_bold("all networks");
     } else {
-        out.push_plain(" in ");
+        out.push_plain("in ");
         out.push_bold(network);
     }
+}
+
+fn push_network(out: &mut StyledText, network: &str) {
+    out.push_plain(" ");
+    push_network_phrase(out, network);
 }
 
 fn push_name_list(out: &mut StyledText, names: &[String], max_shown: Option<usize>) {

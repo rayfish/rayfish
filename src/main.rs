@@ -1074,8 +1074,10 @@ mod tests {
         );
         assert!(out.contains("default in   allow"));
         assert!(out.contains("default out  allow"));
-        assert!(out.contains("allow  tcp traffic on port 443 from all peers across all networks"));
-        assert!(out.contains("deny   udp traffic on port 53 to abc1 in homelab"));
+        assert!(
+            out.contains("allow  tcp traffic  on port 443  from all peers  across all networks")
+        );
+        assert!(out.contains("deny   udp traffic  on port 53   to abc1         in homelab"));
         assert!(out.contains("·suggested by homelab·"));
         // No ANSI escapes in plain mode.
         assert!(!out.contains('\u{1b}'));

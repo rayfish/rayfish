@@ -46,6 +46,11 @@ impl Cell {
         Cell::new(text.clone(), text)
     }
 
+    /// Plain (ANSI-free) text used for width calculation.
+    pub fn plain_text(&self) -> &str {
+        &self.plain
+    }
+
     fn width(&self) -> usize {
         UnicodeWidthStr::width(self.plain.as_str())
     }

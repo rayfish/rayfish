@@ -15,11 +15,11 @@ use crossterm::{
     style::Print,
     terminal,
 };
-use ray_proto::ipc::FirewallRuleView;
+use ray_proto::{firewall::Protocol, ipc::FirewallRuleView};
 use unicode_width::UnicodeWidthStr;
 
 use super::{
-    firewall::{PeerDisplay, action_cell, describe_rule_body, summarize_rules},
+    firewall::{PeerDisplay, action_cell, describe_rule_cells, summarize_rules},
     layout, style,
 };
 
@@ -152,6 +152,7 @@ fn render(
     let n_accept = decisions.iter().filter(|d| **d == Decision::Accept).count();
     let n_deny = decisions.iter().filter(|d| **d == Decision::Deny).count();
 
+    let include_port = rules.iter().any(|r| r.protocol != Protocol::Icmp);
     let mut rows: Vec<Vec<layout::Cell>> = Vec::with_capacity(rules.len());
     let mut plain_rows: Vec<Vec<layout::Cell>> = Vec::with_capacity(rules.len());
     for (i, r) in rules.iter().enumerate() {
@@ -165,20 +166,24 @@ fn render(
             .get(i)
             .cloned()
             .unwrap_or_else(|| PeerDisplay::from_resolved(&r.peer, None));
-        let body = describe_rule_body(r, &peer);
+        let body_cells = describe_rule_cells(r, &peer, include_port);
         let action_word = r.action.to_string();
-        plain_rows.push(vec![
-            layout::Cell::plain(pointer),
-            layout::Cell::plain(mark_plain),
-            layout::Cell::plain(action_word),
-            layout::Cell::plain(body.plain.clone()),
-        ]);
-        rows.push(vec![
-            layout::Cell::new(pointer, style::rose(pointer)),
-            layout::Cell::new(mark_plain, mark_styled),
-            action_cell(r.action),
-            body.into_cell(),
-        ]);
+
+        let mut plain_row = Vec::with_capacity(3 + body_cells.len());
+        plain_row.push(layout::Cell::plain(pointer));
+        plain_row.push(layout::Cell::plain(mark_plain));
+        plain_row.push(layout::Cell::plain(action_word));
+        for cell in &body_cells {
+            plain_row.push(layout::Cell::plain(cell.plain_text().to_string()));
+        }
+        plain_rows.push(plain_row);
+
+        let mut row = Vec::with_capacity(3 + body_cells.len());
+        row.push(layout::Cell::new(pointer, style::rose(pointer)));
+        row.push(layout::Cell::new(mark_plain, mark_styled));
+        row.push(action_cell(r.action));
+        row.extend(body_cells);
+        rows.push(row);
     }
 
     let safe_net = style::printable(network);
@@ -293,16 +298,26 @@ mod tests {
         let frame = render("work", &rules, &peers, &[Decision::Undecided; 4], 0);
         let lines = &frame.plain_lines;
         assert!(lines[0].contains("suggests 4 firewall rules"));
-        assert!(
-            lines[2]
-                .contains("allow  any protocol on any port from build-box (1122334455) in work")
-        );
-        assert!(
-            lines[3]
-                .contains("allow  tcp traffic on port 22 from unknown peer (6677889900) in work")
-        );
-        assert!(lines[4].contains("allow  udp traffic on any port from all peers in work"));
-        assert!(lines[5].contains("allow  icmp traffic from all peers except build-box in work"));
+        assert!(lines[2].contains("any protocol  on any port  from build-box (1122334455)"));
+        assert!(lines[2].ends_with("in work"));
+        assert!(lines[3].contains("tcp traffic   on port 22   from unknown peer (6677889900)"));
+        assert!(lines[4].contains("udp traffic   on any port  from all peers"));
+        assert!(lines[5].contains("icmp traffic               from all peers except build-box"));
+        // Every row's `from` and `in work` display columns line up.
+        let display_col = |line: &str, needle: &str| {
+            line.find(needle)
+                .map(|byte| UnicodeWidthStr::width(&line[..byte]))
+        };
+        let from_cols: Vec<_> = lines[2..=5]
+            .iter()
+            .map(|l| display_col(l, "from "))
+            .collect();
+        assert!(from_cols.iter().all(|c| *c == from_cols[0] && c.is_some()));
+        let net_cols: Vec<_> = lines[2..=5]
+            .iter()
+            .map(|l| display_col(l, "in work"))
+            .collect();
+        assert!(net_cols.iter().all(|c| *c == net_cols[0] && c.is_some()));
     }
 
     #[test]

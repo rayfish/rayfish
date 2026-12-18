@@ -182,7 +182,8 @@ impl DisplayOut for FirewallTestOutput {
                     .matched_peer
                     .clone()
                     .unwrap_or_else(|| term_firewall::PeerDisplay::from_resolved(&rule.peer, None));
-                let line = layout::columns(&[rule_row(index, rule, &peer)], 2);
+                let include_port = rule.protocol != firewall::Protocol::Icmp;
+                let line = layout::columns(&[rule_row(index, rule, &peer, include_port)], 2);
                 println!("{}", indent(&line, 2));
             }
             _ if self.decided_by == "disabled" => println!(
@@ -630,6 +631,7 @@ pub(crate) fn render_firewall_rules(
         out.push_str(&format!("  {}\n", style::faint("(no rules)")));
         return out;
     }
+    let include_port = rules.iter().any(|r| r.protocol != firewall::Protocol::Icmp);
     let rows: Vec<_> = rules
         .iter()
         .enumerate()
@@ -638,7 +640,7 @@ pub(crate) fn render_firewall_rules(
                 .and_then(|list| list.get(i))
                 .cloned()
                 .unwrap_or_else(|| term_firewall::PeerDisplay::from_resolved(&r.peer, None));
-            rule_row(i, r, &peer)
+            rule_row(i, r, &peer, include_port)
         })
         .collect();
     out.push_str(&indent(&layout::columns(&rows, 2), 4));
@@ -670,6 +672,7 @@ fn render_pending_rules(
         }
     }
     out.push('\n');
+    let include_port = rules.iter().any(|r| r.protocol != firewall::Protocol::Icmp);
     let rows: Vec<_> = rules
         .iter()
         .enumerate()
@@ -678,7 +681,7 @@ fn render_pending_rules(
                 .get(i)
                 .cloned()
                 .unwrap_or_else(|| term_firewall::PeerDisplay::from_resolved(&r.peer, None));
-            rule_row(i, r, &peer)
+            rule_row(i, r, &peer, include_port)
         })
         .collect();
     out.push_str(&indent(&layout::columns(&rows, 2), 4));
@@ -691,12 +694,13 @@ fn rule_row(
     index: usize,
     r: &ipc::FirewallRuleView,
     peer: &term_firewall::PeerDisplay,
+    include_port: bool,
 ) -> Vec<layout::Cell> {
     let mut cells = vec![
         layout::Cell::right(index.to_string(), style::faint(&index.to_string())),
         term_firewall::action_cell(r.action),
-        term_firewall::describe_rule_body(r, peer).into_cell(),
     ];
+    cells.extend(term_firewall::describe_rule_cells(r, peer, include_port));
     if let Some(source) = r.suggested_by.as_deref() {
         let safe = style::printable(source);
         cells.push(layout::Cell::new(
@@ -2109,8 +2113,8 @@ networks:
         let out = render_pending_rules("work", &rules, &peers);
         assert!(out.contains("work suggests 2 firewall rules"));
         assert!(out.contains("allow tcp traffic on ports 8080, 1234 from build-box in work"));
-        assert!(out.contains("0  allow  tcp traffic on port 8080 from build-box (aaa) in work"));
-        assert!(out.contains("1  allow  tcp traffic on port 1234 from build-box (aaa) in work"));
+        assert!(out.contains("0  allow  tcp traffic  on port 8080  from build-box (aaa)  in work"));
+        assert!(out.contains("1  allow  tcp traffic  on port 1234  from build-box (aaa)  in work"));
     }
 
     #[test]
