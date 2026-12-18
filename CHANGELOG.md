@@ -4,6 +4,18 @@ All notable changes to Rayfish are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.23] - 2026-12-18
+
+### Changed
+
+- `ray firewall pending`, `ray firewall show`, and `ray firewall test` now describe firewall rules in plain English (for example `allow tcp traffic on ports 8080, 1234 from userA and userB in work`), collapse matching pending rules into a top-level summary, resolve local aliases alongside peer hostnames, and label unresolved identities as `unknown peer`.
+- The macOS app marks a peer with a slow or lossy connection by showing its name in yellow, with the reason on hover, instead of a banner.
+
+### Fixed
+
+- The macOS app's bundled `ray` CLI now directs users to open Rayfish and connect instead of printing `sudo ray up` or managing a launchd service, and refuses `ray update` so it cannot overwrite the signed app bundle binary.
+- CLI `sudo` hints now print a quoted absolute executable path whenever bare `sudo ray` would not resolve to the running binary (such as shell aliases or binaries outside standard `sudo` PATH directories).
+
 ## [0.5.22] - 2026-12-16
 
 ### Added
@@ -3500,6 +3512,7 @@ First public release.
 - **Optional transports / export**: `--features tor` (Tor transport) and
   `--features otel` (OTLP span export).
 
+[0.5.23]: https://github.com/rayfish/rayfish/releases/tag/v0.5.23
 [0.5.22]: https://github.com/rayfish/rayfish/releases/tag/v0.5.22
 [0.5.21]: https://github.com/rayfish/rayfish/releases/tag/v0.5.21
 [0.5.20]: https://github.com/rayfish/rayfish/releases/tag/v0.5.20
