@@ -291,7 +291,7 @@ pub(crate) async fn ipc_ephemeral(network: &str, arg: &str) -> Result<()> {
         "show" | "off" => None,
         _ => Some(parse_ephemeral_duration(arg).map_err(anyhow::Error::msg)?),
     };
-    let mut stream = ipc::connect().await?;
+    let mut stream = connect_daemon().await?;
     if arg == "show" {
         ipc::send(
             &mut stream,

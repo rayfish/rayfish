@@ -983,8 +983,11 @@ pub(crate) fn cmd_completions(shell: Option<Shell>, install: bool) -> Result<()>
             );
         }
     }
-    if HAS_SYSTEM_DIRS && !is_root() {
-        println!("`sudo ray completions --install` installs for every shell and every user.");
+    if HAS_SYSTEM_DIRS && !is_root() && !rayfish::update::running_in_macos_app_bundle() {
+        println!(
+            "`{}` installs for every shell and every user.",
+            sudo_ray("completions --install")
+        );
     }
     println!(
         "the script asks `ray` for network and peer names as you type, so it needs ray on your PATH"

@@ -63,10 +63,19 @@ pub(crate) fn fail_with(title: &str, detail: &str) -> ! {
 /// stderr and returning 0 told the caller the command worked, which is the same
 /// failure [`fail_with`] exists to stop, one match arm over.
 pub(crate) fn fail_unexpected(reply: &impl std::fmt::Debug) -> ! {
+    let hint = if rayfish::update::running_in_macos_app_bundle() {
+        "the CLI and the Rayfish app are probably different versions; restart Rayfish or update the app"
+            .to_string()
+    } else {
+        format!(
+            "the CLI and the daemon are probably different versions: {}",
+            sudo_ray("restart")
+        )
+    };
     print_error(
         "unexpected reply from the daemon",
         &unexpected_detail(reply),
-        Some("the CLI and the daemon are probably different versions: sudo ray restart"),
+        Some(&hint),
     );
     std::process::exit(1);
 }
@@ -139,14 +148,22 @@ pub(crate) fn unexpected_detail(reply: &impl std::fmt::Debug) -> String {
 pub(crate) fn infer_hint(message: &str) -> Option<String> {
     let m = message.to_lowercase();
     if m.contains("daemon") && (m.contains("not running") || m.contains("connect")) {
-        Some("start the service: sudo ray up".into())
+        if rayfish::update::running_in_macos_app_bundle() {
+            Some("open the Rayfish app and connect the VPN".into())
+        } else {
+            Some(format!("start the service: {}", sudo_ray("up")))
+        }
     } else if m.contains("expired") || m.contains("invite") {
         Some("ask the coordinator for a fresh code: ray invite <net>".into())
     } else if m.contains("root") || m.contains("permission") || m.contains("operator") {
-        #[cfg(all(target_os = "macos", feature = "macos-app"))]
-        return Some("open the Rayfish app as this user and reconnect the VPN".into());
-        #[cfg(not(all(target_os = "macos", feature = "macos-app")))]
-        Some("run with sudo, or `sudo ray set-operator <you>` once".into())
+        if rayfish::update::running_in_macos_app_bundle() {
+            Some("open the Rayfish app as this user and reconnect the VPN".into())
+        } else {
+            Some(format!(
+                "run with sudo, or `{}` once",
+                sudo_ray("set-operator <you>")
+            ))
+        }
     } else if m.contains("hostname") && m.contains("collision") {
         Some("pick another name: --hostname <name>".into())
     } else {
@@ -236,10 +253,14 @@ fn print_not_authorized() {
         style::faint("grant access from an Administrator terminal with: ray set-operator <user>")
     );
     #[cfg(unix)]
-    println!(
-        "  {}",
-        style::faint("grant access with: sudo ray set-operator <user>")
-    );
+    {
+        let hint = if rayfish::update::running_in_macos_app_bundle() {
+            "open the Rayfish app as this user and reconnect the VPN".to_string()
+        } else {
+            format!("grant access with: {}", sudo_ray("set-operator <user>"))
+        };
+        println!("  {}", style::faint(&hint));
+    }
     println!();
 }
 
@@ -466,17 +487,22 @@ impl DisplayOut for StatusOutput<'_> {
                 daemon_version,
                 cli_version,
             );
-            println!(
-                "  {}",
-                style::faint("run `sudo ray update` to restart the daemon onto the new binary"),
-            );
+            let hint = if rayfish::update::running_in_macos_app_bundle() {
+                "restart Rayfish or update the app so the CLI and app match".to_string()
+            } else {
+                format!(
+                    "run `{}` to restart the daemon onto the new binary",
+                    sudo_ray("update")
+                )
+            };
+            println!("  {}", style::faint(&hint));
         }
         println!();
     }
 }
 
 pub(crate) async fn ipc_status(show_machines: bool, with_ips: bool) -> Result<()> {
-    let connected = match ipc::connect().await {
+    let connected = match connect_daemon().await {
         Ok(stream) => Some(stream),
         // Being refused is not the same as nothing being there, and reporting a
         // running daemon as down sends the reader after the wrong problem. The
@@ -499,6 +525,12 @@ pub(crate) async fn ipc_status(show_machines: bool, with_ips: bool) -> Result<()
         let app_config = config::load_for_read()?;
         println!();
         println!("  {}", style::red("✗ daemon not running"));
+        if rayfish::update::running_in_macos_app_bundle() {
+            println!(
+                "  {}",
+                style::faint("open the Rayfish app and connect the VPN")
+            );
+        }
         if app_config.networks.is_empty() {
             println!("  {}", style::faint("no saved networks"));
             println!();

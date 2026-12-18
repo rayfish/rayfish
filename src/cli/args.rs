@@ -201,6 +201,10 @@ pub(crate) enum Command {
     #[command(hide = true)]
     AppSshHelper,
     /// Install the system service if needed and start it
+    #[cfg_attr(
+        all(target_os = "macos", feature = "macos-app"),
+        command(about = "Activate the VPN or apply startup settings")
+    )]
     Up {
         /// Set your default hostname for future networks (e.g. "laptop"). Used
         /// when create/join don't specify one; doesn't rename existing networks
@@ -232,14 +236,18 @@ pub(crate) enum Command {
     /// back with `ray up` does not have to redial anyone.
     Down,
     /// Stop the system service (go fully offline). Requires root
+    #[cfg_attr(all(target_os = "macos", feature = "macos-app"), command(hide = true))]
     Stop,
     /// Start the installed system service. Requires root
+    #[cfg_attr(all(target_os = "macos", feature = "macos-app"), command(hide = true))]
     Start,
     /// Uninstall system service
+    #[cfg_attr(all(target_os = "macos", feature = "macos-app"), command(hide = true))]
     Uninstall,
     /// Install or refresh the system service (requires root)
     ///
     /// Starts it once installed.
+    #[cfg_attr(all(target_os = "macos", feature = "macos-app"), command(hide = true))]
     Install {
         /// Opt this node into automatic stable updates: the daemon periodically
         /// checks for a newer stable release and swaps + restarts onto it
@@ -247,6 +255,7 @@ pub(crate) enum Command {
         auto_update: bool,
     },
     /// Restart the system service (requires root)
+    #[cfg_attr(all(target_os = "macos", feature = "macos-app"), command(hide = true))]
     Restart,
     /// Set up tab completion for your shell
     ///
@@ -665,6 +674,7 @@ pub(crate) enum Command {
     /// A one-off update. To have the daemon do it for you, turn on automatic
     /// stable updates with `ray config set auto-update on`.
     #[command(visible_alias = "upgrade")]
+    #[cfg_attr(all(target_os = "macos", feature = "macos-app"), command(hide = true))]
     Update {
         /// Reinstall even if already on the latest version
         #[arg(long)]

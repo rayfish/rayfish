@@ -156,6 +156,11 @@ pub(crate) async fn cmd_update(
     list: bool,
     version: Option<String>,
 ) -> Result<()> {
+    anyhow::ensure!(
+        !rayfish::update::running_in_macos_app_bundle(),
+        "{}",
+        rayfish::update::MACOS_APP_UPDATE_HINT
+    );
     let current = env!("CARGO_PKG_VERSION");
     // Fail fast on unsupported platforms before any network I/O.
     let asset = if nightly {
@@ -286,7 +291,10 @@ pub(crate) async fn cmd_update(
         if let Some(daemon_version) = daemon_version().await
             && daemon_version != current
         {
-            println!("daemon:  {daemon_version} (stale — run `sudo ray update` to restart it)");
+            println!(
+                "daemon:  {daemon_version} (stale, run `{}` to restart it)",
+                sudo_ray("update")
+            );
         }
         if up_to_date {
             println!("rayfish is up to date");
@@ -299,7 +307,7 @@ pub(crate) async fn cmd_update(
             } else {
                 String::new()
             };
-            println!("run `sudo ray update{flag}` to upgrade");
+            println!("run `{}` to upgrade", sudo_ray(&format!("update{flag}")));
         }
         return Ok(());
     }
@@ -457,7 +465,10 @@ async fn download_verify_and_install(
         if service_installed {
             install_and_start_service(None).await
         } else {
-            println!("run `sudo ray up` to start the service with the new binary");
+            println!(
+                "run `{}` to start the service with the new binary",
+                sudo_ray("up")
+            );
             Ok(())
         }
     }
@@ -554,6 +565,10 @@ pub(crate) fn run_cmd_quiet(program: &str, args: &[&str]) {
 }
 
 pub(crate) fn cmd_uninstall_service() -> Result<()> {
+    anyhow::ensure!(
+        !rayfish::update::running_in_macos_app_bundle(),
+        "{MACOS_APP_SERVICE_HINT}"
+    );
     // Before any teardown: without root, the completion removal and the
     // service manager calls fail one by one and leave a half-removed install.
     require_root()?;

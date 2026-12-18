@@ -54,7 +54,7 @@ async fn app_logs(since: Option<Duration>, follow: bool) -> Result<()> {
 
 #[cfg(not(all(target_os = "macos", feature = "macos-app")))]
 async fn daemon_logs(since: Option<Duration>, follow: bool) -> Result<()> {
-    let mut stream = ipc::connect().await?;
+    let mut stream = connect_daemon().await?;
     ipc::send(&mut stream, ipc::IpcMessage::Logs { since, follow }).await?;
 
     // Following writes straight through, like `tail -f`. A one-shot read goes
