@@ -854,12 +854,6 @@ async fn direct_streamlocal_channel_reaches_a_unix_socket() {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().join("echo.sock");
     let echo = UnixListener::bind(&path).expect("bind echo socket");
-    tokio::spawn(async move {
-        let (mut sock, _) = echo.accept().await.expect("accept");
-        let (mut r, mut w) = sock.split();
-        let _ = tokio::io::copy(&mut r, &mut w).await;
-    });
-
     let handle = connect_to_test_server().await;
     let channel = handle
         .channel_open_direct_streamlocal(path.display().to_string())
@@ -867,13 +861,21 @@ async fn direct_streamlocal_channel_reaches_a_unix_socket() {
         .expect("open direct-streamlocal channel");
 
     let mut stream = channel.into_stream();
-    stream.write_all(b"ping").await.expect("write");
-    let mut buf = [0u8; 4];
-    timeout(Duration::from_secs(20), stream.read_exact(&mut buf))
-        .await
-        .expect("the forwarded socket never answered")
-        .expect("read");
-    assert_eq!(&buf, b"ping");
+    timeout(Duration::from_secs(20), async {
+        let (mut socket, _) = echo.accept().await.expect("accept forwarded connection");
+        let mut buf = [0u8; 4];
+        stream.write_all(b"ping").await.expect("write to channel");
+        socket.read_exact(&mut buf).await.expect("read from socket");
+        assert_eq!(&buf, b"ping");
+        socket.write_all(b"pong").await.expect("write to socket");
+        stream
+            .read_exact(&mut buf)
+            .await
+            .expect("read from channel");
+        assert_eq!(&buf, b"pong");
+    })
+    .await
+    .expect("forwarded socket round trip timed out");
 }
 
 #[tokio::test]

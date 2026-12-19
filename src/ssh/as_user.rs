@@ -233,6 +233,10 @@ fn run(info: &LoginInfo, path: &Path, op: Op, deadline: Duration) -> Result<Answ
             Err(e)
         }
     };
+    // Release the sender after recvmsg, including on an invalid reply.
+    // Shutdown also wakes it if another fork inherited this endpoint.
+    #[cfg(target_os = "macos")]
+    let _ = parent_end.shutdown(std::net::Shutdown::Write);
     reap(pid);
     let answer = answer?;
     if answer.errno != 0 {
@@ -478,6 +482,19 @@ fn send(report: RawFd, errno: libc::c_int, fd: Option<RawFd>, file: Option<Socke
         } else {
             0
         };
+        // On macOS, exiting with the socket still in transit over SCM_RIGHTS
+        // can leave the receiver reading EOF. Keep our copy until the parent
+        // shuts down its write half. Bound the wait in case the parent stalls.
+        #[cfg(target_os = "macos")]
+        if code == 0 && fd.is_some() {
+            let mut pfd = libc::pollfd {
+                fd: report,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ms = libc::c_int::try_from(HELPER_DEADLINE.as_millis()).unwrap_or(libc::c_int::MAX);
+            while libc::poll(&mut pfd, 1, ms) < 0 && errno_now() == libc::EINTR {}
+        }
         libc::_exit(code)
     }
 }
