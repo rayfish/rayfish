@@ -172,7 +172,7 @@ pub(crate) enum Command {
         #[arg(short, long)]
         follow: bool,
     },
-    /// Run a rootless mesh with authenticated SOCKS5 and HTTP proxies
+    /// Run a rootless mesh with SOCKS5 and HTTP proxies
     #[cfg(target_os = "linux")]
     Rootless {
         /// SOCKS5 loopback address (default: an automatically assigned port)
@@ -181,6 +181,9 @@ pub(crate) enum Command {
         /// HTTP proxy loopback address, including HTTPS through CONNECT
         #[arg(long, value_parser = rayfish::rootless::loopback_listener)]
         http: Option<SocketAddr>,
+        /// Disable username/password authentication on the SOCKS5 and HTTP proxies
+        #[arg(long)]
+        no_proxy_auth: bool,
         /// Forward a local TCP port to PEER:PORT (other local users can connect)
         #[arg(long, value_name = "LOCAL_PORT=PEER:PORT")]
         forward: Vec<LocalForward>,

@@ -310,6 +310,7 @@ async fn run() -> Result<()> {
         Command::Rootless {
             socks5,
             http,
+            no_proxy_auth,
             forward,
             expose,
         } => {
@@ -318,6 +319,7 @@ async fn run() -> Result<()> {
                 RootlessOptions {
                     socks5,
                     http,
+                    proxy_auth: !no_proxy_auth,
                     forwards: forward,
                     expose,
                 },

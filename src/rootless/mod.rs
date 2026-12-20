@@ -124,6 +124,7 @@ pub fn loopback_listener(value: &str) -> Result<SocketAddr> {
 pub struct Options {
     pub socks5: SocketAddr,
     pub http: Option<SocketAddr>,
+    pub proxy_auth: bool,
     pub forwards: Vec<LocalForward>,
     pub expose: Vec<Expose>,
 }

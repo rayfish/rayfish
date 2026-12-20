@@ -69,7 +69,7 @@ impl Password {
 pub(crate) struct Proxy {
     socks: TcpListener,
     http: Option<TcpListener>,
-    password: Arc<Password>,
+    password: Option<Arc<Password>>,
     forwards: Vec<BoundForward>,
     expose: Vec<Expose>,
 }
@@ -105,10 +105,21 @@ impl Proxy {
                 target,
             });
         }
-        let password = Arc::new(Password::create(instance)?);
-        tracing::info!(address = %socks.local_addr()?, "rootless SOCKS5 listening (authentication required)");
-        if let Some(http) = &http {
-            tracing::info!(address = %http.local_addr()?, "rootless HTTP proxy listening (authentication required)");
+        let password = if options.proxy_auth {
+            Some(Arc::new(Password::create(instance)?))
+        } else {
+            None
+        };
+        if password.is_some() {
+            tracing::info!(address = %socks.local_addr()?, "rootless SOCKS5 listening (authentication required)");
+            if let Some(http) = &http {
+                tracing::info!(address = %http.local_addr()?, "rootless HTTP proxy listening (authentication required)");
+            }
+        } else {
+            tracing::info!(address = %socks.local_addr()?, "rootless SOCKS5 listening (no authentication; accessible to other local users)");
+            if let Some(http) = &http {
+                tracing::info!(address = %http.local_addr()?, "rootless HTTP proxy listening (no authentication; accessible to other local users)");
+            }
         }
         for forward in &forwards {
             tracing::info!(address = %forward.listener.local_addr()?, target = %forward.target, "local TCP forward listening (accessible to other local users)");
@@ -124,24 +135,41 @@ impl Proxy {
 
     pub(crate) async fn print_instructions(&self, instance: &UserInstance) -> Result<()> {
         let socks = self.socks.local_addr()?;
-        let mut text = format!(
+        let mut text = String::from(
             "\nRayfish rootless is ready. Keep this terminal open.\n\n\
              In another terminal (use the same RAYFISH_ROOTLESS_DIR if set):\n\
                ray join <network-key>\n\
-               ray status\n\n\
-             Proxy username: ray\n\
-             Password file: {}\n\
-             Read this file for the password when curl prompts.\n\n\
-             SOCKS5 proxy: socks5h://{socks}\n\
-               curl --proxy socks5h://{socks} --proxy-user ray http://peer.network.ray/\n",
-            instance.directory.join("proxy-password").display()
+               ray status\n\n",
         );
+        if self.password.is_some() {
+            text.push_str(&format!(
+                "Proxy username: ray\n\
+                 Password file: {}\n\
+                 Read this file for the password when curl prompts.\n\n\
+                 SOCKS5 proxy: socks5h://{socks}\n\
+                   curl --proxy socks5h://{socks} --proxy-user ray http://peer.network.ray/\n",
+                instance.directory.join("proxy-password").display()
+            ));
+        } else {
+            text.push_str(&format!(
+                "Proxy authentication is disabled (other local users can connect).\n\n\
+                 SOCKS5 proxy: socks5h://{socks}\n\
+                   curl --proxy socks5h://{socks} http://peer.network.ray/\n"
+            ));
+        }
         if let Some(http) = &self.http {
             let http = http.local_addr()?;
-            text.push_str(&format!(
-                "\nHTTP proxy: http://{http} (HTTPS uses CONNECT)\n\
-                   curl --proxy http://{http} --proxy-user ray http://peer.network.ray/\n"
-            ));
+            if self.password.is_some() {
+                text.push_str(&format!(
+                    "\nHTTP proxy: http://{http} (HTTPS uses CONNECT)\n\
+                       curl --proxy http://{http} --proxy-user ray http://peer.network.ray/\n"
+                ));
+            } else {
+                text.push_str(&format!(
+                    "\nHTTP proxy: http://{http} (HTTPS uses CONNECT)\n\
+                       curl --proxy http://{http} http://peer.network.ray/\n"
+                ));
+            }
         } else {
             text.push_str("\nTo enable HTTP/HTTPS proxying, restart with --http 127.0.0.1:0.\n");
         }
@@ -172,7 +200,7 @@ impl Proxy {
         let mut tasks = JoinSet::new();
         tasks.spawn(serve_local(
             self.socks,
-            Protocol::Socks(Arc::clone(&self.password)),
+            Protocol::Socks(self.password.clone()),
             Arc::clone(&daemon),
             stack.clone(),
             Arc::clone(&slots),
@@ -219,8 +247,8 @@ impl Proxy {
 
 #[derive(Clone)]
 enum Protocol {
-    Socks(Arc<Password>),
-    Http(Arc<Password>),
+    Socks(Option<Arc<Password>>),
+    Http(Option<Arc<Password>>),
     Forward(Target),
 }
 
@@ -260,7 +288,7 @@ async fn serve_local(
                     let _permit = permit;
                     anyhow::ensure!(daemon.rootless_active(), "rootless data plane is on standby");
                     let mut remote = match protocol {
-                        Protocol::Socks(password) => socks_connect(&mut client, &password, move |target: Target| async move {
+                        Protocol::Socks(password) => socks_connect(&mut client, password.as_deref(), move |target: Target| async move {
                             stack.connect(target.resolve(&daemon).await?).await
                         }).await?,
                         Protocol::Forward(target) => stack.connect(target.resolve(&daemon).await?).await?,
@@ -319,12 +347,20 @@ fn log_connection(result: Option<Result<Result<()>, JoinError>>) {
 
 async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
-    password: &Password,
+    password: Option<&Password>,
 ) -> Result<()> {
     anyhow::ensure!(stream.read_u8().await? == 5, "expected SOCKS5");
     let count = stream.read_u8().await?;
     let mut methods = vec![0; usize::from(count)];
     stream.read_exact(&mut methods).await?;
+    let Some(password) = password else {
+        if !methods.contains(&0) {
+            stream.write_all(&[5, 255]).await?;
+            anyhow::bail!("SOCKS5 client does not support unauthenticated connections");
+        }
+        stream.write_all(&[5, 0]).await?;
+        return Ok(());
+    };
     if !methods.contains(&2) {
         stream.write_all(&[5, 255]).await?;
         anyhow::bail!("SOCKS5 username/password authentication is required");
@@ -346,7 +382,11 @@ async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(())
 }
 
-async fn socks_connect<S, D, F, R>(stream: &mut S, password: &Password, dial: D) -> Result<R>
+async fn socks_connect<S, D, F, R>(
+    stream: &mut S,
+    password: Option<&Password>,
+    dial: D,
+) -> Result<R>
 where
     S: AsyncRead + AsyncWrite + Unpin,
     D: FnOnce(Target) -> F,
@@ -373,7 +413,7 @@ where
 
 async fn socks_target<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
-    password: &Password,
+    password: Option<&Password>,
 ) -> Result<Target> {
     authenticate(stream, password).await?;
     let mut header = [0; 4];
@@ -439,10 +479,14 @@ mod tests {
     async fn socks_destination_timeout_returns_a_failure_reply() {
         let (mut client, mut server) = duplex(1024);
         let proxy = tokio::spawn(async move {
-            socks_connect(&mut server, &Password(b"password".to_vec()), |target| {
-                assert_eq!(target.to_string(), "[200::1]:443");
-                pending::<Result<()>>()
-            })
+            socks_connect(
+                &mut server,
+                Some(&Password(b"password".to_vec())),
+                |target| {
+                    assert_eq!(target.to_string(), "[200::1]:443");
+                    pending::<Result<()>>()
+                },
+            )
             .await
         });
         authenticate_client(&mut client).await;
@@ -460,7 +504,7 @@ mod tests {
     async fn stalled_socks_authentication_keeps_the_handshake_deadline() {
         let (mut client, mut server) = duplex(1024);
         let proxy = tokio::spawn(async move {
-            socks_connect(&mut server, &Password(b"password".to_vec()), |_| {
+            socks_connect(&mut server, Some(&Password(b"password".to_vec())), |_| {
                 pending::<Result<()>>()
             })
             .await
@@ -493,10 +537,14 @@ mod tests {
             let attempts = Arc::new(AtomicUsize::new(0));
             let observed = Arc::clone(&attempts);
             let proxy = tokio::spawn(async move {
-                socks_connect(&mut server, &Password(b"password".to_vec()), move |_| {
-                    observed.fetch_add(1, Ordering::SeqCst);
-                    async { Ok(()) }
-                })
+                socks_connect(
+                    &mut server,
+                    Some(&Password(b"password".to_vec())),
+                    move |_| {
+                        observed.fetch_add(1, Ordering::SeqCst);
+                        async { Ok(()) }
+                    },
+                )
                 .await
             });
             authenticate_client(&mut client).await;
@@ -539,7 +587,7 @@ mod tests {
     async fn proxy_requires_authentication_even_on_loopback() {
         let (mut client, mut server) = duplex(1024);
         let task = tokio::spawn(async move {
-            authenticate(&mut server, &Password(b"test-password".to_vec())).await
+            authenticate(&mut server, Some(&Password(b"test-password".to_vec()))).await
         });
         client.write_all(&[5, 1, 0]).await.unwrap();
         let mut reply = [0; 2];
@@ -553,7 +601,7 @@ mod tests {
         for (candidate, expected) in [(b"correct".as_slice(), true), (b"wrong".as_slice(), false)] {
             let (mut client, mut server) = duplex(1024);
             let task = tokio::spawn(async move {
-                authenticate(&mut server, &Password(b"correct".to_vec())).await
+                authenticate(&mut server, Some(&Password(b"correct".to_vec()))).await
             });
             client.write_all(&[5, 1, 2]).await.unwrap();
             assert_eq!(client.read_u16().await.unwrap(), 0x0502);
@@ -575,5 +623,27 @@ mod tests {
             );
             assert_eq!(task.await.unwrap().is_ok(), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn socks_allows_unauthenticated_clients_when_auth_is_disabled() {
+        let (mut client, mut server) = duplex(1024);
+        let proxy = tokio::spawn(async move {
+            socks_connect(&mut server, None, |target| async move {
+                assert_eq!(target.to_string(), "[200::1]:443");
+                Ok(())
+            })
+            .await
+        });
+        client.write_all(&[5, 2, 0, 2]).await.unwrap();
+        assert_eq!(client.read_u16().await.unwrap(), 0x0500);
+        let mut request = vec![5, 1, 0, 4];
+        request.extend_from_slice(&"200::1".parse::<Ipv6Addr>().unwrap().octets());
+        request.extend_from_slice(&443u16.to_be_bytes());
+        client.write_all(&request).await.unwrap();
+        let mut response = [0; 22];
+        client.read_exact(&mut response).await.unwrap();
+        assert_eq!(&response[..2], &[5, 0]);
+        proxy.await.unwrap().unwrap();
     }
 }

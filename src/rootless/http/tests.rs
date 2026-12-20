@@ -25,7 +25,7 @@ async fn rejects_missing_or_wrong_credentials_before_dialling() {
             let (mut client, server) = duplex(4096);
             let attempts = Arc::new(AtomicUsize::new(0));
             let observed = Arc::clone(&attempts);
-            let proxy = tokio::spawn(serve(server, Arc::new(Password::for_test(b"test-password")), move |_| {
+            let proxy = tokio::spawn(serve(server, Some(Arc::new(Password::for_test(b"test-password"))), move |_| {
                 observed.fetch_add(1, Ordering::SeqCst);
                 async { Err::<DuplexStream, _>(anyhow::anyhow!("unauthenticated request must not dial")) }
             }));
@@ -64,7 +64,7 @@ async fn forwards_streamed_http_bodies_and_routes_keepalive_requests_independent
         });
         let attempts = Arc::new(AtomicUsize::new(0));
         let observed = Arc::clone(&attempts);
-        let proxy = tokio::spawn(serve(server, Arc::new(Password::for_test(b"test-password")), move |target| {
+        let proxy = tokio::spawn(serve(server, Some(Arc::new(Password::for_test(b"test-password"))), move |target| {
             let remotes = remotes.clone();
             let index = observed.fetch_add(1, Ordering::SeqCst);
             assert_eq!(target.to_string(), ["first.network.ray:8080", "second.network.ray:80"][index]);
@@ -113,7 +113,7 @@ async fn connect_preserves_buffered_tunnel_bytes_and_half_closes() {
         });
         let proxy = tokio::spawn(serve(
             server,
-            Arc::new(Password::for_test(b"test-password")),
+            Some(Arc::new(Password::for_test(b"test-password"))),
             move |target| {
                 assert_eq!(target.to_string(), "[200::1]:443");
                 let sender = sender.clone();
@@ -149,7 +149,7 @@ async fn reports_connection_failures_without_accepting_the_tunnel() {
         let (mut client, server) = duplex(4096);
         let proxy = tokio::spawn(serve(
             server,
-            Arc::new(Password::for_test(b"test-password")),
+            Some(Arc::new(Password::for_test(b"test-password"))),
             |_| async { Err::<DuplexStream, _>(anyhow::anyhow!("peer unreachable")) },
         ));
         client
@@ -185,7 +185,7 @@ async fn removes_hop_headers_named_by_each_side() {
             remote.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close, x-response-hop\r\nX-Response-Hop: remove-me\r\nProxy-Authenticate: remove-me\r\n\r\nok").await.unwrap();
             remote.shutdown().await.unwrap();
         });
-        let proxy = tokio::spawn(serve(server, Arc::new(Password::for_test(b"test-password")), move |_| {
+        let proxy = tokio::spawn(serve(server, Some(Arc::new(Password::for_test(b"test-password"))), move |_| {
             let sender = sender.clone();
             async move {
                 let (local, remote) = duplex(4096);
@@ -220,7 +220,7 @@ async fn rejects_invalid_proxy_targets_before_dialling() {
             let observed = Arc::clone(&attempts);
             let proxy = tokio::spawn(serve(
                 server,
-                Arc::new(Password::for_test(b"test-password")),
+                Some(Arc::new(Password::for_test(b"test-password"))),
                 move |_| {
                     observed.fetch_add(1, Ordering::SeqCst);
                     async {
@@ -240,6 +240,41 @@ async fn rejects_invalid_proxy_targets_before_dialling() {
             assert_eq!(attempts.load(Ordering::SeqCst), 0);
             proxy.await.unwrap().unwrap();
         }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn allows_unauthenticated_connect_when_auth_is_disabled() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut client, server) = duplex(4096);
+        let (remotes, mut connections) = mpsc::channel(1);
+        let proxy = tokio::spawn(serve(server, None, move |target| {
+            let remotes = remotes.clone();
+            assert_eq!(target.to_string(), "peer.network.ray:443");
+            async move {
+                let (local, remote) = duplex(4096);
+                remotes.send(remote).await.unwrap();
+                Ok(local)
+            }
+        }));
+        client
+            .write_all(
+                b"CONNECT peer.network.ray:443 HTTP/1.1\r\nHost: peer.network.ray:443\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let response = read_head(&mut client).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let mut remote = connections.recv().await.unwrap();
+        client.write_all(b"ping").await.unwrap();
+        let mut buf = [0; 4];
+        remote.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+        drop(remote);
+        drop(client);
+        proxy.await.unwrap().unwrap();
     })
     .await
     .unwrap();

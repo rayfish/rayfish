@@ -38,7 +38,7 @@ struct Tunnel<R> {
     remote: R,
 }
 
-pub(super) async fn serve<S, D, F, R>(io: S, password: Arc<Password>, dial: D) -> Result<()>
+pub(super) async fn serve<S, D, F, R>(io: S, password: Option<Arc<Password>>, dial: D) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -48,11 +48,13 @@ where
     let (upstreams, mut upstream_rx) = mpsc::channel::<Connection<TokioIo<R>, Incoming>>(1);
     let (tunnels, mut tunnel_rx) = mpsc::channel(1);
     let service = service_fn(move |request| {
-        let password = Arc::clone(&password);
+        let password = password.clone();
         let dial = dial.clone();
         let upstreams = upstreams.clone();
         let tunnels = tunnels.clone();
-        async move { Ok::<_, Infallible>(proxy(request, &password, dial, upstreams, tunnels).await) }
+        async move {
+            Ok::<_, Infallible>(proxy(request, password.as_deref(), dial, upstreams, tunnels).await)
+        }
     });
     let connection = server::Builder::new()
         .timer(TokioTimer::new())
@@ -92,7 +94,7 @@ where
 
 async fn proxy<D, F, R>(
     mut request: Request<Incoming>,
-    password: &Password,
+    password: Option<&Password>,
     dial: D,
     upstreams: mpsc::Sender<Connection<TokioIo<R>, Incoming>>,
     tunnels: mpsc::Sender<Tunnel<R>>,
@@ -102,7 +104,9 @@ where
     D: Fn(Target) -> F,
     F: Future<Output = Result<R>>,
 {
-    if !authenticated(request.headers(), password) {
+    if let Some(password) = password
+        && !authenticated(request.headers(), password)
+    {
         let mut response = failure(
             StatusCode::PROXY_AUTHENTICATION_REQUIRED,
             "Proxy authentication required\n",
