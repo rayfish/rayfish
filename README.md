@@ -123,6 +123,13 @@ request approval from the network coordinator.
 
 ## Rootless Linux
 
+On Debian or Ubuntu, install the `rayfish-rootless-linux-<arch>.deb` release
+package instead of `rayfish`. As your regular user, run
+`systemctl --user enable --now rayfish-rootless.service` to start the SOCKS5
+proxy on `127.0.0.1:1080` now and at login. Run `ray join <network-key>` and
+configure each app to use SOCKS5 with proxy DNS. For HTTP or custom ports,
+override `ExecStart` in the user unit or run the foreground command below.
+
 Run without sudo, a TUN device or host route/DNS changes:
 
 ```bash

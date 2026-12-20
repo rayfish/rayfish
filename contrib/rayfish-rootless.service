@@ -1,0 +1,12 @@
+[Unit]
+Description=Rayfish rootless mesh proxy
+
+[Service]
+ExecStart=/usr/bin/ray rootless --socks5 127.0.0.1:1080
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target

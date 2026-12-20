@@ -1,0 +1,23 @@
+name: rayfish-rootless
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+version_schema: semver
+section: net
+priority: optional
+maintainer: Dario <dario@rayfish.xyz>
+vendor: Rayfish
+homepage: https://rayfish.xyz
+license: MPL-2.0
+description: Rayfish mesh VPN with a per-user SOCKS5 proxy
+conflicts:
+  - rayfish
+contents:
+  - src: target/linux-package/ray
+    dst: /usr/bin/ray
+    file_info:
+      mode: 0755
+  - src: contrib/rayfish-rootless.service
+    dst: /usr/lib/systemd/user/rayfish-rootless.service
+    file_info:
+      mode: 0644

@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Build ray-linux-<arch>.deb and ray-linux-<arch>.rpm, each with a .sha256
-# sidecar, from an already-built static `ray` binary.
+# Build Linux packages and SHA-256 sidecars from a static ray binary.
 #
 #   scripts/build-linux-packages.sh <binary> <version> <x86_64|aarch64> <out-dir>
 #
@@ -43,3 +42,10 @@ for packager in deb rpm; do
         --target "$out_dir/$asset"
     (cd "$out_dir" && sha256sum "$asset" >"$asset.sha256")
 done
+
+asset="rayfish-rootless-linux-$arch.deb"
+ARCH=$nfpm_arch VERSION=$version nfpm package \
+    --config packaging/linux/rootless.yaml \
+    --packager deb \
+    --target "$out_dir/$asset"
+(cd "$out_dir" && sha256sum "$asset" >"$asset.sha256")
