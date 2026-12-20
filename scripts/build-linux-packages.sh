@@ -34,18 +34,16 @@ install -m 0755 "$binary" "$stage/ray"
 # The same unit `ray up` writes, pointed at the packaged binary.
 sed 's|/usr/local/bin/ray|/usr/bin/ray|g' contrib/rayfish.service >"$stage/rayfish.service"
 
-for packager in deb rpm; do
-    asset="ray-linux-$arch.$packager"
+build_package() {
+    local packager=$1 config=$2 asset="$3-linux-$arch.$1"
     ARCH=$nfpm_arch VERSION=$version nfpm package \
-        --config packaging/linux/nfpm.yaml \
+        --config "packaging/linux/$config.yaml" \
         --packager "$packager" \
         --target "$out_dir/$asset"
     (cd "$out_dir" && sha256sum "$asset" >"$asset.sha256")
-done
+}
 
-asset="rayfish-rootless-linux-$arch.deb"
-ARCH=$nfpm_arch VERSION=$version nfpm package \
-    --config packaging/linux/rootless.yaml \
-    --packager deb \
-    --target "$out_dir/$asset"
-(cd "$out_dir" && sha256sum "$asset" >"$asset.sha256")
+for packager in deb rpm; do
+    build_package "$packager" nfpm ray
+    build_package "$packager" rootless rayfish-rootless
+done

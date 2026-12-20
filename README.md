@@ -123,7 +123,7 @@ request approval from the network coordinator.
 
 ## Rootless Linux
 
-On Debian or Ubuntu, install the `rayfish-rootless-linux-<arch>.deb` release
+Install the `rayfish-rootless-linux-<arch>.deb` or `.rpm` release
 package instead of `rayfish`. As your regular user, run
 `systemctl --user enable --now rayfish-rootless.service` to start the SOCKS5
 proxy on `127.0.0.1:1080` now and at login. Run `ray join <network-key>` and
