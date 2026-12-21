@@ -248,9 +248,9 @@ pub(crate) enum Command {
             add = complete::node_settings_keys()
         )]
         settings: Vec<UpSetting>,
-        /// Enroll this machine with a controller after bringing the daemon up.
-        #[arg(long)]
-        controller: Option<ipc::EnrollmentTicket>,
+        /// Enroll this machine with a controller after bringing the daemon up (repeatable)
+        #[arg(long = "controller", value_name = "TICKET", value_delimiter = ',')]
+        controllers: Vec<ipc::EnrollmentTicket>,
     },
     /// Standby: take the data plane offline, staying connected to peers
     ///
@@ -853,8 +853,11 @@ pub(crate) enum MachinesAction {
 
 #[derive(Subcommand)]
 pub(crate) enum ControllerAction {
-    /// Enroll this machine using a controller ticket
-    Add { ticket: ipc::EnrollmentTicket },
+    /// Enroll this machine using one or more controller tickets
+    Add {
+        #[arg(required = true, value_name = "TICKET", value_delimiter = ',')]
+        tickets: Vec<ipc::EnrollmentTicket>,
+    },
     /// List authorized controllers
     List,
     /// Revoke one controller, or all controllers with --all

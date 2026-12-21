@@ -159,7 +159,7 @@ pub(crate) async fn ipc_machines(action: Option<MachinesAction>) -> Result<()> {
 
 pub(crate) async fn ipc_controller(action: Option<ControllerAction>) -> Result<()> {
     match action.unwrap_or(ControllerAction::List) {
-        ControllerAction::Add { ticket } => ipc_enroll_controller(&ticket).await,
+        ControllerAction::Add { tickets } => ipc_enroll_controllers(&tickets).await,
         ControllerAction::List => {
             let response = ipc_request(ipc::IpcMessage::ControllerList).await?;
             match response {
@@ -182,11 +182,78 @@ pub(crate) async fn ipc_controller(action: Option<ControllerAction>) -> Result<(
     }
 }
 
-pub(crate) async fn ipc_enroll_controller(ticket: &ipc::EnrollmentTicket) -> Result<()> {
-    ipc_mutate(ipc::IpcMessage::EnrollController {
-        ticket: ticket.clone(),
+struct BatchEnrollOutcome {
+    enrolled: Vec<String>,
+    failed: Vec<(iroh::EndpointId, String)>,
+    unexpected: Option<ipc::IpcMessage>,
+}
+
+async fn enroll_controllers_with<F, Fut>(
+    tickets: &[ipc::EnrollmentTicket],
+    mut send: F,
+) -> Result<BatchEnrollOutcome>
+where
+    F: FnMut(ipc::EnrollmentTicket) -> Fut,
+    Fut: std::future::Future<Output = Result<ipc::IpcMessage>>,
+{
+    let mut enrolled = Vec::new();
+    let mut failed = Vec::new();
+    for ticket in tickets {
+        let controller_id = ticket.controller().id;
+        match send(ticket.clone()).await? {
+            ipc::IpcMessage::Ok { message } => enrolled.push(message),
+            ipc::IpcMessage::Error { message } => failed.push((controller_id, message)),
+            other => {
+                return Ok(BatchEnrollOutcome {
+                    enrolled,
+                    failed,
+                    unexpected: Some(other),
+                });
+            }
+        }
+    }
+    Ok(BatchEnrollOutcome {
+        enrolled,
+        failed,
+        unexpected: None,
     })
-    .await
+}
+
+fn format_enroll_failures(total_tickets: usize, failed: &[(iroh::EndpointId, String)]) -> String {
+    if total_tickets == 1 && failed.len() == 1 {
+        return failed[0].1.clone();
+    }
+    failed
+        .iter()
+        .map(|(id, message)| format!("controller {}: {message}", id.fmt_short()))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+pub(crate) async fn ipc_enroll_controllers(tickets: &[ipc::EnrollmentTicket]) -> Result<()> {
+    if tickets.is_empty() {
+        return Ok(());
+    }
+    let outcome = enroll_controllers_with(tickets, |ticket| {
+        ipc_request(ipc::IpcMessage::EnrollController { ticket })
+    })
+    .await?;
+    if !json_enabled()
+        && !outcome.enrolled.is_empty()
+        && (outcome.unexpected.is_some() || !outcome.failed.is_empty())
+    {
+        for message in &outcome.enrolled {
+            println!("{}", style::printable_lines(message));
+        }
+    }
+    if let Some(unexpected) = outcome.unexpected {
+        fail_unexpected(&unexpected);
+    }
+    if !outcome.failed.is_empty() {
+        let detail = format_enroll_failures(tickets.len(), &outcome.failed);
+        fail_with("error", &detail);
+    }
+    print_message(&outcome.enrolled.join("\n"))
 }
 
 pub(crate) async fn ipc_delegated_join_request(
@@ -280,6 +347,55 @@ mod tests {
         assert_eq!(
             enrollment_ttl(true, None).unwrap(),
             Duration::from_secs(30 * 24 * 60 * 60)
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_enrollment_attempts_every_ticket_and_collects_failures() {
+        let first_id = iroh::SecretKey::generate().public();
+        let second_id = iroh::SecretKey::generate().public();
+        let third_id = iroh::SecretKey::generate().public();
+        let tickets = vec![
+            ipc::EnrollmentTicket::new(iroh::EndpointAddr::from(first_id), [1; 32]),
+            ipc::EnrollmentTicket::new(iroh::EndpointAddr::from(second_id), [2; 32]),
+            ipc::EnrollmentTicket::new(iroh::EndpointAddr::from(third_id), [3; 32]),
+        ];
+        let mut seen = Vec::new();
+        let outcome = enroll_controllers_with(&tickets, |ticket| {
+            let id = ticket.controller().id;
+            seen.push(id);
+            async move {
+                if id == first_id {
+                    Ok(ipc::IpcMessage::Error {
+                        message: "timed out reaching controller".to_string(),
+                    })
+                } else {
+                    Ok(ipc::IpcMessage::Ok {
+                        message: format!("enrolled 'box' with controller {}", id.fmt_short()),
+                    })
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(seen, vec![first_id, second_id, third_id]);
+        assert!(outcome.unexpected.is_none());
+        assert_eq!(outcome.enrolled.len(), 2);
+        assert_eq!(
+            outcome.failed,
+            vec![(first_id, "timed out reaching controller".to_string())]
+        );
+        assert_eq!(
+            format_enroll_failures(tickets.len(), &outcome.failed),
+            format!(
+                "controller {}: timed out reaching controller",
+                first_id.fmt_short()
+            )
+        );
+        assert_eq!(
+            format_enroll_failures(1, &outcome.failed),
+            "timed out reaching controller"
         );
     }
 }

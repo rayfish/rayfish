@@ -330,3 +330,167 @@ async fn enrollment_persists_only_a_valid_receipt_and_announces_it() {
     daemon.shutdown_and_close().await;
     remote.close().await;
 }
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn machine_enrolls_with_multiple_controllers_and_revokes_independently() {
+    let first_key = SecretKey::generate();
+    let second_key = SecretKey::generate();
+    let first = peer(&first_key).await;
+    let second = peer(&second_key).await;
+    let _config = test_config(&first);
+    config::update_settings(|settings| {
+        settings
+            .endpoint_hints
+            .extend(second.addr().addrs.into_iter().map(|addr| EndpointHint {
+                peer: second.id(),
+                addr,
+                last_success: endpoint_hints::now().unwrap(),
+            }));
+        Ok(())
+    })
+    .unwrap();
+
+    let daemon = build_headless(true).await.unwrap();
+    let machine = daemon.transport.endpoint.id();
+    async fn accept_enrollment(
+        controller: &Endpoint,
+        machine: EndpointId,
+        expected_hash: blake3::Hash,
+        receipt: EnrollmentReceipt,
+    ) {
+        let connection = controller.accept().await.unwrap().await.unwrap();
+        assert_eq!(connection.remote_id(), machine);
+        let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+        let ManagementMsg::Enroll {
+            secret: received, ..
+        } = control::recv_framed(&mut recv).await.unwrap()
+        else {
+            panic!("expected enrollment request");
+        };
+        assert_eq!(received.hash(), expected_hash);
+        control::send_framed(&mut send, &ManagementMsg::EnrolledWithReceipt { receipt })
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(5), connection.closed()).await;
+    }
+
+    // Enroll first controller and receive its automatic hello.
+    let first_secret = EnrollmentSecret::generate();
+    let first_ticket = ipc::EnrollmentTicket::new(first.addr(), first_secret.to_bytes());
+    let first_receipt = EnrollmentReceipt::issue(&first_key, machine, now());
+    let (first_result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(daemon.management.enroll_with_ticket(&first_ticket), async {
+            accept_enrollment(&first, machine, first_secret.hash(), first_receipt).await;
+            receive_hello(&first, machine).await;
+        })
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(first_result, IpcMessage::Ok { .. }),
+        "{first_result:?}"
+    );
+
+    // Enroll second controller; the background announcer notifies both controllers.
+    let second_secret = EnrollmentSecret::generate();
+    let second_ticket = ipc::EnrollmentTicket::new(second.addr(), second_secret.to_bytes());
+    let second_receipt = EnrollmentReceipt::issue(&second_key, machine, now());
+    let (second_result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(
+            daemon.management.enroll_with_ticket(&second_ticket),
+            async {
+                accept_enrollment(&second, machine, second_secret.hash(), second_receipt).await;
+                tokio::join!(
+                    receive_hello(&first, machine),
+                    receive_hello(&second, machine),
+                );
+            },
+        )
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(second_result, IpcMessage::Ok { .. }),
+        "{second_result:?}"
+    );
+
+    let grants = config::load().unwrap().controllers;
+    assert_eq!(grants.len(), 2);
+    assert!(
+        grants
+            .iter()
+            .any(|g| g.identity == first.id() && g.receipt.is_some())
+    );
+    assert!(
+        grants
+            .iter()
+            .any(|g| g.identity == second.id() && g.receipt.is_some())
+    );
+
+    // Both controllers are authorized to query status.
+    for controller in [&first, &second] {
+        let reply = exchange(
+            controller,
+            &daemon.transport.endpoint,
+            ManagementMsg::Request {
+                request_id: ManagementRequestId::generate(),
+                action: ManagementAction::Status,
+            },
+        )
+        .await;
+        assert!(
+            matches!(
+                reply,
+                ManagementMsg::Response {
+                    result: ManagementResult::Status { .. },
+                    ..
+                }
+            ),
+            "{reply:?}"
+        );
+    }
+
+    // Revoking the first controller leaves the second authorized.
+    let selector: ControllerSelector = first.id().to_string().parse().unwrap();
+    assert!(matches!(
+        daemon.management.revoke_controller(Some(&selector)).await,
+        IpcMessage::Ok { .. }
+    ));
+    let first_reply = exchange(
+        &first,
+        &daemon.transport.endpoint,
+        ManagementMsg::Request {
+            request_id: ManagementRequestId::generate(),
+            action: ManagementAction::Status,
+        },
+    )
+    .await;
+    assert!(matches!(
+        first_reply,
+        ManagementMsg::Response {
+            result: ManagementResult::Unauthorized,
+            ..
+        }
+    ));
+    let second_reply = exchange(
+        &second,
+        &daemon.transport.endpoint,
+        ManagementMsg::Request {
+            request_id: ManagementRequestId::generate(),
+            action: ManagementAction::Status,
+        },
+    )
+    .await;
+    assert!(matches!(
+        second_reply,
+        ManagementMsg::Response {
+            result: ManagementResult::Status { .. },
+            ..
+        }
+    ));
+
+    daemon.shutdown_and_close().await;
+    first.close().await;
+    second.close().await;
+}

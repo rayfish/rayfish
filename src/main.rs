@@ -349,8 +349,8 @@ async fn run() -> Result<()> {
             hostname,
             enable_ssh,
             settings,
-            controller,
-        } => cmd_up(hostname, controller, enable_ssh, settings).await,
+            controllers,
+        } => cmd_up(hostname, controllers, enable_ssh, settings).await,
         Command::Down => ipc_down().await,
         Command::Stop => cmd_stop().await,
         Command::Start => cmd_start().await,
@@ -772,18 +772,87 @@ mod tests {
     }
 
     #[test]
-    fn up_parses_controller_ticket() {
-        let controller = iroh::EndpointAddr::from(iroh::SecretKey::generate().public());
-        let expected = ipc::EnrollmentTicket::new(controller, [7; 32]);
-        let encoded = expected.to_string();
-        let cli = Cli::try_parse_from(["ray", "up", "--controller", encoded.as_str()]).unwrap();
+    fn up_parses_controller_tickets() {
+        let first = ipc::EnrollmentTicket::new(
+            iroh::EndpointAddr::from(iroh::SecretKey::generate().public()),
+            [7; 32],
+        );
+        let second = ipc::EnrollmentTicket::new(
+            iroh::EndpointAddr::from(iroh::SecretKey::generate().public()),
+            [8; 32],
+        );
+        let first_encoded = first.to_string();
+        let second_encoded = second.to_string();
+
+        let single =
+            Cli::try_parse_from(["ray", "up", "--controller", first_encoded.as_str()]).unwrap();
         assert!(matches!(
-            cli.command,
-            Command::Up {
-                controller: Some(ticket),
-                ..
-            } if ticket == expected
+            single.command,
+            Command::Up { controllers, .. } if controllers == vec![first.clone()]
         ));
+
+        let repeated = Cli::try_parse_from([
+            "ray",
+            "up",
+            "--controller",
+            first_encoded.as_str(),
+            "--controller",
+            second_encoded.as_str(),
+        ])
+        .unwrap();
+        assert!(matches!(
+            repeated.command,
+            Command::Up { controllers, .. } if controllers == vec![first.clone(), second.clone()]
+        ));
+
+        let comma = format!("{first_encoded},{second_encoded}");
+        let delimited = Cli::try_parse_from(["ray", "up", "--controller", &comma]).unwrap();
+        assert!(matches!(
+            delimited.command,
+            Command::Up { controllers, .. } if controllers == vec![first, second]
+        ));
+    }
+
+    #[test]
+    fn controller_add_parses_multiple_tickets() {
+        let first = ipc::EnrollmentTicket::new(
+            iroh::EndpointAddr::from(iroh::SecretKey::generate().public()),
+            [1; 32],
+        );
+        let second = ipc::EnrollmentTicket::new(
+            iroh::EndpointAddr::from(iroh::SecretKey::generate().public()),
+            [2; 32],
+        );
+        let first_encoded = first.to_string();
+        let second_encoded = second.to_string();
+
+        let positional = Cli::try_parse_from([
+            "ray",
+            "controller",
+            "add",
+            first_encoded.as_str(),
+            second_encoded.as_str(),
+        ])
+        .unwrap();
+        assert!(matches!(
+            positional.command,
+            Command::Controller {
+                action: Some(ControllerAction::Add { tickets }),
+                ..
+            } if tickets == vec![first.clone(), second.clone()]
+        ));
+
+        let comma = format!("{first_encoded},{second_encoded}");
+        let delimited = Cli::try_parse_from(["ray", "controller", "add", &comma]).unwrap();
+        assert!(matches!(
+            delimited.command,
+            Command::Controller {
+                action: Some(ControllerAction::Add { tickets }),
+                ..
+            } if tickets == vec![first, second]
+        ));
+
+        assert!(Cli::try_parse_from(["ray", "controller", "add"]).is_err());
     }
 
     #[test]
@@ -810,12 +879,12 @@ mod tests {
         .unwrap();
         match cli.command {
             Command::Up {
-                controller,
+                controllers,
                 hostname,
                 settings,
                 ..
             } => {
-                assert_eq!(controller, Some(ticket));
+                assert_eq!(controllers, vec![ticket]);
                 assert_eq!(hostname.as_deref(), Some("build-box"));
                 let expected: Vec<UpSetting> = [
                     "v4-bridge=on",
