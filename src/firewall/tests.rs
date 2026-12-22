@@ -1392,6 +1392,46 @@ fn suggested_rules_order_named_peers_first() {
     assert_eq!(decides(rules, eve), Deny);
 }
 
+/// "Only port 22 for everyone" is a narrow allow with a wide deny, and "all but
+/// port 23" is the reverse.
+#[test]
+fn suggested_rules_order_fewer_ports_first() {
+    let peer = test_id(2);
+    let resolve = resolver(&[]);
+    let action = |allow: &str, deny: &str, port| {
+        let mut suggestions = suggest("me", &[("*", allow)]);
+        let host = suggestions.get_mut("me").unwrap();
+        host.denies.insert("*".into(), deny.into());
+        let rules = materialize_suggestions("prod", "me", &suggestions, &resolve);
+        let firewall = SharedFirewall::new(config(Deny, Allow, rules));
+        firewall
+            .explain(In, &probe(In, Tcp, Some(port)), &peer, |_| true)
+            .action
+    };
+    assert_eq!(action("tcp:22", "any", 22), Allow);
+    assert_eq!(action("tcp:22", "any", 23), Deny);
+    assert_eq!(action("any", "tcp:23", 23), Deny);
+    assert_eq!(action("any", "tcp:23", 22), Allow);
+    assert_eq!(action("tcp:22", "tcp:22", 22), Deny);
+}
+
+#[test]
+fn rules_of_a_network_that_is_gone_are_removed() {
+    let suggested = |net: &str| FirewallRule {
+        origin: RuleOrigin::Network(net.into()),
+        ..rule(In, Allow, Tcp, Some((22, 22)), PeerFilter::Any)
+    };
+    let local = rule(In, Allow, Icmp, None, PeerFilter::Any);
+    let mut firewall = config(
+        Deny,
+        Allow,
+        vec![local.clone(), suggested("gone"), suggested("home")],
+    );
+    assert!(firewall.drop_suggestions_of(|net| net == "gone"));
+    assert_eq!(firewall.rules, vec![local, suggested("home")]);
+    assert!(!firewall.drop_suggestions_of(|net| net == "gone"));
+}
+
 #[test]
 fn loading_reorders_suggested_rules_saved_allows_first() {
     let _env = crate::config::TestConfigDir::new();

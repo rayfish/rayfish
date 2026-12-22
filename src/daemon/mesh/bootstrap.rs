@@ -546,10 +546,17 @@ async fn build_daemon_inner(
         }
     };
     let peers = peers.with_engine(app_config.quic_engine);
-    let fw_config = firewall::load_firewall().unwrap_or_else(|e| {
+    let mut fw_config = firewall::load_firewall().unwrap_or_else(|e| {
         tracing::warn!(error = %e, "failed to load firewall config, using defaults");
         firewall::FirewallConfig::default()
     });
+    // An identity restore and an interrupted unpair delete networks without a
+    // live firewall. A config that cannot be read is not a deleted one.
+    if fw_config.drop_suggestions_of(|net| matches!(config::load_network(net), Ok(None)))
+        && let Err(e) = firewall::save_firewall(&fw_config)
+    {
+        tracing::warn!(error = %e, "failed to persist firewall config");
+    }
     let shared_firewall = SharedFirewall::new(fw_config);
     shared_firewall.clone().spawn_evictor(token.clone());
     let active = Arc::new(AtomicBool::new(false));

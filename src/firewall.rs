@@ -239,16 +239,23 @@ pub fn dedup_by_selector(rules: Vec<FirewallRule>) -> Vec<FirewallRule> {
 }
 
 /// Where a suggested rule goes among the rules of its network. The first match
-/// wins, so a rule that names a peer goes before one for all peers except some,
-/// which goes before one for any peer. At the same level a deny goes first. Both
-/// "allow bob, deny everyone else" and "allow everyone, deny eve" then work.
-fn suggestion_rank(rule: &FirewallRule) -> (u8, bool) {
+/// wins, so the more specific rule goes first: one that names a peer, then one
+/// for all peers except some, then one for any peer. At the same level the rule
+/// for fewer ports goes first, and on equal terms a deny. So these all work:
+/// "allow bob, deny everyone else", "allow everyone, deny eve", and "allow port
+/// 22, deny the rest".
+fn suggestion_rank(rule: &FirewallRule) -> (u8, u32, bool) {
     let peer = match rule.peer {
         PeerFilter::Identity(_) => 0,
         PeerFilter::Except { .. } => 1,
         PeerFilter::Any => 2,
     };
-    (peer, rule.action.is_allow())
+    let ports = match (rule.protocol, &rule.port) {
+        (Protocol::Any, None) => u32::MAX,
+        (_, None) => u32::from(u16::MAX) + 1,
+        (_, Some(range)) => u32::from(range.end.saturating_sub(range.start)) + 1,
+    };
+    (peer, ports, rule.action.is_allow())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -465,6 +472,15 @@ impl FirewallConfig {
                 self.rules[*index] = rule;
             }
         }
+    }
+
+    /// Remove the suggested rules of every network that is `gone`: one deleted
+    /// while no firewall was running. Returns whether any rule was removed.
+    pub fn drop_suggestions_of(&mut self, gone: impl Fn(&str) -> bool) -> bool {
+        let before = self.rules.len();
+        self.rules
+            .retain(|rule| !matches!(&rule.origin, RuleOrigin::Network(n) if gone(n)));
+        self.rules.len() != before
     }
 
     /// Follow a network renamed on this node from `from` to `to`: rules scoped
