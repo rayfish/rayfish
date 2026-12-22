@@ -592,6 +592,7 @@ impl ManagementService {
                 Ok(())
             })?;
         }
+        #[cfg(feature = "desktop")]
         if let Some(owner) = self.owner.get().and_then(Weak::upgrade) {
             owner.rebuild_ssh_authz();
         }
