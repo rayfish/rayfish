@@ -879,6 +879,29 @@ mod tests {
     }
 
     #[test]
+    fn grant_selectors_take_aliases_and_fail_closed() {
+        let (first, second) = (test_id(1), test_id(2));
+        let named = |identity, hostname: &str| Member {
+            hostname: Some(hostname.to_string()),
+            ..Member::for_test(identity)
+        };
+        let mut list = MemberList::new();
+        list.add(named(first, "laptop"));
+        list.add(Member::for_test(second));
+        let (first_id, second_id) = (first.to_string(), second.to_string());
+        let resolve = |selector, alias| list.resolve_grant_peer(selector, alias);
+
+        assert_eq!(resolve("desk", Some(&second_id)), Some(second));
+        assert_eq!(resolve("laptop", Some(&first_id)), Some(first));
+        assert_eq!(resolve("laptop", Some(&second_id)), None);
+        assert_eq!(resolve(&first_id[..8], None), None);
+        assert_eq!(resolve("desk", Some(&second_id[..8])), None);
+
+        list.add(named(second, "laptop"));
+        assert_eq!(list.resolve_grant_peer("laptop", Some(&first_id)), None);
+    }
+
+    #[test]
     fn test_member_list_same_identity_updates() {
         let id = test_id(1);
         let mut list = MemberList::new();
