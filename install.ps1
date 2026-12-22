@@ -103,14 +103,25 @@ function Assert-Checksum {
 
 function Add-ToMachinePath {
     param([Parameter(Mandatory)][string]$Directory)
-    $current = [Environment]::GetEnvironmentVariable('Path', 'Machine')
-    $entries = $current -split ';' | Where-Object { $_ }
-    if ($entries -contains $Directory) {
-        return
-    }
+    # Read and write the registry value unexpanded. The [Environment] methods
+    # expand %SystemRoot% and the like, and writing that back loses them.
     # Machine scope, matching the MSI: the install is per-machine, and the
     # service runs as LocalSystem.
-    [Environment]::SetEnvironmentVariable('Path', ($current.TrimEnd(';') + ";$Directory"), 'Machine')
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
+        'SYSTEM\CurrentControlSet\Control\Session Manager\Environment', $true)
+    try {
+        $current = [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+        $entries = $current -split ';' | Where-Object { $_ }
+        if ($entries -contains $Directory) {
+            return
+        }
+        $key.SetValue('Path', ($current.TrimEnd(';') + ";$Directory"), 'ExpandString')
+    } finally {
+        $key.Close()
+    }
+    # A registry write tells nobody. Removing a variable that does not exist
+    # broadcasts the environment change.
+    [Environment]::SetEnvironmentVariable('RAYFISH_PATH_REFRESH', $null, 'Machine')
     Write-Info "  added $Directory to the system PATH (new shells only)"
 }
 
