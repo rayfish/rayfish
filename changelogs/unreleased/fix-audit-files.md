@@ -11,3 +11,4 @@
 - A send that the peer received but never confirmed is now listed in `ray files`, and `ray files cancel` removes it.
 - `ray pair` no longer waits forever for a primary device that does not answer, and a silent pairing connection is dropped.
 - Restoring an identity no longer stops halfway when the backup holds a destroyed network or an invalid entry. Destroyed networks are skipped and named, and a refused backup changes nothing.
+- `ray apply` keeps the root SSH grant of a peer that also has a grant for any non-root account.

@@ -586,9 +586,12 @@ fn add_ssh_grant(grants: &mut BTreeMap<String, Vec<String>>, peer: String, users
 }
 
 fn merge_ssh_users(existing: &mut Vec<String>, new: &[String]) {
-    if existing.iter().chain(new).any(|user| user == "*") {
+    let any_non_root = existing.is_empty() || new.is_empty();
+    // An empty list is any non-root account: with `root` that is everybody.
+    let with_root = any_non_root && existing.iter().chain(new).any(|user| user == "root");
+    if with_root || existing.iter().chain(new).any(|user| user == "*") {
         *existing = vec!["*".to_string()];
-    } else if existing.is_empty() || new.is_empty() {
+    } else if any_non_root {
         existing.clear();
     } else {
         *existing = existing
@@ -649,6 +652,16 @@ networks:
         let g = spec.networks.get("gaming").unwrap();
         let alice = g.get("alice").unwrap();
         assert_eq!(alice.allows.get("bob").map(|s| s.as_str()), Some("tcp:22"));
+    }
+
+    /// An empty list means any non-root account, so it does not cover `root`.
+    #[test]
+    fn a_root_grant_survives_a_merge_with_any_non_root_account() {
+        let root = vec!["root".to_string()];
+        for (mut existing, new) in [(Vec::new(), root.clone()), (root, Vec::new())] {
+            merge_ssh_users(&mut existing, &new);
+            assert_eq!(existing, ["*"]);
+        }
     }
 
     #[test]
