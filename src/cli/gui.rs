@@ -674,6 +674,11 @@ mod tests {
     }
 
     #[test]
+    fn the_dashboard_asks_for_managed_machines() {
+        assert!(GUI_HTML.contains(r#"["status", "--machines"]"#));
+    }
+
+    #[test]
     fn token_query_must_match() {
         assert!(query_has_token("/?token=abc", "abc"));
         assert!(!query_has_token("/?token=abcd", "abc"));

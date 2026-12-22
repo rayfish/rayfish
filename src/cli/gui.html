@@ -926,8 +926,10 @@
       if (statusBusy || document.hidden) return;
       statusBusy = true;
       try {
+        // --machines probes every enrolled machine, so ask only for the tab that lists them.
+        const machines = $("pageDevices").classList.contains("active");
         const [res, config, fw] = await Promise.all([
-          call(["status"], true),
+          call(machines ? ["status", "--machines"] : ["status"], true),
           call(["config"], true),
           call(["firewall", "show"], true),
         ]);
@@ -1226,12 +1228,7 @@
       </div>`;
     }
 
-    function renderDevices(data) {
-      const identity = data.identity || "";
-      $("identityCard").hidden = !identity;
-      $("identityId").textContent = identity;
-
-      const machines = Array.isArray(data.managed_machines) ? data.managed_machines : [];
+    function renderMachines(machines) {
       $("managedSection").hidden = false;
       $("managedMachines").innerHTML = machines.length ? machines.map(machine => {
         const state = String(machine.state || "unknown").toLowerCase();
@@ -1248,6 +1245,15 @@
           <span class="device-state ${esc(state)}">${esc(state)}</span>
         </div>`;
       }).join("") : `<div class="empty"><div class="big">No enrolled machines.</div><div>Use ray machines enroll to add a machine you control.</div></div>`;
+    }
+
+    function renderDevices(data) {
+      const identity = data.identity || "";
+      $("identityCard").hidden = !identity;
+      $("identityId").textContent = identity;
+
+      // Only a status call with --machines carries them; keep the list otherwise.
+      if (Array.isArray(data.managed_machines)) renderMachines(data.managed_machines);
 
       const peers = uniquePeers(data);
       $("peerCountBadge").textContent = peers.length ? String(peers.length) : "";
@@ -1759,6 +1765,7 @@
       document.querySelectorAll(".tab").forEach(el => el.classList.toggle("active", el.dataset.page === page));
       if (page === "settings") requestLaunchAtLogin();
       if (page === "firewall") refreshFirewall();
+      if (page === "devices") refreshSoon();
     }
     document.querySelectorAll(".tab").forEach(tab => {
       tab.onclick = () => {
