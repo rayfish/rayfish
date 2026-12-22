@@ -10,7 +10,9 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, lchown};
+use std::os::unix::fs::{
+    DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, fchown, lchown,
+};
 use std::path::{Path, PathBuf};
 
 pub(crate) const INCOMING: &str = "/Library/Application Support/Rayfish/Incoming";
@@ -38,12 +40,16 @@ pub(crate) fn prepare(root: &Path, uid: u32) -> io::Result<(PathBuf, u32)> {
         lchown(&user, Some(uid), Some(gid))?;
     }
     fs::set_permissions(&user, fs::Permissions::from_mode(0o700))?;
-    // The user owns `user` and may swap `auto` for a link, so it is only
-    // created and given away here, never followed. The receive checks the
-    // configured user's ownership if it needs to follow a link.
+    // The user owns `user` and may put anything at `auto`. A hard link to a
+    // root file is that file, so only a directory is given away (a directory
+    // cannot be hard linked), and only through the descriptor that proved it.
     let auto = user.join("auto");
     make_dir(&auto)?;
-    lchown(&auto, Some(uid), Some(gid))?;
+    let dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&auto)?;
+    fchown(&dir, Some(uid), Some(gid))?;
     Ok((auto, gid))
 }
 
@@ -109,6 +115,26 @@ mod tests {
     fn refuses_a_file_in_place_of_the_user_directory() {
         let tmp = tempfile::tempdir().unwrap();
         fs::write(tmp.path().join(me().to_string()), b"x").unwrap();
+        assert!(prepare(tmp.path(), me()).is_err());
+    }
+
+    #[test]
+    fn refuses_a_hard_link_in_place_of_auto() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (auto, _) = prepare(tmp.path(), me()).unwrap();
+        let target = tmp.path().join("target");
+        fs::write(&target, b"x").unwrap();
+        fs::remove_dir(&auto).unwrap();
+        fs::hard_link(&target, &auto).unwrap();
+        assert!(prepare(tmp.path(), me()).is_err());
+    }
+
+    #[test]
+    fn refuses_a_symlink_in_place_of_auto() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (auto, _) = prepare(tmp.path(), me()).unwrap();
+        fs::remove_dir(&auto).unwrap();
+        std::os::unix::fs::symlink(tmp.path(), &auto).unwrap();
         assert!(prepare(tmp.path(), me()).is_err());
     }
 }
