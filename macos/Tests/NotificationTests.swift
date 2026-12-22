@@ -57,6 +57,16 @@ struct NotificationTests {
         precondition(tracker.update(status).added.count == 1)
         print("PASS: network scopes, automatic receives, resolved requests and reconnects are tracked")
 
+        var duplicateTracker = RayfishNoticeTracker()
+        // Peers choose their keys, so two requests can have the same short id.
+        let duplicate = ProviderStatus(active: true, ipv6: "200::1", networks: [], pendingRequests: [], connectionRequests: [
+            ProviderConnectionRequest(id: "def", hostname: "first", waitingSecs: 1),
+            ProviderConnectionRequest(id: "def", hostname: "second", waitingSecs: 1)
+        ])
+        precondition(duplicateTracker.update(duplicate).added.count == 1)
+        precondition(duplicateTracker.update(duplicate).added.isEmpty)
+        print("PASS: requests with the same id produce one notice")
+
         var inviteTracker = RayfishNoticeTracker()
         var invited = ProviderStatus(active: true, ipv6: "200::1", networks: [], pendingRequests: [],
                                      invitations: [ProviderInvitation(id: "inv1", network: "box", coordinator: "host")])

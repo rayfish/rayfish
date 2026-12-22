@@ -78,6 +78,9 @@ struct RayfishNoticeTracker {
                           title: title, body: body, page: .files,
                           destination: file.state == .received ? file.destination : nil)
         }
+        // A peer controls what an id is made from, so two notices can share one.
+        var seen = Set<String>()
+        notices = notices.filter { seen.insert($0.id).inserted }
         let current = Set(notices.map(\.id))
         // Completed transfers from before the app opened are history. Pending
         // requests still need attention, including on the first snapshot.
