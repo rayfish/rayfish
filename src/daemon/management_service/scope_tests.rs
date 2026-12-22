@@ -2,6 +2,8 @@
 //! Each test drives the production handler over real QUIC, on the current ALPN
 //! and on v1, which old controllers still speak.
 
+use std::slice;
+
 use super::compatibility_tests::{V1Action, V1Message, exchange_v1};
 use super::recovery_tests::{exchange, peer, test_config};
 use super::*;
@@ -249,4 +251,60 @@ fn a_delegated_join_dials_only_a_controller_the_roster_names_a_coordinator() {
         fresh_join_dial_order(required, &managed, me).unwrap(),
         vec![controller]
     );
+}
+
+fn managed_grants(name: &str) -> Vec<config::SshRule> {
+    config::load_network(name)
+        .unwrap()
+        .unwrap()
+        .managed_ssh_allow
+}
+
+/// Revocation removes what the controller installed, and nothing another one
+/// did. A grant saved before the controller was recorded goes with the last one.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn revoking_a_controller_removes_its_ssh_grants() {
+    let remote = peer(&SecretKey::generate()).await;
+    let _config = test_config(&remote);
+    let daemon = build_headless(true).await.unwrap();
+    let other = SecretKey::generate().public();
+    authorize(remote.id());
+    authorize(other);
+    hold_network(&daemon, "managed", &[(remote.id(), true)]);
+    config::save_network(&config::empty_network_config("managed")).unwrap();
+    let rule = config::SshRule {
+        peer: "*".into(),
+        users: vec!["root".into()],
+    };
+    let mut unrecorded = config::empty_network_config("unrecorded");
+    unrecorded.managed_ssh_allow.push(rule.clone());
+    config::save_network(&unrecorded).unwrap();
+
+    let apply = ManagementAction::ApplySsh {
+        network_name: NetworkName::new("managed".to_string()),
+        grants: BTreeMap::from([("*".to_string(), vec!["root".to_string()])]),
+    };
+    let reply = exchange(&remote, &daemon.transport.endpoint, request(apply)).await;
+    assert!(
+        matches!(
+            reply,
+            ManagementMsg::Response {
+                result: ManagementResult::Applied { .. },
+                ..
+            }
+        ),
+        "{reply:?}"
+    );
+    assert_eq!(managed_grants("managed"), slice::from_ref(&rule));
+
+    let selector = remote.id().to_string().parse().unwrap();
+    daemon.management.revoke_controller(Some(&selector)).await;
+    assert!(managed_grants("managed").is_empty());
+    assert_eq!(managed_grants("unrecorded"), slice::from_ref(&rule));
+    assert!(!daemon.ssh_authz.load().contains_key("managed"));
+
+    daemon.management.revoke_controller(None).await;
+    assert!(managed_grants("unrecorded").is_empty());
+    daemon.shutdown_and_close().await;
 }

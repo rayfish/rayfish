@@ -373,6 +373,10 @@ pub struct NetworkConfig {
     /// separate so a later apply cannot remove them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub managed_ssh_allow: Vec<SshRule>,
+    /// The controller that installed `managed_ssh_allow`, so revoking it
+    /// removes them. Absent on grants saved before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_ssh_controller: Option<EndpointId>,
     /// Node-local, per-network aliases (`alias name -> identity string`), set via
     /// `ray alias`. Display-only convenience: shown inline in `ray status` and
     /// used to seed `ray apply`'s `aliases:` map. Never published in the
@@ -600,6 +604,7 @@ pub(crate) fn empty_network_config(name: &str) -> NetworkConfig {
         direct_peer: None,
         ssh_allow: vec![],
         managed_ssh_allow: vec![],
+        managed_ssh_controller: None,
         aliases: BTreeMap::new(),
         ephemeral_ttl_secs: None,
         exit_allow: vec![],

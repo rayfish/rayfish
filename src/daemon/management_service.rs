@@ -559,34 +559,58 @@ impl ManagementService {
         }
     }
 
+    /// The grants go first: a failure then leaves the controller listed, so the
+    /// revocation can be run again. Callers hold `controller_gate`.
+    fn remove_controllers(&self, identity_prefix: Option<&ControllerSelector>) -> Result<()> {
+        let settings = config::load()?;
+        let (revoked, remaining): (Vec<EndpointId>, Vec<EndpointId>) = settings
+            .controllers
+            .iter()
+            .map(|grant| grant.identity)
+            .partition(|identity| {
+                identity_prefix.is_none_or(|selector| {
+                    let prefix = selector.as_ref();
+                    identity.to_string().starts_with(prefix)
+                        || identity.fmt_short().to_string().starts_with(prefix)
+                })
+            });
+        if identity_prefix.is_some() {
+            anyhow::ensure!(!revoked.is_empty(), "controller not found");
+            anyhow::ensure!(revoked.len() == 1, "controller identity is ambiguous");
+        }
+        for network in &settings.networks {
+            let installed_by_revoked = match network.managed_ssh_controller {
+                Some(controller) => !remaining.contains(&controller),
+                None => remaining.is_empty(),
+            };
+            if network.managed_ssh_allow.is_empty() || !installed_by_revoked {
+                continue;
+            }
+            config::update_network(&network.name, |network| {
+                network.managed_ssh_allow.clear();
+                network.managed_ssh_controller = None;
+                Ok(())
+            })?;
+        }
+        if let Some(owner) = self.owner.get().and_then(Weak::upgrade) {
+            owner.rebuild_ssh_authz();
+        }
+        config::update_settings(|settings| {
+            settings
+                .controllers
+                .retain(|grant| !revoked.contains(&grant.identity));
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     /// Revokes one matching controller, or every controller when no selector is given.
     pub(crate) async fn revoke_controller(
         &self,
         identity_prefix: Option<&ControllerSelector>,
     ) -> IpcMessage {
         let _guard = self.controller_gate.lock().await;
-        let result = config::update_settings(|settings| {
-            if let Some(selector) = identity_prefix {
-                let prefix = selector.as_ref();
-                let matches: Vec<EndpointId> = settings
-                    .controllers
-                    .iter()
-                    .filter(|grant| {
-                        grant.identity.to_string().starts_with(prefix)
-                            || grant.identity.fmt_short().to_string().starts_with(prefix)
-                    })
-                    .map(|grant| grant.identity)
-                    .collect();
-                anyhow::ensure!(!matches.is_empty(), "controller not found");
-                anyhow::ensure!(matches.len() == 1, "controller identity is ambiguous");
-                settings
-                    .controllers
-                    .retain(|grant| grant.identity != matches[0]);
-            } else {
-                settings.controllers.clear();
-            }
-            Ok(())
-        });
+        let result = self.remove_controllers(identity_prefix);
         match result {
             Ok(_) => IpcMessage::Ok {
                 message: match identity_prefix {
@@ -1124,6 +1148,7 @@ impl ManagementService {
         };
         let count = grants.len();
         config::update_network(network_name.as_ref(), |network| {
+            network.managed_ssh_controller = (!grants.is_empty()).then_some(controller);
             network.managed_ssh_allow = grants
                 .into_iter()
                 .map(|(peer, users)| config::SshRule { peer, users })
