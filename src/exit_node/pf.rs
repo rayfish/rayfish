@@ -63,6 +63,7 @@ pub(super) fn enable(tun_name: &str, v4_uplink: bool) -> Result<bool> {
             pf_token: None,
             tun_name: Some(tun_name.to_owned()),
             extra: Vec::new(),
+            boot_id: None,
         };
         snap.save(&path)?;
         snap

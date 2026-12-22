@@ -911,6 +911,9 @@ struct Snapshot {
     pf_token: Option<String>,
     tun_name: Option<String>,
     extra: Vec<SavedSysctl>,
+    /// The boot the values were read in (Linux). `None` in a file that an older
+    /// build wrote.
+    boot_id: Option<String>,
 }
 
 /// One sysctl value to restore on teardown.
@@ -947,10 +950,26 @@ impl Snapshot {
                 Some(("v4_set", v)) => snap.v4 = v.to_string(),
                 Some(("v6", v)) => snap.v6 = v.to_string(),
                 Some(("pf_token", v)) if !v.is_empty() => snap.pf_token = Some(v.to_string()),
+                Some(("boot_id", v)) if !v.is_empty() => snap.boot_id = Some(v.to_string()),
                 _ => {}
             }
         }
         snap
+    }
+
+    /// The saved snapshot, if it describes the running system. A reboot puts the
+    /// host's own values back, so a snapshot from another boot (left by a power
+    /// loss) is stale: to restore it would undo what the host set since.
+    #[cfg(target_os = "linux")]
+    fn load_for_boot(path: &Path, boot_id: Option<&str>) -> Option<Self> {
+        if !path.exists() {
+            return None;
+        }
+        let snap = Self::load(path);
+        match (&snap.boot_id, boot_id) {
+            (Some(saved), Some(current)) if saved != current => None,
+            _ => Some(snap),
+        }
     }
 
     fn save(&self, path: &Path) -> Result<()> {
@@ -960,6 +979,9 @@ impl Snapshot {
         }
         if let Some(token) = &self.pf_token {
             body.push_str(&format!("pf_token={token}\n"));
+        }
+        if let Some(boot_id) = &self.boot_id {
+            body.push_str(&format!("boot_id={boot_id}\n"));
         }
         for saved in &self.extra {
             body.push_str(&format!("sysctl:{}={}\n", saved.path, saved.value));
@@ -1717,6 +1739,26 @@ unreachable default metric 4294967295 table 29793
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_snapshot_from_another_boot_is_not_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("exit-forward.snapshot");
+        assert!(Snapshot::load_for_boot(&path, Some("boot-b")).is_none());
+        let snap = Snapshot {
+            v6: "0".into(),
+            boot_id: Some("boot-a".into()),
+            ..Default::default()
+        };
+        snap.save(&path).unwrap();
+
+        assert!(Snapshot::load_for_boot(&path, Some("boot-b")).is_none());
+        assert!(Snapshot::load_for_boot(&path, Some("boot-a")).is_some());
+        assert!(Snapshot::load_for_boot(&path, None).is_some());
+        fs::write(&path, "v6=0\n").unwrap();
+        assert!(Snapshot::load_for_boot(&path, Some("boot-b")).is_some());
+    }
+
     /// The snapshot keeps its extra sysctls in order and still reads a file an
     /// older build wrote, which has none and whose `v4` rayfish never set.
     #[cfg(target_os = "linux")]
@@ -1738,6 +1780,7 @@ unreachable default metric 4294967295 table 29793
             v6: "0".into(),
             pf_token: None,
             tun_name: None,
+            boot_id: None,
             extra: vec![
                 saved("net/ipv6/conf/eth0/forwarding", "1"),
                 saved("net/ipv6/conf/odd=name/accept_ra", "1"),

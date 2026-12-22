@@ -12,3 +12,4 @@
 - A macOS or FreeBSD exit node now notices new addresses and local networks within 30 seconds after a network change. Before, a client could reach them.
 - A Linux exit node now also refuses traffic to local IPv6 networks that it knows only from a route, for example with DHCPv6.
 - An exit node client now receives ICMP errors about its own connections, so traceroute, closed UDP ports and path MTU discovery work.
+- A Linux exit node no longer restores forwarding settings that it saved before a reboot, for example after a power loss.

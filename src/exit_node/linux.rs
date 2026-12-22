@@ -73,8 +73,9 @@ use crate::hostfw;
 /// does not carry. Returns whether IPv4 transit is on.
 pub(super) fn enable(tun_name: &str, v4_uplink: bool) -> Result<bool> {
     let path = snapshot_path().context("no config dir to snapshot the forwarding sysctls into")?;
-    let mut snap = if path.exists() {
-        Snapshot::load(&path)
+    let boot_id = current_boot_id();
+    let mut snap = if let Some(snap) = Snapshot::load_for_boot(&path, boot_id.as_deref()) {
+        snap
     } else {
         let snap = Snapshot {
             v4: String::new(),
@@ -84,6 +85,7 @@ pub(super) fn enable(tun_name: &str, v4_uplink: bool) -> Result<bool> {
             // Writing `all/forwarding` sets every interface's own value, so
             // restoring `all` alone would flatten whatever they held before.
             extra: interface_forwarding(),
+            boot_id,
         };
         snap.save(&path)?;
         snap
@@ -416,6 +418,12 @@ pub(super) fn server_nft_ruleset(tun_name: &str) -> String {
     )
 }
 
+/// Names the running boot of this kernel.
+fn current_boot_id() -> Option<String> {
+    let id = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    Some(id.trim().to_owned())
+}
+
 /// Remove the exit-node gateway state: drop our nftables table and restore the
 /// forwarding sysctls to the values captured by [`enable`]. Reads the on-disk
 /// snapshot rather than in-memory state, so the same call works from the panic hook
@@ -428,11 +436,13 @@ pub fn disable() {
         return;
     }
     let _ = nft_load(&drop_table(SERVER_TABLE));
-    let snap = Snapshot::load(&path);
-    if let Some(tun) = &snap.tun_name {
-        let _ = run_ip(&["-4", "route", "del", ipv4::SERVER_PREFIX, "dev", tun]);
+    // Nothing to put back from another boot: the reboot did that.
+    if let Some(snap) = Snapshot::load_for_boot(&path, current_boot_id().as_deref()) {
+        if let Some(tun) = &snap.tun_name {
+            let _ = run_ip(&["-4", "route", "del", ipv4::SERVER_PREFIX, "dev", tun]);
+        }
+        snap.restore_sysctls();
     }
-    snap.restore_sysctls();
     forward_fw::remove();
     let _ = fs::remove_file(&path);
     tracing::info!("exit node forwarding + NAT disabled");
