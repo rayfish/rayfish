@@ -14,6 +14,7 @@ final class TunnelController: ObservableObject {
     @Published var firewall: ProviderFirewallState?
     @Published var activity: String? = "Connecting..."
     @Published var error: String?
+    var visibleError: String? { error }
     @Published var isLoading = true
     @Published var connectionStatus: NEVPNStatus = .connecting
     var isConnected: Bool { connectionStatus == .connected }
@@ -24,7 +25,7 @@ final class TunnelController: ObservableObject {
     func loadFirewall() async {}
     func addFirewallRule(direction: String, action: String, protocolName: String,
                          port: String, peer: String?, network: String?) async -> Bool { true }
-    func removeFirewallRule(at index: UInt32) async {}
+    func removeFirewallRule(_ rule: ProviderFirewallRule, at index: UInt32) async {}
     func setFirewallDefaultInbound(_ action: String) async {}
     func setFirewallDefaultOutbound(_ action: String) async {}
     func setFirewallEnabled(_ enabled: Bool) async {}
