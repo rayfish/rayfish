@@ -1799,6 +1799,23 @@ impl NetworkRegistry {
             .resolve_peer_prefix(selector)
     }
 
+    /// Resolve the peer of an SSH rule on `network`. Stricter than
+    /// [`Self::resolve_peer_in_network`], which serves selectors an operator
+    /// types: see [`MemberList::resolve_grant_peer`].
+    pub(crate) fn resolve_grant_peer(&self, network: &str, selector: &str) -> Option<EndpointId> {
+        let selector = peer_selector_for_network(network, selector)?;
+        let alias = config::load_network(network)
+            .ok()
+            .flatten()
+            .and_then(|net| net.aliases.get(selector).cloned());
+        let handle = self.networks.get(network)?;
+        let state = handle.state.read().unwrap();
+        state
+            .group
+            .members
+            .resolve_grant_peer(selector, alias.as_deref())
+    }
+
     /// Resolve `"self"` or a short / prefix endpoint id against every network's
     /// roster to a full endpoint id. As with
     /// [`MemberList::resolve_peer_selector`], a prefix must name exactly one

@@ -121,7 +121,7 @@ pub(super) fn peer_policy(
     let user = registry.device_user_map.resolve(&peer);
     let resolve = |network: &str, hostname: &str| {
         registry
-            .resolve_peer_in_network(network, hostname)
+            .resolve_grant_peer(network, hostname)
             .map(|id| registry.device_user_map.resolve(&id))
     };
     let policy = resolve_user_policy_with_hostnames(authz, &user, networks, &resolve);
@@ -205,6 +205,54 @@ mod tests {
         });
         assert!(joined.permits("deploy", 1000));
         assert!(!joined.permits("root", 0));
+    }
+
+    /// A hostname grant is for the member with that hostname. A member whose
+    /// id only starts with the name must not get it.
+    #[cfg(unix)]
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn hostname_grant_never_matches_an_identity_prefix() {
+        use crate::daemon::accept_handler_tests::{hold_network, test_registry};
+        use crate::membership::{ExitFamilies, Member};
+        use ray_proto::ipc::NetworkRole;
+
+        let env = crate::config::TestConfigDir::new();
+        let (endpoint, registry) = test_registry(env.dir.path()).await;
+        let peer = SecretKey::generate().public();
+        let member = |hostname: Option<&str>| Member {
+            identity: peer,
+            is_coordinator: false,
+            hostname: hostname.map(str::to_string),
+            user_identity: None,
+            device_cert: None,
+            last_seen: None,
+            exit_node: false,
+            exit_families: ExitFamilies::Neither,
+        };
+        let hold = |hostname: Option<&str>| {
+            let members = vec![member(hostname)];
+            hold_network(&registry, "home", NetworkRole::Member, members, Vec::new());
+        };
+        hold(None);
+        let name = peer.to_string()[..2].to_string();
+        let authz = new_authz();
+        authz.store(Arc::new(HashMap::from([(
+            "home".to_string(),
+            vec![crate::config::SshRule {
+                peer: name.clone(),
+                users: Vec::new(),
+            }],
+        )])));
+        let authorized = || {
+            peer_policy(&registry, &authz, peer, &[SmolStr::new("home")])
+                .policy
+                .authorized()
+        };
+        assert!(!authorized());
+        hold(Some(&name));
+        assert!(authorized());
+        endpoint.close().await;
     }
 
     #[test]

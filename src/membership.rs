@@ -352,6 +352,23 @@ impl MemberList {
         }
     }
 
+    /// Resolve the peer selector of an authorization rule: what
+    /// [`Self::resolve_peer_exact`] takes, or the identity or mesh address a
+    /// local `alias` of that name points to. Never a short prefix, which a
+    /// stranger's id can match. `None` when the two name different members or
+    /// several members have the hostname.
+    pub fn resolve_grant_peer(&self, selector: &str, alias: Option<&str>) -> Option<EndpointId> {
+        let exact = match self.hostname_match(selector) {
+            Ok(named) => named.or_else(|| self.resolve_peer_literal(selector)),
+            Err(Ambiguous) => return None,
+        };
+        let aliased = alias.and_then(|target| self.resolve_peer_literal(target));
+        match (exact, aliased) {
+            (Some(exact), Some(aliased)) if exact != aliased => None,
+            _ => exact.or(aliased),
+        }
+    }
+
     /// The one member named `selector`: `Ok(None)` when none is, `Err` when
     /// several are.
     fn hostname_match(&self, selector: &str) -> Result<Option<EndpointId>, Ambiguous> {

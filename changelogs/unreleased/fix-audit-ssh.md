@@ -2,3 +2,7 @@
 
 - Mesh SSH commands keep `$` characters unchanged on hosts with systemd 258 or later.
 - A mesh SSH command without a terminal runs in its own process group. `kill 0` in it no longer signals rayfish or other sessions, and a signal or disconnect reaches the whole command.
+
+### Security
+
+- A mesh SSH grant for a hostname no longer matches a peer whose identity only starts with that name. A rule written by hand with a short identity must now use the full identity.
