@@ -882,7 +882,13 @@ pub(super) async fn run_session(
             let message = tokio::select! { _ = reading_cancel.cancelled() => return Ok::<_, anyhow::Error>(()), message = incoming.wait() => message };
             match message {
                 Some(ChannelMsg::Data { data }) if !eof => {
-                    tokio::select! { _ = reading_cancel.cancelled() => return Ok(()), result = stdin.write_all(&data) => result.context("writing SSH process input")? }
+                    let written = tokio::select! { _ = reading_cancel.cancelled() => return Ok(()), result = stdin.write_all(&data) => result };
+                    // The command exited or closed its input before it read
+                    // everything. Drop the rest; its exit status still counts.
+                    if let Err(error) = written {
+                        tracing::debug!(%error, "SSH process stopped reading its input");
+                        eof = true;
+                    }
                 }
                 Some(ChannelMsg::Eof) if !eof => {
                     stdin.disconnect().context("closing SSH process input")?;

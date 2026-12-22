@@ -5,6 +5,7 @@
 - Forwarded connections through mesh SSH (`-L`, `-D`, `-R`, unix sockets, agent) end when the SSH connection ends.
 - Mesh SSH listeners and forwards no longer use a full CPU core when a connection cannot be accepted.
 - On Windows, a client that resets its connection early no longer stops the SSH server or a reverse forward.
+- On Windows, a mesh SSH command that does not read all of its input reports its own exit status instead of failing.
 
 ### Security
 
