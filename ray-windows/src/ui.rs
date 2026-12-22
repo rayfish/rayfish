@@ -2967,6 +2967,15 @@ fn peer_entry(
         });
 }
 
+/// What a click on a peer's name copies: its domain, or its address when it has
+/// no hostname to build one from.
+fn peer_address(hostname: Option<&str>, ipv6: std::net::Ipv6Addr, network: &str) -> String {
+    match hostname {
+        Some(hostname) => format!("{hostname}.{network}.ray"),
+        None => ipv6.to_string(),
+    }
+}
+
 fn peer_row(
     ui: &mut Ui,
     peer: &PeerStatus,
@@ -2990,13 +2999,20 @@ fn peer_row(
     ui.horizontal(|ui| {
         dot(ui, color);
         let hostname = peer.hostname.as_deref().unwrap_or("Unnamed peer");
+        let hint = match peer.hostname {
+            Some(_) => "Copy domain",
+            None => "Copy address",
+        };
         if ui
             .add(egui::Label::new(mono(hostname, 12.0).color(INK)).sense(egui::Sense::click()))
-            .on_hover_text("Copy domain")
+            .on_hover_text(hint)
             .clicked()
         {
-            ui.ctx()
-                .copy_text(format!("{hostname}.{}.ray", network.name));
+            ui.ctx().copy_text(peer_address(
+                peer.hostname.as_deref(),
+                peer.ipv6,
+                &network.name,
+            ));
         }
         if peer.is_own_device {
             ui.label(mono("YOU", 9.0).color(FAINT));
@@ -3277,6 +3293,13 @@ fn accounts_label(users: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unnamed_peer_copies_its_address() {
+        let ip = "200::7".parse().unwrap();
+        assert_eq!(peer_address(None, ip, "home"), "200::7");
+        assert_eq!(peer_address(Some("nas"), ip, "home"), "nas.home.ray");
+    }
 
     #[test]
     fn initial_loading_never_claims_the_network_list_is_empty() {

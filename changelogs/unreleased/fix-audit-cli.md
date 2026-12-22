@@ -9,3 +9,4 @@
 - `ray join --group` now says that it did not assign the group when the join waits for approval.
 - The expiry of a new invite is shown in full, for example `36h` and not `1d`.
 - `--json` now prints JSON for `connect`, `invitations accept`, `exit-node none` and `pair backup`.
+- Windows app: a click on a peer without a hostname copies its address, not a domain that does not exist.
