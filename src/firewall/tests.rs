@@ -430,6 +430,8 @@ fn merge_same_selector_then_prepend_makes_latest_win() {
 /// whose action changed, and must not lose a deny that is still suggested.
 #[test]
 fn accepted_rules_replace_only_what_is_no_longer_suggested() {
+    use std::slice::from_ref;
+
     let suggested = |action, port| FirewallRule {
         network: Some("homelab".into()),
         origin: RuleOrigin::Network("homelab".into()),
@@ -454,8 +456,8 @@ fn accepted_rules_replace_only_what_is_no_longer_suggested() {
         2
     );
     // The network changed its mind, in either direction.
-    assert_eq!(merge(&[&allow], &[&deny], &[&deny]), [deny.clone()]);
-    assert_eq!(merge(&[&deny], &[&allow], &[&allow]), [allow.clone()]);
+    assert_eq!(merge(&[&allow], &[&deny], &[&deny]), from_ref(&deny));
+    assert_eq!(merge(&[&deny], &[&allow], &[&allow]), from_ref(&allow));
     // It suggests both: accepted together or one after the other, the deny wins.
     let both = [deny.clone(), allow.clone()];
     assert_eq!(merge(&[], &[&deny, &allow], &[&deny, &allow]), both);
