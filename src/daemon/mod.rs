@@ -500,9 +500,15 @@ pub(crate) struct PendingJoin {
     pub(crate) requested_at: Instant,
 }
 
+/// From this length a selector is taken to name an identity as well as a
+/// hostname.
+pub(crate) const MIN_ID_SELECTOR: usize = 8;
+
 /// Resolve an exact hostname or an unambiguous identity prefix from a small
 /// user-visible queue. Exact names win, which keeps a hostname made only of hex
-/// digits usable even when it also happens to prefix an identity.
+/// digits usable even when it also happens to prefix an identity. A name that is
+/// also 8 or more characters of another entry's identity is ambiguous: peers
+/// choose their names, so one could otherwise take another's id.
 pub(crate) fn resolve_named_identity(
     selector: &str,
     candidates: impl IntoIterator<Item = (EndpointId, Option<String>)>,
@@ -514,6 +520,14 @@ pub(crate) fn resolve_named_identity(
         .map(|(identity, _)| *identity)
         .collect();
     match names.as_slice() {
+        [identity]
+            if selector.len() >= MIN_ID_SELECTOR
+                && candidates.iter().any(|(other, _)| {
+                    other != identity && other.to_string().starts_with(selector)
+                }) =>
+        {
+            return Err(());
+        }
         [identity] => return Ok(Some(*identity)),
         [] => {}
         _ => return Err(()),

@@ -73,27 +73,33 @@ struct PendingRequestsOutput<'a> {
     footer: &'a str,
 }
 
+impl PendingRequestsOutput<'_> {
+    fn table(&self) -> String {
+        let rows = self
+            .requests
+            .iter()
+            .map(|request| {
+                let host = style::printable(request.hostname.unwrap_or("—"));
+                let wait = format!("{}s", request.waiting_secs);
+                vec![
+                    layout::Cell::new(request.id, style::rose(request.id)),
+                    layout::Cell::new(host.as_ref(), style::value(&host)),
+                    layout::Cell::right(wait.clone(), style::faint(&wait)),
+                ]
+            })
+            .collect();
+        table(&["id", "host", "waiting"], rows, 2)
+    }
+}
+
 impl DisplayOut for PendingRequestsOutput<'_> {
     fn print_human(&self) {
         if self.requests.is_empty() {
             println!("\n  {}\n", style::faint(self.empty_message));
             return;
         }
-        let rows = self
-            .requests
-            .iter()
-            .map(|request| {
-                let host = request.hostname.unwrap_or("—");
-                let wait = format!("{}s", request.waiting_secs);
-                vec![
-                    layout::Cell::new(request.id, style::rose(request.id)),
-                    layout::Cell::new(host, style::value(host)),
-                    layout::Cell::right(wait.clone(), style::faint(&wait)),
-                ]
-            })
-            .collect();
         println!();
-        print!("{}", table(&["id", "host", "waiting"], rows, 2));
+        print!("{}", self.table());
         println!("\n  {}", style::faint(self.footer));
     }
 }
@@ -638,6 +644,21 @@ async fn cmd_set_operator(user: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pending_request_table_escapes_peer_text() {
+        let output = super::PendingRequestsOutput {
+            requests: vec![super::PendingRequestOutput {
+                id: "abcdef0123",
+                hostname: Some("\x1b]0;owned\x07"),
+                waiting_secs: 1,
+            }],
+            empty_message: "",
+            footer: "",
+        };
+        let table = output.table();
+        assert!(!table.contains("\x1b]0;"), "{table:?}");
+    }
+
     use super::*;
     use ipc::FirewallRuleView;
     use rayfish::update::{

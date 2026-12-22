@@ -2811,6 +2811,73 @@ async fn denied_request_is_delivered_on_retry_instead_of_being_queued_again() {
     store.shutdown().await.unwrap();
 }
 
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn invalid_hostname_claim_never_enters_the_join_queue() {
+    use iroh::address_lookup::memory::MemoryLookup;
+
+    let env = TestConfigDir::new();
+    let alpn = transport::mesh_alpn();
+    let coordinator = loopback_endpoint_on(MemoryLookup::new(), vec![alpn.clone()]).await;
+    let joiner = loopback_endpoint_on(MemoryLookup::new(), vec![alpn.clone()]).await;
+    let store = FsStore::load(env.dir.path().join("blobs")).await.unwrap();
+    let registry = sample_registry(
+        coordinator.clone(),
+        IrohIdentityProvider::new(coordinator.id()),
+        store.clone(),
+    );
+    let state = make_network_state();
+    let network_key = state.read().unwrap().network_public_key;
+    registry.networks.insert(
+        "test-net".into(),
+        NetworkHandle {
+            name: "test-net".into(),
+            network_key,
+            role: NetworkRole::Coordinator,
+            state: Arc::clone(&state),
+            dht_notify: None,
+            cancel: CancellationToken::new(),
+            tasks: Vec::new(),
+            invite_lock: Arc::new(AsyncMutex::new(())),
+            incompatible: None,
+        },
+    );
+    let accepting = serve_coordinator(
+        &coordinator,
+        &registry,
+        vec![ServedNetwork {
+            key: network_key,
+            name: "test-net",
+            state: Arc::clone(&state),
+        }],
+    );
+    let connection = joiner.connect(coordinator.addr(), &alpn).await.unwrap();
+    let (mut send, mut recv) = connection.open_bi().await.unwrap();
+    control::send_msg(
+        &mut send,
+        Some(network_key),
+        &ControlMsg::JoinRequest {
+            invite_secret: None,
+            hostname: Some("\x1b[2Jowned".into()),
+            device_cert: None,
+        },
+    )
+    .await
+    .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(5), control::recv_msg(&mut recv))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(reply, ControlMsg::JoinPending), "{reply:?}");
+    let requests = registry.list_requests("test-net").unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].hostname, None);
+    accepting.abort();
+    joiner.close().await;
+    coordinator.close().await;
+    store.shutdown().await.unwrap();
+}
+
 /// Pairing sends one join per shared network over a single connection to
 /// the primary. A frame that is slow on one network (here: waiting on that
 /// network's snapshot commit) must not hold up another network's frame on

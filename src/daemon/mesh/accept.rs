@@ -567,7 +567,9 @@ impl CoordinatorAcceptState {
                             remote_id,
                             PendingJoin {
                                 denied: false,
-                                hostname,
+                                // Shown to the operator and matched by their
+                                // selector, so only a valid name is kept.
+                                hostname: valid_claim(remote_id, hostname),
                                 device_cert,
                                 requested_at: Instant::now(),
                             },
