@@ -2,6 +2,7 @@
 
 - `ray leave` on a paired device now removes that device from the network, not your primary device.
 - Devices that join at the same moment with the same name now get different hostnames.
+- `ray down` or a service stop during a slow `ray up` now waits for it, so DNS and listeners do not stay configured on standby.
 
 ### Security
 

@@ -80,6 +80,10 @@ fn kick_targets(
     ))
 }
 
+/// How long shutdown waits for an `up` or `down` in progress. Below the 20
+/// seconds systemd and launchd give a stopping service.
+const SHUTDOWN_LIFECYCLE_WAIT: Duration = Duration::from_secs(10);
+
 /// First and last backoff step for the member-network restore retry loop.
 const RESTORE_RETRY_MIN: Duration = Duration::from_secs(2);
 const RESTORE_RETRY_MAX: Duration = Duration::from_secs(60);
@@ -1251,15 +1255,18 @@ impl Daemon {
     /// (root) daemon, so the IPC client needs no privileges.
     ///
     /// Required link or peer-route failures return `Error` after standby cleanup.
-    /// Optional services return `Ok` with warnings. Windows publishes its active
-    /// state only after setup finishes and serializes setup with disconnect.
+    /// Optional services return `Ok` with warnings. Setup is serialized with
+    /// disconnect. Windows publishes its active state only after setup finishes.
     /// Part of the embedding API (used by `ray-mobile` and future embedders):
     /// bring the data plane up (mark active, configure Magic DNS). On Android the
     /// packet interface + routes are the `VpnService`'s job, so those desktop
     /// route calls are skipped.
     pub async fn activate(self: &Arc<Self>, hostname: Option<String>) -> IpcMessage {
-        #[cfg(windows)]
         let _lifecycle = self.data_plane_lifecycle.lock().await;
+        // A request still in flight must not undo the standby that shutdown did.
+        if self.registry.shutdown_token.is_cancelled() {
+            return ipc_err("the daemon is shutting down");
+        }
         // Persist the personal default hostname first (before the already-active
         // short-circuit) so `ray up --hostname X` records the new default even
         // when the VPN is already up. Used as the fallback for future
@@ -2205,7 +2212,6 @@ impl Daemon {
     /// live so the node remains online to peers and keeps receiving roster/blob
     /// updates. Connections are dropped only on leave/nuke/shutdown. Idempotent.
     pub(crate) async fn deactivate(&self) -> IpcMessage {
-        #[cfg(windows)]
         let _lifecycle = self.data_plane_lifecycle.lock().await;
         if !self.active.swap(false, Ordering::SeqCst) {
             return IpcMessage::Ok {
@@ -2216,8 +2222,23 @@ impl Daemon {
         self.deactivate_data_plane().await
     }
 
+    /// [`Self::deactivate`] for daemon shutdown, which an activation that hangs
+    /// must not block: after [`SHUTDOWN_LIFECYCLE_WAIT`] it reverts anyway, so
+    /// the host does not keep our DNS once the process is gone.
+    pub(crate) async fn deactivate_for_shutdown(&self) {
+        if tokio::time::timeout(SHUTDOWN_LIFECYCLE_WAIT, self.deactivate())
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        tracing::warn!("data plane setup did not finish; reverting it anyway");
+        self.active.store(false, Ordering::SeqCst);
+        self.deactivate_data_plane().await;
+    }
+
     // Also called while activation is still inactive. Rollback must always
-    // undo partial setup, without reacquiring the Windows lifecycle lock.
+    // undo partial setup, without reacquiring the lifecycle lock.
     async fn deactivate_data_plane(&self) -> IpcMessage {
         if crate::instance::is_rootless() {
             return IpcMessage::Ok {

@@ -95,3 +95,43 @@ async fn windows_route_failure_cannot_publish_connected_even_after_cleanup() {
     assert!(cleaned.load(Ordering::SeqCst));
     assert!(!active.load(Ordering::SeqCst));
 }
+
+/// `down` must wait for an `up` in progress, or the rest of the activation
+/// installs DNS and listeners on a daemon that says it is on standby.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn up_and_down_wait_for_the_one_in_progress() {
+    let _env = config::TestConfigDir::new();
+    let daemon = build_headless(false).await.unwrap();
+
+    let in_progress = daemon.data_plane_lifecycle.lock().await;
+    let up = daemon.activate(None);
+    tokio::pin!(up);
+    assert!(futures::poll!(&mut up).is_pending());
+    assert!(!daemon.active.load(Ordering::SeqCst));
+
+    daemon.active.store(true, Ordering::SeqCst);
+    let down = daemon.deactivate();
+    tokio::pin!(down);
+    assert!(futures::poll!(&mut down).is_pending());
+    assert!(daemon.active.load(Ordering::SeqCst));
+    daemon.active.store(false, Ordering::SeqCst);
+    drop(in_progress);
+    daemon.shutdown_and_close().await;
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn shutdown_does_not_wait_forever_for_a_hung_activation() {
+    let _env = config::TestConfigDir::new();
+    let daemon = build_headless(false).await.unwrap();
+
+    let _hung = daemon.data_plane_lifecycle.lock().await;
+    daemon.active.store(true, Ordering::SeqCst);
+    tokio::time::pause();
+    daemon.deactivate_for_shutdown().await;
+
+    assert!(!daemon.active.load(Ordering::SeqCst));
+    tokio::time::resume();
+    daemon.shutdown_and_close().await;
+}

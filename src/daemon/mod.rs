@@ -812,8 +812,7 @@ pub struct Daemon {
     /// Whether the VPN is currently active (TUN up, networks connected) or on
     /// standby. Toggled by the `Up`/`Down` IPC commands.
     active: Arc<AtomicBool>,
-    /// Windows Up/Down must not race route setup against standby cleanup.
-    #[cfg(windows)]
+    /// Up and Down must not race data plane setup against standby cleanup.
     data_plane_lifecycle: AsyncMutex<()>,
     /// Live per-network SSH allow lists for the embedded mesh SSH server. Swapped
     /// atomically on `ray firewall ssh allow/deny`, so a running listener picks up

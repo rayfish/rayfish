@@ -825,7 +825,6 @@ async fn build_daemon_inner(
         connect,
         management,
         active: Arc::clone(&active),
-        #[cfg(windows)]
         data_plane_lifecycle: AsyncMutex::new(()),
         #[cfg(feature = "desktop")]
         ssh_authz: crate::ssh::new_authz(),
@@ -913,7 +912,7 @@ async fn serve_ipc(
     socket: IpcSocket,
 ) -> Result<()> {
     let result = accept_ipc(socket, daemon, token, IpcHost::Daemon).await;
-    daemon.deactivate().await;
+    daemon.deactivate_for_shutdown().await;
     result
 }
 
@@ -1622,7 +1621,7 @@ async fn serve_ipc(daemon: &Arc<Daemon>, token: CancellationToken, ipc: DaemonPi
     loop {
         let permit = tokio::select! {
             _ = token.cancelled() => {
-                daemon.deactivate().await;
+                daemon.deactivate_for_shutdown().await;
                 return Ok(());
             }
             permit = Arc::clone(&client_slots).acquire_owned() => permit?,
@@ -1633,7 +1632,7 @@ async fn serve_ipc(daemon: &Arc<Daemon>, token: CancellationToken, ipc: DaemonPi
         };
         tokio::select! {
             _ = token.cancelled() => {
-                daemon.deactivate().await;
+                daemon.deactivate_for_shutdown().await;
                 return Ok(());
             }
             result = server.connect() => {
@@ -1642,7 +1641,7 @@ async fn serve_ipc(daemon: &Arc<Daemon>, token: CancellationToken, ipc: DaemonPi
                     match recreate_named_pipe(&pipe_name, &token).await {
                         Some(replacement) => server = replacement,
                         None => {
-                            daemon.deactivate().await;
+                            daemon.deactivate_for_shutdown().await;
                             return Ok(());
                         }
                     }
@@ -1658,7 +1657,7 @@ async fn serve_ipc(daemon: &Arc<Daemon>, token: CancellationToken, ipc: DaemonPi
                 match recreate_named_pipe(&pipe_name, &token).await {
                     Some(replacement) => server = replacement,
                     None => {
-                        daemon.deactivate().await;
+                        daemon.deactivate_for_shutdown().await;
                         return Ok(());
                     }
                 }
@@ -1669,7 +1668,7 @@ async fn serve_ipc(daemon: &Arc<Daemon>, token: CancellationToken, ipc: DaemonPi
                     match recreate_named_pipe(&pipe_name, &token).await {
                         Some(replacement) => standby = replacement,
                         None => {
-                            daemon.deactivate().await;
+                            daemon.deactivate_for_shutdown().await;
                             return Ok(());
                         }
                     }
@@ -1685,7 +1684,7 @@ async fn serve_ipc(daemon: &Arc<Daemon>, token: CancellationToken, ipc: DaemonPi
                 match recreate_named_pipe(&pipe_name, &token).await {
                     Some(replacement) => standby = replacement,
                     None => {
-                        daemon.deactivate().await;
+                        daemon.deactivate_for_shutdown().await;
                         return Ok(());
                     }
                 }
