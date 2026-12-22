@@ -42,31 +42,40 @@ class SendService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    // startForeground, stopForeground and stopSelf act on the whole service, so
+    // only the last running batch may tear it down (see ReceiveService).
+    private val lifecycle = Any()
+    private var activeBatches = 0
+    private var lastStartId = 0
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        synchronized(lifecycle) { lastStartId = startId }
         if (intent == null) {
-            stopSelf(startId)
+            stopIfIdle()
             return START_NOT_STICKY
         }
         val peerId = intent.getStringExtra(EXTRA_PEER_ID)
         val peerName = intent.getStringExtra(EXTRA_PEER_NAME) ?: getString(R.string.fallback_peer)
         val uris = collectUris(intent)
         if (peerId.isNullOrBlank() || uris.isEmpty()) {
-            stopSelf(startId)
+            stopIfIdle()
             return START_NOT_STICKY
         }
 
+        // Counted before going foreground, so a batch that ends now cannot take
+        // the service away from this one.
+        synchronized(lifecycle) { activeBatches++ }
         if (!startForegroundNotification(uris.size, peerName)) {
             // Refused by the system (on Android 15+ usually the dataSync daily
             // quota). A send outside the foreground would be killed partway,
             // so report it failed instead of crashing on the refusal.
             runCatching { notifyFailure(peerName, uris.size) }
-            stopSelf(startId)
+            finishBatch()
             return START_NOT_STICKY
         }
 
         // Blocking work (stage + FFI send) off the main thread. sendFile is a
-        // synchronous FFI call. One thread per start command; stop this startId
-        // when its batch finishes so concurrent shares each clean up independently.
+        // synchronous FFI call. One thread per start command.
         //
         // The whole body is guarded: anything thrown in here used to kill the thread
         // before it could leave the foreground, stranding an ONGOING|NO_CLEAR
@@ -79,11 +88,28 @@ class SendService : Service() {
                 Log.e(TAG, "send batch to $peerName failed", t)
                 runCatching { notifyFailure(peerName, uris.size) }
             } finally {
-                stopForegroundCompat()
-                stopSelf(startId)
+                finishBatch()
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun finishBatch() {
+        synchronized(lifecycle) {
+            activeBatches--
+            stopIfIdle()
+        }
+    }
+
+    /** Stop only with no batch running, and name the newest start: an older id
+     * would leave the service up for good. */
+    private fun stopIfIdle() {
+        synchronized(lifecycle) {
+            if (activeBatches == 0) {
+                stopForegroundCompat()
+                stopSelf(lastStartId)
+            }
+        }
     }
 
     /** One share batch: stage the URIs, wake the peer, offer each file, then stay
