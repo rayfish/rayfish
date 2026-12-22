@@ -287,7 +287,8 @@ struct AppUITests {
         _ = try ShellCommandInstaller.install(executable: executable, home: home, environment: environment)
         precondition((try? FileManager.default.destinationOfSymbolicLink(atPath: customInstalled.path)) != nil,
                      "the configuration stays a link")
-        precondition(try String(contentsOf: target, encoding: .utf8) == contents)
+        let written = try String(contentsOf: target, encoding: .utf8)
+        precondition(written == contents)
 
         let unterminated = "# Rayfish command\nalias ray='old'\n# Rayfish completion\nset -gx KEEP 1\n"
         precondition(ShellCommandInstaller.replacingCommand(
