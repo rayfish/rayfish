@@ -481,6 +481,9 @@ impl ConnectService {
         hostname: Option<String>,
         stranger: bool,
     ) -> Result<ConnectDecision, String> {
+        // The name is the dialer's claim. It is listed on the terminal and
+        // becomes part of a network name, so only a valid one is kept.
+        let hostname = hostname.filter(|name| crate::hostname::is_valid_hostname(name));
         let _decision = self
             .connect_decision_lock
             .lock()
@@ -871,6 +874,38 @@ mod pending_connect_cap_tests {
             store,
         );
         (endpoint, Arc::new(ConnectService::new(registry)))
+    }
+
+    /// The hostname in a request is the dialer's claim. One that is not a
+    /// valid name is dropped on arrival.
+    #[tokio::test]
+    async fn an_invalid_hostname_in_a_request_is_dropped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (endpoint, service) = test_service(tmp.path()).await;
+        for hostname in ["\u{1f600}".repeat(20), "a\u{1b}[2Jb".to_string()] {
+            service.connect_reply(eid(1), Some(hostname), true).unwrap();
+            assert_eq!(service.list_connections()[0].hostname, None);
+        }
+        service
+            .connect_reply(eid(1), Some("web".to_string()), true)
+            .unwrap();
+        assert_eq!(
+            service.list_connections()[0].hostname.as_deref(),
+            Some("web")
+        );
+        endpoint.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_long_peer_hostname_is_not_cut_inside_a_character() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (endpoint, service) = test_service(tmp.path()).await;
+        let name = service
+            .registry
+            .direct_network_name("a", Some(&"\u{1f600}".repeat(20)))
+            .unwrap();
+        assert!(crate::hostname::is_valid_hostname(&name), "{name}");
+        endpoint.close().await;
     }
 
     /// Asking again while a request waits for approval must not start a second

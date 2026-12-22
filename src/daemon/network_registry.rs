@@ -1303,7 +1303,11 @@ impl NetworkRegistry {
         let peer = peer_hostname.unwrap_or("peer");
         let mut base = format!("{my_host}-{peer}");
         if base.len() > 63 {
-            base.truncate(63);
+            let mut end = 63;
+            while !base.is_char_boundary(end) {
+                end -= 1;
+            }
+            base.truncate(end);
             base = base.trim_end_matches('-').to_string();
         }
         if !crate::hostname::is_valid_hostname(&base) {
