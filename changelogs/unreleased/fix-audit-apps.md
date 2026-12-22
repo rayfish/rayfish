@@ -13,3 +13,4 @@
 - iOS: a file offer no longer disappears when the folder for it cannot be created.
 - macOS: installing the shell command keeps a symlinked configuration file and no longer removes lines after an incomplete block.
 - macOS and iOS: turning the VPN off while it starts no longer leaves the node running.
+- Android: Rayfish now restarts after an identity restore is cancelled or replaces an identity.

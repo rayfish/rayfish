@@ -1,5 +1,6 @@
 package xyz.rayfish.android.ui.screens
 
+import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -11,12 +12,14 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.ray_mobile.RayException
 import xyz.rayfish.android.NodeHolder
 import xyz.rayfish.android.R
+import xyz.rayfish.android.RayfishVpnService
 import xyz.rayfish.android.ui.components.*
 import xyz.rayfish.android.ui.theme.*
 import java.io.ByteArrayOutputStream
@@ -48,17 +51,39 @@ fun IdentityRestoreDialogs(
     // overwrite it. Drives the confirm dialog; null means nothing to confirm.
     var identityToReplace by remember { mutableStateOf<String?>(null) }
 
-    fun finish() {
+    // Set when this flow stopped a running node, so that every way out of it
+    // puts the node back.
+    var resumeNode by remember { mutableStateOf(false) }
+
+    fun finish(then: () -> Unit = {}) {
         code = null
         password = ""
         onDone()
+        if (!resumeNode) {
+            then()
+            return
+        }
+        resumeNode = false
+        scope.launch {
+            runCatching {
+                if (NodeHolder.isGoOfflineWhenDisabled(context)) {
+                    NodeHolder.ensureStarted(context)
+                } else {
+                    // The service starts the node and the file monitor with it.
+                    val standby = Intent(context, RayfishVpnService::class.java)
+                        .setAction(RayfishVpnService.ACTION_STANDBY)
+                    ContextCompat.startForegroundService(context, standby)
+                }
+            }
+            then()
+        }
     }
 
-    // Restart only if the node was running. Confirmation keeps it stopped
-    // until the user decides whether to replace the existing identity.
+    // Confirmation keeps the node stopped until the user decides whether to
+    // replace the existing identity.
     fun restore(code: String, password: String, replaceExisting: Boolean, onExists: (String) -> Unit) {
         scope.launch {
-            val wasStarted = NodeHolder.isStarted()
+            if (NodeHolder.isStarted()) resumeNode = true
             var restored = false
             try {
                 val id = withContext(Dispatchers.IO) {
@@ -77,9 +102,7 @@ fun IdentityRestoreDialogs(
             } catch (t: Throwable) {
                 onToast(context.getString(R.string.error_restore_failed, t.userMessage))
             }
-            finish()
-            if (wasStarted) runCatching { NodeHolder.ensureStarted(context) }
-            if (restored) onRestored()
+            finish { if (restored) onRestored() }
         }
     }
 
