@@ -100,6 +100,14 @@ object NodeHolder {
     private var started = false
 
     /**
+     * True on a fresh install. Starting the node mints an identity, so an entry
+     * point other than the app must first send the user to the welcome screen,
+     * where a backup can be restored. A failed check counts as set up.
+     */
+    fun needsSetup(context: Context): Boolean =
+        !runCatching { get(context).hasIdentity() }.getOrDefault(true)
+
+    /**
      * Whether the node has been started in this process. Distinct from the
      * user's enable/disable intent and from whether a tunnel is up: this is only
      * "is there a live daemon behind the FFI". An identity restore reads it to

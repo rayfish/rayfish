@@ -18,3 +18,4 @@
 - Android: an identity backup that cannot be written is now reported and no longer leaves an empty file.
 - Android: a second share no longer stops the background send of the first one.
 - Android: an always-on VPN now comes back after the system restarts the app.
+- Android: the share sheet and the quick settings tile no longer create an identity before you can restore a backup.

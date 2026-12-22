@@ -1,6 +1,7 @@
 package xyz.rayfish.android
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.app.PendingIntent
 import android.content.Intent
 import android.net.VpnService
@@ -49,6 +50,11 @@ class TunnelTileService : TileService() {
             return
         }
 
+        if (NodeHolder.needsSetup(applicationContext)) {
+            openFromTile(MainActivity::class.java)
+            return
+        }
+
         // prepare() == null means we already hold the VPN slot, which is the
         // common case: start straight from here and leave the shade alone. A
         // non-null intent means consent is missing (fresh install) or another VPN
@@ -67,9 +73,13 @@ class TunnelTileService : TileService() {
             return
         }
         Log.i(TAG, "tile tapped without VPN consent; launching the consent shim")
-        // Nothing can be shown over a locked screen, so ask for the unlock first
-        // and launch from its callback.
-        if (isLocked) unlockAndRun { launchConsent() } else launchConsent()
+        openFromTile(VpnConsentActivity::class.java)
+    }
+
+    /** Nothing can be shown over a locked screen, so ask for the unlock first
+     * and launch from its callback. */
+    private fun openFromTile(activity: Class<out Activity>) {
+        if (isLocked) unlockAndRun { launch(activity) } else launch(activity)
     }
 
     // Lint flags the deprecated Intent overload below without seeing the version
@@ -77,8 +87,8 @@ class TunnelTileService : TileService() {
     // branch takes over, and it is the only overload that exists at all before
     // that, so on minSdk 24 there is nothing else to call.
     @SuppressLint("StartActivityAndCollapseDeprecated")
-    private fun launchConsent() {
-        val intent = Intent(this, VpnConsentActivity::class.java)
+    private fun launch(activity: Class<out Activity>) {
+        val intent = Intent(this, activity)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -97,7 +107,7 @@ class TunnelTileService : TileService() {
                 startActivityAndCollapse(intent)
             }
         } catch (t: Throwable) {
-            Log.e(TAG, "could not launch the VPN consent shim from the tile", t)
+            Log.e(TAG, "could not open ${activity.simpleName} from the tile", t)
         }
     }
 

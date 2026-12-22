@@ -71,6 +71,12 @@ class ShareActivity : ComponentActivity() {
             return
         }
 
+        if (NodeHolder.needsSetup(this)) {
+            startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            finish()
+            return
+        }
+
         setContent {
             RayfishTheme {
                 SharePicker(
