@@ -886,7 +886,8 @@ async fn hangs_up_within(socket: UnixStream, limit: Duration) -> bool {
     tokio::task::spawn_blocking(move || {
         let mut poll = libc::pollfd {
             fd: std::os::fd::AsRawFd::as_raw_fd(&socket),
-            events: 0,
+            // Always reported on Linux. macOS reports it only when asked.
+            events: libc::POLLHUP,
             revents: 0,
         };
         // SAFETY: one valid pollfd, and `socket` outlives the call.

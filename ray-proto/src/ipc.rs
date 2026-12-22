@@ -2520,7 +2520,9 @@ mod tests {
         reader
     }
 
-    #[cfg(unix)]
+    /// macOS installs the descriptors it cuts off and does not say which, so
+    /// there only the size of the real buffer prevents a leak.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_truncated_control_message_still_hands_over_its_descriptors() {
         use std::io::Read;
