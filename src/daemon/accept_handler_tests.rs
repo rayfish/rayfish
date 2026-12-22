@@ -555,7 +555,10 @@ pub(crate) async fn test_registry(dir: &std::path::Path) -> (Endpoint, Arc<Netwo
 }
 
 /// A registry over `endpoint`, its blob store at `blobs`.
-async fn registry_on(endpoint: &Endpoint, blobs: &std::path::Path) -> Arc<NetworkRegistry> {
+pub(crate) async fn registry_on(
+    endpoint: &Endpoint,
+    blobs: &std::path::Path,
+) -> Arc<NetworkRegistry> {
     let store = FsStore::load(blobs).await.unwrap();
     sample_registry(
         endpoint.clone(),

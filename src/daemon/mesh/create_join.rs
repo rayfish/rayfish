@@ -1571,6 +1571,11 @@ impl NetworkRegistry {
                 let Some(router) = self.protocol_router() else {
                     return;
                 };
+                // `members` is a copy: a kick during the dial only shows in the
+                // live roster.
+                if !self.roster_lists(network_name, m.identity) {
+                    return;
+                }
                 register_dialed_peer(self, &router, peer_conn, m.identity, network_name).await;
                 // Registered: later callers find the connection in the peer table.
                 drop(claim);

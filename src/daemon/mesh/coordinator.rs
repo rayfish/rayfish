@@ -520,6 +520,11 @@ impl NetworkRegistry {
                 tracing::warn!(peer = %peer_id.fmt_short(), network = %t.network, %error, "mesh hello failed");
                 continue;
             }
+            // A kicked peer still answers a hello, so the roster decides
+            // whether it gets a route.
+            if !self.roster_lists(&t.network, peer_id) {
+                continue;
+            }
             let conn_changed = self.register_peer_conn(&conn, peer_id, &t.network);
             if conn_changed
                 && self
@@ -546,6 +551,32 @@ impl NetworkRegistry {
         announce_network_handles(&self.peers, &selected, peer_ip).await;
     }
 
+    /// Whether `network`'s live roster lists `peer`, itself or through its user
+    /// identity, as a member or approved. A network with no handle counts as
+    /// listed: cold restore schedules a dial before it inserts the handle.
+    pub(crate) fn roster_lists(&self, network: &str, peer: EndpointId) -> bool {
+        let Some(handle) = self.networks.get(network) else {
+            return true;
+        };
+        let user = self.device_user_map.resolve(&peer);
+        let state = handle.state.read().unwrap();
+        [peer, user]
+            .iter()
+            .any(|id| state.group.members.is_member(id) || state.group.approved.is_approved(id))
+    }
+
+    /// Drop the networks whose roster no longer lists `peer`, so a removal made
+    /// while a reconnect is pending ends it.
+    pub(crate) fn retain_listed_networks(&self, peer: EndpointId, nets: &mut Vec<SmolStr>) {
+        nets.retain(|net| {
+            let listed = self.roster_lists(net, peer);
+            if !listed {
+                tracing::info!(peer = %peer.fmt_short(), network = %net, "peer removed from roster, not reconnecting");
+            }
+            listed
+        });
+    }
+
     /// Reconnect a dropped peer with one dial that re-establishes every network we
     /// still share with it. Backs off exponentially; on success re-registers the
     /// peer per network and drives the new connection's control demux. Also used
@@ -556,7 +587,7 @@ impl NetworkRegistry {
         // (kick/departure records a one-shot suppression here).
         // Consume the one-shot prune suppression exactly once, here, so a later
         // dial iteration can't re-include a net we deliberately dropped.
-        let candidate_nets: Vec<SmolStr> = nets
+        let mut candidate_nets: Vec<SmolStr> = nets
             .into_iter()
             .filter(|net| {
                 let pruned = self
@@ -592,6 +623,11 @@ impl NetworkRegistry {
                         _ = tokio::time::sleep(backoff) => {}
                     }
                     backoff = (backoff * 2).min(BACKOFF_MAX);
+
+                    this.retain_listed_networks(peer_id, &mut candidate_nets);
+                    if candidate_nets.is_empty() {
+                        return;
+                    }
 
                     // Re-resolve the live network handles each iteration: on cold
                     // restore the `NetworkHandle` is inserted just after the dial
@@ -734,6 +770,12 @@ pub(crate) async fn finalize_removal(
                     .is_some();
             removed_connections.push((conn, close_after_notice));
         }
+    }
+
+    // An offline member has no connection to revoke, but the data path could
+    // still dial it from its roster route.
+    for member in removed_members {
+        registry.route_map.remove(network, &derive_ipv6(member));
     }
 
     update_snapshot_and_publish(state, &registry.transport.blob_store, dht_notify).await;

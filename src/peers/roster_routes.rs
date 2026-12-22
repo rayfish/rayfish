@@ -81,6 +81,10 @@ impl RosterRouteMap {
         });
     }
 
+    pub fn remove(&self, network: &str, ipv6: &Ipv6Addr) {
+        self.drop_network(ipv6, &SmolStr::new(network));
+    }
+
     pub fn remove_network(&self, network: &str) {
         self.sync_network(network, &[]);
     }
