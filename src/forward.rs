@@ -556,6 +556,16 @@ pub(crate) fn is_magic_dns(info: &firewall::PacketInfo) -> bool {
         && info.dst_ip == IpAddr::V6(dns::MAGIC_DNS_V6)
 }
 
+/// Whether an outbound packet is a reason to bring idle mesh links back up, on
+/// the platforms that suspend them. A kernel echo reply to a remote ping is not,
+/// and neither is anything sent to the magic resolver, which answers on this
+/// device. A packet to the address it resolves to wakes the mesh.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+fn is_mesh_demand(info: &firewall::PacketInfo) -> bool {
+    info.dst_ip != IpAddr::V6(dns::MAGIC_DNS_V6)
+        && !firewall::is_icmp_echo_reply(info.protocol, info.icmp_type)
+}
+
 /// The inputs and shared handles for one TUN forwarding loop.
 pub(crate) struct MeshForwarder<R> {
     pub tun: R,
@@ -707,16 +717,16 @@ impl<R: crate::tun::TunRead> MeshForwarder<R> {
                 continue;
             }
             // Android keeps the TUN, DNS, and file relay alive while mesh links
-            // are idle. A kernel echo reply to a remote ping is not local demand.
+            // are idle.
             #[cfg(any(target_os = "android", target_os = "ios"))]
             if let Some(reg) = dialer.as_ref() {
-                if firewall::is_icmp_echo_reply(info.protocol, info.icmp_type) {
-                    if reg.transport.is_suspended() {
-                        continue;
-                    }
-                } else {
+                if is_mesh_demand(&info) {
                     reg.transport.record_outgoing_activity();
                     reg.wake_transport().await;
+                } else if firewall::is_icmp_echo_reply(info.protocol, info.icmp_type)
+                    && reg.transport.is_suspended()
+                {
+                    continue;
                 }
             }
             // Kernel NAT returns IPv4 to a gateway-owned lease. Resolve the

@@ -1782,3 +1782,24 @@ async fn traffic_waits_after_failure_and_rechecks_the_roster() {
     assert_eq!(registry.transport.stats.lazy_dials.get(), 0);
     tokio::time::resume();
 }
+
+#[test]
+fn a_dns_query_does_not_wake_idle_links() {
+    let packet = |dst: Ipv6Addr, protocol, dst_port| firewall::PacketInfo {
+        src_ip: IpAddr::V6("200::1".parse().unwrap()),
+        dst_ip: IpAddr::V6(dst),
+        protocol,
+        src_port: 50000,
+        dst_port,
+        tcp_flags: 0,
+        icmp_type: 0,
+        icmp_id: 0,
+        transport_offset: 40,
+    };
+    assert!(!is_mesh_demand(&packet(dns::MAGIC_DNS_V6, 17, 53)));
+    // A SYN to a peer, on any port, is demand.
+    let peer: Ipv6Addr = "200::7".parse().unwrap();
+    for port in [22, 53] {
+        assert!(is_mesh_demand(&packet(peer, 6, port)));
+    }
+}

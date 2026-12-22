@@ -21,3 +21,4 @@
 - A hostname that two of your networks hold now goes to the network you joined first, every time.
 - `ray update` and auto-update run the new binary once before they replace the old one, and refuse an update that does not start.
 - The Windows install script keeps `%SystemRoot%` and other variables in the system PATH.
+- Android and iOS: a DNS lookup no longer wakes idle mesh links.
