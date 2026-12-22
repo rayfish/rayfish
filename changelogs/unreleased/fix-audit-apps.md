@@ -16,3 +16,4 @@
 - Android: Rayfish now restarts after an identity restore is cancelled or replaces an identity.
 - Android: an identity backup that cannot be written is now reported and no longer leaves an empty file.
 - Android: a second share no longer stops the background send of the first one.
+- Android: an always-on VPN now comes back after the system restarts the app.

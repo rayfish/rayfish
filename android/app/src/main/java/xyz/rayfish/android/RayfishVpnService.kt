@@ -309,7 +309,14 @@ class RayfishVpnService : VpnService() {
             // (see HomeScreen / RayfishApp, which both start the service with a
             // plain Intent). It must reach startTunnel(), not be mistaken for
             // the null-intent restart-recovery branch above.
-            else -> startTunnel(startId)
+            else -> {
+                // An always-on start comes from the system, past TunnelControl.
+                // Record it, or a restart after process death stays off.
+                if (intent.action == VpnService.SERVICE_INTERFACE) {
+                    NodeHolder.setEnabled(applicationContext, true)
+                }
+                startTunnel(startId)
+            }
         }
         return START_STICKY
     }
