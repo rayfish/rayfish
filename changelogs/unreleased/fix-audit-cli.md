@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- The console in `ray gui` no longer waits for input on the terminal. `kick` fails at once when it needs a confirmation, and `pair backup` and `pair restore` are refused.
+- The console in `ray gui` no longer waits for input on the terminal. A `kick` that needs a confirmation is cancelled at once, and `pair backup` and `pair restore` are refused unless they use 1Password.
 - `ray gui` shows why it refused a command, and large or non-ASCII output no longer breaks a request.
 - `ray join --group` now says that it did not assign the group when the join waits for approval.
 - The expiry of a new invite is shown in full, for example `36h` and not `1d`.

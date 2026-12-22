@@ -139,22 +139,21 @@ fn launch_file(url: &str) -> Result<LaunchFile> {
 }
 
 /// Delete the launch file when a signal ends the server, which skips `Drop`.
+/// Not on a hangup: to handle that would undo `nohup ray gui`.
 fn remove_on_exit(launch: Arc<LaunchFile>) {
     tokio::spawn(async move {
         #[cfg(unix)]
         {
             use tokio::signal::unix::{SignalKind, signal};
-            let (Ok(mut int), Ok(mut term), Ok(mut hup)) = (
+            let (Ok(mut int), Ok(mut term)) = (
                 signal(SignalKind::interrupt()),
                 signal(SignalKind::terminate()),
-                signal(SignalKind::hangup()),
             ) else {
                 return;
             };
             tokio::select! {
                 _ = int.recv() => {}
                 _ = term.recv() => {}
-                _ = hup.recv() => {}
             }
         }
         #[cfg(not(unix))]
@@ -277,14 +276,19 @@ fn prepare_ray_args(mut args: Vec<String>, json: bool) -> Result<Vec<String>> {
     if matches!(command, Some("gui" | "daemon" | "rootless")) {
         anyhow::bail!("the GUI cannot run `{}`", command.unwrap());
     }
+    // These read a password from the terminal that runs the server, unless
+    // 1Password holds the backup.
+    let has = |names: &[&str]| args.iter().any(|arg| names.contains(&arg.as_str()));
+    if command == Some("pair")
+        && has(&["backup", "restore"])
+        && !has(&["--1p", "--1password", "--op"])
+    {
+        anyhow::bail!("the GUI cannot ask for a password; run this command in a terminal");
+    }
     // Appended, not prepended: `--json` is declared per-command now, so the
     // leading `ray --json <cmd>` form no longer parses. It is also only accepted
     // by the commands that render JSON, so a command that takes none is left
     // alone rather than handed a flag that would fail to parse.
-    // These read a password from the terminal that runs the server.
-    if command == Some("pair") && args.iter().any(|a| a == "backup" || a == "restore") {
-        anyhow::bail!("the GUI cannot ask for a password; run this command in a terminal");
-    }
     if json && command.is_some_and(help::supports_json) && !args.iter().any(|arg| arg == "--json") {
         args.push("--json".into());
     }
@@ -663,7 +667,10 @@ mod tests {
             let args = args.map(String::from).to_vec();
             assert!(prepare_ray_args(args, false).is_err());
         }
-        assert!(prepare_ray_args(vec!["pair".into(), "list".into()], false).is_ok());
+        for args in [["pair", "list", ""], ["pair", "backup", "--1p"]] {
+            let args = args.map(String::from).to_vec();
+            assert!(prepare_ray_args(args, false).is_ok());
+        }
     }
 
     #[test]
