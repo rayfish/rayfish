@@ -17,3 +17,4 @@
 - Windows app: Decline on a connection request no longer blocks the peer.
 - Linux hosts where rayfish writes `/etc/resolv.conf` pick up the DNS servers of a new network, also with NetworkManager, and `ray down` restores them.
 - Repeated lookups of one name no longer fail when the only DNS upstream is on the loopback address, as on Android.
+- A network named like a top-level domain can no longer take over public names with `dns=on`. A public name now wins over a `<host>.<network>` peer name.

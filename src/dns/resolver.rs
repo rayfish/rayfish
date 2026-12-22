@@ -10,6 +10,7 @@ use std::time::Duration;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
+use simple_dns::{CLASS, Name, Packet, PacketFlag, QCLASS, QTYPE, Question, RCODE, TYPE};
 use smol_str::SmolStr;
 
 use std::borrow::Cow;
@@ -72,6 +73,9 @@ pub struct Resolver {
     /// outside `.ray` can be declined instead of forwarded. See
     /// [`Resolver::set_defer_off_mesh`].
     defer_off_mesh: AtomicBool,
+    /// Network names that are public suffixes, or are not. See
+    /// [`Resolver::is_public_suffix`].
+    public_suffixes: DashMap<SmolStr, bool>,
     /// Whether a `<host>.<network>` name outside `.ray` may be claimed. Off
     /// until [`Resolver::set_short_names`] turns it on, so a resolver nobody
     /// configured answers `.ray` names only.
@@ -128,6 +132,7 @@ impl Resolver {
             upstreams: ArcSwap::from_pointee(Vec::new()),
             tunnel_upstreams: ArcSwapOption::empty(),
             overlay_in_flight: DashMap::new(),
+            public_suffixes: DashMap::new(),
             defer_off_mesh: AtomicBool::new(false),
             short_names: AtomicBool::new(false),
         }
@@ -191,6 +196,8 @@ impl Resolver {
             .filter(|a| !is_own_resolver(a.ip()))
             .collect();
         self.upstreams.store(Arc::new(v));
+        // Another network's resolver may know other local suffixes.
+        self.public_suffixes.clear();
     }
 
     pub fn upstreams(&self) -> Vec<SocketAddr> {
@@ -221,7 +228,18 @@ impl Resolver {
         )
         .await
         {
-            return Some(local);
+            // A bare `<host>.<network>` name can be a public one too, and the
+            // coordinator picks both labels. Public names come first.
+            return match bare_network_label(query) {
+                Some(label) if self.is_public_suffix(&label).await => {
+                    let public = self.forward(query).await?;
+                    match rcode(&public) {
+                        Some(RCODE::NameError) => Some(local),
+                        _ => Some(public),
+                    }
+                }
+                _ => Some(local),
+            };
         }
         // Sharing resolv.conf means the stub has another nameserver listed
         // after ours, and it will ask that one the moment we decline. Doing
@@ -240,6 +258,33 @@ impl Resolver {
         }
         // Nobody to ask. A `.ray` name is still ours to fail.
         crate::dns::nxdomain_if_in_zone(query)
+    }
+
+    /// Whether the public DNS has `label` as a suffix, asked of the upstream
+    /// so that no list of top-level domains has to be kept here. Only the
+    /// network name leaves the host for this.
+    ///
+    /// Without an upstream there is no public name to protect. With one that
+    /// does not answer, the answer is yes: a lost packet must not hand a public
+    /// name to a peer.
+    async fn is_public_suffix(&self, label: &SmolStr) -> bool {
+        if self.upstreams.load().is_empty() && self.tunnel_upstreams.load().is_none() {
+            return false;
+        }
+        if let Some(known) = self.public_suffixes.get(label) {
+            return *known;
+        }
+        let reply = match soa_query(label) {
+            Some(query) => self.forward(&query).await,
+            None => None,
+        };
+        let public = match reply.as_deref().and_then(rcode) {
+            Some(RCODE::NameError) => false,
+            Some(RCODE::NoError) => true,
+            _ => return true,
+        };
+        self.public_suffixes.insert(label.clone(), public);
+        public
     }
 
     /// Answer a DNS query that arrived addressed to the magic IP via the TUN.
@@ -353,9 +398,36 @@ impl Resolver {
     }
 }
 
+/// The network label of an A or AAAA query outside `.ray`, which is what the
+/// roster can claim as a `<host>.<network>` name.
+fn bare_network_label(query: &[u8]) -> Option<SmolStr> {
+    let (name, qtype) = parse_question(query)?;
+    if ![TYPE::A, TYPE::AAAA].map(u16::from).contains(&qtype) {
+        return None;
+    }
+    let (_, label) = name.trim_end_matches('.').rsplit_once('.')?;
+    (label != crate::DNS_DOMAIN).then(|| SmolStr::new(label))
+}
+
+fn soa_query(name: &str) -> Option<Vec<u8>> {
+    let mut packet = Packet::new_query(rand::random());
+    packet.set_flags(PacketFlag::RECURSION_DESIRED);
+    packet.questions.push(Question::new(
+        Name::new(name).ok()?,
+        QTYPE::TYPE(TYPE::SOA),
+        QCLASS::CLASS(CLASS::IN),
+        false,
+    ));
+    packet.build_bytes_vec().ok()
+}
+
+fn rcode(reply: &[u8]) -> Option<RCODE> {
+    Packet::parse(reply).ok().map(|packet| packet.rcode())
+}
+
 /// The first question of a DNS query, its name lowercased for comparison.
 fn parse_question(query: &[u8]) -> Option<QuestionKey> {
-    let packet = simple_dns::Packet::parse(query).ok()?;
+    let packet = Packet::parse(query).ok()?;
     let question = packet.questions.first()?;
     let name = question.qname.to_string().to_ascii_lowercase();
     Some((SmolStr::new(name), question.qtype.into()))
@@ -886,6 +958,74 @@ mod tests {
         assert!(response_has_aaaa(&resp, peer_ip));
     }
 
+    /// A public resolver for which `suffix` exists, holding `name` only.
+    async fn public_upstream(
+        suffix: &'static str,
+        name: &'static str,
+        address: Ipv4Addr,
+    ) -> SocketAddr {
+        use simple_dns::{RCODE, ResourceRecord, rdata::A, rdata::RData};
+
+        let sock = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            while let Ok((n, from)) = sock.recv_from(&mut buf).await {
+                let query = Packet::parse(&buf[..n]).expect("parse query");
+                let mut reply = Packet::new_reply(query.id());
+                let qname = query.questions[0].qname.clone();
+                reply.questions.push(query.questions[0].clone());
+                let asked = qname.to_string();
+                if asked == name {
+                    reply.answers.push(ResourceRecord::new(
+                        qname,
+                        simple_dns::CLASS::IN,
+                        60,
+                        RData::A(A {
+                            address: address.into(),
+                        }),
+                    ));
+                } else if asked != suffix {
+                    *reply.rcode_mut() = RCODE::NameError;
+                }
+                let _ = sock.send_to(&reply.build_bytes_vec().unwrap(), from).await;
+            }
+        });
+        addr
+    }
+
+    /// The coordinator picks both the network name and member hostnames, so
+    /// neither may take a public name over.
+    #[tokio::test]
+    async fn a_network_named_like_a_tld_does_not_shadow_public_names() {
+        let table = crate::dns::new_hostname_table();
+        let reverse = crate::dns::new_reverse_table();
+        let peer = |n: u16| std::net::Ipv6Addr::new(0x200, 0, 0, 0, 0, 0, 0, n);
+        for (network, host, n) in [
+            ("com", "google", 1),
+            ("com", "nas", 2),
+            ("homelab", "box", 3),
+        ] {
+            crate::dns::update_hostname(&table, &reverse, network, host, peer(n)).await;
+        }
+        let public = Ipv4Addr::new(93, 184, 216, 34);
+        let r = Resolver::new(table, reverse);
+        r.set_short_names(true);
+        r.set_upstream_addrs([public_upstream("com", "google.com", public).await]);
+
+        let resp = r.resolve(&build_aaaa_query("google.com")).await.unwrap();
+        assert!(!response_has_aaaa(&resp, peer(1)), "public name taken over");
+        let resp = r.resolve(&build_a_query("google.com")).await.unwrap();
+        assert!(response_has_a(&resp, public));
+
+        // A name the public DNS does not hold still finds the peer, and so does
+        // a network whose name is no public suffix.
+        for (name, n) in [("nas.com", 2), ("box.homelab", 3)] {
+            let resp = r.resolve(&build_aaaa_query(name)).await.unwrap();
+            assert!(response_has_aaaa(&resp, peer(n)), "{name}");
+        }
+    }
+
     #[test]
     fn a_resolver_starts_with_short_names_off() {
         let r = Resolver::new(HostnameTable::default(), ReverseLookupTable::default());
@@ -906,7 +1046,7 @@ mod tests {
             .await;
 
         let upstream_answer = Ipv4Addr::new(93, 184, 216, 34);
-        let up = fake_upstream(upstream_answer).await;
+        let up = public_upstream("dev", "zed.dev", upstream_answer).await;
         let r = Resolver::new(table, reverse);
         r.set_upstream_addrs([up]);
         r.set_short_names(true);
