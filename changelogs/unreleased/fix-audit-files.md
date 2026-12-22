@@ -10,3 +10,4 @@
 - Sending a file that changes while it is read, such as a log, no longer offers a size that the receiver then refuses.
 - A send that the peer received but never confirmed is now listed in `ray files`, and `ray files cancel` removes it.
 - `ray pair` no longer waits forever for a primary device that does not answer, and a silent pairing connection is dropped.
+- Restoring an identity no longer stops halfway when the backup holds a destroyed network or an invalid entry. Destroyed networks are skipped and named, and a refused backup changes nothing.

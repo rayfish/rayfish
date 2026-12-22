@@ -224,15 +224,43 @@ fn current_payload() -> Result<BackupPayload> {
     })
 }
 
+/// The backup networks that can be saved, and the names of those left out
+/// because they were destroyed since the backup. Fails on anything else that
+/// would stop a restore, so it runs before the restore changes anything.
+fn check_restorable(backup: &RestoredBackup) -> Result<(Vec<&NetworkConfig>, Vec<String>)> {
+    let mut restorable = Vec::new();
+    let mut destroyed = Vec::new();
+    for net in &backup.networks {
+        // Validates the name, which rejects path components that could escape
+        // the per-network directory.
+        let _ = config::load_network(&net.name)?;
+        let key = net.key().context("backup network has no key")?;
+        if config::destruction::load(key)?.is_some() {
+            destroyed.push(net.name.clone());
+        } else {
+            restorable.push(net);
+        }
+    }
+    config::load().context("load saved networks")?;
+    Ok((restorable, destroyed))
+}
+
+/// Install a decrypted backup: the identity key first, unless it is the one in
+/// use, then [`restore_metadata`]. Returns the destroyed networks left out. A
+/// backup that cannot be restored changes nothing.
+pub fn install(backup: &RestoredBackup, same_identity: bool) -> Result<Vec<String>> {
+    check_restorable(backup)?;
+    if !same_identity {
+        crate::identity::store_secret_key(&backup.secret_key)?;
+    }
+    restore_metadata(backup, same_identity)
+}
+
 /// Restore the saved pairing proof and networks. An identity replacement removes
 /// the old identity's networks; restoring the same key keeps newer local settings.
-pub fn restore_metadata(backup: &RestoredBackup, same_identity: bool) -> Result<()> {
-    for net in &backup.networks {
-        // Validate all names before replacing any saved config. This also rejects
-        // path components that could escape the per-network directory.
-        let _ = config::load_network(&net.name)?;
-        anyhow::ensure!(net.key().is_some(), "backup network has no key");
-    }
+/// Returns the destroyed networks left out.
+pub fn restore_metadata(backup: &RestoredBackup, same_identity: bool) -> Result<Vec<String>> {
+    let (restorable, destroyed) = check_restorable(backup)?;
     if !same_identity {
         for old in config::load()?.networks {
             config::delete_network(&old.name)?;
@@ -256,29 +284,36 @@ pub fn restore_metadata(backup: &RestoredBackup, same_identity: bool) -> Result<
     } else if !same_identity {
         crate::identity::delete_device_cert()?;
     }
-    for net in &backup.networks {
+    for net in restorable {
         if !same_identity || config::load_network(&net.name)?.is_none() {
             config::save_network(net)?;
         }
     }
-    Ok(())
+    Ok(destroyed)
 }
 
 /// Decrypt and install an identity backup in the daemon-owned config tree.
 /// The caller is responsible for authenticating the request before calling
 /// this, since this changes the node's signing identity.
-pub fn restore_current_identity(code: &str, password: Option<&str>) -> Result<String> {
+pub fn restore_current_identity(code: &str, password: Option<&str>) -> Result<RestoredIdentity> {
     let backup = match password {
         Some(password) => decrypt_backup(code, password)?,
         None => decrypt_onepassword_backup(code)?,
     };
     let same_identity = crate::identity::load_existing()?
         .is_some_and(|existing| existing.public() == backup.secret_key.public());
-    if !same_identity {
-        crate::identity::store_secret_key(&backup.secret_key)?;
-    }
-    restore_metadata(&backup, same_identity)?;
-    Ok(backup.secret_key.public().to_string())
+    let destroyed = install(&backup, same_identity)?;
+    Ok(RestoredIdentity {
+        public_key: backup.secret_key.public().to_string(),
+        destroyed,
+    })
+}
+
+/// What [`restore_current_identity`] installed.
+pub struct RestoredIdentity {
+    pub public_key: String,
+    /// Networks of the backup left out because they were destroyed.
+    pub destroyed: Vec<String>,
 }
 
 /// An identity backup and the public key it restores to.
@@ -371,6 +406,72 @@ mod tests {
             Some(path) => unsafe { std::env::set_var("RAYFISH_CONFIG_DIR", path) },
             None => unsafe { std::env::remove_var("RAYFISH_CONFIG_DIR") },
         }
+    }
+
+    fn onepassword_code(key: &SecretKey, networks: Vec<NetworkConfig>) -> String {
+        let payload = BackupPayload {
+            secret_key: key.to_bytes(),
+            device_cert: None,
+            networks,
+        };
+        let mut blob = Vec::from(MAGIC_ONEPASSWORD);
+        blob.extend(rmp_serde::to_vec_named(&payload).unwrap());
+        bs58::encode(blob).into_string()
+    }
+
+    fn named_net(name: &str, key: &SecretKey) -> NetworkConfig {
+        NetworkConfig {
+            name: name.to_string(),
+            network_public_key: Some(key.public()),
+            ..NetworkConfig::default()
+        }
+    }
+
+    #[test]
+    fn restore_skips_a_destroyed_network() {
+        let temp = tempfile::tempdir().unwrap();
+        config::set_thread_config_dir(temp.path().to_path_buf());
+        crate::identity::store_secret_key(&SecretKey::generate()).unwrap();
+        let gone = SecretKey::generate();
+        let proof = crate::dht::destruction::encode(&gone).unwrap();
+        config::destruction::save(&proof, None).unwrap();
+        let key = SecretKey::generate();
+        let code = onepassword_code(
+            &key,
+            vec![
+                named_net("a", &SecretKey::generate()),
+                named_net("gone", &gone),
+                named_net("c", &SecretKey::generate()),
+            ],
+        );
+
+        let restored = restore_current_identity(&code, None).unwrap();
+
+        assert_eq!(restored.public_key, key.public().to_string());
+        assert_eq!(restored.destroyed, ["gone"]);
+        assert!(config::load_network("a").unwrap().is_some());
+        assert!(config::load_network("gone").unwrap().is_none());
+        assert!(config::load_network("c").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_refused_backup_leaves_the_identity_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        config::set_thread_config_dir(temp.path().to_path_buf());
+        let old = SecretKey::generate();
+        crate::identity::store_secret_key(&old).unwrap();
+        config::save_network(&named_net("old", &SecretKey::generate())).unwrap();
+        let keyless = NetworkConfig {
+            name: "keyless".to_string(),
+            ..NetworkConfig::default()
+        };
+        let code = onepassword_code(&SecretKey::generate(), vec![keyless]);
+
+        assert!(restore_current_identity(&code, None).is_err());
+
+        let now = crate::identity::load_existing().unwrap().unwrap();
+        assert_eq!(now.public(), old.public());
+        assert!(config::load_network("old").unwrap().is_some());
     }
 
     #[test]

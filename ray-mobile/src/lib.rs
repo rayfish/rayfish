@@ -1517,10 +1517,10 @@ impl Node {
             return Err(RayError::IdentityExists(existing.public().to_string()));
         }
 
-        if !same_identity {
-            identity::store_secret_key(&backup.secret_key).map_err(RayError::network)?;
+        let destroyed = keybackup::install(&backup, same_identity).map_err(RayError::network)?;
+        if !destroyed.is_empty() {
+            tracing::warn!(networks = ?destroyed, "destroyed networks were not restored");
         }
-        keybackup::restore_metadata(&backup, same_identity).map_err(RayError::network)?;
 
         tracing::info!(id = %restored, "restored identity from backup");
         Ok(restored)

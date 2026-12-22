@@ -741,11 +741,22 @@ impl Daemon {
             }
             IpcMessage::RestoreIdentity { backup, password } => {
                 match crate::keybackup::restore_current_identity(&backup, password.as_deref()) {
-                    Ok(public_key) => IpcMessage::Ok {
-                        message: format!(
-                            "Restored user identity: {public_key}. Restart the daemon for changes to take effect."
-                        ),
-                    },
+                    Ok(restored) => {
+                        let skipped = if restored.destroyed.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                " Skipped destroyed networks: {}.",
+                                restored.destroyed.join(", ")
+                            )
+                        };
+                        IpcMessage::Ok {
+                            message: format!(
+                                "Restored user identity: {}.{skipped} Restart the daemon for changes to take effect.",
+                                restored.public_key
+                            ),
+                        }
+                    }
                     Err(error) => ipc_err(error.to_string()),
                 }
             }
