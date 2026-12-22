@@ -67,6 +67,7 @@ mod session_env;
 mod slots;
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream as StdTcpStream};
 use std::os::fd::AsFd;
 use std::path::PathBuf;
@@ -709,7 +710,7 @@ impl Handler for SshHandler {
         // connection, so a slow or black-holed connect here would stall the
         // peer's shells and its other forwards. The open is answered once the
         // connect settles, so a failure reaches the client as "connect failed".
-        tokio::spawn(async move {
+        spawn_forward(&self.token, async move {
             let _slot = slot;
             let connected = timeout(CONNECT_TIMEOUT, TcpStream::connect(&target)).await;
             let upstream = match connected {
@@ -754,7 +755,7 @@ impl Handler for SshHandler {
         let path = PathBuf::from(socket_path);
         let peer = self.user;
         let handle = session.handle();
-        tokio::spawn(async move {
+        spawn_forward(&self.token, async move {
             let _slot = slot;
             match timeout(CONNECT_TIMEOUT, as_user::connect(info, path.clone())).await {
                 Ok(Ok(sock)) => {
@@ -830,6 +831,9 @@ impl Handler for SshHandler {
         // address we narrowed it to.
         let advertised = address.to_string();
         let slots = Arc::clone(&self.forwarded);
+        // Cancelling this listener leaves its open connections alone, so
+        // they end with the SSH connection instead.
+        let connection = self.token.clone();
         tokio::spawn(async move {
             loop {
                 let (sock, origin) = tokio::select! {
@@ -848,7 +852,7 @@ impl Handler for SshHandler {
                 disable_nagle(&sock);
                 let handle = handle.clone();
                 let advertised = advertised.clone();
-                tokio::spawn(async move {
+                spawn_forward(&connection, async move {
                     let _slot = slot;
                     let opened = handle
                         .channel_open_forwarded_tcpip(
@@ -929,6 +933,9 @@ impl Handler for SshHandler {
         let peer = self.user;
         let advertised = socket_path.to_string();
         let slots = Arc::clone(&self.forwarded);
+        // Cancelling this listener leaves its open connections alone, so
+        // they end with the SSH connection instead.
+        let connection = self.token.clone();
         tokio::spawn(async move {
             loop {
                 let (sock, _) = tokio::select! {
@@ -946,7 +953,7 @@ impl Handler for SshHandler {
                 };
                 let handle = handle.clone();
                 let advertised = advertised.clone();
-                tokio::spawn(async move {
+                spawn_forward(&connection, async move {
                     let _slot = slot;
                     match handle.channel_open_forwarded_streamlocal(advertised).await {
                         Ok(channel) => splice(channel, handle, sock).await,
@@ -1009,6 +1016,9 @@ impl Handler for SshHandler {
         let socket = path.clone();
         let handle = session.handle();
         let slots = Arc::clone(&self.forwarded);
+        // Cancelling this listener leaves its open connections alone, so
+        // they end with the SSH connection instead.
+        let connection = self.token.clone();
         tokio::spawn(async move {
             loop {
                 let (sock, _) = tokio::select! {
@@ -1025,7 +1035,7 @@ impl Handler for SshHandler {
                     continue;
                 };
                 let handle = handle.clone();
-                tokio::spawn(async move {
+                spawn_forward(&connection, async move {
                     let _slot = slot;
                     match handle.channel_open_agent().await {
                         Ok(channel) => splice(channel, handle, sock).await,
@@ -1256,6 +1266,16 @@ impl Handler for SshHandler {
         session.channel_success(channel)?;
         Ok(())
     }
+}
+
+/// Run one forwarded connection until it ends or the SSH connection does,
+/// whichever is first. Without that, a target that keeps its side open would
+/// hold the task and its socket in the daemon for good.
+fn spawn_forward(
+    connection: &CancellationToken,
+    forward: impl Future<Output = ()> + Send + 'static,
+) {
+    tokio::spawn(connection.child_token().run_until_cancelled_owned(forward));
 }
 
 /// Pump an SSH channel and a local socket against each other until either side

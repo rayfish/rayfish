@@ -878,6 +878,49 @@ async fn direct_streamlocal_channel_reaches_a_unix_socket() {
     .expect("forwarded socket round trip timed out");
 }
 
+/// Whether the other end of `socket` fully closes within `limit`. A half
+/// close (end of file) does not count.
+async fn hangs_up_within(socket: UnixStream, limit: Duration) -> bool {
+    let socket = socket.into_std().expect("a std socket");
+    let millis = i32::try_from(limit.as_millis()).expect("a short limit");
+    tokio::task::spawn_blocking(move || {
+        let mut poll = libc::pollfd {
+            fd: std::os::fd::AsRawFd::as_raw_fd(&socket),
+            events: 0,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd, and `socket` outlives the call.
+        let ready = unsafe { libc::poll(&mut poll, 1, millis) };
+        ready == 1 && poll.revents & libc::POLLHUP != 0
+    })
+    .await
+    .expect("poll task")
+}
+
+/// A target that stays open after end of file must not keep the forward, its
+/// socket and its task alive once the SSH connection is gone.
+#[tokio::test]
+async fn a_forwarded_connection_ends_with_the_ssh_connection() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("silent.sock");
+    let silent = UnixListener::bind(&path).expect("bind socket");
+    let handle = connect_to_test_server().await;
+    let channel = handle
+        .channel_open_direct_streamlocal(path.display().to_string())
+        .await
+        .expect("open direct-streamlocal channel");
+    let (socket, _) = timeout(Duration::from_secs(20), silent.accept())
+        .await
+        .expect("forward timed out")
+        .expect("accept forwarded connection");
+    handle
+        .disconnect(russh::Disconnect::ByApplication, "", "en")
+        .await
+        .expect("disconnect");
+    drop((channel, handle));
+    assert!(hangs_up_within(socket, Duration::from_secs(10)).await);
+}
+
 #[tokio::test]
 async fn a_forwarded_socket_is_dialed_by_a_process_running_as_the_login_account() {
     // A root daemon dialing for the peer would show up as uid 0 to a
