@@ -218,6 +218,7 @@ impl NetworkRegistry {
                 net_public_key,
                 net_config.last_group_hash,
                 net_config.last_group_hash_published,
+                net_config.last_record_timestamp,
                 &persisted_peers,
             )
             .await

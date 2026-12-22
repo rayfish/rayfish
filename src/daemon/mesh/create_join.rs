@@ -116,6 +116,14 @@ fn select_restore_target(
     })
 }
 
+/// Whether a restore may follow a record authored at `timestamp`. One older than
+/// `floor`, the last record this node applied or published, is a stale copy:
+/// to restore and republish it would bring back members removed since. Without
+/// a `cached` snapshot there is nothing newer to restore, so any record serves.
+fn restorable_record(timestamp: u64, floor: Option<u64>, cached: Option<blake3::Hash>) -> bool {
+    cached.is_none() || floor.is_none_or(|floor| timestamp >= floor)
+}
+
 fn apply_join_record_pointer(
     net: &mut config::NetworkConfig,
     net_pubkey: EndpointId,
@@ -1336,11 +1344,13 @@ impl NetworkRegistry {
     /// network config lets a sole coordinator read the same content-addressed
     /// bytes back and republish it. Persisted member identities are only fetch
     /// hints for that exact hash; their lossy config roster is never applied.
+    /// A record older than `floor` counts as unreachable.
     pub(crate) async fn restore_roster_from_blob(
         &self,
         net_pubkey: EndpointId,
         cached_hash: Option<blake3::Hash>,
         cached_is_published: bool,
+        floor: Option<u64>,
         persisted_peers: &[EndpointId],
     ) -> Result<RestoredGroupBlob> {
         let resolved = match dht::resolve_network_packet(&self.transport.pkarr, net_pubkey).await {
@@ -1349,10 +1359,17 @@ impl NetworkRegistry {
                     self.forget_destroyed_key(&packet).await?;
                     anyhow::bail!("network has been destroyed");
                 }
-                Some(
-                    dht::decode_network_record(&packet)
-                        .context("decode signed pkarr record for roster restore")?,
-                )
+                let record = SignedGroupRecord::from_packet(&packet)
+                    .context("decode signed pkarr record for roster restore")?;
+                if restorable_record(record.timestamp, floor, cached_hash) {
+                    Some((record.hash, record.seeds))
+                } else {
+                    tracing::warn!(
+                        network = %net_pubkey.fmt_short(),
+                        "discovery served a record older than the last one applied; ignoring it"
+                    );
+                    None
+                }
             }
             Err(e) => {
                 tracing::debug!(error = %e, "network record unavailable during roster restore");
@@ -2067,6 +2084,15 @@ mod tests {
         assert_eq!(target.hash, cached);
         assert_eq!(target.source, RestoreHashSource::Cached);
         assert_eq!(target.peers, vec![saved_member]);
+    }
+
+    #[test]
+    fn a_restore_ignores_a_record_older_than_its_floor() {
+        let cached = Some(blake3::hash(b"cached"));
+        assert!(!restorable_record(9, Some(10), cached));
+        assert!(restorable_record(10, Some(10), cached));
+        assert!(restorable_record(9, None, cached));
+        assert!(restorable_record(9, Some(10), None));
     }
 
     #[test]
