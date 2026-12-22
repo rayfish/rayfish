@@ -1415,6 +1415,107 @@ mod suggestion_tests {
         assert_eq!(registry.firewall.get_config().rules, vec![deny, allow]);
         fx.finish().await;
     }
+
+    /// Publish `allows` and `denies` for every node and apply them.
+    fn suggest(fx: &MemberFixture, allows: &[(&str, &str)], denies: &[(&str, &str)]) {
+        let list = |rules: &[(&str, &str)]| {
+            rules
+                .iter()
+                .map(|(peer, ports)| (peer.to_string(), ports.to_string()))
+                .collect()
+        };
+        let host = ray_proto::HostSuggestions {
+            allows: list(allows),
+            denies: list(denies),
+        };
+        fx.state.write().unwrap().group.suggested_firewall =
+            SuggestedFirewall::from([("*".to_string(), host)]);
+        fx.registry().reapply_suggested_firewall(NETWORK);
+    }
+
+    fn add_member(fx: &MemberFixture, hostname: Option<&str>, id: EndpointId) {
+        fx.state
+            .write()
+            .unwrap()
+            .group
+            .members
+            .add(crate::membership::Member {
+                hostname: hostname.map(str::to_string),
+                ..crate::membership::Member::for_test(id)
+            });
+    }
+
+    /// The installed suggested rules, as (action, port).
+    fn installed(fx: &MemberFixture) -> Vec<(firewall::Action, u16)> {
+        fx.registry()
+            .firewall
+            .get_config()
+            .rules
+            .iter()
+            .filter(|r| matches!(r.origin, firewall::RuleOrigin::Network(_)))
+            .map(|r| (r.action, r.port.as_ref().map_or(0, |p| p.start)))
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_withdrawn_allow_is_removed_and_a_deny_stays() {
+        use firewall::Action::{Allow, Deny};
+        let fx = MemberFixture::start().await;
+        let alice = iroh::SecretKey::generate().public();
+        add_member(&fx, Some("alice"), alice);
+        suggest(
+            &fx,
+            &[("*", "tcp:22"), ("alice", "tcp:80")],
+            &[("*", "tcp:23")],
+        );
+        assert!(fx.registry().firewall_accept(NETWORK).is_ok());
+        assert_eq!(installed(&fx).len(), 3);
+
+        // The peer lost its hostname: that is no withdrawal.
+        add_member(&fx, None, alice);
+        suggest(
+            &fx,
+            &[("*", "tcp:22"), ("alice", "tcp:80")],
+            &[("*", "tcp:23")],
+        );
+        assert_eq!(installed(&fx).len(), 3);
+
+        add_member(&fx, Some("alice"), alice);
+        suggest(&fx, &[], &[]);
+        assert_eq!(installed(&fx), vec![(Deny, 23)]);
+        assert!(!installed(&fx).contains(&(Allow, 22)));
+        fx.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_excluded_peer_that_joins_is_denied_without_an_accept() {
+        let fx = MemberFixture::start().await;
+        let registry = fx.registry();
+        let bob = iroh::SecretKey::generate().public();
+        suggest(&fx, &[("*-bob", "tcp:22")], &[]);
+        assert!(registry.firewall_accept(NETWORK).is_ok());
+
+        add_member(&fx, Some("bob"), bob);
+        suggest(&fx, &[("*-bob", "tcp:22")], &[]);
+
+        let syn = firewall::probe_packet(
+            firewall::Direction::In,
+            firewall::Protocol::Tcp,
+            Some(22),
+            derive_ipv6(&registry.transport.endpoint.id()),
+            derive_ipv6(&bob),
+        )
+        .unwrap();
+        let verdict = registry
+            .firewall
+            .explain(firewall::Direction::In, &syn, &bob, |_| true);
+        assert_eq!(verdict.action, firewall::Action::Deny);
+        assert!(fx.state.read().unwrap().pending_suggestions.is_empty());
+        assert_eq!(installed(&fx).len(), 1);
+        fx.finish().await;
+    }
 }
 
 #[cfg(test)]

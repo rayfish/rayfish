@@ -4,3 +4,4 @@
 - Inbound firewall rules now match paired devices. A rule that names a device or its user applies to that device, and an exclusion of either one excludes it.
 - Suggested rules now apply in a useful order. A rule that names a peer comes before a rule for any peer, and a deny comes before an allow. A deny for one peer is no longer hidden by an allow for everyone.
 - `ray exit-node disallow` and `ray firewall ssh deny` now remove a paired device that is offline. They report an error if no entry matched, and no longer report success while the access stays.
+- When a network withdraws a suggested allow rule, the rule is now removed also on nodes that accept rules by hand. A peer that the rule excludes is now excluded when it joins. Deny rules stay until you remove them.

@@ -28,7 +28,9 @@ const GROUP_POLL_INTERVAL: Duration =
 /// Materialize this node's suggested firewall rules for `network` from the
 /// verified blob state, then either install them (replacing the prior
 /// `Network(net)` set, leaving `Local` rules untouched) when the node opted into
-/// `--auto-accept-firewall`, or queue them for manual `ray firewall accept`. A
+/// `--auto-accept-firewall`, or queue them for manual `ray firewall accept`.
+/// Manual consent still applies what only narrows access (see
+/// [`firewall::FirewallConfig::retire_suggestions`]). A
 /// node with no assigned hostname is a no-op. Peer hostnames are resolved against
 /// the blob's member list, so a rule for a not-yet-joined peer appears once it
 /// joins and the roster updates.
@@ -92,21 +94,40 @@ pub(crate) fn apply_suggested_firewall(
             "auto-accepted suggested firewall rules"
         );
     } else {
+        // Without consent only what narrows access: withdrawn allows go, and new
+        // exclusions apply.
+        let named: HashSet<EndpointId> = members
+            .iter()
+            .filter(|m| m.hostname.is_some())
+            .map(|m| m.identity)
+            .collect();
+        let _ = firewall.try_edit(
+            |config| {
+                config
+                    .retire_suggestions(network_name, &rules, |id| named.contains(id))
+                    .then_some(())
+                    .ok_or(())
+            },
+            |config| {
+                if let Err(e) = firewall::save_firewall(config) {
+                    tracing::warn!(error = %e, network = network_name, "failed to persist firewall config");
+                }
+            },
+        );
         // Don't re-queue suggestions this node already installed: an accepted
         // rule is re-materialized on every blob reconverge, so without this it
         // reappears in the pending queue indefinitely and re-accepting it stacks
-        // a duplicate. Compare the full rule (selector + action) so a coordinator
-        // flipping a rule's action still surfaces for review.
-        let installed: Vec<firewall::FirewallRule> = firewall
-            .get_config()
-            .rules
-            .iter()
-            .filter(|r| matches!(&r.origin, firewall::RuleOrigin::Network(n) if n == network_name))
-            .cloned()
-            .collect();
+        // a duplicate. A coordinator flipping a rule's action still surfaces for
+        // review.
+        let installed = firewall.get_config();
         let fresh: Vec<firewall::FirewallRule> = rules
             .into_iter()
-            .filter(|r| !installed.iter().any(|i| i == r))
+            .filter(|r| {
+                !installed.rules.iter().any(|i| {
+                    matches!(&i.origin, firewall::RuleOrigin::Network(n) if n == network_name)
+                        && i.covers(r)
+                })
+            })
             .collect();
         let count = fresh.len();
         state.write().unwrap().pending_suggestions = fresh;

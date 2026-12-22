@@ -205,11 +205,19 @@ pub fn ssh_passthrough_rule(port: u16) -> FirewallRule {
 /// `origin`. Used by `ray firewall add` to merge a contradicting/duplicate rule
 /// (drop the old same-selector entry, keep only the new one) so the rule list
 /// stays bounded instead of accumulating shadowed rules on every toggle.
+/// Exclusions compare by hostname: the identities behind them change as peers
+/// join, and the rule is still the same suggestion.
 pub fn same_selector(a: &FirewallRule, b: &FirewallRule) -> bool {
+    let same_peer = match (&a.peer, &b.peer) {
+        (PeerFilter::Except { hostnames: a, .. }, PeerFilter::Except { hostnames: b, .. }) => {
+            a == b
+        }
+        (a, b) => a == b,
+    };
     a.direction == b.direction
         && a.protocol == b.protocol
         && a.port == b.port
-        && a.peer == b.peer
+        && same_peer
         && a.network == b.network
 }
 
@@ -257,6 +265,25 @@ pub struct FirewallRule {
     /// `firewall.toml` files keep working.
     #[serde(default, skip_serializing_if = "RuleOrigin::is_local")]
     pub origin: RuleOrigin,
+}
+
+impl FirewallRule {
+    /// Whether this installed rule already does what `suggested` asks: the same
+    /// action on the same selector, with no exclusion missing.
+    pub fn covers(&self, suggested: &FirewallRule) -> bool {
+        let excluded = match (&self.peer, &suggested.peer) {
+            (
+                PeerFilter::Except {
+                    identities: have, ..
+                },
+                PeerFilter::Except {
+                    identities: want, ..
+                },
+            ) => want.iter().all(|id| have.contains(id)),
+            _ => true,
+        };
+        self.action == suggested.action && same_selector(self, suggested) && excluded
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -363,6 +390,52 @@ impl FirewallConfig {
             .collect();
         rules.extend(accepted);
         self.replace_network_rules(net, dedup_by_selector(rules));
+    }
+
+    /// Bring the rules accepted from `net` up to date with `current`, what the
+    /// network suggests now, without consent: only changes that narrow access.
+    ///
+    /// - An allow that `current` no longer has is removed. A deny is never
+    ///   removed.
+    /// - An allow for a named peer stays while `named` says its identity has no
+    ///   hostname on the roster. Then a withdrawn suggestion and a gap in the
+    ///   roster look the same, and a removed rule would need a new accept.
+    /// - An exclusion list gains the identities that `current` excludes and
+    ///   keeps the ones it has, so a gap cannot shorten it.
+    ///
+    /// Also restores [`suggestion_rank`] order. Returns whether anything changed.
+    pub fn retire_suggestions(
+        &mut self,
+        net: &str,
+        current: &[FirewallRule],
+        named: impl Fn(&EndpointId) -> bool,
+    ) -> bool {
+        let before = self.rules.clone();
+        self.rules.retain_mut(|rule| {
+            if !matches!(&rule.origin, RuleOrigin::Network(n) if n == net) {
+                return true;
+            }
+            let suggested = current
+                .iter()
+                .find(|c| c.action == rule.action && same_selector(c, rule));
+            if let (
+                PeerFilter::Except { identities, .. },
+                Some(PeerFilter::Except {
+                    identities: now, ..
+                }),
+            ) = (&mut rule.peer, suggested.map(|c| &c.peer))
+            {
+                for id in now {
+                    if !identities.contains(id) {
+                        identities.push(*id);
+                    }
+                }
+            }
+            let gap = matches!(&rule.peer, PeerFilter::Identity(id) if !named(id));
+            rule.action.is_deny() || suggested.is_some() || gap
+        });
+        self.order_network_rules();
+        self.rules != before
     }
 
     /// Put each network's suggested rules in [`suggestion_rank`] order, in the
