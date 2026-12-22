@@ -4,6 +4,7 @@
 //! every platform: this used to live in `ssh`, which is Unix-only, so `v4bridge`
 //! reaching into it stopped the Windows build compiling.
 
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 #[cfg(windows)]
@@ -87,6 +88,23 @@ impl AcceptBackoff {
     }
 }
 
+/// Accept the next connection, riding out failures with [`AcceptBackoff`].
+///
+/// Cancel-safe when `accept` is, so a `select!` against a cancellation token
+/// stops it, during a wait too.
+pub(crate) async fn accept_retrying<T, F>(listener: &str, mut accept: impl FnMut() -> F) -> T
+where
+    F: Future<Output = io::Result<T>>,
+{
+    let mut backoff = AcceptBackoff::new();
+    loop {
+        match accept().await {
+            Ok(accepted) => return accepted,
+            Err(error) => backoff.wait(&error, listener).await,
+        }
+    }
+}
+
 #[cfg(windows)]
 fn reserve_windows_endpoint(socket: &Socket) -> Result<()> {
     use std::io::Error as IoError;
@@ -159,6 +177,18 @@ mod tests {
             .wait(&io::Error::from_raw_os_error(24), "test")
             .await;
         assert_eq!(started.elapsed(), AcceptBackoff::MIN);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_retrying_serves_the_connection_after_failures() {
+        let mut results = [
+            Err(io::Error::from(io::ErrorKind::ConnectionReset)),
+            Err(io::Error::from_raw_os_error(24)),
+            Ok(7),
+        ]
+        .into_iter();
+        let accept = || std::future::ready(results.next().expect("one result per attempt"));
+        assert_eq!(accept_retrying("test", accept).await, 7);
     }
 
     #[cfg(windows)]

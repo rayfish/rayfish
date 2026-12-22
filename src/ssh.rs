@@ -88,6 +88,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{debug, info, warn};
 
 use crate::daemon::NetworkRegistry;
+use crate::listener::accept_retrying;
 use authz::{SshAuthorization, UserPolicy, peer_policy};
 pub use authz::{SshAuthz, new_authz};
 use host_keys::{load_host_key, sftp_subsystem_command};
@@ -196,11 +197,9 @@ impl SshServer {
                     loop {
                         tokio::select! {
                             _ = token.cancelled() => break,
-                            accepted = local::accept(&listener, local_listener.as_ref()) => {
-                                let (stream, peer) = match accepted {
-                                    Ok(p) => p,
-                                    Err(e) => { debug!(error = %e, "mesh SSH accept failed"); continue; }
-                                };
+                            (stream, peer) = accept_retrying("mesh SSH", || {
+                                local::accept(&listener, local_listener.as_ref())
+                            }) => {
                                 let Some(slot) = slots.admit() else {
                                     warn!(%peer, "mesh SSH: refusing a connection past the connection limit");
                                     continue;
@@ -838,13 +837,7 @@ impl Handler for SshHandler {
             loop {
                 let (sock, origin) = tokio::select! {
                     _ = token.cancelled() => break,
-                    accepted = listener.accept() => match accepted {
-                        Ok(v) => v,
-                        Err(e) => {
-                            debug!(error = %e, "mesh SSH: reverse forward accept failed");
-                            continue;
-                        }
-                    },
+                    accepted = accept_retrying("mesh SSH reverse forward", || listener.accept()) => accepted,
                 };
                 let Some(slot) = forwarded_slot(&slots, peer) else {
                     continue;
@@ -940,13 +933,7 @@ impl Handler for SshHandler {
             loop {
                 let (sock, _) = tokio::select! {
                     _ = token.cancelled() => break,
-                    accepted = listener.accept() => match accepted {
-                        Ok(v) => v,
-                        Err(e) => {
-                            debug!(error = %e, "mesh SSH: reverse socket accept failed");
-                            continue;
-                        }
-                    },
+                    accepted = accept_retrying("mesh SSH reverse socket forward", || listener.accept()) => accepted,
                 };
                 let Some(slot) = forwarded_slot(&slots, peer) else {
                     continue;
@@ -1023,13 +1010,7 @@ impl Handler for SshHandler {
             loop {
                 let (sock, _) = tokio::select! {
                     _ = accept_token.cancelled() => break,
-                    accepted = listener.accept() => match accepted {
-                        Ok(v) => v,
-                        Err(e) => {
-                            debug!(error = %e, "mesh SSH: agent socket accept failed");
-                            continue;
-                        }
-                    },
+                    accepted = accept_retrying("mesh SSH agent socket", || listener.accept()) => accepted,
                 };
                 let Some(slot) = forwarded_slot(&slots, peer) else {
                     continue;
