@@ -1244,13 +1244,25 @@ fn excluded_peers_allow_other_members_and_follow_roster_changes() {
         ..FirewallConfig::default()
     };
     assert_eq!(
-        SharedFirewall::match_rule(&config, Direction::In, 6, 12345, &excluded, |name| name
-            == "prod"),
+        SharedFirewall::match_rule(
+            &config,
+            Direction::In,
+            6,
+            12345,
+            (&excluded).into(),
+            |name| name == "prod"
+        ),
         None
     );
     assert_eq!(
-        SharedFirewall::match_rule(&config, Direction::In, 6, 12345, &other, |name| name
-            == "prod")
+        SharedFirewall::match_rule(
+            &config,
+            Direction::In,
+            6,
+            12345,
+            (&other).into(),
+            |name| name == "prod"
+        )
         .map(|(_, rule)| rule.action),
         Some(Action::Allow)
     );
@@ -1266,8 +1278,83 @@ fn excluded_peers_allow_other_members_and_follow_roster_changes() {
         ..FirewallConfig::default()
     };
     assert_eq!(
-        SharedFirewall::match_rule(&config, Direction::In, 6, 12345, &other, |name| name
-            == "prod"),
+        SharedFirewall::match_rule(
+            &config,
+            Direction::In,
+            6,
+            12345,
+            (&other).into(),
+            |name| name == "prod"
+        ),
+        None
+    );
+}
+
+#[test]
+fn inbound_rules_match_either_identity_of_a_paired_device() {
+    let device = test_id(2);
+    let user = test_id(3);
+    let ids = PeerIds {
+        device: &device,
+        user: &user,
+    };
+    for named in [device, user] {
+        let fw = SharedFirewall::new(config(
+            Allow,
+            Allow,
+            vec![rule(In, Deny, Tcp, None, PeerFilter::Identity(named))],
+        ));
+        let syn =
+            probe_packet(In, Tcp, Some(22), Ipv6Addr::LOCALHOST, Ipv6Addr::LOCALHOST).unwrap();
+        assert_eq!(fw.evaluate_packet(In, &syn, ids, |_| false), Deny);
+    }
+}
+
+#[test]
+fn an_exclusion_of_either_identity_excludes_the_peer() {
+    let device = test_id(2);
+    let user = test_id(3);
+    for excluded in [device, user] {
+        let config = config(
+            Deny,
+            Allow,
+            vec![rule(
+                In,
+                Allow,
+                Tcp,
+                None,
+                PeerFilter::Except {
+                    identities: vec![excluded],
+                    hostnames: Vec::new(),
+                },
+            )],
+        );
+        let ids = PeerIds {
+            device: &device,
+            user: &user,
+        };
+        assert_eq!(
+            SharedFirewall::match_rule(&config, In, 6, 22, ids, |_| false),
+            None
+        );
+    }
+}
+
+#[test]
+fn outbound_rules_match_the_device_identity_only() {
+    let device = test_id(2);
+    let user = test_id(3);
+    let config = config(
+        Allow,
+        Allow,
+        vec![rule(Out, Deny, Tcp, None, PeerFilter::Identity(user))],
+    );
+    let ids = PeerIds {
+        device: &device,
+        user: &user,
+    };
+    assert_eq!(
+        SharedFirewall::match_rule(&config, Out, 6, 22, ids, |_| false),
         None
     );
 }
@@ -1298,13 +1385,25 @@ fn excluded_paired_device_matches_its_packet_identity() {
         ..FirewallConfig::default()
     };
     assert_eq!(
-        SharedFirewall::match_rule(&config, Direction::In, 6, 12345, &user, |name| name
-            == "prod"),
+        SharedFirewall::match_rule(
+            &config,
+            Direction::In,
+            6,
+            12345,
+            (&user).into(),
+            |name| name == "prod"
+        ),
         None
     );
     assert_eq!(
-        SharedFirewall::match_rule(&config, Direction::In, 6, 12345, &other, |name| name
-            == "prod")
+        SharedFirewall::match_rule(
+            &config,
+            Direction::In,
+            6,
+            12345,
+            (&other).into(),
+            |name| name == "prod"
+        )
         .map(|(_, rule)| rule.action),
         Some(Action::Allow)
     );

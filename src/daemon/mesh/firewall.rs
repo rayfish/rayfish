@@ -41,13 +41,11 @@ impl NetworkRegistry {
             None => vec![None],
         };
         // Resolve the peer to its **device** endpoint id (accepts hostname, mesh
-        // IPv4/IPv6, short id, full endpoint id, or a paired user identity), then
-        // normalize to the value the data plane actually compares against, which
-        // differs by direction: inbound matches `device_user_map.resolve(...)`
-        // (the peer's user identity for a paired/multi-device peer, else its
-        // device id, so an `in` rule keyed on the user id matches every one of
-        // that user's devices), while outbound matches the raw device id. Same
-        // reasoning as the SSH-allow handler below.
+        // IPv4/IPv6, short id, full endpoint id, or a paired user identity). An
+        // `in` rule stores the user identity when it is known, so that it names
+        // every device of that user. Inbound matching also accepts the device id
+        // (see `firewall::PeerIds`), which is what is stored when the pairing is
+        // not known yet. Outbound matches the device id only.
         let peer = match peer {
             Some(s) => match self.resolve_peer_flexible(s).await {
                 Some(device_id) => {
@@ -175,17 +173,29 @@ impl NetworkRegistry {
                 Ok(info) => info,
                 Err(e) => return ipc_err(e.to_string()),
             };
-        // The identity each direction's rules are keyed on: inbound sees a paired
-        // device as its user identity, outbound sees the device (see `firewall_add`).
+        let connected = self.peers.ipv6_for_id(&device).is_some();
+        // Inbound also sees the peer as its user identity. An offline peer has no
+        // entry in the live map, so take what it will say on connecting from the
+        // roster.
+        let mut user = self.device_user_map.resolve(&device);
+        if user == device && !connected {
+            user = self
+                .networks
+                .iter()
+                .find_map(|entry| {
+                    let state = entry.state.read().unwrap();
+                    state.group.members.get(&device)?.user_identity
+                })
+                .unwrap_or(device);
+        }
         let matched = match direction {
-            firewall::Direction::In => self.device_user_map.resolve(&device),
+            firewall::Direction::In => user,
             firewall::Direction::Out => device,
         };
         // A network-scoped rule asks whether we share the network with the peer,
         // which the data path answers from the live connection. An offline peer
         // has none, so answer for the networks it would share on connecting: the
         // ones whose roster lists it.
-        let connected = self.peers.ipv6_for_id(&device).is_some();
         let shares = |net: &str| {
             if connected {
                 self.peers.shares_network_v6(&peer_ip, net)
@@ -201,7 +211,11 @@ impl NetworkRegistry {
                 })
             }
         };
-        let verdict = self.firewall.explain(direction, &info, &matched, shares);
+        let ids = firewall::PeerIds {
+            device: &device,
+            user: &user,
+        };
+        let verdict = self.firewall.explain(direction, &info, ids, shares);
 
         // Collected before filtering: `shares` reads `self.networks`, and holding
         // an iterator into a DashMap while reading it again can deadlock.

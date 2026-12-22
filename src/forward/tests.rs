@@ -123,6 +123,7 @@ fn evaluate_inbound(
         exit,
         InboundPeer {
             identity,
+            device: identity,
             ipv6,
             network,
             shares_network: &|name| name == network,
@@ -1672,6 +1673,7 @@ fn inbound_fragments_follow_their_first_fragments_verdict() {
             &no_exit(),
             InboundPeer {
                 identity: &peer,
+                device: &peer,
                 ipv6: TEST_V6,
                 network: "test-net",
                 shares_network: &|name| name == "test-net",
@@ -1718,6 +1720,7 @@ fn ssh_port_fragments_are_refused() {
             &no_exit(),
             InboundPeer {
                 identity: &peer,
+                device: &peer,
                 ipv6: TEST_V6,
                 network: "test-net",
                 shares_network: &|name| name == "test-net",

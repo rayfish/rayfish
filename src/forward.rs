@@ -247,7 +247,10 @@ pub(crate) enum InboundDecision {
 }
 
 struct InboundPeer<'a> {
+    /// The user identity, which is the device identity for an unpaired peer.
     identity: &'a EndpointId,
+    /// The transport identity of the connection.
+    device: &'a EndpointId,
     ipv6: Ipv6Addr,
     network: &'a str,
     shares_network: &'a dyn Fn(&str) -> bool,
@@ -272,6 +275,7 @@ fn evaluate_inbound(
 ) -> InboundDecision {
     let InboundPeer {
         identity: peer_id,
+        device,
         ipv6: peer_ipv6,
         network,
         shares_network,
@@ -383,7 +387,15 @@ fn evaluate_inbound(
                 firewall.admits_reply(&delivered_info(info))
             } else {
                 !firewall
-                    .evaluate_packet(Direction::In, &info, peer_id, shares_network)
+                    .evaluate_packet(
+                        Direction::In,
+                        &info,
+                        firewall::PeerIds {
+                            device,
+                            user: peer_id,
+                        },
+                        shares_network,
+                    )
                     .is_deny()
             };
             if !admitted {
@@ -1294,6 +1306,7 @@ pub fn spawn_peer_reader(
                 let peer_user = device_user_map.resolve(&peer_id);
                 let peer = InboundPeer {
                     identity: &peer_user,
+                    device: &peer_id,
                     ipv6: peer_ipv6,
                     network: &network,
                     shares_network: &|name| peers.shares_network_v6(&peer_ipv6, name),

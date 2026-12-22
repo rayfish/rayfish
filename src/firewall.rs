@@ -462,6 +462,26 @@ impl FlowState {
     }
 }
 
+/// The identities one peer goes by. An inbound rule that names either of them
+/// names the peer: suggested rules resolve a hostname to the device, and a rule
+/// added by hand may hold the user. Outbound rules see the device only.
+#[derive(Debug, Clone, Copy)]
+pub struct PeerIds<'a> {
+    /// The transport identity of the connection.
+    pub device: &'a EndpointId,
+    /// The user a paired device belongs to, or `device` again.
+    pub user: &'a EndpointId,
+}
+
+impl<'a> From<&'a EndpointId> for PeerIds<'a> {
+    fn from(id: &'a EndpointId) -> Self {
+        Self {
+            device: id,
+            user: id,
+        }
+    }
+}
+
 /// What decided a [`Verdict`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecidedBy {
@@ -564,9 +584,13 @@ impl SharedFirewall {
         direction: Direction,
         protocol: u8,
         dst_port: u16,
-        peer: &EndpointId,
+        peer: PeerIds<'_>,
         shares_network: impl Fn(&str) -> bool,
     ) -> Option<(usize, &'c FirewallRule)> {
+        let user = match direction {
+            Direction::In => peer.user,
+            Direction::Out => peer.device,
+        };
         for (index, rule) in config.rules.iter().enumerate() {
             if rule.direction != direction {
                 continue;
@@ -582,12 +606,13 @@ impl SharedFirewall {
             match &rule.peer {
                 PeerFilter::Any => {}
                 PeerFilter::Identity(id) => {
-                    if id != peer {
+                    if id != peer.device && id != user {
                         continue;
                     }
                 }
                 PeerFilter::Except { identities, .. } => {
-                    if identities.contains(peer) {
+                    // Listing either identity excludes the peer.
+                    if identities.contains(peer.device) || identities.contains(user) {
                         continue;
                     }
                 }
@@ -625,9 +650,11 @@ impl SharedFirewall {
         peer: &EndpointId,
     ) -> Action {
         let config = self.inner.load();
-        Self::match_rule(&config, direction, protocol, dst_port, peer, |_| false)
-            .map(|(_, rule)| rule.action)
-            .unwrap_or_else(|| Self::default_for(&config, direction))
+        Self::match_rule(&config, direction, protocol, dst_port, peer.into(), |_| {
+            false
+        })
+        .map(|(_, rule)| rule.action)
+        .unwrap_or_else(|| Self::default_for(&config, direction))
     }
 
     /// Whether "fail fast" REJECT mode is enabled (opt-in, default off). When on,
@@ -645,11 +672,11 @@ impl SharedFirewall {
     /// Stateful evaluation of a fully-parsed packet against the peer's shared
     /// networks. Rules keep their configured order across networks, so an
     /// explicit deny cannot be bypassed by choosing another transport handle.
-    pub fn evaluate_packet(
+    pub fn evaluate_packet<'p>(
         &self,
         direction: Direction,
         info: &PacketInfo,
-        peer: &EndpointId,
+        peer: impl Into<PeerIds<'p>>,
         shares_network: impl Fn(&str) -> bool,
     ) -> Action {
         // Hold one immutable firewall generation for this packet. A concurrent
@@ -673,7 +700,7 @@ impl SharedFirewall {
             direction,
             proto,
             info.dst_port,
-            peer,
+            peer.into(),
             shares_network,
         ) {
             let action = rule.action;
@@ -727,11 +754,11 @@ impl SharedFirewall {
     /// comes from the matcher and defaults the data path enforces, not a copy of
     /// them. Conntrack is not consulted, since a new packet has no flow;
     /// [`Verdict::return_traffic`] says whether it would rescue a reply.
-    pub fn explain(
+    pub fn explain<'p>(
         &self,
         direction: Direction,
         info: &PacketInfo,
-        peer: &EndpointId,
+        peer: impl Into<PeerIds<'p>>,
         shares_network: impl Fn(&str) -> bool,
     ) -> Verdict {
         // One generation for the whole answer, as in `evaluate_packet`: the rule
@@ -750,7 +777,7 @@ impl SharedFirewall {
             direction,
             info.protocol,
             info.dst_port,
-            peer,
+            peer.into(),
             shares_network,
         ) {
             return Verdict {
@@ -1117,8 +1144,8 @@ pub fn materialize_suggestions(
     materialize_suggestions_with_exclusion_resolver(net, my_hostname, suggestions, resolve, resolve)
 }
 
-/// Exclusions use the identity seen by the packet filter, which may be a paired
-/// device's user identity instead of its transport identity.
+/// Exclusions resolve to a paired device's user identity, so that to exclude one
+/// device excludes all the devices of that user.
 pub(crate) fn materialize_suggestions_with_exclusion_resolver(
     net: &str,
     my_hostname: &str,
