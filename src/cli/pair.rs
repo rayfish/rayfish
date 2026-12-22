@@ -199,18 +199,45 @@ pub(crate) async fn cmd_pair_backup(
 
     if onepassword {
         onepassword::store(vault, item, &code, &public_key)?;
-        println!("Stored encrypted backup in 1Password item \"{}\".", item);
-        println!();
-        println!("To restore on a new device:");
-        println!("  ray pair restore --1p");
-        return Ok(());
+        return printout(&BackupOutput {
+            code: None,
+            onepassword_item: Some(item),
+            public_key: &public_key,
+        });
     }
 
-    println!("Backup code: {}", code);
-    println!();
-    println!("Store this safely. To restore on a new device:");
-    println!("  ray pair restore {}", code);
-    Ok(())
+    printout(&BackupOutput {
+        code: Some(&code),
+        onepassword_item: None,
+        public_key: &public_key,
+    })
+}
+
+/// The result of `pair backup`: the code, or where it was stored.
+#[derive(serde::Serialize)]
+struct BackupOutput<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    onepassword_item: Option<&'a str>,
+    public_key: &'a str,
+}
+
+impl DisplayOut for BackupOutput<'_> {
+    fn print_human(&self) {
+        if let Some(item) = self.onepassword_item {
+            println!("Stored encrypted backup in 1Password item \"{item}\".");
+            println!();
+            println!("To restore on a new device:");
+            println!("  ray pair restore --1p");
+        }
+        if let Some(code) = self.code {
+            println!("Backup code: {code}");
+            println!();
+            println!("Store this safely. To restore on a new device:");
+            println!("  ray pair restore {code}");
+        }
+    }
 }
 
 pub(crate) async fn cmd_pair_restore(

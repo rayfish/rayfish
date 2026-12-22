@@ -313,15 +313,11 @@ pub(crate) async fn ipc_invitations(action: Option<InvitationAction>) -> Result<
         ipc::IpcMessage::InvitationsResponse { invitations } => {
             printout(&InvitationsOutput(invitations))
         }
-        ipc::IpcMessage::Joined { name, my_ipv6, .. } => {
-            println!(
-                "  {} joined {} ({})",
-                style::green("✓"),
-                style::value(&name),
-                style::faint(&my_ipv6.to_string())
-            );
-            Ok(())
-        }
+        ipc::IpcMessage::Joined { name, my_ipv6, .. } => printout(&JoinedOutput {
+            network: &name,
+            ipv6: my_ipv6,
+            direct: false,
+        }),
         response => print_ok_reply(response),
     }
 }

@@ -329,12 +329,11 @@ pub(crate) async fn ipc_connect(peer: &str, hostname: Option<String>) -> Result<
     {
         ipc::IpcMessage::Ok { message } => print_message(&message)?,
         ipc::IpcMessage::Joined { name, my_ipv6, .. } => {
-            println!(
-                "  {} connected — direct network {} ({})",
-                style::green("✓"),
-                style::value(&name),
-                style::faint(&my_ipv6.to_string()),
-            );
+            printout(&JoinedOutput {
+                network: &name,
+                ipv6: my_ipv6,
+                direct: true,
+            })?;
         }
         other => fail_reply("connect failed", other),
     }

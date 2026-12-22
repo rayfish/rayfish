@@ -98,14 +98,15 @@ async fn clear_all_exit_selections() -> Result<()> {
             other => fail_reply("exit-node", other),
         };
     if active.is_empty() {
-        println!("no exit node in use");
-        return Ok(());
+        return print_message("no exit node in use");
     }
     // Every network is attempted even after one fails, and the exit code comes
     // at the end. Stopping at the first would leave the rest still routing
     // through their exit nodes, which is the opposite of what was asked, and
     // would say so only about the network it got to.
     let mut failed = 0usize;
+    // Collected so that `--json` prints one document.
+    let mut cleared = Vec::new();
     for network in active {
         let reply = ipc_request(ipc::IpcMessage::ExitNodeUse {
             network: network.clone(),
@@ -113,7 +114,7 @@ async fn clear_all_exit_selections() -> Result<()> {
         })
         .await?;
         match reply {
-            ipc::IpcMessage::Ok { message } => println!("{}", style::printable_lines(&message)),
+            ipc::IpcMessage::Ok { message } => cleared.push(message),
             ipc::IpcMessage::Error { message } => {
                 print_error("exit-node", &format!("{network}: {message}"), None);
                 failed += 1;
@@ -128,6 +129,9 @@ async fn clear_all_exit_selections() -> Result<()> {
                 failed += 1;
             }
         }
+    }
+    if !cleared.is_empty() {
+        print_message(&cleared.join("\n"))?;
     }
     anyhow::ensure!(
         failed == 0,

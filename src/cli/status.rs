@@ -117,6 +117,30 @@ pub(crate) fn print_message(message: &str) -> Result<()> {
     })
 }
 
+/// A network joined on the spot: `{"network": ..., "ipv6": ...}` under `--json`.
+#[derive(serde::Serialize)]
+pub(crate) struct JoinedOutput<'a> {
+    pub(crate) network: &'a str,
+    pub(crate) ipv6: std::net::Ipv6Addr,
+    /// A direct connection, not a network the user chose to join.
+    #[serde(skip)]
+    pub(crate) direct: bool,
+}
+
+impl DisplayOut for JoinedOutput<'_> {
+    fn print_human(&self) {
+        let network = style::value(self.network);
+        let ipv6 = style::faint(&self.ipv6.to_string());
+        match self.direct {
+            true => println!(
+                "  {} connected — direct network {network} ({ipv6})",
+                style::green("✓"),
+            ),
+            false => println!("  {} joined {network} ({ipv6})", style::green("✓")),
+        }
+    }
+}
+
 /// [`print_message`] with a check mark in front of the human form.
 pub(crate) fn print_checked_message(message: &str) -> Result<()> {
     printout(&MessageOutput {
