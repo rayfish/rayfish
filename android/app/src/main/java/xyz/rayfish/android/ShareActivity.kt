@@ -1,6 +1,8 @@
 package xyz.rayfish.android
 
 import android.content.ClipData
+import android.content.ContentResolver
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -63,7 +65,7 @@ class ShareActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val uris = extractUris(intent)
+        val uris = extractUris(intent).filter { isShareable(this, it) }
         if (uris.isEmpty()) {
             finish()
             return
@@ -218,4 +220,16 @@ class ShareActivity : ComponentActivity() {
         PeerConnState.IDLE -> 1
         PeerConnState.OFFLINE -> 2
     }
+}
+
+/**
+ * Whether another app may ask for [uri] to be sent. A `file://` path or one of
+ * this app's own providers would be read with this app's identity, which
+ * reaches its private files.
+ */
+internal fun isShareable(context: Context, uri: Uri): Boolean {
+    if (uri.scheme != ContentResolver.SCHEME_CONTENT) return false
+    // The authority can carry a user id, as in "10@media".
+    val authority = uri.authority?.substringAfterLast('@') ?: return false
+    return context.packageManager.resolveContentProvider(authority, 0)?.packageName != context.packageName
 }

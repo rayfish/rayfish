@@ -2,6 +2,7 @@
 
 - macOS: a local user can no longer use the incoming files directory to take ownership of a system file.
 - Android: a `rayfish://` link now asks you to confirm before it pairs this device or joins a network.
+- Android: another app can no longer make Rayfish send its own private files to a peer.
 - iOS: a `rayfish://` link now asks you to confirm before it pairs this device or joins a network.
 
 ### Fixed
