@@ -6,6 +6,7 @@
 - Mesh SSH listeners and forwards no longer use a full CPU core when a connection cannot be accepted.
 - On Windows, a client that resets its connection early no longer stops the SSH server or a reverse forward.
 - On Windows, a mesh SSH command that does not read all of its input reports its own exit status instead of failing.
+- Rootless mode no longer reports "userspace connection limit reached" after many short connections.
 
 ### Security
 

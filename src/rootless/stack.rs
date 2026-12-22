@@ -32,6 +32,9 @@ use crate::tun::{TUN_MTU, TunRead, TunWrite};
 
 const PACKETS: usize = 256;
 const MAX_FLOWS: usize = 128;
+/// Sockets held at once, finished ones in `TimeWait` included. Each keeps its
+/// buffers, so this bounds the memory a peer can make the stack hold.
+const MAX_SOCKETS: usize = 4 * MAX_FLOWS;
 const BUFFER: usize = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -310,7 +313,7 @@ impl Driver {
             );
             return;
         }
-        if self.flows.len() + self.retired.len() >= MAX_FLOWS {
+        if at_limit(&self.sockets, &self.flows, self.retired.len()) {
             // A cancelled caller deliberately drops its error receiver.
             drop(
                 open.reply
@@ -446,14 +449,13 @@ impl Driver {
             cx.waker().wake_by_ref();
         }
         for listener in &mut self.listeners {
+            let full = at_limit(&self.sockets, &self.flows, self.retired.len());
             let tcp = self.sockets.get_mut::<Socket>(listener.handle);
             if matches!(
                 tcp.state(),
                 State::SynReceived | State::Established | State::CloseWait
             ) {
-                if self.flows.len() + self.retired.len() >= MAX_FLOWS
-                    || listener.accepted.is_closed()
-                {
+                if full || listener.accepted.is_closed() {
                     tcp.abort();
                     continue;
                 }
@@ -543,6 +545,21 @@ impl Driver {
         }
         Poll::Pending
     }
+}
+
+/// Whether the stack must refuse another flow. A connection that the local side
+/// closed first stays in `TimeWait` for a while after it is over; it counts
+/// towards the sockets held, not towards the connections in use.
+fn at_limit(sockets: &SocketSet<'_>, flows: &[Flow], retired: usize) -> bool {
+    let held = flows.len() + retired;
+    let finished = flows
+        .iter()
+        .filter(|flow| {
+            let tcp = sockets.get::<Socket>(flow.handle);
+            tcp.state() == State::TimeWait && !tcp.can_recv()
+        })
+        .count();
+    held - finished >= MAX_FLOWS || held >= MAX_SOCKETS
 }
 
 fn pump(flow: &mut Flow, tcp: &mut Socket<'_>, cx: &mut Context<'_>) -> bool {
@@ -800,6 +817,51 @@ mod tests {
         })
         .await
         .expect("TCP sessions must complete without a kernel TUN");
+    }
+
+    /// A connection the local side closes first waits in `TimeWait`. It is
+    /// over, so it must not use up the connection limit.
+    #[tokio::test]
+    async fn closed_connections_do_not_use_the_flow_limit() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut server = node(&[8022]).await;
+            let client = node(&[]).await;
+            let server_endpoint = server.endpoint.clone();
+            let client_endpoint = client.endpoint.clone();
+            let alpn = crate::transport::mesh_alpn();
+            let (outbound, inbound) = tokio::join!(
+                client.endpoint.connect(server.endpoint.addr(), &alpn),
+                async { server.endpoint.accept().await.unwrap().await.unwrap() }
+            );
+            let mut accepted = server.network.listeners.remove(0).accepted;
+            let cancel = CancellationToken::new();
+            let mut tasks = JoinSet::new();
+            let _server = forward(server, inbound, &client_endpoint, &cancel, &mut tasks);
+            let client = forward(
+                client,
+                outbound.unwrap(),
+                &server_endpoint,
+                &cancel,
+                &mut tasks,
+            );
+            let remote = SocketAddrV6::new(derive_ipv6(&server_endpoint.id()), 8022, 0, 0);
+            for _ in 0..MAX_FLOWS + 2 {
+                let mut stream = client.connect(remote).await.unwrap();
+                let mut peer = accepted.recv().await.unwrap();
+                stream.shutdown().await.unwrap();
+                assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+                peer.shutdown().await.unwrap();
+                assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+            }
+            cancel.cancel();
+            while let Some(result) = tasks.join_next().await {
+                result.unwrap().unwrap();
+            }
+            server_endpoint.close().await;
+            client_endpoint.close().await;
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
