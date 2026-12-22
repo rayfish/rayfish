@@ -66,6 +66,14 @@ final class TunnelController: ObservableObject {
             if let error, error != oldValue { RayfishLog.app.error("\(error, privacy: .public)") }
         }
     }
+    /// What the status poll reports. Kept apart from `error` so that a poll
+    /// does not erase the failure of a command.
+    @Published private(set) var pollError: String? {
+        didSet {
+            if let pollError, pollError != oldValue { RayfishLog.app.error("\(pollError, privacy: .public)") }
+        }
+    }
+    var visibleError: String? { error ?? pollError }
     @Published var isLoading = false
     @Published private(set) var receivingFileIDs: Set<UInt64> = []
     @Published var activity: String?
@@ -220,6 +228,11 @@ final class TunnelController: ObservableObject {
         }
     }
 
+    func dismissError() {
+        error = nil
+        pollError = nil
+    }
+
     func refresh() async {
         guard !isLoading, !isRefreshing, !isQuitting else { return }
         isRefreshing = true
@@ -228,16 +241,16 @@ final class TunnelController: ObservableObject {
             let current = try await backend.currentStatus()
             guard !isLoading, !isQuitting else { return }
             connectionStatus = current
-            guard isConnected else { status = nil; firewall = nil; clearMachines(); return }
+            guard isConnected else { status = nil; firewall = nil; pollError = nil; clearMachines(); return }
             let response = try await backend.request(ProviderRequest(action: .status))
             guard !isLoading, !isQuitting else { return }
             status = response.status
             if let firewall = response.firewall { self.firewall = firewall }
             if backend.supportsSystemServices, status?.needsTCPHelper == true { try SSHHelper.register() }
-            error = (backend.supportsSystemServices && status?.needsTCPHelper == true) ? SSHHelper.approvalMessage : nil
+            pollError = (backend.supportsSystemServices && status?.needsTCPHelper == true) ? SSHHelper.approvalMessage : nil
             if Date().timeIntervalSince(lastMachinesRefresh) >= 30 { refreshMachines() }
         } catch {
-            if !isLoading, !isQuitting { self.error = error.localizedDescription }
+            if !isLoading, !isQuitting { pollError = error.localizedDescription }
         }
     }
 
@@ -247,7 +260,7 @@ final class TunnelController: ObservableObject {
         let started = DispatchTime.now().uptimeNanoseconds
         RayfishLog.app.info("Starting VPN connection attempt")
         isLoading = true
-        error = nil
+        dismissError()
         clearMachines()
         defer { isLoading = false; activity = nil }
         do {
@@ -264,7 +277,7 @@ final class TunnelController: ObservableObject {
             if let firewall = response.firewall { self.firewall = firewall }
             if backend.supportsSystemServices, status?.needsTCPHelper == true {
                 try SSHHelper.register(openSettings: true)
-                error = SSHHelper.approvalMessage
+                pollError = SSHHelper.approvalMessage
             }
             refreshMachines()
             if backend.supportsSystemServices {
@@ -293,7 +306,7 @@ final class TunnelController: ObservableObject {
         defer { isLoading = false }
         do {
             try await stopTunnel()
-            error = nil
+            dismissError()
         } catch { self.error = error.localizedDescription }
     }
 
@@ -460,7 +473,7 @@ final class TunnelController: ObservableObject {
             catch { self.error = error.localizedDescription; return }
         }
         guard await perform(ProviderRequest(action: .setSetting, setting: setting, enabled: enabled)) != nil else { return }
-        if backend.supportsSystemServices, setting == .ssh, enabled { error = SSHHelper.approvalMessage }
+        if backend.supportsSystemServices, setting == .ssh, enabled { pollError = SSHHelper.approvalMessage }
     }
 
     func selectExitNode(network: String, peer: String?) async {

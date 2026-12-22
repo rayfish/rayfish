@@ -67,6 +67,8 @@ struct TunnelControllerTests {
         let badJoin = await controller.join(code: "invalid", hostname: nil)
         precondition(!badJoin)
         precondition(controller.error == "Invalid invite code.")
+        await controller.refresh()
+        precondition(controller.error == "Invalid invite code.", "a status poll keeps command errors")
 
         await controller.leave(network: "alpha")
         precondition(controller.status?.networks.contains(where: { $0.name == "alpha" }) == false)

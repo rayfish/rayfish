@@ -131,7 +131,7 @@ private struct SSHRuleEditor: View {
             Text("Rules apply to the peer's identity, including its paired devices. An all-peers rule also covers future members of this network.")
                 .font(RayfishTheme.text(13))
                 .foregroundColor(RayfishTheme.muted)
-            if let error = controller.error { Text(error).foregroundColor(RayfishTheme.amber) }
+            if let error = controller.visibleError { Text(error).foregroundColor(RayfishTheme.amber) }
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.disabled(controller.isLoading)

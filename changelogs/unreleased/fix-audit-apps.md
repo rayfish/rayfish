@@ -7,3 +7,4 @@
 
 - macOS: the app no longer crashes when two connection requests have the same short ID.
 - macOS: removing a firewall rule no longer removes a different rule when the list changes during the confirmation.
+- macOS: an error message no longer disappears at the next status update.

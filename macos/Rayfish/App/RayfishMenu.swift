@@ -133,7 +133,7 @@ final class RayfishMenu: NSObject, NSMenuDelegate {
             items.append(separator("activity-start"))
             items.append(item(activity, id: "activity"))
         }
-        if let error = controller.error {
+        if let error = controller.visibleError {
             items.append(separator("error-start"))
             let entry = item("Connection Issue: Open Rayfish", action: #selector(showWindow))
             entry.toolTip = error

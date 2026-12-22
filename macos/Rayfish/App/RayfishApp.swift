@@ -160,12 +160,12 @@ private struct ContentView: View {
                         .font(RayfishTheme.text(14))
                         .foregroundColor(RayfishTheme.muted)
                     }
-                    if let error = controller.error {
+                    if let error = controller.visibleError {
                         BannerRow(
                             icon: "exclamationmark.triangle",
                             text: error,
                             color: RayfishTheme.amber,
-                            onDismiss: { controller.error = nil }
+                            onDismiss: { controller.dismissError() }
                         )
                     }
                     switch controller.page {
@@ -1398,7 +1398,7 @@ private struct ConnectPeerSheet: View {
             TextField("This Mac's name (optional)", text: $hostname)
                 .disabled(controller.isLoading || message != nil)
             if let message { Text(message).foregroundColor(RayfishTheme.green) }
-            if let error = controller.error { Text(error).foregroundColor(RayfishTheme.amber) }
+            if let error = controller.visibleError { Text(error).foregroundColor(RayfishTheme.amber) }
             HStack {
                 if controller.isLoading { ProgressView().controlSize(.small) }
                 Spacer()
@@ -1439,7 +1439,7 @@ private struct SendInviteSheet: View {
                 .font(RayfishTheme.mono(12))
                 .disabled(controller.isLoading || message != nil)
             if let message { Text(message).foregroundColor(RayfishTheme.green) }
-            if let error = controller.error { Text(error).foregroundColor(RayfishTheme.amber) }
+            if let error = controller.visibleError { Text(error).foregroundColor(RayfishTheme.amber) }
             HStack {
                 if controller.isLoading { ProgressView().controlSize(.small) }
                 Spacer()
