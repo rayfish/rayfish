@@ -2,10 +2,14 @@
 
 - Tab completion no longer offers a peer name that the shell could run as a command. It offers the short id of the peer instead.
 - `ray gui` no longer puts its access token on the browser command line, where other local users could read it.
-- The console in `ray gui` no longer waits for input on the terminal. `kick` fails at once when it needs a confirmation, and `pair backup` and `pair restore` are refused.
-- `ray gui` shows why it refused a command, and large or non-ASCII output no longer breaks a request.
 - The `kick` confirmation and `admin list` escape control characters in peer names.
 - `ray status` escapes control characters in the reason a peer gives to deny a connection.
+- A network named like a top-level domain can no longer take over public names with `dns=on`. A public name now wins over a `<host>.<network>` peer name.
+
+### Fixed
+
+- The console in `ray gui` no longer waits for input on the terminal. `kick` fails at once when it needs a confirmation, and `pair backup` and `pair restore` are refused.
+- `ray gui` shows why it refused a command, and large or non-ASCII output no longer breaks a request.
 - `ray join --group` now says that it did not assign the group when the join waits for approval.
 - The expiry of a new invite is shown in full, for example `36h` and not `1d`.
 - `--json` now prints JSON for `connect`, `invitations accept`, `exit-node none` and `pair backup`.
@@ -17,7 +21,6 @@
 - Windows app: Decline on a connection request no longer blocks the peer.
 - Linux hosts where rayfish writes `/etc/resolv.conf` pick up the DNS servers of a new network, also with NetworkManager, and `ray down` restores them.
 - Repeated lookups of one name no longer fail when the only DNS upstream is on the loopback address, as on Android.
-- A network named like a top-level domain can no longer take over public names with `dns=on`. A public name now wins over a `<host>.<network>` peer name.
 - A hostname that two of your networks hold now goes to the network you joined first, every time.
 - `ray update` and auto-update run the new binary once before they replace the old one, and refuse an update that does not start.
 - The Windows install script keeps `%SystemRoot%` and other variables in the system PATH.
