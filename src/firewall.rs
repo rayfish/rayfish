@@ -335,6 +335,21 @@ impl FirewallConfig {
         self.rules.extend(new_rules);
     }
 
+    /// Add rules accepted from network `net`'s suggestions to the ones already
+    /// installed from it. The queue holds only the rules that are not installed,
+    /// so to replace the set would drop earlier accepts, denies included. A rule
+    /// with the same selector replaces the old one.
+    pub fn merge_network_rules(&mut self, net: &str, accepted: Vec<FirewallRule>) {
+        let mut rules: Vec<FirewallRule> = self
+            .rules
+            .iter()
+            .filter(|r| matches!(&r.origin, RuleOrigin::Network(n) if n == net))
+            .cloned()
+            .collect();
+        rules.extend(accepted);
+        self.replace_network_rules(net, dedup_by_selector(rules));
+    }
+
     /// Follow a network renamed on this node from `from` to `to`: rules scoped
     /// to it and rules installed from its suggestions name it by its local name,
     /// and without this a scoped rule would stop matching while the suggested

@@ -353,25 +353,8 @@ impl NetworkRegistry {
         let n_accept = accepted_rules.len();
         let n_deny = deny.len();
         if !accepted_rules.is_empty() {
-            // Merge accepted rules into the network's existing installed set,
-            // rather than replacing it, so earlier per-rule accepts survive.
             // Read and replace in one edit, so a concurrent one is not lost.
-            self.edit_firewall(|c| {
-                let mut existing: Vec<firewall::FirewallRule> = c
-                    .rules
-                    .iter()
-                    .filter(
-                        |r| matches!(&r.origin, firewall::RuleOrigin::Network(n) if n == network),
-                    )
-                    .cloned()
-                    .collect();
-                existing.extend(accepted_rules);
-                // Dedup by selector, newest (accepted) wins, so accepting a rule
-                // whose selector is already installed replaces it instead of
-                // stacking a duplicate (and a re-suggested action flip supersedes
-                // the old one).
-                c.replace_network_rules(network, firewall::dedup_by_selector(existing));
-            });
+            self.edit_firewall(|c| c.merge_network_rules(network, accepted_rules));
         }
         IpcMessage::Ok {
             message: format!(
@@ -380,8 +363,8 @@ impl NetworkRegistry {
         }
     }
 
-    /// Accept the queued suggested rules for a network: install them (replacing
-    /// the prior `Network(net)` set), persist, and clear the queue.
+    /// Accept the queued suggested rules for a network: add them to the installed
+    /// `Network(net)` set, persist, and clear the queue.
     pub(crate) fn firewall_accept(&self, network: &str) -> OpResult<Done> {
         let Some(h) = self.networks.get(network) else {
             return op_err(format!("network '{network}' not found"));
@@ -392,8 +375,7 @@ impl NetworkRegistry {
             return op_err(format!("no pending suggested rules for '{network}'"));
         }
         let count = rules.len();
-        self.firewall
-            .replace_network_rules(network, rules, save_firewall_warn);
+        self.edit_firewall(|c| c.merge_network_rules(network, rules));
         Ok(Done(format!(
             "accepted {count} suggested rules from '{network}'"
         )))
@@ -1317,6 +1299,46 @@ mod edit_race_tests {
         });
         assert_eq!(removed, RULES);
         assert!(registry.firewall.get_config().rules.is_empty());
+        fx.finish().await;
+    }
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    use super::*;
+    use crate::daemon::mesh::reconverge::apply_tests::{MemberFixture, NETWORK};
+
+    fn suggested(action: firewall::Action, port: u16) -> firewall::FirewallRule {
+        firewall::FirewallRule {
+            direction: firewall::Direction::In,
+            action,
+            protocol: firewall::Protocol::Tcp,
+            port: Some(firewall::PortRange {
+                start: port,
+                end: port,
+            }),
+            peer: firewall::PeerFilter::Any,
+            network: Some(NETWORK.to_string()),
+            origin: firewall::RuleOrigin::Network(NETWORK.to_string()),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)]
+    async fn accept_keeps_the_rules_accepted_before() {
+        let fx = MemberFixture::start().await;
+        let registry = fx.registry();
+        let deny = suggested(firewall::Action::Deny, 22);
+        let allow = suggested(firewall::Action::Allow, 80);
+        registry.firewall.update(firewall::FirewallConfig {
+            rules: vec![deny.clone()],
+            ..firewall::FirewallConfig::default()
+        });
+        fx.state.write().unwrap().pending_suggestions = vec![allow.clone()];
+
+        assert!(registry.firewall_accept(NETWORK).is_ok());
+
+        assert_eq!(registry.firewall.get_config().rules, vec![deny, allow]);
         fx.finish().await;
     }
 }
