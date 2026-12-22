@@ -533,7 +533,9 @@ impl ExitServer {
     /// `ray up`. Spawns a process; callers keep it off the async runtime.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
     pub fn refresh_host_interfaces(&self) {
-        let host = host_interfaces();
+        let Some(host) = host_interfaces() else {
+            return;
+        };
         if **self.self_addrs.load() != host.addrs {
             self.set_self_addrs(host.addrs);
         }
@@ -597,22 +599,61 @@ impl ExitServer {
     }
 }
 
-/// Every address configured on this host's interfaces, asked of the OS
-/// (`ip -o addr` on Linux, `ifconfig -a` on the BSDs). Best-effort: an empty set
-/// on failure, which only costs the self-address transit refusal its input (the
-/// LAN/loopback refusals in [`is_transitable`] do not depend on it).
+/// Every address configured on this host's interfaces and every prefix it is
+/// attached to, asked of the OS (`ip -o addr` and the on-link routes on Linux,
+/// `ifconfig -a` on the BSDs). `None` when a command fails, so that a refresh
+/// keeps what it knew.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
-fn host_interfaces() -> HostInterfaces {
+fn host_interfaces() -> Option<HostInterfaces> {
+    let read = |program: &str, args: &[&str]| {
+        let out = Command::new(program).args(args).output().ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
     #[cfg(target_os = "linux")]
-    let out = Command::new("ip").args(["-o", "addr", "show"]).output();
+    {
+        let mut host = parse_host_interfaces(&read("ip", &["-o", "addr", "show"])?);
+        let routes = read("ip", &["-6", "route", "show", "table", "main"])?;
+        add_on_link_routes(&mut host, &routes);
+        Some(host)
+    }
     #[cfg(not(target_os = "linux"))]
-    let out = Command::new("ifconfig").arg("-a").output();
-    match out {
-        Ok(out) if out.status.success() => {
-            let text = String::from_utf8_lossy(&out.stdout);
-            parse_host_interfaces(&text)
+    {
+        Some(parse_host_interfaces(&read("ifconfig", &["-a"])?))
+    }
+}
+
+/// Add the prefixes that `ip -6 route show` lists as directly reachable: a
+/// prefix, a device and no gateway. A host with a DHCPv6 address holds a /128,
+/// and only the route names its LAN.
+#[cfg(any(target_os = "linux", test))]
+fn add_on_link_routes(interfaces: &mut HostInterfaces, routes: &str) {
+    for line in routes.lines() {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        if !toks.contains(&"dev") || toks.contains(&"via") {
+            continue;
         }
-        _ => HostInterfaces::default(),
+        let Some((addr, len)) = toks.first().and_then(|tok| tok.split_once('/')) else {
+            continue;
+        };
+        if let (Ok(addr), Ok(len)) = (addr.parse(), len.parse()) {
+            add_on_link(interfaces, addr, len);
+        }
+    }
+}
+
+/// Keep `addr/len` if it is global unicast, wide enough to be a network rather
+/// than a host, and narrow enough not to swallow the internet. See
+/// [`parse_host_interfaces`].
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd", test))]
+fn add_on_link(interfaces: &mut HostInterfaces, addr: Ipv6Addr, len: u8) {
+    if !(32..128).contains(&len) || (addr.segments()[0] & 0xe000) != 0x2000 {
+        return;
+    }
+    let prefix = Ipv6Prefix { addr, len };
+    if !interfaces.on_link.contains(&prefix) {
+        interfaces.on_link.push(prefix);
     }
 }
 
@@ -687,15 +728,7 @@ pub(crate) fn parse_host_interfaces(out: &str) -> HostInterfaces {
             (toks.get(i + 2) == Some(&"prefixlen")).then(|| toks.get(i + 3)?.parse().ok())?
         });
         let Some(len) = len else { continue };
-        // Global unicast only, and wide enough to be a network rather than a host
-        // yet narrow enough not to swallow the internet. See the doc above.
-        if !(32..128).contains(&len) || (addr.segments()[0] & 0xe000) != 0x2000 {
-            continue;
-        }
-        let prefix = Ipv6Prefix { addr, len };
-        if !interfaces.on_link.contains(&prefix) {
-            interfaces.on_link.push(prefix);
-        }
+        add_on_link(&mut interfaces, addr, len);
     }
     interfaces
 }
@@ -1324,6 +1357,31 @@ mod tests {
             parse_host_interfaces(bsd).on_link,
             vec![Ipv6Prefix {
                 addr: "2001:db8:99::7".parse().unwrap(),
+                len: 64
+            }]
+        );
+    }
+
+    /// DHCPv6 gives a /128 address, and the LAN prefix is only a route.
+    #[test]
+    fn on_link_routes_cover_a_prefix_that_no_address_names() {
+        let mut host =
+            parse_host_interfaces("2: eth0    inet6 2001:db8:1:2::5/128 scope global dynamic");
+        add_on_link_routes(
+            &mut host,
+            "2001:db8:1:2::/64 dev eth0 proto ra metric 100 pref medium\n\
+             2001:db8:9::/64 via fe80::1 dev eth0 proto ra\n\
+             unreachable 2001:db8:8::/48 dev lo proto static\n\
+             2000::/3 dev wg0 scope link\n\
+             2001:db8:7::1 dev eth0\n\
+             default via fe80::1 dev eth0\n\
+             \tnexthop via fe80::2 dev eth1 weight 1\n\
+             garbage\n",
+        );
+        assert_eq!(
+            host.on_link,
+            vec![Ipv6Prefix {
+                addr: "2001:db8:1:2::".parse().unwrap(),
                 len: 64
             }]
         );

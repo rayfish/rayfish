@@ -10,3 +10,4 @@
 - `ray firewall add --proto icmp --port N` is now an error. Before, it added a rule that never matched.
 - An idle TCP connection now receives data for 2 hours 4 minutes after traffic went in both directions. Before, the data was dropped after 5 minutes.
 - A macOS or FreeBSD exit node now notices new addresses and local networks within 30 seconds after a network change. Before, a client could reach them.
+- A Linux exit node now also refuses traffic to local IPv6 networks that it knows only from a route, for example with DHCPv6.
