@@ -306,11 +306,11 @@ impl DisplayOut for AdminsOutput {
                 } else {
                     ("●", style::dot_idle(), "", String::new())
                 };
-                let name = a.hostname.as_deref().unwrap_or("");
+                let name = style::printable(a.hostname.as_deref().unwrap_or(""));
                 rows.push(vec![
                     layout::Cell::new(plain_dot, glyph),
                     layout::Cell::new(a.id.clone(), style::value(&a.id)),
-                    layout::Cell::new(name, style::value(name)),
+                    layout::Cell::new(&*name, style::value(&name)),
                     layout::Cell::new(plain_tag, tag),
                 ]);
             }

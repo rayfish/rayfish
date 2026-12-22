@@ -4,3 +4,4 @@
 - `ray gui` no longer puts its access token on the browser command line, where other local users could read it.
 - The console in `ray gui` no longer waits for input on the terminal. `kick` fails at once when it needs a confirmation, and `pair backup` and `pair restore` are refused.
 - `ray gui` shows why it refused a command, and large or non-ASCII output no longer breaks a request.
+- The `kick` confirmation and `admin list` escape control characters in peer names.

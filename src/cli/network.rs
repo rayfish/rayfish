@@ -221,10 +221,7 @@ fn print_kick_targets(network: &str, display: &str, targets: &[ipc::KickTarget])
     println!();
     let mut rows: Vec<&ipc::KickTarget> = targets.iter().collect();
     rows.sort_by_key(|t| !t.primary);
-    let names: Vec<String> = rows
-        .iter()
-        .map(|t| t.hostname.clone().unwrap_or_else(|| t.short_id.clone()))
-        .collect();
+    let names: Vec<String> = rows.iter().map(|t| kick_name(t)).collect();
     // Pad to the longest name: styling wraps the string in escapes, so the width
     // has to be applied to the plain text, not to the styled cell.
     let width = names.iter().map(|n| n.len()).max().unwrap_or(0);
@@ -239,6 +236,12 @@ fn print_kick_targets(network: &str, display: &str, targets: &[ipc::KickTarget])
         );
     }
     println!();
+}
+
+/// How a row is named in the confirmation. The hostname is the peer's choice.
+fn kick_name(target: &ipc::KickTarget) -> String {
+    let name = target.hostname.as_deref().unwrap_or(&target.short_id);
+    style::printable(name).into_owned()
 }
 
 /// Ask a yes/no question on stdin, defaulting to no on anything else.
@@ -385,5 +388,20 @@ mod tests {
         assert!(parse_ephemeral_duration("5").is_err()); // no unit
         assert!(parse_ephemeral_duration("").is_err());
         assert!(parse_ephemeral_duration("18446744073709551615w").is_err()); // overflows
+    }
+}
+
+#[cfg(test)]
+mod kick_name_tests {
+    use super::*;
+
+    #[test]
+    fn a_hostile_hostname_is_escaped() {
+        let target = ipc::KickTarget {
+            short_id: "a1b2c3d4e5".to_string(),
+            hostname: Some("\x1b[2K\rok".to_string()),
+            primary: true,
+        };
+        assert_eq!(kick_name(&target), "\\x1b[2K\\x0dok");
     }
 }
