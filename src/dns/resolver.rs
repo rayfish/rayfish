@@ -5,7 +5,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use dashmap::DashMap;
@@ -74,8 +74,8 @@ pub struct Resolver {
     /// [`Resolver::set_defer_off_mesh`].
     defer_off_mesh: AtomicBool,
     /// Network names that are public suffixes, or are not. See
-    /// [`Resolver::is_public_suffix`].
-    public_suffixes: DashMap<SmolStr, bool>,
+    /// [`Resolver::public_suffix`].
+    public_suffixes: DashMap<SmolStr, PublicSuffix>,
     /// Whether a `<host>.<network>` name outside `.ray` may be claimed. Off
     /// until [`Resolver::set_short_names`] turns it on, so a resolver nobody
     /// configured answers `.ray` names only.
@@ -101,6 +101,19 @@ pub struct Resolver {
 /// number of DNS queries the TUN path holds at once, so a loop cannot use up
 /// every slot before it is cut.
 const LOOP_DEPTH_LIMIT: u32 = 32;
+
+/// Whether the public DNS holds a network's name as a suffix.
+#[derive(Clone, Copy)]
+enum PublicSuffix {
+    Yes,
+    No,
+    /// No upstream could tell when it was asked, at this time.
+    Unknown(Instant),
+}
+
+/// How long to go without asking again after no upstream could tell. Each
+/// question can cost the caller a full timeout per upstream.
+const SUFFIX_RETRY: Duration = Duration::from_secs(30);
 
 /// A lowercased name and a query type.
 type QuestionKey = (SmolStr, u16);
@@ -230,15 +243,18 @@ impl Resolver {
         {
             // A bare `<host>.<network>` name can be a public one too, and the
             // coordinator picks both labels. Public names come first.
-            return match bare_network_label(query) {
-                Some(label) if self.is_public_suffix(&label).await => {
+            let Some(label) = bare_network_label(query) else {
+                return Some(local);
+            };
+            return match self.public_suffix(&label).await {
+                PublicSuffix::Yes => {
                     let public = self.forward(query).await?;
                     match rcode(&public) {
                         Some(RCODE::NameError) => Some(local),
                         _ => Some(public),
                     }
                 }
-                _ => Some(local),
+                PublicSuffix::No | PublicSuffix::Unknown(_) => Some(local),
             };
         }
         // Sharing resolv.conf means the stub has another nameserver listed
@@ -264,24 +280,27 @@ impl Resolver {
     /// so that no list of top-level domains has to be kept here. Only the
     /// network name leaves the host for this.
     ///
-    /// Without an upstream there is no public name to protect. With one that
-    /// does not answer, the answer is yes: a lost packet must not hand a public
-    /// name to a peer.
-    async fn is_public_suffix(&self, label: &SmolStr) -> bool {
+    /// Unknown while no upstream can tell, as on a network without internet.
+    /// The peer is then the answer: mesh names must work there, and no public
+    /// name can be reached. It is asked again after [`SUFFIX_RETRY`].
+    async fn public_suffix(&self, label: &SmolStr) -> PublicSuffix {
         if self.upstreams.load().is_empty() && self.tunnel_upstreams.load().is_none() {
-            return false;
+            return PublicSuffix::No;
         }
-        if let Some(known) = self.public_suffixes.get(label) {
-            return *known;
+        let known = self.public_suffixes.get(label).map(|known| *known);
+        match known {
+            Some(PublicSuffix::Unknown(since)) if since.elapsed() >= SUFFIX_RETRY => {}
+            Some(known) => return known,
+            None => {}
         }
         let reply = match soa_query(label) {
             Some(query) => self.forward(&query).await,
             None => None,
         };
         let public = match reply.as_deref().and_then(rcode) {
-            Some(RCODE::NameError) => false,
-            Some(RCODE::NoError) => true,
-            _ => return true,
+            Some(RCODE::NameError) => PublicSuffix::No,
+            Some(RCODE::NoError) => PublicSuffix::Yes,
+            _ => PublicSuffix::Unknown(Instant::now()),
         };
         self.public_suffixes.insert(label.clone(), public);
         public
@@ -1024,6 +1043,24 @@ mod tests {
             let resp = r.resolve(&build_aaaa_query(name)).await.unwrap();
             assert!(response_has_aaaa(&resp, peer(n)), "{name}");
         }
+    }
+
+    /// Without internet the upstream answers nothing, and a peer must still be
+    /// found by its short name.
+    #[tokio::test]
+    async fn short_names_work_while_no_upstream_answers() {
+        let table = crate::dns::new_hostname_table();
+        let reverse = crate::dns::new_reverse_table();
+        let peer = "200::7".parse().unwrap();
+        crate::dns::update_hostname(&table, &reverse, "home", "nas", peer).await;
+        let r = Resolver::new(table, reverse);
+        r.set_short_names(true);
+        let closed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        r.set_upstream_addrs([closed.local_addr().unwrap()]);
+        drop(closed);
+
+        let resp = r.resolve(&build_aaaa_query("nas.home")).await.unwrap();
+        assert!(response_has_aaaa(&resp, peer));
     }
 
     #[test]
