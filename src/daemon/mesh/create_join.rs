@@ -1411,23 +1411,14 @@ impl NetworkRegistry {
             if *peer_id == self.transport.endpoint.id() {
                 continue;
             }
-            let conn = match transport::connect_to_peer_with_alpn(
+            if fetch_blob_from(
                 &self.transport.endpoint,
+                &self.transport.blob_store,
                 *peer_id,
-                iroh_blobs::protocol::ALPN,
+                blob_hash,
             )
             .await
-            {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
-            if self
-                .transport
-                .blob_store
-                .remote()
-                .fetch(conn, HashAndFormat::raw(blob_hash))
-                .await
-                .is_err()
+            .is_err()
             {
                 continue;
             }
@@ -1450,18 +1441,13 @@ impl NetworkRegistry {
         peer_id: EndpointId,
         blob_hash: iroh_blobs::Hash,
     ) -> Result<crate::membership::GroupBlob> {
-        let conn = transport::connect_to_peer_with_alpn(
+        fetch_blob_from(
             &self.transport.endpoint,
+            &self.transport.blob_store,
             peer_id,
-            iroh_blobs::protocol::ALPN,
+            blob_hash,
         )
         .await?;
-        self.transport
-            .blob_store
-            .remote()
-            .fetch(conn, HashAndFormat::raw(blob_hash))
-            .await
-            .map_err(|e| anyhow::anyhow!("blob fetch failed: {e}"))?;
         let bytes = self
             .transport
             .blob_store

@@ -143,6 +143,32 @@ pub(crate) fn network_peer_ids(peers: &PeerTable, network: &str) -> Vec<Endpoint
         .collect()
 }
 
+/// How long one peer has to serve a group blob, its connect included.
+const BLOB_SOURCE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Fetch `hash` from `peer` into the local store. Bounded, because a peer that
+/// accepts the request and never answers would otherwise keep its caller from
+/// the next source, and so from every later roster change.
+pub(crate) async fn fetch_blob_from(
+    endpoint: &Endpoint,
+    blob_store: &FsStore,
+    peer: EndpointId,
+    hash: iroh_blobs::Hash,
+) -> Result<()> {
+    tokio::time::timeout(BLOB_SOURCE_TIMEOUT, async {
+        let conn = transport::connect_to_peer_with_alpn(endpoint, peer, iroh_blobs::protocol::ALPN)
+            .await?;
+        blob_store
+            .remote()
+            .fetch(conn, HashAndFormat::raw(hash))
+            .await
+            .map_err(|e| anyhow::anyhow!("blob fetch failed: {e}"))?;
+        Ok(())
+    })
+    .await
+    .context("the peer did not serve the blob in time")?
+}
+
 /// Fetch the group blob for `signed` from any connected peer or seed, and verify
 /// its bytes against `signed`. Returns the verified blob, or `None` if no source
 /// could serve a blob matching the signed hash. The blob is content-addressed by
@@ -172,17 +198,13 @@ pub(crate) async fn fetch_verified_blob(
     peer_ids.sort();
     peer_ids.dedup();
     for pid in &peer_ids {
-        let Ok(conn) =
-            transport::connect_to_peer_with_alpn(endpoint, *pid, iroh_blobs::protocol::ALPN).await
-        else {
-            continue;
-        };
-        if blob_store
-            .remote()
-            .fetch(conn, HashAndFormat::raw(blob_hash))
-            .await
-            .is_err()
-        {
+        if let Err(error) = fetch_blob_from(endpoint, blob_store, *pid, blob_hash).await {
+            tracing::debug!(
+                network = %network_name,
+                peer = %pid.fmt_short(),
+                error = %format!("{error:#}"),
+                "reconverge: a peer did not serve the group blob"
+            );
             continue;
         }
         let Ok(bytes) = blob_store.blobs().get_bytes(blob_hash).await else {
@@ -1032,6 +1054,38 @@ mod reconverge_tests {
             &roster,
             &std::collections::BTreeSet::new()
         ));
+    }
+
+    /// Time is paused only once the connection is up: the peer accepts it and
+    /// then never answers the request.
+    #[tokio::test]
+    async fn a_silent_blob_source_is_given_up_on() {
+        let bind = || {
+            Endpoint::builder(iroh::endpoint::presets::Minimal)
+                .alpns(vec![iroh_blobs::protocol::ALPN.to_vec()])
+                .relay_mode(iroh::RelayMode::Disabled)
+        };
+        let silent = bind().bind().await.unwrap();
+        let lookup = iroh::address_lookup::memory::MemoryLookup::new();
+        lookup.add_endpoint_info(silent.addr());
+        let client = bind().address_lookup(lookup).bind().await.unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FsStore::load(tmp.path()).await.unwrap();
+        let peer = silent.id();
+        let held = tokio::spawn(async move {
+            let conn = silent.accept().await.unwrap().await.unwrap();
+            let request = conn.accept_bi().await.unwrap();
+            tokio::time::pause();
+            conn.closed().await;
+            drop(request);
+        });
+
+        let hash = iroh_blobs::Hash::new(b"never served");
+        let fetched = fetch_blob_from(&client, &store, peer, hash).await;
+
+        assert!(fetched.unwrap_err().to_string().contains("in time"));
+        held.abort();
+        client.close().await;
     }
 
     #[tokio::test]
