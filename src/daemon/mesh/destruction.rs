@@ -161,6 +161,7 @@ impl NetworkRegistry {
         let removal = config::delete_network(name);
         let pending_removal = config::remove_pending_join(&network.to_string());
         self.teardown_network_runtime(name).await;
+        self.drop_suggested_rules(name);
         drop(revoking);
         let publication = async {
             let client = &self.transport.pkarr;

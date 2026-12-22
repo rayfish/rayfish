@@ -1590,3 +1590,33 @@ mod revoke_tests {
         fx.finish().await;
     }
 }
+
+#[cfg(test)]
+mod leave_tests {
+    use super::*;
+    use crate::daemon::mesh::reconverge::apply_tests::{MemberFixture, NETWORK};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)]
+    async fn leaving_removes_the_suggested_rules_and_keeps_local_ones() {
+        let fx = MemberFixture::start().await;
+        let registry = fx.registry();
+        let local = firewall::FirewallRule {
+            network: Some(NETWORK.to_string()),
+            ..firewall::default_icmp_rule()
+        };
+        let suggested = firewall::FirewallRule {
+            origin: firewall::RuleOrigin::Network(NETWORK.to_string()),
+            ..local.clone()
+        };
+        registry.firewall.update(firewall::FirewallConfig {
+            rules: vec![local.clone(), suggested],
+            ..firewall::FirewallConfig::default()
+        });
+
+        assert!(registry.leave_network(NETWORK).await.is_ok());
+
+        assert_eq!(registry.firewall.get_config().rules, vec![local]);
+        fx.finish().await;
+    }
+}

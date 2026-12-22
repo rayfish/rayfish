@@ -873,6 +873,7 @@ impl NetworkRegistry {
             if let Err(error) = config::delete_network(name) {
                 return op_err(format!("could not remove network '{name}': {error}"));
             }
+            self.drop_suggested_rules(name);
         }
         match crate::identity::delete_device_cert() {
             Ok(()) => tracing::info!(left = networks.len(), "unpaired this device"),
@@ -1037,6 +1038,24 @@ impl NetworkRegistry {
         }
     }
 
+    /// Remove the rules installed from `name`'s suggestions, for a network that
+    /// is gone. Rules are keyed by the local name, so a later network with the
+    /// same name would get them without consent. The user's own rules stay.
+    pub(crate) fn drop_suggested_rules(&self, name: &str) {
+        let _ = self.firewall.try_edit(
+            |config| {
+                let before = config.rules.len();
+                config.replace_network_rules(name, Vec::new());
+                (config.rules.len() != before).then_some(()).ok_or(())
+            },
+            |config| {
+                if let Err(error) = firewall::save_firewall(config) {
+                    tracing::warn!(network = %name, %error, "failed to persist firewall config");
+                }
+            },
+        );
+    }
+
     async fn remove_network_locally(&self, name: &str) -> bool {
         // Stopped and deleted under [`Self::revocation_lock`]: a pairing that
         // lifts a revocation meanwhile would skip the network, yet share it with
@@ -1050,6 +1069,7 @@ impl NetworkRegistry {
                 false
             }
         };
+        self.drop_suggested_rules(name);
         was_active || removed_from_config
     }
 
