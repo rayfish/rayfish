@@ -214,7 +214,7 @@ impl PendingItem {
                 id: id.clone(),
             },
             (PendingKind::Connect { id }, true) => IpcMessage::ApproveConnection { id: id.clone() },
-            (PendingKind::Connect { id }, false) => IpcMessage::ConnectDeny { id: id.clone() },
+            (PendingKind::Connect { id }, false) => IpcMessage::ConnectReject { id: id.clone() },
             (PendingKind::File { id }, true) => IpcMessage::AcceptFile {
                 id: *id,
                 output: None,
@@ -480,7 +480,7 @@ mod tests {
             matches!(connection.command(true), IpcMessage::ApproveConnection { id } if id == "request-id")
         );
         assert!(
-            matches!(connection.command(false), IpcMessage::ConnectDeny { id } if id == "request-id")
+            matches!(connection.command(false), IpcMessage::ConnectReject { id } if id == "request-id")
         );
         let file = PendingItem {
             kind: PendingKind::File { id: 3 },

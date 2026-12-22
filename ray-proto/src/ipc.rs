@@ -509,6 +509,11 @@ pub enum IpcMessage {
     ConnectDeny {
         id: String,
     },
+    /// Drop a pending connect request without blocking the requester, for apps
+    /// that have no way to unblock. Mutation.
+    ConnectReject {
+        id: String,
+    },
     /// `ray mdns scan`: list rayfish nodes seen on the LAN over mDNS. A sighting
     /// is not a relationship, so this is an open read.
     /// Reply: [`IpcMessage::LanPeersList`].

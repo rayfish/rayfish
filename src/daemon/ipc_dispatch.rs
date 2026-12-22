@@ -869,6 +869,7 @@ impl Daemon {
             },
             IpcMessage::ApproveConnection { id } => reply(self.approve_connection(&id).await),
             IpcMessage::ConnectDeny { id } => reply(self.connect.deny_connection(&id).await),
+            IpcMessage::ConnectReject { id } => reply(self.connect.reject_connection(&id)),
             IpcMessage::Invitations => {
                 reply_with(self.connect.list_invitations().await, |invitations| {
                     IpcMessage::InvitationsResponse { invitations }
@@ -993,6 +994,9 @@ mod tests {
                 id: "example-id".into(),
             },
             IpcMessage::ConnectDeny {
+                id: "example-id".into(),
+            },
+            IpcMessage::ConnectReject {
                 id: "example-id".into(),
             },
             IpcMessage::InviteDeliver {
