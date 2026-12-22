@@ -44,6 +44,9 @@ const TERMINAL_TTL: Duration = Duration::from_secs(60);
 /// inside one [`TERMINAL_TTL`] otherwise keeps every one of them.
 const MAX_FINISHED: usize = 256;
 
+/// Longest failure reason kept, in bytes.
+const MAX_REASON_BYTES: usize = 512;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferState {
     /// Outgoing: the offer is delivered, the peer has not started pulling yet.
@@ -234,7 +237,10 @@ impl TransferRegistry {
     /// A receive gave up, with the reason shown next to the failure. Also a
     /// recipient's explicit refusal of an offer, which is terminal and cannot be
     /// revived by a pull.
-    pub(crate) fn fail_receive(&self, id: u64, reason: String) {
+    /// The reason can be the peer's text, so it is cut: every listed transfer
+    /// shares one IPC frame.
+    pub(crate) fn fail_receive(&self, id: u64, mut reason: String) {
+        reason.truncate(reason.floor_char_boundary(MAX_REASON_BYTES));
         self.with_entry(id, |e| {
             finish_entry(e, false);
             e.info.error = Some(reason);
@@ -459,6 +465,15 @@ mod tests {
             Some(Path::new("/path/to/work/file"))
         );
         assert!(!first.has_changed().unwrap());
+    }
+
+    #[test]
+    fn a_long_failure_reason_is_cut_between_characters() {
+        let registry = TransferRegistry::new();
+        let id = registry.register_receive("peer".into(), "file".into(), 100);
+        registry.fail_receive(id, format!("a{}", "\u{e9}".repeat(1000)));
+        let error = registry.list()[0].error.clone().unwrap();
+        assert_eq!(error.len(), MAX_REASON_BYTES - 1);
     }
 
     #[test]
