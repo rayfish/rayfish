@@ -1834,6 +1834,7 @@ impl NetworkRegistry {
     /// Resolve the peer of an SSH rule on `network`. Stricter than
     /// [`Self::resolve_peer_in_network`], which serves selectors an operator
     /// types: see [`MemberList::resolve_grant_peer`].
+    #[cfg(any(test, feature = "desktop"))]
     pub(crate) fn resolve_grant_peer(&self, network: &str, selector: &str) -> Option<EndpointId> {
         let selector = peer_selector_for_network(network, selector)?;
         let alias = config::load_network(network)
