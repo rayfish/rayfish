@@ -327,6 +327,16 @@ fn make_room(queue: &mut Vec<PendingFile>, store: &FsStore) {
     }
 }
 
+/// What a cancel adds to its reply when an attempt to offer the file is
+/// running.
+fn in_flight_note(entry: &OutboxEntry) -> &'static str {
+    if entry.offering {
+        "; the offer in flight may already have reached the peer"
+    } else {
+        ""
+    }
+}
+
 fn outbox_path() -> Option<PathBuf> {
     config::config_dir().ok().map(|d| d.join("outbox.json"))
 }
@@ -410,6 +420,10 @@ pub(crate) struct OutboxEntry {
     transfer_id: u64,
     #[serde(skip)]
     pub(crate) id: u64,
+    /// A delivery attempt is running, so the peer may get the offer even if
+    /// it is canceled now.
+    #[serde(skip)]
+    offering: bool,
     pub(crate) peer: EndpointId,
     pub(crate) filename: String,
     pub(crate) size: u64,
@@ -1326,6 +1340,7 @@ impl FileService {
             blob_tag: Some(blob_tag.clone()),
             transfer_id,
             id: self.file_id_counter.fetch_add(1, Ordering::Relaxed),
+            offering: false,
             peer: peer_id,
             filename: filename.clone(),
             size,
@@ -1514,7 +1529,14 @@ impl FileService {
                 tracing::warn!(%error, "could not save file offer before delivery");
                 break;
             }
-            match self.deliver_offer(&entry).await {
+            // The pass works on a copy, and the send may have been canceled
+            // since it was taken.
+            if !self.set_offering(entry.offer_id, true) {
+                continue;
+            }
+            let delivery = self.deliver_offer(&entry).await;
+            self.set_offering(entry.offer_id, false);
+            match delivery {
                 Ok(control::FileReply::Received) => {
                     if let Some(queued) = self
                         .outbox
@@ -1590,6 +1612,13 @@ impl FileService {
                 }
             }
         }
+    }
+
+    /// Mark the queued send `offer_id`. `false` when it is no longer queued.
+    fn set_offering(&self, offer_id: control::FileOfferId, offering: bool) -> bool {
+        let mut outbox = self.outbox.lock().unwrap();
+        let queued = outbox.iter_mut().find(|entry| entry.offer_id == offer_id);
+        queued.map(|entry| entry.offering = offering).is_some()
     }
 
     /// One bounded delivery attempt: dial `FILES_ALPN`, send the offer, wait
@@ -1680,9 +1709,10 @@ impl FileService {
                 self.save_outbox();
                 self.reclaim_send(&entry);
                 Ok(Done(format!(
-                    "canceled queued send of {} to {}",
+                    "canceled queued send of {} to {}{}",
                     entry.filename,
-                    entry.peer.fmt_short()
+                    entry.peer.fmt_short(),
+                    in_flight_note(&entry)
                 )))
             }
             None => op_err(format!("no queued send with id {id}")),
@@ -1712,12 +1742,14 @@ impl FileService {
                         .map(|index| outbox.remove(index))
                 };
                 self.save_outbox();
+                let mut note = "";
                 if let Some(entry) = removed {
+                    note = in_flight_note(&entry);
                     self.reclaim_send(&entry);
                 } else {
                     self.reclaim_send_if_unused(hash, peer);
                 }
-                Ok(Done(format!("canceled file transfer {id}")))
+                Ok(Done(format!("canceled file transfer {id}{note}")))
             }
             None => op_err(format!("no active transfer with id {id}")),
         }
@@ -2165,6 +2197,7 @@ mod tests {
             id: u64::from(seed),
             offer_id: control::FileOfferId([seed; 32]),
             delivered: false,
+            offering: false,
             blob_tag: None,
             transfer_id: service
                 .transfers
@@ -2296,6 +2329,56 @@ mod tests {
         );
         assert_eq!(receiver.pending_files.lock().unwrap().len(), 2);
         assert!(sender.flushing.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_send_canceled_during_a_flush_is_not_offered() {
+        let tmp = tempfile::tempdir().unwrap();
+        config::set_thread_config_dir(tmp.path().join("config"));
+        let lookup = iroh::address_lookup::memory::MemoryLookup::new();
+        let sender_endpoint = file_endpoint(lookup.clone()).await;
+        let receiver_endpoint = file_endpoint(lookup.clone()).await;
+        lookup.add_endpoint_info(sender_endpoint.addr());
+        lookup.add_endpoint_info(receiver_endpoint.addr());
+        let sender = file_service(sender_endpoint, &tmp.path().join("sender")).await;
+        let receiver = file_service(receiver_endpoint.clone(), &tmp.path().join("receiver")).await;
+        let peer = receiver_endpoint.id();
+        for seed in [1, 2] {
+            let entry = outgoing(&sender, peer, seed);
+            sender.outbox.lock().unwrap().push(entry);
+        }
+
+        let (conn_tx, conn_rx) = tokio::sync::oneshot::channel();
+        let accept_rest = {
+            let receiver = Arc::clone(&receiver);
+            let receiver_endpoint = receiver_endpoint.clone();
+            tokio::spawn(async move {
+                let first = receiver_endpoint.accept().await.unwrap().await.unwrap();
+                conn_tx.send(first).unwrap();
+                while let Some(incoming) = receiver_endpoint.accept().await {
+                    if let Ok(conn) = incoming.await {
+                        receiver.accept_file_offer(conn).await;
+                    }
+                }
+            })
+        };
+        let ((), ()) = tokio::join!(Arc::clone(&sender).flush_outbox_for(peer), async {
+            let conn = conn_rx.await.unwrap();
+            // The second offer has not left yet, the first is on its way.
+            let Ok(Done(message)) = sender.cancel_send(2) else {
+                panic!("the waiting send is cancelable");
+            };
+            assert!(!message.contains("may already"), "{message}");
+            let Ok(Done(message)) = sender.cancel_send(1) else {
+                panic!("the send in flight is cancelable");
+            };
+            assert!(message.contains("may already"), "{message}");
+            receiver.accept_file_offer(conn).await;
+        });
+        accept_rest.abort();
+
+        assert!(sender.outbox.lock().unwrap().is_empty());
+        assert_eq!(receiver.pending_files.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -3061,6 +3144,7 @@ mod tests {
         let entry = OutboxEntry {
             offer_id: control::FileOfferId([3; 32]),
             delivered: false,
+            offering: false,
             blob_tag: None,
             transfer_id: 0,
             id: 3,
