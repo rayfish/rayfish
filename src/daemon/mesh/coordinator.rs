@@ -131,12 +131,17 @@ impl NetworkRegistry {
         // Reconnect runs on every node, on-demand included: a transient drop is a
         // real link failure, not an idle teardown (which is handled above and never
         // reconnects), so we heal it and let the idle timer close it again if quiet.
-        let member_id = self.device_user_map.resolve(&ev.endpoint_id);
         let now = crate::membership::now_secs();
         for net in &nets {
             if let Some(h) = self.networks.get(net.as_str())
                 && h.role.is_coordinator()
-                && let Some(m) = h.state.write().unwrap().group.members.get_mut(&member_id)
+                && let Some(m) = h
+                    .state
+                    .write()
+                    .unwrap()
+                    .group
+                    .members
+                    .get_mut(&ev.endpoint_id)
             {
                 m.last_seen = Some(now);
             }
@@ -213,7 +218,9 @@ impl NetworkRegistry {
             }
             (Arc::clone(&h.state), h.network_key, h.dht_notify.clone())
         };
-        let member_id = self.device_user_map.resolve(&ev.endpoint_id);
+        // Roster entries are keyed by device. Resolving to the user identity
+        // would remove the primary when a paired device leaves.
+        let member_id = ev.endpoint_id;
         let snapshot_commit = Arc::clone(&state.read().unwrap().snapshot_commit);
         let commit_guard = snapshot_commit.lock().await;
         state.write().unwrap().group.members.remove(&member_id);
@@ -250,7 +257,6 @@ impl NetworkRegistry {
             }
             (Arc::clone(&h.state), h.network_key, h.dht_notify.clone())
         };
-        let member_id = self.device_user_map.resolve(&peer_id);
         let snapshot_commit = Arc::clone(&state.read().unwrap().snapshot_commit);
         let commit_guard = snapshot_commit.lock().await;
         // Nothing to prune means nothing to announce. The tail of this function
@@ -265,10 +271,10 @@ impl NetworkRegistry {
             .unwrap()
             .group
             .members
-            .remove(&member_id)
+            .remove(&peer_id)
             .is_none()
         {
-            tracing::debug!(peer = %member_id.fmt_short(), network, "leave from a peer the roster does not list; ignoring");
+            tracing::debug!(peer = %peer_id.fmt_short(), network, "leave from a peer the roster does not list; ignoring");
             return;
         }
         commit_current_snapshot(&state, &self.transport.blob_store, &dht_notify).await;
@@ -277,7 +283,7 @@ impl NetworkRegistry {
             self.dns.remove_by_ip(network, ip).await;
         }
         broadcast_member_sync(self, net_pubkey, network, None).await;
-        tracing::info!(peer = %member_id.fmt_short(), network, "pruned member after in-band leave");
+        tracing::info!(peer = %peer_id.fmt_short(), network, "pruned member after in-band leave");
     }
 
     /// Nullify a paired secondary device (see [`Self::revoke_device_locked`])

@@ -1702,3 +1702,6 @@ mod headless_tests;
 
 #[cfg(test)]
 mod announce_order_tests;
+
+#[cfg(test)]
+mod member_removal_tests;

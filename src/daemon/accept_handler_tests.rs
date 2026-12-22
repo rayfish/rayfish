@@ -1303,7 +1303,7 @@ async fn loopback_endpoint(lookup: iroh::address_lookup::memory::MemoryLookup) -
     .await
 }
 
-async fn loopback_endpoint_on(
+pub(crate) async fn loopback_endpoint_on(
     lookup: iroh::address_lookup::memory::MemoryLookup,
     alpns: Vec<Vec<u8>>,
 ) -> Endpoint {
