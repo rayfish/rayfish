@@ -22,6 +22,8 @@ const GUI_MONO: &[u8] = include_bytes!("../../macos/Rayfish/Fonts/IBMPlexMono-Re
 const GUI_LOGO_FONT: &[u8] = include_bytes!("../../macos/Rayfish/Fonts/PressStart2P-Regular.ttf");
 const MAX_BODY: usize = 64 * 1024;
 const MAX_OUTPUT: usize = 256 * 1024;
+/// Truncated JSON does not parse, so the dashboard gets a much higher limit.
+const MAX_JSON_OUTPUT: usize = 8 * 1024 * 1024;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Deserialize)]
@@ -223,14 +225,30 @@ fn handle_client(
                     r#"{"error":"bad token"}"#,
                 );
             }
-            let run: RunRequest = serde_json::from_slice(&req.body).context("invalid JSON body")?;
-            let args = prepare_ray_args(run.args, run.json)?;
-            let response = run_ray_command(exe, args)?;
+            let (status, response) = match run_request(exe, &req.body) {
+                Ok(response) => (200, response),
+                Err(err) => (
+                    400,
+                    RunResponse {
+                        command: Vec::new(),
+                        status: 1,
+                        success: false,
+                        stdout: String::new(),
+                        stderr: format!("{err:#}"),
+                        timed_out: false,
+                    },
+                ),
+            };
             let body = serde_json::to_string(&response)?;
-            respond_text(&mut stream, 200, "application/json", &body)
+            respond_text(&mut stream, status, "application/json", &body)
         }
         _ => respond_text(&mut stream, 404, "text/plain; charset=utf-8", "not found"),
     }
+}
+
+fn run_request(exe: &std::path::Path, body: &[u8]) -> Result<RunResponse> {
+    let run: RunRequest = serde_json::from_slice(body).context("invalid JSON body")?;
+    run_ray_command(exe, prepare_ray_args(run.args, run.json)?)
 }
 
 fn gui_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
@@ -286,12 +304,16 @@ fn run_ray_command(exe: &std::path::Path, args: Vec<String>) -> Result<RunRespon
         .status
         .code()
         .unwrap_or(if timed_out { 124 } else { 1 });
+    let limit = match args.iter().any(|arg| arg == "--json") {
+        true => MAX_JSON_OUTPUT,
+        false => MAX_OUTPUT,
+    };
     Ok(RunResponse {
         command: args,
         status,
         success: output.status.success() && !timed_out,
-        stdout: clamp_output(String::from_utf8_lossy(&output.stdout).into_owned()),
-        stderr: clamp_output(String::from_utf8_lossy(&output.stderr).into_owned()),
+        stdout: clamp_output(String::from_utf8_lossy(&output.stdout).into_owned(), limit),
+        stderr: clamp_output(String::from_utf8_lossy(&output.stderr).into_owned(), limit),
         timed_out,
     })
 }
@@ -374,9 +396,13 @@ fn inherit_instance(mut args: Vec<String>, rootless: bool) -> Vec<String> {
     args
 }
 
-fn clamp_output(mut text: String) -> String {
-    if text.len() > MAX_OUTPUT {
-        text.truncate(MAX_OUTPUT);
+fn clamp_output(mut text: String, limit: usize) -> String {
+    if text.len() > limit {
+        let mut end = limit;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
         text.push_str("\n... output truncated ...\n");
     }
     text
@@ -484,6 +510,7 @@ fn respond_bytes(
 ) -> Result<()> {
     let reason = match status {
         200 => "OK",
+        400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
         _ => "Error",
@@ -598,6 +625,36 @@ mod tests {
         command.args(["-c", "test \"$(readlink /proc/self/fd/0)\" = /dev/null"]);
         let output = run_with_timeout(command, Duration::from_secs(30)).unwrap();
         assert!(output.status.success());
+    }
+
+    #[test]
+    fn output_is_cut_between_characters() {
+        let text = format!("{}é", "a".repeat(MAX_OUTPUT - 1));
+        let cut = clamp_output(text, MAX_OUTPUT);
+        assert!(cut.starts_with("aaa") && cut.ends_with("... output truncated ...\n"));
+    }
+
+    #[test]
+    fn a_refused_command_is_answered_with_a_json_error() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let body = r#"{"args":["daemon"]}"#;
+        write!(
+            client,
+            "POST /run HTTP/1.1\r\nx-rayfish-token: t\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let (server, _) = listener.accept().unwrap();
+        // The request line is what matters; an error here closes the socket.
+        let _ = handle_client(server, "t", std::path::Path::new("ray"), None);
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 400"), "{reply:?}");
+        let (_, body) = reply.split_once("\r\n\r\n").unwrap();
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["success"], false);
+        assert!(body["stderr"].as_str().unwrap().contains("daemon"));
     }
 
     #[test]
