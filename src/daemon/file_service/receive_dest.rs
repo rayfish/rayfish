@@ -265,23 +265,27 @@ fn make_dir_at(parent: &OwnedFd, name: &OsStr, owner: Option<(u32, u32)>) -> io:
         }
         return Err(e);
     }
-    if let Some((uid, gid)) = owner {
-        // SAFETY: as above; `AT_SYMLINK_NOFOLLOW` keeps the call on the entry
-        // itself should it have been swapped for a link since `mkdirat`.
-        let rc = unsafe {
-            libc::fchownat(
-                parent.as_raw_fd(),
-                c.as_ptr(),
-                uid,
-                gid,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        };
-        if rc != 0 {
-            tracing::debug!("chown {name:?}: {}", io::Error::last_os_error());
-        }
+    if let Some(owner) = owner {
+        hand_over(parent, name, owner);
     }
     Ok(())
+}
+
+/// Give the directory just made at `name` to `owner`. The user may have put
+/// another entry at the name since, so the change goes through a descriptor
+/// that only a directory, not a link to one, can give.
+fn hand_over(parent: &OwnedFd, name: &OsStr, (uid, gid): (u32, u32)) {
+    let dir = match open_dir_at(Some(parent), name, true) {
+        Ok(dir) => dir,
+        Err(e) => {
+            tracing::debug!("open {name:?} to change its owner: {e}");
+            return;
+        }
+    };
+    // SAFETY: `dir` is an open descriptor for the duration of the call.
+    if unsafe { libc::fchown(dir.as_raw_fd(), uid, gid) } != 0 {
+        tracing::debug!("chown {name:?}: {}", io::Error::last_os_error());
+    }
 }
 
 /// Open a directory, relative to `parent` when given. `no_follow` refuses a
@@ -865,5 +869,35 @@ mod tests {
             assert_eq!(std::fs::read(tmp.path().join(&to)).unwrap(), b"new");
             assert!(!tmp.path().join(&from).exists());
         }
+    }
+
+    /// Between `mkdirat` and the ownership change, the user can put another
+    /// entry at the name. Only a directory may change owner. A group of our
+    /// own stands in for a second user, which would need root.
+    #[test]
+    fn a_file_swapped_in_for_a_new_directory_keeps_its_owner() {
+        let mut groups = [0; 256];
+        // SAFETY: `groups` is writable for the count given.
+        let count = unsafe { libc::getgroups(256, groups.as_mut_ptr()) };
+        let (uid, gid) = me();
+        let Some(&other) = groups[..count.max(0) as usize]
+            .iter()
+            .find(|&&group| group != gid)
+        else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("swapped");
+        std::fs::write(&file, b"x").unwrap();
+        let before = std::fs::metadata(&file).unwrap().gid();
+        let parent = open_dir_at(None, tmp.path().as_os_str(), true).unwrap();
+
+        hand_over(&parent, OsStr::new("swapped"), (uid, other));
+        assert_eq!(std::fs::metadata(&file).unwrap().gid(), before);
+
+        std::fs::create_dir(tmp.path().join("made")).unwrap();
+        hand_over(&parent, OsStr::new("made"), (uid, other));
+        let made = std::fs::metadata(tmp.path().join("made")).unwrap();
+        assert_eq!(made.gid(), other);
     }
 }
