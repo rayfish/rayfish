@@ -227,7 +227,7 @@ object OfferNotifier {
             )
         context.getSystemService(NotificationManager::class.java)
             .notify(notifId(f.id), builder.build())
-        Log.i("RayfishFiles", "offer ${f.id} from ${f.from} (${f.filename}) notified")
+        Log.i("RayfishFiles", "offer ${f.id} notified")
     }
 
     /** One notification action, routed to [ReceiveService].

@@ -200,7 +200,7 @@ internal fun stageUriForSend(context: Context, uri: Uri): File? {
         }
         if (dest.exists()) dest else { dir.deleteRecursively(); null }
     } catch (t: Throwable) {
-        Log.e("RayfishFiles", "failed to stage $uri for send", t)
+        Log.e("RayfishFiles", "failed to stage a file for send: ${t.javaClass.simpleName}")
         dir.deleteRecursively()
         null
     }
@@ -288,7 +288,7 @@ object FileAutoAccept {
                     if (reached) stage.delete()
                     DownloadsOutcome.record(key, reached)
                     attempts.remove(f.id)
-                    Log.i("RayfishFiles", "auto-accepted own-device file ${f.filename}")
+                    Log.i("RayfishFiles", "auto-accepted own-device offer ${f.id}")
                 } catch (t: Throwable) {
                     // The accept itself failed: no Downloads outcome is ever coming
                     // for this key, so stop treating it as pending immediately
@@ -302,14 +302,14 @@ object FileAutoAccept {
                         // Let a later poll retry this id.
                         handled.remove(f.id)
                         FileStatusMonitor.request(4_000)
-                        Log.w("RayfishFiles", "auto-accept failed for ${f.filename}, will retry ($tries/$MAX_ATTEMPTS)", t)
+                        Log.w("RayfishFiles", "auto-accept failed for offer ${f.id}, will retry ($tries/$MAX_ATTEMPTS): ${t.javaClass.simpleName}")
                     } else {
                         // Give up: id stays in `handled` so no poller respawns it
                         // again, and is recorded in `gaveUp` so the offer can still
                         // be saved manually instead of vanishing for good.
                         gaveUp.add(f.id)
                         FileStatusMonitor.request()
-                        Log.w("RayfishFiles", "auto-accept giving up on ${f.filename} after $tries attempts", t)
+                        Log.w("RayfishFiles", "auto-accept giving up on offer ${f.id} after $tries attempts: ${t.javaClass.simpleName}")
                     }
                 }
             }

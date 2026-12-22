@@ -105,7 +105,7 @@ class ReceiveService : Service() {
             try {
                 if (accepting) accept(offerId, filename, peer, size, mime) else reject(offerId, filename)
             } catch (t: Throwable) {
-                Log.e(TAG, "receive action $action for $filename failed", t)
+                Log.e(TAG, "receive action $action for offer $offerId failed: ${t.javaClass.simpleName}")
                 if (accepting) OfferNotifier.markFailed(applicationContext, offerId)
                 else OfferNotifier.clearActedOn(offerId)
             } finally {
@@ -165,12 +165,12 @@ class ReceiveService : Service() {
         // Empty once the file moved; otherwise the file stays in it.
         if (reached) stage.delete()
         DownloadsOutcome.record(key, reached)
-        Log.i(TAG, "saved $filename from $peer (downloads=$reached)")
+        Log.i(TAG, "saved offer $id (downloads=$reached)")
     }
 
     private fun reject(id: ULong, filename: String) {
         NodeHolder.get(applicationContext).rejectFileOffer(id)
-        Log.i(TAG, "rejected offer for $filename")
+        Log.i(TAG, "rejected offer $id")
     }
 
     /** Called on Android 15+ when the dataSync time limit runs out while this

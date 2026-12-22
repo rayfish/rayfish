@@ -354,7 +354,7 @@ object TransferNotifier {
         // so a retry reports the same result and stale progress can be cleared.
         if (!t.outgoing) DownloadsOutcome.consume(TransferKey(t.peer, t.filename, t.size))
         postedProgress.remove(t.id)
-        Log.i("RayfishTransfers", "transfer ${t.id} ${t.state} (${t.filename})")
+        Log.i("RayfishTransfers", "transfer ${t.id} ${t.state}")
     }
 
     /** Called on every post, but only does binder work when the label it would

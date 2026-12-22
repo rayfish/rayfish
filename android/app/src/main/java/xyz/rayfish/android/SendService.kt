@@ -85,7 +85,7 @@ class SendService : Service() {
             try {
                 runBatch(peerId, peerName, uris)
             } catch (t: Throwable) {
-                Log.e(TAG, "send batch to $peerName failed", t)
+                Log.e(TAG, "send batch failed: ${t.javaClass.simpleName}")
                 runCatching { notifyFailure(peerName, uris.size) }
             } finally {
                 finishBatch()
@@ -183,7 +183,7 @@ class SendService : Service() {
                     offered++
                 } catch (t: Throwable) {
                     failed++
-                    Log.w(TAG, "send failed for ${file.name}", t)
+                    Log.w(TAG, "send failed: ${t.javaClass.simpleName}")
                 } finally {
                     // Bytes are in the blob store now; the staging copy is no
                     // longer needed. Remove the file and its per-item dir.
