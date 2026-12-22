@@ -557,7 +557,7 @@ impl SshHandler {
         let peer = self.user;
         let (resize_tx, resize_rx) = mpsc::unbounded_channel();
         state.resize_tx = Some(resize_tx);
-        let child = ChildProc::new(pty.is_some());
+        let child = ChildProc::default();
         state.child = Some(child.clone());
         let finished = state.finished.clone();
 

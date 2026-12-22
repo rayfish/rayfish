@@ -62,38 +62,26 @@ pub(super) struct PtyReq {
 /// published by the session task once it has spawned, so a `signal` request
 /// that arrives first finds 0 and is dropped rather than hitting some unrelated
 /// process.
-#[derive(Clone)]
+///
+/// Every session child leads its own session (`pty_process` does that for a
+/// PTY, [`run_pipe_session`] for pipes), so its pid is also its process group
+/// and the signal goes to the whole job, like a terminal's ^C.
+#[derive(Clone, Default)]
 pub(super) struct ChildProc {
     pid: Arc<AtomicU32>,
-    /// A PTY child is a session leader, so its pid is also its process group
-    /// and the signal goes to the whole foreground job, like a terminal's
-    /// ^C. A pipe child shares this daemon's group: signal the process alone.
-    process_group: bool,
 }
 
 impl ChildProc {
-    pub(super) fn new(process_group: bool) -> Self {
-        Self {
-            pid: Arc::new(AtomicU32::new(0)),
-            process_group,
-        }
-    }
-
-    /// Send `sig` to the child, or do nothing if it has not started (or has
-    /// already been reaped, in which case the pid is cleared).
+    /// Send `sig` to the child's process group, or do nothing if it has not
+    /// started (or has already been reaped, in which case the pid is cleared).
     pub(super) fn signal(&self, sig: i32) {
         let pid = self.pid.load(Ordering::Relaxed);
         if pid == 0 {
             return;
         }
-        let target = if self.process_group {
-            -(pid as i32)
-        } else {
-            pid as i32
-        };
-        // SAFETY: a plain kill(2); an already-exited pid fails with ESRCH.
+        // SAFETY: a plain kill(2); an already-exited group fails with ESRCH.
         unsafe {
-            libc::kill(target, sig);
+            libc::kill(-(pid as i32), sig);
         }
     }
 }
@@ -329,6 +317,17 @@ pub(super) async fn run_pipe_session(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // The shell must not share the daemon's process group, or `kill 0` in a
+    // command signals the daemon and every other session.
+    // SAFETY: one setsid call, async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     // SAFETY: one setrlimit call, async-signal-safe.
     #[cfg(target_os = "linux")]
     unsafe {

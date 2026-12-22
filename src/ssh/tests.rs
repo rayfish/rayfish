@@ -1111,6 +1111,18 @@ async fn root_forwards_use_the_login_accounts_permissions() {
     );
 }
 
+/// A command without a PTY leads its own process group, so `kill 0` in it
+/// cannot reach the daemon or another session.
+#[tokio::test]
+async fn a_pipe_session_has_its_own_process_group() {
+    let handle = connect_to_test_server().await;
+    let (output, status) = run(&handle, "ps -o pgid= -p $$").await;
+    assert_eq!(status, Some(0));
+    let group: libc::pid_t = output.trim().parse().expect("a process group id");
+    // SAFETY: getpgrp takes no arguments and cannot fail.
+    assert_ne!(group, unsafe { libc::getpgrp() });
+}
+
 #[tokio::test]
 async fn session_env_takes_locale_and_drops_the_rest() {
     // `SendEnv`/`SetEnv` may describe the client's locale, not steer the
