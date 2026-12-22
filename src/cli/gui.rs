@@ -101,11 +101,11 @@ impl LaunchFile {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        write!(
+        writeln!(
             options.open(&path)?,
             "<!doctype html><meta charset=\"utf-8\"><title>rayfish</title>\
              <meta http-equiv=\"refresh\" content=\"0;url={url}\">\
-             <a href=\"{url}\">Open the rayfish GUI</a>\n"
+             <a href=\"{url}\">Open the rayfish GUI</a>"
         )?;
         Ok(Self {
             dir: Mutex::new(Some(dir)),
