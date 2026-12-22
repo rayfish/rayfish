@@ -25,30 +25,20 @@ const GROUP_POLL_INTERVAL: Duration =
         60
     });
 
-/// Materialize this node's suggested firewall rules for `network` from the
-/// verified blob state, then either install them (replacing the prior
-/// `Network(net)` set, leaving `Local` rules untouched) when the node opted into
-/// `--auto-accept-firewall`, or queue them for manual `ray firewall accept`.
-/// Manual consent still applies what only narrows access (see
-/// [`firewall::FirewallConfig::retire_suggestions`]). A
-/// node with no assigned hostname is a no-op. Peer hostnames are resolved against
-/// the blob's member list, so a rule for a not-yet-joined peer appears once it
-/// joins and the roster updates.
-pub(crate) fn apply_suggested_firewall(
-    firewall: &SharedFirewall,
+/// The rules `network` suggests for this node now, with the roster they were
+/// resolved against. `None` while this node has no assigned hostname.
+pub(crate) fn suggested_rules(
     my_identity: EndpointId,
     network_name: &str,
     state: &std::sync::RwLock<NetworkState>,
-) {
+) -> Option<(Vec<firewall::FirewallRule>, MemberList)> {
     let (suggestions, members): (SuggestedFirewall, MemberList) = {
         let s = state.read().unwrap();
         (s.group.suggested_firewall.clone(), s.roster())
     };
     // Derive my hostname from the member roster (the authoritative source) rather
     // than the join-time claim.
-    let Some(my_hostname) = members.get(&my_identity).and_then(|m| m.hostname.clone()) else {
-        return;
-    };
+    let my_hostname = members.get(&my_identity).and_then(|m| m.hostname.clone())?;
     let map: HashMap<&str, EndpointId> = members
         .iter()
         .filter_map(|m| m.hostname.as_deref().map(|h| (h, m.identity)))
@@ -70,6 +60,27 @@ pub(crate) fn apply_suggested_firewall(
         &resolve,
         &resolve_excluded,
     );
+    Some((rules, members))
+}
+
+/// Materialize this node's suggested firewall rules for `network` from the
+/// verified blob state, then either install them (replacing the prior
+/// `Network(net)` set, leaving `Local` rules untouched) when the node opted into
+/// `--auto-accept-firewall`, or queue them for manual `ray firewall accept`.
+/// Manual consent still applies what only narrows access (see
+/// [`firewall::FirewallConfig::retire_suggestions`]). A
+/// node with no assigned hostname is a no-op. Peer hostnames are resolved against
+/// the blob's member list, so a rule for a not-yet-joined peer appears once it
+/// joins and the roster updates.
+pub(crate) fn apply_suggested_firewall(
+    firewall: &SharedFirewall,
+    my_identity: EndpointId,
+    network_name: &str,
+    state: &std::sync::RwLock<NetworkState>,
+) {
+    let Some((rules, members)) = suggested_rules(my_identity, network_name, state) else {
+        return;
+    };
 
     // Auto-install only if this node opted into `--auto-accept-firewall` for the
     // network; otherwise queue the materialized rules for `ray firewall accept`.

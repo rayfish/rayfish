@@ -367,18 +367,32 @@ impl NetworkRegistry {
             }
             s.pending_suggestions = remaining;
         }
+        let current = self.suggested_now(network, &h.state);
 
         let n_accept = accepted_rules.len();
         let n_deny = deny.len();
         if !accepted_rules.is_empty() {
             // Read and replace in one edit, so a concurrent one is not lost.
-            self.edit_firewall(|c| c.merge_network_rules(network, accepted_rules));
+            self.edit_firewall(|c| c.merge_network_rules(network, accepted_rules, &current));
         }
         IpcMessage::Ok {
             message: format!(
                 "accepted {n_accept}, denied {n_deny} suggested rules for '{network}'"
             ),
         }
+    }
+
+    /// What `network` suggests for this node now. Without a hostname that cannot
+    /// be told, so the installed rules count as still suggested and none is lost.
+    fn suggested_now(
+        &self,
+        network: &str,
+        state: &SharedNetworkState,
+    ) -> Vec<firewall::FirewallRule> {
+        suggested_rules(self.transport.endpoint.id(), network, state).map_or_else(
+            || self.firewall.get_config().rules.clone(),
+            |(rules, _)| rules,
+        )
     }
 
     /// Accept the queued suggested rules for a network: add them to the installed
@@ -388,12 +402,13 @@ impl NetworkRegistry {
             return op_err(format!("network '{network}' not found"));
         };
         let rules = std::mem::take(&mut h.state.write().unwrap().pending_suggestions);
+        let current = self.suggested_now(network, &h.state);
         drop(h);
         if rules.is_empty() {
             return op_err(format!("no pending suggested rules for '{network}'"));
         }
         let count = rules.len();
-        self.edit_firewall(|c| c.merge_network_rules(network, rules));
+        self.edit_firewall(|c| c.merge_network_rules(network, rules, &current));
         Ok(Done(format!(
             "accepted {count} suggested rules from '{network}'"
         )))

@@ -223,21 +223,6 @@ pub fn same_selector(a: &FirewallRule, b: &FirewallRule) -> bool {
         && a.network == b.network
 }
 
-/// Collapse rules that share a selector, keeping the *last* occurrence of each
-/// (newest wins) while preserving relative order. Used when merging freshly
-/// accepted suggestions into a network's installed set so re-accepting an
-/// already-installed selector replaces it rather than stacking a duplicate.
-pub fn dedup_by_selector(rules: Vec<FirewallRule>) -> Vec<FirewallRule> {
-    let mut deduped: Vec<FirewallRule> = Vec::with_capacity(rules.len());
-    for rule in rules.into_iter().rev() {
-        if !deduped.iter().any(|r| same_selector(r, &rule)) {
-            deduped.push(rule);
-        }
-    }
-    deduped.reverse();
-    deduped
-}
-
 /// Where a suggested rule goes among the rules of its network. The first match
 /// wins, so the more specific rule goes first: one that names a peer, then one
 /// for all peers except some, then one for any peer. At the same level the rule
@@ -388,17 +373,44 @@ impl FirewallConfig {
 
     /// Add rules accepted from network `net`'s suggestions to the ones already
     /// installed from it. The queue holds only the rules that are not installed,
-    /// so to replace the set would drop earlier accepts, denies included. A rule
-    /// with the same selector replaces the old one.
-    pub fn merge_network_rules(&mut self, net: &str, accepted: Vec<FirewallRule>) {
+    /// so to replace the set would drop earlier accepts, denies included.
+    ///
+    /// An accepted rule replaces an installed one for the same traffic, which
+    /// covers a suggestion whose action changed. The installed one stays if
+    /// `current`, what the network suggests now, still has it: a network can
+    /// suggest both an allow and a deny for the same traffic, and the deny wins
+    /// by [`suggestion_rank`].
+    pub fn merge_network_rules(
+        &mut self,
+        net: &str,
+        accepted: Vec<FirewallRule>,
+        current: &[FirewallRule],
+    ) {
+        let suggested = |rule: &FirewallRule| {
+            current
+                .iter()
+                .any(|c| c.action == rule.action && same_selector(c, rule))
+        };
         let mut rules: Vec<FirewallRule> = self
             .rules
             .iter()
             .filter(|r| matches!(&r.origin, RuleOrigin::Network(n) if n == net))
+            .filter(|r| {
+                !accepted
+                    .iter()
+                    .any(|a| same_selector(a, r) && (a.action == r.action || !suggested(r)))
+            })
             .cloned()
             .collect();
-        rules.extend(accepted);
-        self.replace_network_rules(net, dedup_by_selector(rules));
+        for rule in accepted {
+            if !rules
+                .iter()
+                .any(|r| r.action == rule.action && same_selector(r, &rule))
+            {
+                rules.push(rule);
+            }
+        }
+        self.replace_network_rules(net, rules);
     }
 
     /// Bring the rules accepted from `net` up to date with `current`, what the
@@ -945,7 +957,10 @@ impl SharedFirewall {
         if quoted.src_ip == IpAddr::V4(ipv4::WIRE_CLIENT_ADDR) {
             quoted.src_ip = IpAddr::V4(ipv4::LOCAL_CLIENT_ADDR);
         }
-        quoted.src_ip == info.dst_ip
+        // The mesh is not reached through an exit, so an exit peer has no
+        // say about flows to other mesh peers.
+        !crate::membership::is_overlay_ip(quoted.dst_ip)
+            && quoted.src_ip == info.dst_ip
             && self
                 .conntrack
                 .get(&Flow::of(Direction::Out, &quoted))
@@ -1306,6 +1321,16 @@ pub fn parse_spec_token(tok: &str) -> Result<(Protocol, Option<PortRange>)> {
     }
 }
 
+/// The protocol of an `any:<port>` or `icmp:<port>` token, which
+/// [`parse_spec_token`] refuses.
+fn portless_protocol(tok: &str) -> Option<(Protocol, Option<PortRange>)> {
+    let (name, _) = tok.split_once(':')?;
+    match name.parse() {
+        Ok(proto @ (Protocol::Any | Protocol::Icmp)) => Some((proto, None)),
+        _ => None,
+    }
+}
+
 /// Check every token of a comma-separated spec list, as it is written in a
 /// suggestion.
 pub fn validate_spec_list(list: &str) -> Result<()> {
@@ -1440,7 +1465,14 @@ pub(crate) fn materialize_suggestions_with_exclusion_resolver(
                     },
                 };
                 for tok in ports.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    match parse_spec_token(tok) {
+                    let parsed = parse_spec_token(tok).or_else(|error| match action {
+                        // An older coordinator can publish `any:443`, which
+                        // meant every port. A deny keeps that reading: to skip
+                        // it would open what it closes today.
+                        Action::Deny => portless_protocol(tok).ok_or(error),
+                        Action::Allow => Err(error),
+                    });
+                    match parsed {
                         Ok((proto, port)) => rules.push(FirewallRule {
                             direction: Direction::In,
                             action,

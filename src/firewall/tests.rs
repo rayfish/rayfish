@@ -426,38 +426,52 @@ fn merge_same_selector_then_prepend_makes_latest_win() {
     assert_eq!(fw.evaluate(Direction::In, 1, 0, &test_id(1)), Action::Deny);
 }
 
+/// Accepting a suggestion must not stack a duplicate, must follow a suggestion
+/// whose action changed, and must not lose a deny that is still suggested.
 #[test]
-fn dedup_by_selector_keeps_newest_and_collapses_duplicates() {
-    // Reproduces the duplicate-suggestion bug: an already-installed
-    // `allow tcp:22` plus a re-accepted copy (and a re-accepted action flip)
-    // must collapse to one rule per selector, the newest winning.
-    let installed_22 = FirewallRule {
+fn accepted_rules_replace_only_what_is_no_longer_suggested() {
+    let suggested = |action, port| FirewallRule {
         network: Some("homelab".into()),
         origin: RuleOrigin::Network("homelab".into()),
-        ..rule(In, Allow, Tcp, Some((22, 22)), PeerFilter::Any)
+        ..rule(In, action, Tcp, Some((port, port)), PeerFilter::Any)
     };
-    let installed_80 = FirewallRule {
-        port: Some(PortRange {
-            start: 80,
-            end: 443,
-        }),
-        ..installed_22.clone()
+    let (allow, deny, other) = (
+        suggested(Allow, 22),
+        suggested(Deny, 22),
+        suggested(Allow, 80),
+    );
+    let merge = |installed: &[&FirewallRule],
+                 accepted: &[&FirewallRule],
+                 current: &[&FirewallRule]| {
+        let list = |rules: &[&FirewallRule]| rules.iter().map(|r| (*r).clone()).collect::<Vec<_>>();
+        let mut firewall = config(Deny, Allow, list(installed));
+        firewall.merge_network_rules("homelab", list(accepted), &list(current));
+        firewall.rules
     };
-    // Same selector as installed_22 but flipped to deny (a re-suggested change).
-    let reaccepted_22 = FirewallRule {
-        action: Action::Deny,
-        ..installed_22.clone()
-    };
-    let out = dedup_by_selector(vec![
-        installed_80.clone(),
-        installed_22.clone(),
-        reaccepted_22.clone(),
-    ]);
-    assert_eq!(out.len(), 2, "one rule per selector");
-    // tcp:80-443 retained, tcp:22 collapsed to the newest (deny).
-    assert!(out.iter().any(|r| r == &installed_80));
-    assert!(out.iter().any(|r| r == &reaccepted_22));
-    assert!(!out.iter().any(|r| r == &installed_22));
+    // The same rule again.
+    assert_eq!(
+        merge(&[&allow, &other], &[&allow], &[&allow, &other]).len(),
+        2
+    );
+    // The network changed its mind, in either direction.
+    assert_eq!(merge(&[&allow], &[&deny], &[&deny]), [deny.clone()]);
+    assert_eq!(merge(&[&deny], &[&allow], &[&allow]), [allow.clone()]);
+    // It suggests both: accepted together or one after the other, the deny wins.
+    let both = [deny.clone(), allow.clone()];
+    assert_eq!(merge(&[], &[&deny, &allow], &[&deny, &allow]), both);
+    assert_eq!(merge(&[&deny], &[&allow], &[&deny, &allow]), both);
+    assert_eq!(merge(&[&allow], &[&deny], &[&deny, &allow]), both);
+}
+
+/// Blobs signed by an older coordinator can hold `any:443`, read as every port.
+#[test]
+fn a_port_on_any_still_denies_and_no_longer_allows() {
+    let mut suggestions = suggest("me", &[("*", "any:443")]);
+    let host = suggestions.get_mut("me").unwrap();
+    host.denies.insert("*".into(), "any:443,icmp:8".into());
+    let rules = materialize_suggestions("prod", "me", &suggestions, &resolver(&[]));
+    let kept: Vec<_> = rules.iter().map(|r| (r.action, r.protocol)).collect();
+    assert_eq!(kept, [(Deny, Icmp), (Deny, Protocol::Any)]);
 }
 
 #[test]
