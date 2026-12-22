@@ -182,10 +182,18 @@ fn scope_tools() -> Option<ScopeTools> {
     static EXPAND_OPTION: OnceLock<Option<bool>> = OnceLock::new();
     let form = EXPAND_OPTION.get_or_init(|| {
         let test_bin = find("test")?;
-        [true, false].into_iter().find(|&expand_option| {
+        let mut failure = String::new();
+        let form = [true, false].into_iter().find(|&expand_option| {
             tools.expand_option = expand_option;
             probe_scope(&tools, &test_bin)
-        })
+                .map_err(|error| failure = error)
+                .is_ok()
+        });
+        // Only now: an old `systemd-run` fails the first form by design.
+        if form.is_none() {
+            tracing::warn!(%failure, "systemd-run --scope with setpriv failed, SSH sessions stay in the daemon's cgroup");
+        }
+        form
     });
     tools.expand_option = (*form)?;
     Some(tools)
@@ -204,32 +212,20 @@ pub(super) fn warm_scope_tools() {
 /// The command is `test '$$' != '$'`: it fails if `$$` arrives expanded, so a
 /// wrapper that would rewrite commands is never used.
 #[cfg(target_os = "linux")]
-fn probe_scope(tools: &ScopeTools, test_bin: &Path) -> bool {
+fn probe_scope(tools: &ScopeTools, test_bin: &Path) -> Result<(), String> {
     const TIMEOUT: Duration = Duration::from_secs(3);
     let command = vec![test_bin.into(), "$$".into(), "!=".into(), "$".into()];
-    let spawned = Command::new(&tools.systemd_run)
+    let mut child = Command::new(&tools.systemd_run)
         .args(scope_args(tools, "rayfish SSH probe", 0, 0, command))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
-    let mut child = match spawned {
-        Ok(child) => child,
-        Err(error) => {
-            tracing::warn!(%error, "systemd-run unavailable, SSH sessions stay in the daemon's cgroup");
-            return false;
-        }
-    };
+        .spawn()
+        .map_err(|error| error.to_string())?;
     match wait_bounded(&mut child, TIMEOUT) {
-        Ok(status) if status.success() => true,
-        Ok(status) => {
-            tracing::warn!(%status, "systemd-run --scope with setpriv failed, SSH sessions stay in the daemon's cgroup");
-            false
-        }
-        Err(error) => {
-            tracing::warn!(%error, "systemd-run --scope with setpriv failed, SSH sessions stay in the daemon's cgroup");
-            false
-        }
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(status.to_string()),
+        Err(error) => Err(error.to_string()),
     }
 }
 
@@ -341,9 +337,16 @@ mod tests {
                 .args(args)
                 .output()
         };
-        let trial = ["--scope", "--quiet", "--collect", "--", "true"].map(OsString::from);
+        let trial = [
+            "--scope",
+            "--quiet",
+            "--collect",
+            "--expand-environment=no",
+            "true",
+        ]
+        .map(OsString::from);
         if !user_scope(&trial).is_ok_and(|output| output.status.success()) {
-            eprintln!("skipped: no systemd user manager");
+            eprintln!("skipped: no systemd 254 or later user manager");
             return;
         }
         let tools = ScopeTools {
