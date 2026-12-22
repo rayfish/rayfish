@@ -2480,7 +2480,6 @@ mod tests {
         assert_eq!(contents, "payload bytes");
     }
 
-    #[cfg(unix)]
     /// Send one request with `count` descriptors, all write ends of one pipe.
     /// Returns the read end, which reaches end of file only once every copy
     /// of them is closed.
@@ -2551,6 +2550,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn recv_with_fds_handles_plain_frames() {
         use futures::SinkExt;
