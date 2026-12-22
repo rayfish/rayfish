@@ -1,6 +1,7 @@
 package xyz.rayfish.android.ui.screens
 
 import android.net.Uri
+import android.provider.DocumentsContract
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
@@ -61,7 +62,19 @@ fun IdentityBackupCard(status: Status?, onToast: (String) -> Unit, onChanged: ()
     ) { uri: Uri? ->
         val code = pendingCode
         pendingCode = null
-        if (uri == null || code == null) return@rememberLauncherForActivityResult
+        if (uri == null) return@rememberLauncherForActivityResult
+        if (code == null) {
+            // The activity was recreated while the picker was open. The code is
+            // never saved with the instance state, so remove the empty file the
+            // picker made rather than let it pass for a backup.
+            scope.launch {
+                withContext(Dispatchers.IO) {
+                    runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }
+                }
+                onToast(context.getString(R.string.toast_backup_write_failed))
+            }
+            return@rememberLauncherForActivityResult
+        }
         scope.launch {
             val wrote = withContext(Dispatchers.IO) {
                 runCatching {
