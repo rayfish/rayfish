@@ -10,3 +10,4 @@
 - The expiry of a new invite is shown in full, for example `36h` and not `1d`.
 - `--json` now prints JSON for `connect`, `invitations accept`, `exit-node none` and `pair backup`.
 - Windows app: a click on a peer without a hostname copies its address, not a domain that does not exist.
+- Windows app: the tray state stays current while the window is closed.

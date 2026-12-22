@@ -1,7 +1,8 @@
 use std::io::Error as IoError;
 use std::mem::size_of_val;
 use std::ptr::{null, null_mut};
-use std::sync::mpsc::{Receiver, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel, sync_channel};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -71,6 +72,8 @@ struct WindowsApp {
     _tray: TrayIcon,
     _instance: AppInstance,
     next_refresh: Instant,
+    /// Dropping it stops the refresh timer.
+    _ticker: Sender<()>,
     result_kind: Option<OutputKind>,
     quitting: bool,
 }
@@ -138,6 +141,8 @@ pub(crate) fn run() -> Result<()> {
             }));
             let ctx = cc.egui_ctx.clone();
             let worker = Worker::start(ray, executable, move || wake_ui(&ctx))?;
+            let ctx = cc.egui_ctx.clone();
+            let ticker = ticker(move || wake_ui(&ctx))?;
             let mut app = WindowsApp {
                 dashboard,
                 worker,
@@ -148,6 +153,7 @@ pub(crate) fn run() -> Result<()> {
                 _tray: tray,
                 _instance: instance,
                 next_refresh: Instant::now(),
+                _ticker: ticker,
                 result_kind: None,
                 quitting: false,
             };
@@ -316,6 +322,23 @@ impl eframe::App for WindowsApp {
             .set_enabled(!self.dashboard.busy || active);
         ctx.request_repaint_after(REFRESH_INTERVAL);
     }
+}
+
+/// Call `tick` every [`REFRESH_INTERVAL`] until the returned sender is dropped.
+///
+/// `request_repaint_after` does not paint a hidden window, so without this the
+/// tray keeps the state it had when the window was closed.
+fn ticker(tick: impl Fn() + Send + 'static) -> Result<Sender<()>> {
+    let (stop, stopped) = channel::<()>();
+    thread::Builder::new()
+        .name("refresh-ticker".into())
+        .spawn(move || {
+            while stopped.recv_timeout(REFRESH_INTERVAL) == Err(RecvTimeoutError::Timeout) {
+                tick();
+            }
+        })
+        .context("starting the refresh timer")?;
+    Ok(stop)
 }
 
 fn request_close(ctx: &UiContext) {
