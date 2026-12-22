@@ -128,8 +128,10 @@ fun RayfishApp(initialLinkUri: String?, alreadyHandled: (String) -> Boolean, mar
     fun toast(msg: String) { scope.launch { snackbar.showSnackbar(msg) } }
 
     // Any app or web page can open a rayfish:// link, so nothing runs until the
-    // user has seen what it does and agreed.
-    var confirming by remember { mutableStateOf<RayfishLink?>(null) }
+    // user has seen what it does and agreed. Saved, so that a rotation does not
+    // drop the question.
+    var confirmingUri by rememberSaveable { mutableStateOf<String?>(null) }
+    val confirming = confirmingUri?.let(RayfishLink::parse)
     fun runLink(uri: String) {
         scope.launch {
             try {
@@ -142,14 +144,14 @@ fun RayfishApp(initialLinkUri: String?, alreadyHandled: (String) -> Boolean, mar
     }
     fun followLink(uri: String) {
         // A later link must not change the question already on screen.
-        if (confirming != null) return
+        if (confirmingUri != null) return
         val link = RayfishLink.parse(uri)
-        if (link == null) toast(context.getString(R.string.error_link_unknown)) else confirming = link
+        if (link == null) toast(context.getString(R.string.error_link_unknown)) else confirmingUri = link.uri
     }
     confirming?.let { link ->
         val pair = link.verb == RayfishLink.Verb.PAIR
         AlertDialog(
-            onDismissRequest = { confirming = null },
+            onDismissRequest = { confirmingUri = null },
             containerColor = Rf.Sheet,
             title = {
                 Text(
@@ -164,7 +166,7 @@ fun RayfishApp(initialLinkUri: String?, alreadyHandled: (String) -> Boolean, mar
                 )
             },
             confirmButton = {
-                TextButton(onClick = { confirming = null; runLink(link.uri) }) {
+                TextButton(onClick = { confirmingUri = null; runLink(link.uri) }) {
                     Text(
                         stringResource(if (pair) R.string.action_pair else R.string.action_join),
                         color = Rf.Rose400, fontFamily = Chakra, fontWeight = FontWeight.SemiBold,
@@ -172,7 +174,7 @@ fun RayfishApp(initialLinkUri: String?, alreadyHandled: (String) -> Boolean, mar
                 }
             },
             dismissButton = {
-                TextButton(onClick = { confirming = null }) {
+                TextButton(onClick = { confirmingUri = null }) {
                     Text(stringResource(R.string.action_cancel), color = Rf.Body, fontFamily = Chakra)
                 }
             },

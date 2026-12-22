@@ -63,10 +63,9 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         val uri = intent.data?.toString()
         setIntent(intent.apply { data = null })
-        if (uri != null && uri != handledIntentUri) {
-            handledIntentUri = uri
-            pendingLinkUri.value = uri
-        }
+        // Not checked against the last one: the user can cancel a link and open it
+        // again.
+        if (uri != null) pendingLinkUri.value = uri
     }
 
     companion object {
