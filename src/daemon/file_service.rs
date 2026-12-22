@@ -686,6 +686,24 @@ impl FileOfferOutcome {
     }
 }
 
+/// How long a `PAIR_ALPN` dialer has to send its request. It sends it as soon
+/// as it has connected, so nothing here waits for a person.
+const PAIR_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Read the one request a pairing connection carries.
+async fn read_pair_request(
+    conn: &Connection,
+    bound: Duration,
+) -> Result<(iroh::endpoint::SendStream, control::PairMsg)> {
+    tokio::time::timeout(bound, async {
+        let (send, mut recv) = conn.accept_bi().await?;
+        let request = control::recv_framed(&mut recv).await?;
+        Ok((send, request))
+    })
+    .await
+    .context("the dialer sent no request in time")?
+}
+
 pub(crate) struct FileService {
     /// Received file offers awaiting `ray files accept`.
     pub(crate) pending_files: Arc<Mutex<Vec<PendingFile>>>,
@@ -1970,16 +1988,8 @@ impl FileService {
     /// unpair request.
     pub(crate) async fn accept_pair_request(&self, conn: Connection) {
         let remote_id = conn.remote_id();
-        match conn.accept_bi().await {
-            Ok((mut send, mut recv)) => {
-                // Read one length-prefixed pairing protocol message.
-                let request: control::PairMsg = match control::recv_framed(&mut recv).await {
-                    Ok(request) => request,
-                    Err(e) => {
-                        tracing::warn!(error = %e, peer = %remote_id.fmt_short(), "failed to read pair request");
-                        return;
-                    }
-                };
+        match read_pair_request(&conn, PAIR_REQUEST_TIMEOUT).await {
+            Ok((mut send, request)) => {
                 match request {
                     control::PairMsg::Request {
                         secret,
@@ -2178,8 +2188,8 @@ impl FileService {
                     }
                 }
             }
-            Err(e) => {
-                tracing::warn!(error = %e, peer = %remote_id.fmt_short(), "failed to accept bi stream for pairing");
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), peer = %remote_id.fmt_short(), "failed to read pair request");
             }
         }
     }
@@ -2463,6 +2473,24 @@ mod tests {
         };
         assert!(message.contains("already has the offer"), "{message}");
         assert!(service.outbox.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_silent_pairing_dialer_is_given_up_on() {
+        let lookup = iroh::address_lookup::memory::MemoryLookup::new();
+        let dialer = file_endpoint(lookup.clone()).await;
+        let listener = file_endpoint(lookup.clone()).await;
+        let (conn, accepted) = tokio::join!(
+            dialer.connect(listener.addr(), transport::FILES_ALPN),
+            async { listener.accept().await.unwrap().await.unwrap() }
+        );
+        let _conn = conn.unwrap();
+        let read = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_pair_request(&accepted, Duration::from_millis(100)),
+        )
+        .await;
+        assert!(read.expect("the read has its own bound").is_err());
     }
 
     #[tokio::test]

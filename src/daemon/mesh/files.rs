@@ -12,6 +12,30 @@ const PAIR_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// and then waiting for the primary to close the pairing connection.
 const PAIR_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long a primary has to answer a pair request. Before it answers it may
+/// wait for its networks' records to be published, to let in a device it had
+/// unpaired, and it has already used up the ticket.
+const PAIR_REPLY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Send `request` to the primary and read its answer.
+async fn exchange_pair_request(
+    conn: &Connection,
+    request: &control::PairMsg,
+    bound: Duration,
+) -> Result<control::PairMsg> {
+    tokio::time::timeout(bound, async {
+        let (mut send, mut recv) = conn.open_bi().await.context("failed to open stream")?;
+        control::send_framed(&mut send, request)
+            .await
+            .context("failed to send pair request")?;
+        control::recv_framed(&mut recv)
+            .await
+            .context("failed to read pair response")
+    })
+    .await
+    .context("the primary device did not answer in time")?
+}
+
 impl Daemon {
     pub(crate) async fn resolve_peer_name(&self, name: &str) -> Option<EndpointId> {
         self.registry.resolve_peer_name(name).await
@@ -119,26 +143,16 @@ impl Daemon {
                 );
             }
         };
-        let (mut send, mut recv) = match conn.open_bi().await {
-            Ok(pair) => pair,
-            Err(e) => return op_err(format!("failed to open stream: {e}")),
-        };
-
         let Ok(secret_arr) = <[u8; 32]>::try_from(secret) else {
             return op_err("invalid secret length");
         };
-
         let request = control::PairMsg::Request {
             secret: secret_arr,
             device_pubkey: self.transport.endpoint.id(),
         };
-        if let Err(e) = control::send_framed(&mut send, &request).await {
-            return op_err(format!("failed to send pair request: {e}"));
-        }
-
-        let response: control::PairMsg = match control::recv_framed(&mut recv).await {
+        let response = match exchange_pair_request(&conn, &request, PAIR_REPLY_TIMEOUT).await {
             Ok(response) => response,
-            Err(e) => return op_err(format!("failed to read pair response: {e:#}")),
+            Err(e) => return op_err(format!("pairing with the primary device failed: {e:#}")),
         };
 
         match response {
@@ -550,5 +564,28 @@ mod tests {
     #[test]
     fn none_when_nothing_resolves() {
         assert_eq!(pick_download_target(None, None, None, None), None);
+    }
+
+    #[tokio::test]
+    async fn a_primary_that_never_answers_is_given_up_on() {
+        let bind = || {
+            iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+                .alpns(vec![b"pair-test".to_vec()])
+                .relay_mode(iroh::RelayMode::Disabled)
+                .bind()
+        };
+        let (device, primary) = (bind().await.unwrap(), bind().await.unwrap());
+        let (conn, accepted) = tokio::join!(device.connect(primary.addr(), b"pair-test"), async {
+            primary.accept().await.unwrap().await.unwrap()
+        });
+        let conn = conn.unwrap();
+        let request = crate::control::PairMsg::UnpairRecorded;
+        let exchange = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::exchange_pair_request(&conn, &request, std::time::Duration::from_millis(100)),
+        )
+        .await;
+        assert!(exchange.expect("the exchange has its own bound").is_err());
+        drop(accepted);
     }
 }
