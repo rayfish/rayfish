@@ -2,8 +2,8 @@
 //!
 //! Every decision uses the dialer's authenticated endpoint id, never a claim
 //! inside a message: a request's `from_identity` is display only. A refused
-//! dialer is closed without a reply, so it cannot tell a block from a full
-//! queue or a closed `inbound` policy. It can still see that the node is up.
+//! dialer gets `Denied` with one reason for all causes, so it knows it is
+//! refused but cannot tell a block from a closed `inbound` policy.
 
 use super::*;
 use crate::config::InboundPolicy;
