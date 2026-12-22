@@ -3,6 +3,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Command as ProcessCommand, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -49,13 +50,12 @@ pub(crate) fn cmd_gui(port: u16, no_open: bool) -> Result<()> {
 
     println!("rayfish GUI listening on {url}");
     std::io::stdout().flush()?;
-    if !no_open && !open_url(&url) {
-        println!("Open that URL in your browser.");
-    }
+    let launch = (!no_open).then(|| open_gui(&url)).flatten();
 
     for stream in listener.incoming() {
         let token = token.clone();
         let exe = exe.clone();
+        let launch = launch.clone();
         match stream {
             Ok(stream) => {
                 // Loopback, so Nagle costs far less here than it does on the
@@ -63,7 +63,7 @@ pub(crate) fn cmd_gui(port: u16, no_open: bool) -> Result<()> {
                 // way and there is no reason to wait on a coalescing timer.
                 let _ = stream.set_nodelay(true);
                 std::thread::spawn(move || {
-                    if let Err(err) = handle_client(stream, &token, &exe) {
+                    if let Err(err) = handle_client(stream, &token, &exe, launch.as_deref()) {
                         eprintln!("gui request failed: {err:#}");
                     }
                 });
@@ -74,11 +74,125 @@ pub(crate) fn cmd_gui(port: u16, no_open: bool) -> Result<()> {
     Ok(())
 }
 
+/// The page the browser opens instead of the URL. The opener's arguments are
+/// readable by every local user, and the URL holds the token.
+struct LaunchFile {
+    dir: Mutex<Option<tempfile::TempDir>>,
+    path: std::path::PathBuf,
+}
+
+impl LaunchFile {
+    fn create(base: &std::path::Path, url: &str) -> Result<Self> {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("rayfish-gui-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let dir = builder.tempdir_in(base)?;
+        let path = dir.path().join("open.html");
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        write!(
+            options.open(&path)?,
+            "<!doctype html><meta charset=\"utf-8\"><title>rayfish</title>\
+             <meta http-equiv=\"refresh\" content=\"0;url={url}\">\
+             <a href=\"{url}\">Open the rayfish GUI</a>\n"
+        )?;
+        Ok(Self {
+            dir: Mutex::new(Some(dir)),
+            path,
+        })
+    }
+
+    /// The argument for the opener. A URL, so it holds no spaces.
+    fn target(&self) -> Option<String> {
+        url::Url::from_file_path(&self.path).ok().map(String::from)
+    }
+
+    fn remove(&self) {
+        if let Ok(mut dir) = self.dir.lock() {
+            dir.take();
+        }
+    }
+}
+
+/// Snap and flatpak browsers read neither `/tmp` nor hidden directories, so on
+/// Linux the file goes straight into the home directory. The macOS and Windows
+/// temp directories are already private to the user.
+fn launch_file(url: &str) -> Result<LaunchFile> {
+    if cfg!(target_os = "linux")
+        && let Some(home) = dirs::home_dir()
+        && let Ok(launch) = LaunchFile::create(&home, url)
+    {
+        return Ok(launch);
+    }
+    LaunchFile::create(&std::env::temp_dir(), url)
+}
+
+/// Delete the launch file when a signal ends the server, which skips `Drop`.
+fn remove_on_exit(launch: Arc<LaunchFile>) {
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let (Ok(mut int), Ok(mut term), Ok(mut hup)) = (
+                signal(SignalKind::interrupt()),
+                signal(SignalKind::terminate()),
+                signal(SignalKind::hangup()),
+            ) else {
+                return;
+            };
+            tokio::select! {
+                _ = int.recv() => {}
+                _ = term.recv() => {}
+                _ = hup.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
+        if tokio::signal::ctrl_c().await.is_err() {
+            return;
+        }
+        launch.remove();
+        std::process::exit(130);
+    });
+}
+
+/// Hand the browser the launch file. The URL is printed too: an opener reports
+/// success even when the browser cannot read the file.
+fn open_gui(url: &str) -> Option<Arc<LaunchFile>> {
+    let launch = match launch_file(url) {
+        Ok(launch) => Arc::new(launch),
+        Err(err) => {
+            println!("Could not write the launch file ({err:#}). Open that URL in your browser.");
+            return None;
+        }
+    };
+    remove_on_exit(launch.clone());
+    if launch.target().is_some_and(|target| open_url(&target)) {
+        println!("If the page does not open, open that URL in your browser.");
+    } else {
+        println!("Open that URL in your browser.");
+    }
+    Some(launch)
+}
+
 fn gui_token() -> String {
     hex::encode(rand::random::<[u8; 16]>())
 }
 
-fn handle_client(mut stream: TcpStream, token: &str, exe: &std::path::Path) -> Result<()> {
+fn handle_client(
+    mut stream: TcpStream,
+    token: &str,
+    exe: &std::path::Path,
+    launch: Option<&LaunchFile>,
+) -> Result<()> {
     let req = read_http_request(&mut stream)?;
     if req.method == "GET"
         && let Some((content_type, body)) = gui_asset(&req.path)
@@ -92,6 +206,10 @@ fn handle_client(mut stream: TcpStream, token: &str, exe: &std::path::Path) -> R
         ("GET", "/") | ("GET", "/index.html") => {
             if !query_has_token(&req.target, token) {
                 return respond_text(&mut stream, 403, "text/plain; charset=utf-8", "bad token");
+            }
+            // The browser has the URL now.
+            if let Some(launch) = launch {
+                launch.remove();
             }
             let body = GUI_HTML.replace("__TOKEN__", token);
             respond_text(&mut stream, 200, "text/html; charset=utf-8", &body)
@@ -383,6 +501,29 @@ fn respond_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_browser_is_not_handed_the_token() {
+        let base = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:4000/?token=s3cret";
+        let launch = LaunchFile::create(base.path(), url).unwrap();
+        let target = launch.target().unwrap();
+        assert!(!target.contains("s3cret"), "{target}");
+
+        let path = url::Url::parse(&target).unwrap().to_file_path().unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains(url));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &std::path::Path| p.metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&path), 0o600);
+            assert_eq!(mode(path.parent().unwrap()), 0o700);
+        }
+
+        launch.remove();
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(base.path()).unwrap().count(), 0);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
