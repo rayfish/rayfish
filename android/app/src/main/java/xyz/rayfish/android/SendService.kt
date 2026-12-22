@@ -49,22 +49,26 @@ class SendService : Service() {
     private var lastStartId = 0
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        synchronized(lifecycle) { lastStartId = startId }
         if (intent == null) {
-            stopIfIdle()
+            ignoreStart(startId)
             return START_NOT_STICKY
         }
         val peerId = intent.getStringExtra(EXTRA_PEER_ID)
         val peerName = intent.getStringExtra(EXTRA_PEER_NAME) ?: getString(R.string.fallback_peer)
         val uris = collectUris(intent)
         if (peerId.isNullOrBlank() || uris.isEmpty()) {
-            stopIfIdle()
+            ignoreStart(startId)
             return START_NOT_STICKY
         }
 
         // Counted before going foreground, so a batch that ends now cannot take
         // the service away from this one.
-        synchronized(lifecycle) { activeBatches++ }
+        synchronized(lifecycle) {
+            // One step: a batch ending between the two would see no batch and
+            // stop this start.
+            lastStartId = startId
+            activeBatches++
+        }
         if (!startForegroundNotification(uris.size, peerName)) {
             // Refused by the system (on Android 15+ usually the dataSync daily
             // quota). A send outside the foreground would be killed partway,
@@ -92,6 +96,13 @@ class SendService : Service() {
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun ignoreStart(startId: Int) {
+        synchronized(lifecycle) {
+            lastStartId = startId
+            stopIfIdle()
+        }
     }
 
     private fun finishBatch() {
