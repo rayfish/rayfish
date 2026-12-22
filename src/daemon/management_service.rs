@@ -904,20 +904,19 @@ impl ManagementService {
     ) -> Result<config::ManagedMachine, String> {
         let name = selector.as_ref();
         let settings = config::load().map_err(|error| error.to_string())?;
-        let matches: Vec<_> = settings
+        let found = resolve_named_identity(
+            name,
+            settings
+                .managed_machines
+                .iter()
+                .map(|machine| (machine.identity, Some(machine.hostname.to_string()))),
+        )
+        .map_err(|()| format!("managed machine '{name}' is ambiguous"))?;
+        settings
             .managed_machines
             .into_iter()
-            .filter(|machine| {
-                machine.hostname.as_ref() == name
-                    || machine.identity.to_string().starts_with(name)
-                    || machine.identity.fmt_short().to_string().starts_with(name)
-            })
-            .collect();
-        match matches.len() {
-            0 => Err(format!("managed machine '{name}' not found")),
-            1 => Ok(matches.into_iter().next().expect("one match exists")),
-            _ => Err(format!("managed machine '{name}' is ambiguous")),
-        }
+            .find(|machine| Some(machine.identity) == found)
+            .ok_or_else(|| format!("managed machine '{name}' not found"))
     }
 
     async fn send_request(

@@ -308,3 +308,32 @@ async fn revoking_a_controller_removes_its_ssh_grants() {
     assert!(managed_grants("unrecorded").is_empty());
     daemon.shutdown_and_close().await;
 }
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn an_exact_machine_hostname_wins_over_an_identity_prefix() {
+    let remote = peer(&SecretKey::generate()).await;
+    let _config = test_config(&remote);
+    let daemon = build_headless(true).await.unwrap();
+    let named = SecretKey::generate().public();
+    let other = SecretKey::generate().public();
+    // A short hex name that the other machine's identity starts with.
+    let name = other.to_string()[..4].to_string();
+    config::update_settings(|settings| {
+        for (identity, hostname) in [(named, name.as_str()), (other, "other")] {
+            settings.managed_machines.push(config::ManagedMachine {
+                identity,
+                hostname: hostname.parse()?,
+                enrolled_at: now(),
+                last_seen: None,
+            });
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    let selector = name.parse().unwrap();
+    let found = daemon.management.resolve_machine(&selector).unwrap();
+    assert_eq!(found.identity, named);
+    daemon.shutdown_and_close().await;
+}

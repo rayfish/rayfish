@@ -4,6 +4,7 @@
 - Devices that join at the same moment with the same name now get different hostnames.
 - `ray down` or a service stop during a slow `ray up` now waits for it, so DNS and listeners do not stay configured on standby.
 - `ray admin <network> list` now works without root or operator rights.
+- A managed machine whose hostname looks like the start of another machine's id is no longer reported as ambiguous.
 
 ### Security
 
