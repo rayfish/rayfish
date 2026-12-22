@@ -29,6 +29,7 @@ impl Daemon {
                 | IpcMessage::Connections
                 | IpcMessage::Invitations
                 | IpcMessage::Requests { .. }
+                | IpcMessage::AdminList { .. }
                 | IpcMessage::Ping { .. }
                 | IpcMessage::Netcheck
                 | IpcMessage::AliasList { .. }

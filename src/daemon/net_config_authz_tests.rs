@@ -105,3 +105,16 @@ fn windows_authorization_accepts_operator_system_and_elevated_admin_only() {
         None
     ));
 }
+
+#[cfg(unix)]
+#[test]
+fn admin_list_is_an_open_read() {
+    let unprivileged = PeerIdentity::Unix {
+        uid: 1000,
+        gid: 1000,
+    };
+    let list = IpcMessage::AdminList {
+        network: "gaming".into(),
+    };
+    assert!(Daemon::check_authorized(&list, Some(&unprivileged)).is_none());
+}
