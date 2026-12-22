@@ -8,3 +8,4 @@
 - `ray invite revoke` on a single-use invite now also stops the other online coordinators from accepting the code.
 - An invite bound to a hostname (`ray invite --hostname`) can now only be redeemed on the coordinator that created it, so another coordinator cannot admit its holder under a different name.
 - A stranger asking to join can no longer use its name to be approved in place of another device, or write terminal control codes into `ray requests` and `ray connect` lists.
+- `ray admin add` now refuses a name that is one member's hostname and also another member's alias or id, so a renamed member cannot receive the network key in its place.

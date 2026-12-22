@@ -138,7 +138,28 @@ impl NetworkRegistry {
             .map(|m| m.identity)
             .collect();
         match hostname_matches.as_slice() {
-            [identity] => return Ok(*identity),
+            [identity] => {
+                // Members pick their hostnames, so a name that is also
+                // another's alias or id must not decide who gets the key.
+                let aliased = aliases
+                    .get(selector)
+                    .and_then(|id| id.parse::<EndpointId>().ok());
+                let names_another = members.iter().any(|m| {
+                    m.identity != *identity
+                        && (aliased.is_some_and(|id| m.matches_identity(id))
+                            || (selector.len() >= MIN_ID_SELECTOR
+                                && [Some(m.identity), m.user_identity]
+                                    .iter()
+                                    .flatten()
+                                    .any(|id| id.to_string().starts_with(selector))))
+                });
+                if names_another {
+                    return Err(format!(
+                        "'{peer}' is one member's hostname and also names another on '{network}'; specify the full device id"
+                    ));
+                }
+                return Ok(*identity);
+            }
             [] => {}
             _ => {
                 return Err(format!(
@@ -1234,6 +1255,58 @@ mod tests {
         peer_accept.await.unwrap();
         drop(peer_conn);
         peer_endpoint.close().await;
+        daemon.shutdown_and_close().await;
+    }
+
+    /// Members pick their hostnames, so one could otherwise receive the key
+    /// meant for another's short id or alias.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)]
+    async fn admin_add_rejects_a_hostname_that_names_another_member() {
+        use crate::daemon::mesh::destruction::tests::{Relay, create};
+
+        let _env = config::TestConfigDir::new();
+        let relay = Relay::start().await;
+        relay.configure();
+        let daemon = build_headless(false).await.unwrap();
+        create(&daemon, "home").await;
+
+        let victim = SecretKey::generate().public();
+        let by_id = SecretKey::generate().public();
+        let by_alias = SecretKey::generate().public();
+        let short = victim.fmt_short().to_string();
+        {
+            let handle = daemon.registry.networks.get("home").unwrap();
+            let mut s = handle.state.write().unwrap();
+            for (id, host) in [
+                (victim, "victim"),
+                (by_id, short.as_str()),
+                (by_alias, "boss"),
+            ] {
+                s.group.members.add(crate::membership::Member {
+                    hostname: Some(host.into()),
+                    ..crate::membership::Member::for_test(id)
+                });
+            }
+        }
+        let _ = daemon
+            .registry
+            .set_alias("home", &victim.to_string(), "boss");
+
+        for selector in [short.as_str(), "boss"] {
+            let reply = daemon.registry.admin_add("home", selector).await;
+            let IpcMessage::Error { message } = reply else {
+                panic!("expected ambiguity error for '{selector}', got {reply:?}");
+            };
+            assert!(message.contains("full device id"), "{message}");
+        }
+        assert!(
+            config::load_network("home")
+                .unwrap()
+                .unwrap()
+                .pending_admins
+                .is_empty()
+        );
         daemon.shutdown_and_close().await;
     }
 
