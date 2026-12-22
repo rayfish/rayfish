@@ -774,6 +774,9 @@ impl Daemon {
         users: Vec<String>,
         allow: bool,
     ) -> OpResult<Done> {
+        if !allow {
+            return self.firewall_ssh_deny(network, peer).await;
+        }
         let app_config = match config::load() {
             Ok(c) => c,
             Err(e) => {
@@ -824,7 +827,7 @@ impl Daemon {
         };
         let (saved_rule, managed_overlap) = if network == "*" {
             let cfg = match config::update_settings(|cfg| {
-                apply_ssh_rule_list(&mut cfg.ssh_allow, &entry, users, allow);
+                apply_ssh_rule_list(&mut cfg.ssh_allow, &entry, users, true);
                 Ok(())
             }) {
                 Ok(cfg) => cfg,
@@ -833,7 +836,7 @@ impl Daemon {
             (cfg.ssh_allow.into_iter().find(|r| r.peer == entry), false)
         } else {
             let net = match config::update_network(network, |net| {
-                apply_ssh_rule(net, &entry, users, allow)
+                apply_ssh_rule(net, &entry, users, true)
             }) {
                 Ok(Some(net)) => net,
                 Ok(None) => return op_err(format!("no such network: {network}")),
@@ -849,27 +852,82 @@ impl Daemon {
         // Push the change to any live listener.
         #[cfg(feature = "desktop")]
         self.rebuild_ssh_authz();
-        let mut detail = if allow {
+        let mut detail = {
             let as_users = match saved_rule.as_ref().map(|r| r.users.as_slice()) {
                 Some([]) | None => " as any non-root user".to_string(),
                 Some(u) if u.iter().any(|x| x == "*") => " as any user".to_string(),
                 Some(u) => format!(" as {}", u.join(",")),
             };
             format!("ssh allow {peer} on {network}{as_users}")
-        } else {
-            format!("ssh deny {peer} on {network}")
         };
         if managed_overlap {
-            detail.push_str("\n\nController policy still grants access to this peer. Local changes do not modify that policy.");
+            detail.push_str(MANAGED_OVERLAP);
         }
         // Mirror of the `ssh on` nudge: a rule with the server off looks like it
         // took effect, but the port still falls through to the host service (which
         // asks for a password), so the failure doesn't point back here.
-        if allow && !ssh_enabled {
+        if !ssh_enabled {
             detail.push_str(
                 "\n\nmesh SSH is off, so this rule is not in effect yet. \
                  Start the server with `ray firewall ssh on`.",
             );
+        }
+        Ok(Done(detail))
+    }
+
+    /// Remove the local SSH grants of `peer`, in every form they can be stored.
+    async fn firewall_ssh_deny(&self, network: &str, peer: &str) -> OpResult<Done> {
+        let scope = (network != "*").then_some(network);
+        let id = match scope {
+            _ if peer == "*" => None,
+            Some(net) => self
+                .registry
+                .resolve_peer_in_network(net, peer)
+                .or_else(|| peer.parse().ok()),
+            None => match peer.parse() {
+                Ok(id) => Some(id),
+                Err(_) => self.registry.resolve_peer_flexible(peer).await,
+            },
+        };
+        let forms = self.registry.allow_entry_forms(scope, peer, id);
+        let mut removed = false;
+        let mut managed = false;
+        let mut remove = |rules: &mut Vec<config::SshRule>| {
+            let before = rules.len();
+            rules.retain(|rule| !forms.contains(&rule.peer));
+            removed = rules.len() != before;
+            removed
+        };
+        if let Some(network) = scope {
+            match config::update_network(network, |net| {
+                managed = net
+                    .managed_ssh_allow
+                    .iter()
+                    .any(|rule| forms.contains(&rule.peer));
+                if !remove(&mut net.ssh_allow) && managed {
+                    return Err(ManagedSshRule.into());
+                }
+                Ok(())
+            }) {
+                Ok(Some(_)) => {}
+                Ok(None) => return op_err(format!("no such network: {network}")),
+                Err(error) if error.is::<ManagedSshRule>() => return op_err(error.to_string()),
+                Err(e) => return op_err(format!("failed to persist network config: {e}")),
+            }
+        } else if let Err(e) = config::update_settings(|cfg| {
+            remove(&mut cfg.ssh_allow);
+            Ok(())
+        }) {
+            return op_err(format!("failed to persist SSH settings: {e}"));
+        }
+        if !removed {
+            return op_err(format!("no SSH rule for {peer} on {network}"));
+        }
+        #[cfg(feature = "desktop")]
+        self.rebuild_ssh_authz();
+        let mut detail = format!("ssh deny {peer} on {network}");
+        if managed {
+            detail.push_str(MANAGED_OVERLAP);
         }
         Ok(Done(detail))
     }
@@ -918,6 +976,8 @@ impl Daemon {
         }
     }
 }
+
+const MANAGED_OVERLAP: &str = "\n\nController policy still grants access to this peer. Local changes do not modify that policy.";
 
 /// The confirmation line for a firewall key, rendered from the config
 /// as it stands after the write. Each key keeps the exact string its old handler
@@ -1353,6 +1413,79 @@ mod suggestion_tests {
         assert!(registry.firewall_accept(NETWORK).is_ok());
 
         assert_eq!(registry.firewall.get_config().rules, vec![deny, allow]);
+        fx.finish().await;
+    }
+}
+
+#[cfg(test)]
+mod revoke_tests {
+    use super::*;
+    use crate::daemon::mesh::reconverge::apply_tests::{MemberFixture, NETWORK};
+
+    /// Put a paired device named `phone` on the roster, as a restarted daemon
+    /// holds it before the device says hello: no entry in the live map. Returns
+    /// its user identity.
+    fn add_offline_phone(fx: &MemberFixture) -> EndpointId {
+        let user = iroh::SecretKey::generate().public();
+        let device = iroh::SecretKey::generate().public();
+        fx.state
+            .write()
+            .unwrap()
+            .group
+            .members
+            .add(crate::membership::Member {
+                hostname: Some("phone".to_string()),
+                user_identity: Some(user),
+                ..crate::membership::Member::for_test(device)
+            });
+        user
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)]
+    async fn exit_disallow_removes_an_offline_paired_device() {
+        let fx = MemberFixture::start().await;
+        let registry = fx.registry();
+        let user = add_offline_phone(&fx);
+        config::update_network(NETWORK, |net| {
+            net.exit_allow = vec![user.to_string()];
+            Ok(())
+        })
+        .unwrap();
+
+        let reply = registry.exit_node_allow(NETWORK, "phone", false).await;
+
+        assert!(matches!(reply, IpcMessage::Ok { .. }), "{reply:?}");
+        let saved = config::load_network(NETWORK).unwrap().unwrap();
+        assert!(saved.exit_allow.is_empty());
+        let again = registry.exit_node_allow(NETWORK, "phone", false).await;
+        assert!(matches!(again, IpcMessage::Error { .. }), "{again:?}");
+        fx.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)]
+    async fn ssh_deny_removes_an_offline_paired_device() {
+        let fx = MemberFixture::start().await;
+        let user = add_offline_phone(&fx);
+        config::update_network(NETWORK, |net| {
+            net.ssh_allow = vec![config::SshRule {
+                peer: user.to_string(),
+                users: Vec::new(),
+            }];
+            Ok(())
+        })
+        .unwrap();
+        let deny = || {
+            fx.daemon
+                .firewall_ssh_allow(NETWORK, "phone", Vec::new(), false)
+        };
+
+        assert!(deny().await.is_ok());
+
+        let saved = config::load_network(NETWORK).unwrap().unwrap();
+        assert!(saved.ssh_allow.is_empty());
+        assert!(deny().await.is_err());
         fx.finish().await;
     }
 }

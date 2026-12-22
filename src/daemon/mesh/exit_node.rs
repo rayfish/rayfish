@@ -204,6 +204,38 @@ impl NetworkRegistry {
             .cloned()
     }
 
+    /// Every form in which an allow list can hold `peer`: the selector as typed,
+    /// the device identity `id` it resolved to, and the user identity of that
+    /// device. The roster gives the user identity too, because the live map has
+    /// no entry for a peer that has not said hello since the daemon started.
+    /// `network` limits the rosters read; `None` reads them all.
+    pub(crate) fn allow_entry_forms(
+        &self,
+        network: Option<&str>,
+        peer: &str,
+        id: Option<EndpointId>,
+    ) -> HashSet<String> {
+        let mut forms = HashSet::from([peer.to_string()]);
+        let Some(id) = id else {
+            return forms;
+        };
+        let mut ids = vec![id, self.device_user_map.resolve(&id)];
+        for entry in self.networks.iter() {
+            if network.is_some_and(|net| net != entry.key()) {
+                continue;
+            }
+            let state = entry.state.read().unwrap();
+            for member in state.group.members.iter() {
+                if member.matches_identity(id) {
+                    ids.push(member.identity);
+                    ids.extend(member.user_identity);
+                }
+            }
+        }
+        forms.extend(ids.iter().map(ToString::to_string));
+        forms
+    }
+
     /// Whether `device_key` is nullified on *any* network this node runs
     /// (`ray unpair`).
     ///
@@ -236,22 +268,29 @@ impl NetworkRegistry {
     ) -> IpcMessage {
         // Resolve to a stored allow-entry: `*` stays literal, otherwise the peer's
         // **user identity** hex, so a paired multi-device peer matches on any of
-        // its devices (same normalization the SSH allow-list uses).
-        let entry = if peer == "*" {
-            "*".to_string()
-        } else {
-            match self.resolve_peer_in_network(network, peer) {
-                Some(id) => self.device_user_map.resolve(&id).to_string(),
-                None => return ipc_err(format!("could not resolve peer: {peer}")),
-            }
+        // its devices (same normalization the SSH allow-list uses). A removal
+        // takes every form of the entry, and works for a peer that no longer
+        // resolves.
+        let id = (peer != "*")
+            .then(|| self.resolve_peer_in_network(network, peer))
+            .flatten();
+        let entry = match id {
+            _ if peer == "*" => "*".to_string(),
+            Some(id) => self.device_user_map.resolve(&id).to_string(),
+            None if allow => return ipc_err(format!("could not resolve peer: {peer}")),
+            None => peer.to_string(),
         };
+        let forms = self.allow_entry_forms(Some(network), peer, id);
+        let mut removed = false;
         let net = match config::update_network(network, |net| {
             if allow {
                 if !net.exit_allow.iter().any(|p| p == &entry) {
                     net.exit_allow.push(entry.clone());
                 }
             } else {
-                net.exit_allow.retain(|p| p != &entry);
+                let before = net.exit_allow.len();
+                net.exit_allow.retain(|p| !forms.contains(p));
+                removed = net.exit_allow.len() != before;
             }
             Ok(())
         }) {
@@ -259,6 +298,16 @@ impl NetworkRegistry {
             Ok(None) => return ipc_err(format!("no such network: {network}")),
             Err(e) => return ipc_err(format!("failed to persist network config: {e}")),
         };
+        if !allow && !removed {
+            let hint = if net.exit_allow.iter().any(|p| p == "*") {
+                " (the list allows every member; disallow '*' to remove that)"
+            } else {
+                ""
+            };
+            return ipc_err(format!(
+                "{peer} is not in the exit allow list of {network}{hint}"
+            ));
+        }
         let offering = !net.exit_allow.is_empty();
         // Not advertised from here: the roster flag must reflect a gateway that
         // actually forwards, so [`Self::sync_exit_offers`] publishes it only once
