@@ -1640,3 +1640,18 @@ fn network_groups_lifecycle_and_created_at_order() {
     assert!(assign_network_group("home-lab", None).unwrap().is_none());
     assert!(load_network("home-lab").unwrap().unwrap().group.is_none());
 }
+
+#[test]
+fn networks_are_ordered_by_age_and_then_name() {
+    let networks: Vec<NetworkConfig> = [("work", 10), ("home", 20), ("lab", 10)]
+        .into_iter()
+        .map(|(name, created)| NetworkConfig {
+            name: name.to_string(),
+            created_at: Some(UnixTimestampSecs::from_secs(created)),
+            ..Default::default()
+        })
+        .collect();
+    let mut names = ["home", "work", "lab"].map(String::from).to_vec();
+    sort_by_age(&mut names, &networks);
+    assert_eq!(names, ["lab", "work", "home"]);
+}

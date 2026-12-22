@@ -452,6 +452,15 @@ pub fn network_sort_key(created_at: Option<UnixTimestampSecs>, name: &str) -> (u
     )
 }
 
+/// Order network names oldest first (see [`network_sort_key`]), which decides
+/// who answers a hostname that several networks hold.
+pub fn sort_by_age(names: &mut [String], networks: &[NetworkConfig]) {
+    names.sort_by_cached_key(|name| {
+        let config = networks.iter().find(|network| &network.name == name);
+        network_sort_key(config.and_then(|network| network.created_at), name)
+    });
+}
+
 /// Return all local network groups in display order: explicit groups from
 /// `settings.toml` sorted stably by `created_at` ascending, followed by any
 /// group name referenced only on a network config.

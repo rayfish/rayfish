@@ -931,7 +931,14 @@ impl NetworkRegistry {
     /// Split out of the daemon's `refresh_alpns` (whose ALPN half is a no-op now
     /// the mesh ALPN is static) for the teardown path.
     pub(crate) async fn refresh_search_domains(&self) {
-        let network_names: Vec<String> = self.networks.iter().map(|e| e.key().clone()).collect();
+        let mut network_names: Vec<String> =
+            self.networks.iter().map(|e| e.key().clone()).collect();
+        // The stub tries search domains in order, so a bare name shared by two
+        // networks goes to the oldest one.
+        let networks = config::load()
+            .map(|config| config.networks)
+            .unwrap_or_default();
+        config::sort_by_age(&mut network_names, &networks);
         let tun_name = self.tun_name.load().as_str().to_owned();
         self.dns.set_search_domains(&network_names, &tun_name).await;
     }

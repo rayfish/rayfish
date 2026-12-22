@@ -401,14 +401,24 @@ pub async fn resolve_name(
         return network_hosts.get(hostname).copied();
     }
 
-    // Try <hostname>.ray (search all networks, return first match)
-    for network_hosts in table_guard.values() {
-        if let Some(entry) = network_hosts.get(stripped) {
-            return Some(*entry);
-        }
+    // Try <hostname>.ray: all networks, the oldest one that holds the name.
+    let matches: HashMap<&String, HostnameEntry> = table_guard
+        .iter()
+        .filter_map(|(network, hosts)| Some((network, *hosts.get(stripped)?)))
+        .collect();
+    let mut entries = matches.values();
+    let first = *entries.next()?;
+    // One device in several networks has one address, and needs no order. The
+    // config is read only for a real clash.
+    if entries.all(|entry| *entry == first) {
+        return Some(first);
     }
-
-    None
+    let mut names: Vec<String> = matches.keys().map(|name| (*name).clone()).collect();
+    let networks = crate::config::load_for_read()
+        .map(|config| config.networks)
+        .unwrap_or_default();
+    crate::config::sort_by_age(&mut names, &networks);
+    matches.get(&names[0]).copied()
 }
 
 fn pi_soa<'a>() -> SOA<'a> {
@@ -502,6 +512,20 @@ fn make_nodata(query: &Packet) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two networks may hold the same hostname. The answer must not follow the
+    /// iteration order of a map.
+    #[tokio::test]
+    async fn a_shared_hostname_resolves_the_same_way_every_time() {
+        let [first, second]: [Ipv6Addr; 2] = ["200::1", "200::2"].map(|ip| ip.parse().unwrap());
+        for _ in 0..32 {
+            let table = new_hostname_table();
+            let reverse = new_reverse_table();
+            update_hostname(&table, &reverse, "work", "nas", first).await;
+            update_hostname(&table, &reverse, "other", "nas", second).await;
+            assert_eq!(resolve_name("nas.ray", ".ray", &table).await, Some(second));
+        }
+    }
 
     const SUFFIX: &str = ".ray";
 
