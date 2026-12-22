@@ -13,3 +13,4 @@
 - Windows app: the tray state stays current while the window is closed.
 - The Devices tab of `ray gui` lists your managed machines.
 - `ray gui` checks that the rule did not move before it removes a firewall rule.
+- The command suggestions in `ray gui` and the QR code hint of `ray invite` are commands that work.

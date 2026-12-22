@@ -678,6 +678,47 @@ mod tests {
         assert!(GUI_HTML.contains(r#"["status", "--machines"]"#));
     }
 
+    /// Every command the page offers, as `ray` words with each `<name>`
+    /// placeholder filled with `name`, or with a number for ids.
+    fn offered_commands() -> Vec<Vec<String>> {
+        let (_, rest) = GUI_HTML.split_once("const templates = [").unwrap();
+        let (list, _) = rest.split_once("];").unwrap();
+        let templates = list.split('"').skip(1).step_by(2);
+        let buttons = GUI_HTML
+            .split("data-run=\"")
+            .skip(1)
+            .filter_map(|tail| tail.split('"').next())
+            .filter(|run| !run.contains('$'));
+        templates
+            .chain(buttons)
+            .map(|line| {
+                line.split_whitespace()
+                    .map(|word| match word.trim_matches('\'') {
+                        "<id>" | "<index>" => "1".to_string(),
+                        word => word.trim_matches(['<', '>']).to_string(),
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_offered_command_parses() {
+        let commands = offered_commands();
+        assert!(commands.len() > 40, "{commands:?}");
+        for words in commands {
+            let line = std::iter::once("ray".to_string()).chain(words.clone());
+            let matches = help::command()
+                .try_get_matches_from(line)
+                .unwrap_or_else(|err| panic!("{words:?}: {err}"));
+            // `send file peer` parses too, with the file as the peer.
+            if let Some(("send", send)) = matches.subcommand() {
+                let peer = send.get_one::<String>("peer");
+                assert_eq!(peer.map(String::as_str), Some("peer"), "{words:?}");
+            }
+        }
+    }
+
     #[test]
     fn token_query_must_match() {
         assert!(query_has_token("/?token=abc", "abc"));

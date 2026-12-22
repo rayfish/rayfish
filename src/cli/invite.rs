@@ -176,6 +176,8 @@ struct InviteCreatedOutput<'a> {
     show_qr: bool,
 }
 
+const QR_HINT: &str = "for a scannable QR code: ray invite <network> create --qr";
+
 impl DisplayOut for InviteCreatedOutput<'_> {
     fn print_human(&self) {
         let InviteCreatedOutput {
@@ -201,7 +203,7 @@ impl DisplayOut for InviteCreatedOutput<'_> {
         }
         print_next(&[(&format!("ray join {code}"), "the holder runs this to join")]);
         if !show_qr {
-            println!("  {}", style::faint("add --qr for a scannable QR code"));
+            println!("  {}", style::faint(QR_HINT));
         }
         println!();
         let ttl = format_ttl(expires_secs);
@@ -324,7 +326,18 @@ pub(crate) async fn ipc_invitations(action: Option<InvitationAction>) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use super::{InviteCreatedOutput, format_ttl, parse_duration_secs};
+    use super::{InviteCreatedOutput, QR_HINT, format_ttl, parse_duration_secs};
+
+    #[test]
+    fn the_qr_hint_parses() {
+        let (_, command) = QR_HINT.split_once(": ").unwrap();
+        let words = command
+            .split_whitespace()
+            .map(|w| w.trim_matches(['<', '>']));
+        crate::cli::help::command()
+            .try_get_matches_from(words)
+            .unwrap();
+    }
 
     #[test]
     fn invite_expiry_keeps_the_remainder() {

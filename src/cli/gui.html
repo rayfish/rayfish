@@ -789,7 +789,7 @@
     const out = $("output");
 
     const templates = [
-      "status", "netcheck", "ping <peer> -c 3", "invite <network> --reusable",
+      "status", "netcheck", "ping <peer> -c 3", "invite <network> create --reusable",
       "invite <network> list", "invite <network> revoke <id>", "ephemeral <network> 7d",
       "group list", "group create <name>", "group rename <old> <new>", "group delete <name>",
       "group assign <network> <group>", "group unassign <network>",
@@ -798,11 +798,11 @@
       "firewall reject on", "firewall off", "firewall pending <network>", "firewall accept <network>",
       "firewall suggest <network> --subject '*' --allow tcp:22", "firewall auto-accept <network> on",
       "firewall ssh on", "firewall ssh allow <network> <peer>",
-      "send <file> <peer>", "files accept <id>", "files auto-accept <network> on", "files download-dir <dir>",
+      "send <peer> <file>", "files accept <id>", "files auto-accept <network> on", "files download-dir <dir>",
       "connect <identity>", "connect approve <id>",
       "pair", "pair accept <ticket>", "pair list", "unpair <device>",
       "alias <network> set <host> <alias>", "identityof <peer>",
-      "exit-node allow", "exit-node use <peer>", "exit-node none",
+      "exit-node allow <network> <peer>", "exit-node use <network> <peer>", "exit-node none",
       "apply <spec.yaml> --dry-run", "config set relay rayfish", "mdns off",
       "update --check", "update --list", "config set auto-update on", "report", "version"
     ];
