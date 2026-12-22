@@ -115,6 +115,10 @@ enum PublicSuffix {
 /// question can cost the caller a full timeout per upstream.
 const SUFFIX_RETRY: Duration = Duration::from_secs(30);
 
+/// How long a public name has to resolve before the peer is the answer, while
+/// it is unknown whether the network's name is a public suffix.
+const UNKNOWN_SUFFIX_WAIT: Duration = Duration::from_secs(1);
+
 /// A lowercased name and a query type.
 type QuestionKey = (SmolStr, u16);
 
@@ -254,7 +258,17 @@ impl Resolver {
                         _ => Some(public),
                     }
                 }
-                PublicSuffix::No | PublicSuffix::Unknown(_) => Some(local),
+                PublicSuffix::No => Some(local),
+                // One lost packet must not hand a public name to a peer, so the
+                // name itself is asked for too. The wait is short: without
+                // internet every short name pays for it.
+                PublicSuffix::Unknown(_) => {
+                    let public = tokio::time::timeout(UNKNOWN_SUFFIX_WAIT, self.forward(query));
+                    match public.await {
+                        Ok(Some(public)) if rcode(&public) == Some(RCODE::NoError) => Some(public),
+                        _ => Some(local),
+                    }
+                }
             };
         }
         // Sharing resolv.conf means the stub has another nameserver listed
@@ -281,8 +295,8 @@ impl Resolver {
     /// network name leaves the host for this.
     ///
     /// Unknown while no upstream can tell, as on a network without internet.
-    /// The peer is then the answer: mesh names must work there, and no public
-    /// name can be reached. It is asked again after [`SUFFIX_RETRY`].
+    /// The peer is then the answer unless the public name resolves: mesh names
+    /// must work there. It is asked again after [`SUFFIX_RETRY`].
     async fn public_suffix(&self, label: &SmolStr) -> PublicSuffix {
         if self.upstreams.load().is_empty() && self.tunnel_upstreams.load().is_none() {
             return PublicSuffix::No;
@@ -977,9 +991,10 @@ mod tests {
         assert!(response_has_aaaa(&resp, peer_ip));
     }
 
-    /// A public resolver for which `suffix` exists, holding `name` only.
+    /// A public resolver that answers `suffix` with `code`, holding `name` only.
     async fn public_upstream(
         suffix: &'static str,
+        code: simple_dns::RCODE,
         name: &'static str,
         address: Ipv4Addr,
     ) -> SocketAddr {
@@ -1004,8 +1019,12 @@ mod tests {
                             address: address.into(),
                         }),
                     ));
-                } else if asked != suffix {
-                    *reply.rcode_mut() = RCODE::NameError;
+                } else {
+                    *reply.rcode_mut() = if asked == suffix {
+                        code
+                    } else {
+                        RCODE::NameError
+                    };
                 }
                 let _ = sock.send_to(&reply.build_bytes_vec().unwrap(), from).await;
             }
@@ -1030,18 +1049,21 @@ mod tests {
         let public = Ipv4Addr::new(93, 184, 216, 34);
         let r = Resolver::new(table, reverse);
         r.set_short_names(true);
-        r.set_upstream_addrs([public_upstream("com", "google.com", public).await]);
+        // Also when the upstream fails to tell whether `com` is a suffix.
+        for code in [RCODE::NoError, RCODE::ServerFailure] {
+            r.set_upstream_addrs([public_upstream("com", code, "google.com", public).await]);
 
-        let resp = r.resolve(&build_aaaa_query("google.com")).await.unwrap();
-        assert!(!response_has_aaaa(&resp, peer(1)), "public name taken over");
-        let resp = r.resolve(&build_a_query("google.com")).await.unwrap();
-        assert!(response_has_a(&resp, public));
+            let resp = r.resolve(&build_aaaa_query("google.com")).await.unwrap();
+            assert!(!response_has_aaaa(&resp, peer(1)), "public name taken over");
+            let resp = r.resolve(&build_a_query("google.com")).await.unwrap();
+            assert!(response_has_a(&resp, public));
 
-        // A name the public DNS does not hold still finds the peer, and so does
-        // a network whose name is no public suffix.
-        for (name, n) in [("nas.com", 2), ("box.homelab", 3)] {
-            let resp = r.resolve(&build_aaaa_query(name)).await.unwrap();
-            assert!(response_has_aaaa(&resp, peer(n)), "{name}");
+            // A name the public DNS does not hold still finds the peer, and so
+            // does a network whose name is no public suffix.
+            for (name, n) in [("nas.com", 2), ("box.homelab", 3)] {
+                let resp = r.resolve(&build_aaaa_query(name)).await.unwrap();
+                assert!(response_has_aaaa(&resp, peer(n)), "{name}");
+            }
         }
     }
 
@@ -1083,7 +1105,13 @@ mod tests {
             .await;
 
         let upstream_answer = Ipv4Addr::new(93, 184, 216, 34);
-        let up = public_upstream("dev", "zed.dev", upstream_answer).await;
+        let up = public_upstream(
+            "dev",
+            simple_dns::RCODE::NoError,
+            "zed.dev",
+            upstream_answer,
+        )
+        .await;
         let r = Resolver::new(table, reverse);
         r.set_upstream_addrs([up]);
         r.set_short_names(true);
