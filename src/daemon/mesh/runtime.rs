@@ -12,7 +12,7 @@ use std::net::IpAddr;
 use std::sync::PoisonError;
 use std::sync::RwLock;
 use tokio::sync::{MutexGuard as AsyncMutexGuard, Semaphore};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 use tokio::time::MissedTickBehavior;
 
 use super::super::network_registry::RegistrationClaim;
@@ -25,8 +25,9 @@ use super::create_join::{RestoredGroupBlob, mesh_version_is_speakable};
 #[cfg(target_os = "macos")]
 const EXIT_READY_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// How often the exit node's kernel state is checked for removal by another tool.
-#[cfg(target_os = "linux")]
+/// How often the exit node's state is checked: on Linux for kernel state that
+/// another tool removed, on a gateway for new host addresses.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 const EXIT_KERNEL_CHECK: Duration = Duration::from_secs(30);
 
 #[cfg(target_os = "linux")]
@@ -1784,7 +1785,36 @@ impl Daemon {
         });
     }
 
-    #[cfg(not(target_os = "linux"))]
+    /// A BSD gateway keeps its forwarding state, but its addresses and on-link
+    /// prefixes change with the network it is on. Transit is refused to both, so
+    /// read them again every [`EXIT_KERNEL_CHECK`].
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    pub(crate) fn spawn_exit_kernel_watch(self: &Arc<Self>) {
+        let daemon = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(EXIT_KERNEL_CHECK);
+            tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            // The first tick is immediate, and `activate` has just applied.
+            tick.tick().await;
+            loop {
+                tokio::select! {
+                    _ = daemon.registry.shutdown_token.cancelled() => break,
+                    _ = tick.tick() => {}
+                }
+                let server = daemon.registry.exit_server.clone();
+                if !daemon.active.load(Ordering::SeqCst) || !server.is_active() {
+                    continue;
+                }
+                if let Err(error) =
+                    tokio::task::spawn_blocking(move || server.refresh_host_interfaces()).await
+                {
+                    tracing::warn!(%error, "gateway address refresh failed");
+                }
+            }
+        });
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
     pub(crate) fn spawn_exit_kernel_watch(self: &Arc<Self>) {}
 
     /// Serialize with standby cleanup so a reload repair cannot reinstall the
