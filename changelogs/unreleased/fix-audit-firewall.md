@@ -7,3 +7,4 @@
 - When a network withdraws a suggested allow rule, the rule is now removed also on nodes that accept rules by hand. A peer that the rule excludes is now excluded when it joins. Deny rules stay until you remove them.
 - When you leave a network, or it is destroyed, its suggested rules are now removed. A later network with the same name does not get them. Your own rules stay.
 - A suggested rule such as `any:443` or `icmp:8` no longer drops the port and opens everything. `ray firewall suggest` and `ray apply` now reject it.
+- `ray firewall add --proto icmp --port N` is now an error. Before, it added a rule that never matched.

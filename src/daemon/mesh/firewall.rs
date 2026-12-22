@@ -27,6 +27,10 @@ impl NetworkRegistry {
         peer: Option<&str>,
         network: Option<&str>,
     ) -> OpResult<Done> {
+        // ICMP has no ports, so such a rule would never match.
+        if protocol == firewall::Protocol::Icmp && port.is_some() {
+            return op_err("icmp has no ports; remove --port");
+        }
         // A port spec may be a comma-separated list (e.g. `80,443` or
         // `22,8000-9000`): each item is its own range and becomes its own rule,
         // since a FirewallRule carries a single contiguous PortRange. `None` (no
@@ -1617,6 +1621,35 @@ mod leave_tests {
         assert!(registry.leave_network(NETWORK).await.is_ok());
 
         assert_eq!(registry.firewall.get_config().rules, vec![local]);
+        fx.finish().await;
+    }
+}
+
+#[cfg(test)]
+mod add_tests {
+    use super::*;
+    use crate::daemon::mesh::reconverge::apply_tests::MemberFixture;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_port_with_icmp_is_refused() {
+        let fx = MemberFixture::start().await;
+        let registry = fx.registry();
+        let before = registry.firewall.get_config().rules.clone();
+
+        let added = registry
+            .firewall_add(
+                firewall::Direction::In,
+                firewall::Action::Deny,
+                firewall::Protocol::Icmp,
+                Some("22"),
+                None,
+                None,
+            )
+            .await;
+
+        assert!(added.is_err());
+        assert_eq!(registry.firewall.get_config().rules, before);
         fx.finish().await;
     }
 }
