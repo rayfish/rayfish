@@ -826,6 +826,7 @@ pub(crate) async fn ipc_firewall_suggest(
     for a in &allow {
         let (peer, ports) = parse_suggest_token(a, "--allow")?;
         firewall::parse_excluded_peers(&peer)?;
+        firewall::validate_spec_list(&ports)?;
         entry.allows.insert(peer, ports);
     }
     for d in &deny {
@@ -834,6 +835,7 @@ pub(crate) async fn ipc_firewall_suggest(
             firewall::parse_excluded_peers(&peer)?.is_none(),
             "excluded-peer selector '{peer}' is only valid in allows"
         );
+        firewall::validate_spec_list(&ports)?;
         entry.denies.insert(peer, ports);
     }
     // Drop a now-empty subject so removing all of a host's rules clears it.

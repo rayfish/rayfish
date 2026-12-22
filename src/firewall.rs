@@ -1140,7 +1140,7 @@ pub fn parse_port_list(s: &str) -> Result<Vec<PortRange>> {
 /// Grammar (protocol is always explicit, no bare-number back-compat):
 /// - `tcp:22`, `tcp:80-443`, `tcp:*` → TCP with a port / range / wildcard
 /// - `udp:53`, `udp:*`              → UDP
-/// - `icmp`                         → ICMP (port-less; `:*` ignored)
+/// - `icmp` / `icmp:*`              → ICMP (port-less; a port is an error)
 /// - `any` / `any:*`                → every protocol, every port
 /// - bare `tcp` / `udp`             → all ports of that protocol
 ///
@@ -1152,9 +1152,14 @@ pub fn parse_spec_token(tok: &str) -> Result<(Protocol, Option<PortRange>)> {
         Some((proto_str, port_str)) => {
             let proto = proto_str.parse::<Protocol>().map_err(anyhow::Error::msg)?;
             match proto {
-                // Port-less protocols: a port spec is meaningless, ignore it
-                // so `icmp:*` reads the same as `icmp`.
-                Protocol::Icmp | Protocol::Any => Ok((proto, None)),
+                // No port to match. To drop one would turn `any:443` into
+                // every port.
+                Protocol::Icmp | Protocol::Any => {
+                    if !matches!(port_str.trim(), "" | "*") {
+                        bail!("'{tok}': {proto} takes no port; use tcp:<port> or udp:<port>");
+                    }
+                    Ok((proto, None))
+                }
                 Protocol::Tcp | Protocol::Udp => {
                     let range = parse_port_range(port_str)?;
                     Ok((proto, Some(range)))
@@ -1181,6 +1186,15 @@ pub fn parse_spec_token(tok: &str) -> Result<(Protocol, Option<PortRange>)> {
             }
         }
     }
+}
+
+/// Check every token of a comma-separated spec list, as it is written in a
+/// suggestion.
+pub fn validate_spec_list(list: &str) -> Result<()> {
+    for tok in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        parse_spec_token(tok)?;
+    }
+    Ok(())
 }
 
 /// Parse the packet `ray firewall test` asks about: `tcp:<port>`, `udp:<port>`,

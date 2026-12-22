@@ -1693,6 +1693,14 @@ fn parse_spec_token_grammar() {
 }
 
 #[test]
+fn parse_spec_token_refuses_a_port_for_icmp_and_any() {
+    assert!(parse_spec_token("any:443").is_err());
+    assert!(parse_spec_token("icmp:8").is_err());
+    assert!(parse_spec_token("any:").is_ok());
+    assert!(parse_spec_token("any:*").is_ok());
+}
+
+#[test]
 fn replace_network_rules_swaps_network_set_keeps_local() {
     let local_rule = rule(In, Allow, Tcp, Some((22, 22)), PeerFilter::Any);
     let stale_net = FirewallRule {

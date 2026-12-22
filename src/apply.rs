@@ -212,6 +212,10 @@ fn validate_names(spec: &DeploySpec) -> Result<()> {
                     "excluded-peer selector '{peer}' is only valid in allows"
                 );
             }
+            for ports in rules.allows.values().chain(rules.denies.values()) {
+                crate::firewall::validate_spec_list(ports)
+                    .with_context(|| format!("invalid ports for '{subject}'"))?;
+            }
             for (peer, users) in &rules.ssh {
                 anyhow::ensure!(
                     crate::firewall::parse_excluded_peer_terms(peer)?.is_none(),
@@ -661,6 +665,26 @@ networks:
         for (mut existing, new) in [(Vec::new(), root.clone()), (root, Vec::new())] {
             merge_ssh_users(&mut existing, &new);
             assert_eq!(existing, ["*"]);
+        }
+    }
+
+    #[test]
+    fn a_port_on_any_is_refused_before_publishing() {
+        for list in ["allows", "denies"] {
+            let spec = DeploySpec {
+                networks: BTreeMap::from([(
+                    "sample-net".into(),
+                    BTreeMap::from([(
+                        "web".into(),
+                        serde_json::from_value(serde_json::json!({
+                            list: { "*": "tcp:22,any:443" }
+                        }))
+                        .unwrap(),
+                    )]),
+                )]),
+                ..DeploySpec::default()
+            };
+            assert!(validate_names(&spec).is_err(), "{list}");
         }
     }
 
