@@ -208,3 +208,39 @@ async fn exit_replies_follow_tcp_close_and_reset_tracking() {
         );
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_answered_flow_survives_a_long_idle_period() {
+    let firewall = firewall();
+    assert_eq!(evaluate(&firewall, Direction::Out, SYN), Action::Allow);
+    assert_eq!(evaluate(&firewall, Direction::In, SYN | ACK), Action::Allow);
+    for _ in 0..2 {
+        advance(Duration::from_secs(2 * 60 * 60)).await;
+        assert_eq!(evaluate(&firewall, Direction::In, ACK), Action::Allow);
+    }
+    advance(Duration::from_secs(124 * 60)).await;
+    assert_eq!(evaluate(&firewall, Direction::In, ACK), Action::Deny);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_flow_expires_after_five_minutes() {
+    let firewall = firewall();
+    assert_eq!(evaluate(&firewall, Direction::Out, SYN), Action::Allow);
+    advance(Duration::from_secs(300)).await;
+    assert_eq!(evaluate(&firewall, Direction::In, SYN | ACK), Action::Deny);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_table_pushes_out_unanswered_flows_first() {
+    let firewall = firewall();
+    assert_eq!(evaluate(&firewall, Direction::Out, SYN), Action::Allow);
+    assert_eq!(evaluate(&firewall, Direction::In, SYN | ACK), Action::Allow);
+    let local = Ipv4Addr::new(192, 0, 2, 1);
+    for n in 0..MAX_FLOWS as u32 + 100 {
+        let remote = Ipv4Addr::from(0x0a00_0000 + n);
+        let packet = tcp_pkt(local, 50000, remote, 443, SYN);
+        firewall.evaluate_packet(Direction::Out, &packet, &test_id(2), |_| false);
+    }
+    assert!(firewall.conntrack.len() <= MAX_FLOWS);
+    assert_eq!(evaluate(&firewall, Direction::In, ACK), Action::Allow);
+}

@@ -60,7 +60,8 @@
 //!
 //! A TCP write-half-close keeps return traffic allowed. After both FINs, a fixed
 //! closing window admits final acknowledgments and retransmissions; RST removes
-//! tracking immediately. This is a flow tracker, not TCP sequence validation:
+//! tracking immediately. The table holds [`MAX_FLOWS`] flows at most. This is a
+//! flow tracker, not TCP sequence validation:
 //! after eviction, permitted outbound traffic can create a fresh entry.
 
 use std::convert::Infallible;
@@ -485,7 +486,18 @@ impl FirewallConfig {
     }
 }
 
-/// How long an idle TCP flow stays "established" (return traffic still allowed).
+/// How long an idle TCP flow with traffic in both directions stays established:
+/// the minimum of RFC 5382. A command that runs for an hour without output must
+/// still get its result.
+const TCP_ESTABLISHED_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60 + 4 * 60);
+/// Flows the tracker holds at most. A local process that opens this many can
+/// push out other flows: unanswered ones go first, so a flood that gets no reply
+/// does not touch answered flows, but one that gets replies can. A pushed out
+/// flow gets no more return traffic under a deny default until this host sends
+/// on it again.
+const MAX_FLOWS: usize = 65_536;
+/// How long an idle TCP flow stays "established" (return traffic still allowed)
+/// while the peer has not answered, or after one side closed.
 const TCP_FLOW_TIMEOUT: Duration = Duration::from_secs(300);
 /// Keep final ACKs and retransmitted FINs admissible for a fixed closing window.
 const TCP_CLOSING_TIMEOUT: Duration = Duration::from_secs(30);
@@ -531,15 +543,38 @@ impl Flow {
 /// arrive, a fixed grace period admits the final ACK and retransmissions.
 #[derive(Clone, Copy)]
 enum FlowState {
-    Active { last_seen: Instant },
+    Active { last_seen: Instant, replied: bool },
     HalfClosed { last_seen: Instant, fin: Direction },
     Closing { since: Instant },
 }
 
 impl FlowState {
+    /// A flow this host just opened.
+    fn opened(now: Instant) -> Self {
+        Self::Active {
+            last_seen: now,
+            replied: false,
+        }
+    }
+
+    fn answered(&self) -> bool {
+        matches!(
+            self,
+            Self::Active { replied: true, .. } | Self::HalfClosed { .. }
+        )
+    }
+
     fn active(&self, protocol: u8, now: Instant) -> bool {
         let (seen, timeout) = match self {
-            Self::Active { last_seen } | Self::HalfClosed { last_seen, .. } => (
+            Self::Active { last_seen, replied } => (
+                *last_seen,
+                match (protocol, replied) {
+                    (6, true) => TCP_ESTABLISHED_TIMEOUT,
+                    (6, false) => TCP_FLOW_TIMEOUT,
+                    _ => UDP_FLOW_TIMEOUT,
+                },
+            ),
+            Self::HalfClosed { last_seen, .. } => (
                 *last_seen,
                 if protocol == 6 {
                     TCP_FLOW_TIMEOUT
@@ -555,12 +590,16 @@ impl FlowState {
     fn record(&mut self, direction: Direction, info: &PacketInfo, now: Instant) {
         if info.protocol == 6 && direction == Direction::Out && info.tcp_flags & 0x02 != 0 {
             // A new handshake can reuse the tuple of a previously closed connection.
-            *self = Self::Active { last_seen: now };
+            *self = Self::opened(now);
             return;
         }
         let fin = info.protocol == 6 && info.tcp_flags & 0x01 != 0;
         match self {
-            Self::Active { last_seen } if !fin => *last_seen = now,
+            Self::Active { last_seen, replied } if !fin => {
+                *last_seen = now;
+                // Only outbound packets open a flow, so an inbound one answers.
+                *replied |= direction == Direction::In;
+            }
             Self::Active { .. } => {
                 *self = Self::HalfClosed {
                     last_seen: now,
@@ -916,6 +955,32 @@ impl SharedFirewall {
         }
     }
 
+    /// Keep the table under [`MAX_FLOWS`] before a new flow goes in. Drops
+    /// expired flows, then unanswered ones, then any, until an eighth is free,
+    /// so that the scans run once per many new flows.
+    fn make_room(&self) {
+        if self.conntrack.len() < MAX_FLOWS {
+            return;
+        }
+        let now = Instant::now();
+        self.conntrack
+            .retain(|flow, state| state.active(flow.proto, now));
+        let target = MAX_FLOWS - MAX_FLOWS / 8;
+        let mut excess = self.conntrack.len().saturating_sub(target);
+        for keep_answered in [true, false] {
+            if excess == 0 {
+                return;
+            }
+            self.conntrack.retain(|_, state| {
+                let keep = excess == 0 || (keep_answered && state.answered());
+                if !keep {
+                    excess -= 1;
+                }
+                keep
+            });
+        }
+    }
+
     /// Only outbound traffic opens a flow. Admission and updates share one entry
     /// guard, so a packet cannot recreate state concurrently removed by a reset.
     fn track_packet(&self, direction: Direction, flow: &Flow, info: &PacketInfo) -> bool {
@@ -951,9 +1016,12 @@ impl SharedFirewall {
                 if direction == Direction::In || (flow.proto == 6 && info.tcp_flags & 0x05 != 0) {
                     return false;
                 }
-                entry.insert(FlowState::Active {
-                    last_seen: Instant::now(),
-                });
+                // Free the shard first: to make room locks them all.
+                drop(entry);
+                self.make_room();
+                self.conntrack
+                    .entry(*flow)
+                    .or_insert_with(|| FlowState::opened(Instant::now()));
                 true
             }
         }

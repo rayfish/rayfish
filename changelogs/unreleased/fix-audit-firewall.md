@@ -8,3 +8,4 @@
 - When you leave a network, or it is destroyed, its suggested rules are now removed. A later network with the same name does not get them. Your own rules stay.
 - A suggested rule such as `any:443` or `icmp:8` no longer drops the port and opens everything. `ray firewall suggest` and `ray apply` now reject it.
 - `ray firewall add --proto icmp --port N` is now an error. Before, it added a rule that never matched.
+- An idle TCP connection now receives data for 2 hours 4 minutes after traffic went in both directions. Before, the data was dropped after 5 minutes.
