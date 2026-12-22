@@ -34,6 +34,8 @@ use iroh_blobs::provider::events::{
 };
 
 use super::super::*;
+#[cfg(unix)]
+use crate::listener::AcceptBackoff;
 #[cfg(windows)]
 use crate::windows_identity;
 
@@ -1188,6 +1190,7 @@ async fn accept_ipc(
 ) -> Result<()> {
     let slots = Arc::new(Semaphore::new(MAX_IPC_CLIENTS));
     let log_streams = Arc::new(Semaphore::new(MAX_LOG_STREAMS));
+    let mut backoff = AcceptBackoff::new();
     loop {
         let permit = tokio::select! {
             _ = token.cancelled() => {
@@ -1201,6 +1204,7 @@ async fn accept_ipc(
             }
             result = socket.listener.accept() => match result {
                 Ok((stream, _)) => {
+                    backoff.reset();
                     let daemon = Arc::clone(daemon);
                     let slots = IpcSlots {
                         client: permit,
@@ -1212,7 +1216,10 @@ async fn accept_ipc(
                         }
                     });
                 }
-                Err(e) => tracing::warn!(error = %e, "IPC accept error"),
+                Err(e) => tokio::select! {
+                    _ = token.cancelled() => return Ok(()),
+                    _ = backoff.wait(&e, "IPC") => {}
+                },
             }
         }
     }
@@ -1234,6 +1241,71 @@ fn set_socket_permissions(path: &Path) {
 mod embedded_ipc_tests {
     use super::*;
     use socket2::{Domain, SockAddr, Socket, Type};
+
+    /// Counts accept failures, and stops a loop that spins on them.
+    #[derive(Clone)]
+    struct Failures {
+        count: Arc<std::sync::atomic::AtomicUsize>,
+        stop: CancellationToken,
+    }
+
+    impl std::io::Write for Failures {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if String::from_utf8_lossy(bytes).contains("accept")
+                && self.count.fetch_add(1, Ordering::SeqCst) > 200
+            {
+                self.stop.cancel();
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A process out of descriptors fails every accept while the client stays
+    /// queued, so an immediate retry spins.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn ipc_accept_errors_are_retried_with_a_pause() {
+        let _env = config::TestConfigDir::new();
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = build_headless(false).await.unwrap();
+        let mut socket = bind_ipc_socket(&dir.path().join("ray.sock")).await.unwrap();
+        // A readable socket that does not listen, so every accept fails.
+        let (end, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        std::io::Write::write_all(&mut peer, b"x").unwrap();
+        end.set_nonblocking(true).unwrap();
+        let end = std::os::fd::OwnedFd::from(end);
+        socket.listener = UnixListener::from_std(end.into()).unwrap();
+        let token = CancellationToken::new();
+        let failures = Failures {
+            count: Default::default(),
+            stop: token.clone(),
+        };
+        let writer = failures.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter("rayfish=warn")
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        tokio::time::pause();
+        let server = {
+            let daemon = Arc::clone(&daemon);
+            let token = token.clone();
+            tokio::spawn(async move { accept_ipc(socket, &daemon, token, IpcHost::Daemon).await })
+        };
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        token.cancel();
+        server.await.unwrap().unwrap();
+        tokio::time::resume();
+
+        let count = failures.count.load(Ordering::SeqCst);
+        assert!((2..30).contains(&count), "{count} accept attempts");
+        daemon.shutdown_and_close().await;
+    }
 
     #[cfg(all(target_os = "linux", feature = "desktop"))]
     #[test]

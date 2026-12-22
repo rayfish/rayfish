@@ -5,6 +5,7 @@
 - `ray down` or a service stop during a slow `ray up` now waits for it, so DNS and listeners do not stay configured on standby.
 - `ray admin <network> list` now works without root or operator rights.
 - A managed machine whose hostname looks like the start of another machine's id is no longer reported as ambiguous.
+- The daemon no longer spins on the CPU and floods its log when it cannot accept a local client, for example when it runs out of file descriptors.
 
 ### Security
 

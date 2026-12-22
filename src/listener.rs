@@ -4,17 +4,22 @@
 //! every platform: this used to live in `ssh`, which is Unix-only, so `v4bridge`
 //! reaching into it stopped the Windows build compiling.
 
+#[cfg(feature = "desktop")]
 use std::future::Future;
 use std::io;
+#[cfg(feature = "desktop")]
 use std::net::{IpAddr, SocketAddr};
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop"))]
 use std::os::windows::io::AsRawSocket;
 use std::time::Duration;
 
+#[cfg(feature = "desktop")]
 use anyhow::Result;
+#[cfg(feature = "desktop")]
 use socket2::{Domain, Protocol, Socket, Type};
+#[cfg(feature = "desktop")]
 use tokio::net::TcpListener;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop"))]
 use windows_sys::Win32::Networking::WinSock::{
     SO_EXCLUSIVEADDRUSE, SOCKET_ERROR, SOL_SOCKET, WSAGetLastError, setsockopt,
 };
@@ -22,6 +27,7 @@ use windows_sys::Win32::Networking::WinSock::{
 /// Bind a TCP listener on one specific address. Unix reuse options allow
 /// coexistence with a wildcard host daemon. Windows reserves the endpoint
 /// exclusively so another local process cannot take delivery of its traffic.
+#[cfg(feature = "desktop")]
 pub(crate) fn bind_listener(ip: IpAddr, port: u16) -> Result<TcpListener> {
     let domain = if ip.is_ipv4() {
         Domain::IPV4
@@ -92,6 +98,7 @@ impl AcceptBackoff {
 ///
 /// Cancel-safe when `accept` is, so a `select!` against a cancellation token
 /// stops it, during a wait too.
+#[cfg(feature = "desktop")]
 pub(crate) async fn accept_retrying<T, F>(listener: &str, mut accept: impl FnMut() -> F) -> T
 where
     F: Future<Output = io::Result<T>>,
@@ -105,7 +112,7 @@ where
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop"))]
 fn reserve_windows_endpoint(socket: &Socket) -> Result<()> {
     use std::io::Error as IoError;
     use std::mem::size_of_val;
@@ -129,7 +136,7 @@ fn reserve_windows_endpoint(socket: &Socket) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "desktop"))]
 mod tests {
     #[cfg(windows)]
     use std::net::Ipv4Addr;
