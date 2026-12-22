@@ -217,3 +217,79 @@ async fn kick_drops_the_route_of_an_offline_member() {
 
     assert!(registry.resolve_route(target).is_none());
 }
+
+/// The next control message on `conn` that carries invite state.
+async fn invite_gossip(conn: &iroh::endpoint::Connection) -> ControlMsg {
+    loop {
+        let (_send, mut recv) = tokio::time::timeout(Duration::from_secs(10), conn.accept_bi())
+            .await
+            .unwrap()
+            .unwrap();
+        let control::FrameRead::Frame(frame) = control::recv_frame(&mut recv).await.unwrap() else {
+            continue;
+        };
+        if matches!(
+            frame.msg,
+            ControlMsg::InviteShare { .. } | ControlMsg::InviteUsed { .. }
+        ) {
+            return frame.msg;
+        }
+    }
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn revoked_invite_is_burned_on_the_other_coordinator() {
+    let env = TestConfigDir::new();
+    let (local, registry) = test_registry(env.dir.path()).await;
+    let other = mesh_endpoint().await;
+    let coordinator_id = other.id();
+    let mut coordinator = Member::for_test(other.id());
+    coordinator.is_coordinator = true;
+    let state = hold_network(
+        &registry,
+        "home",
+        NetworkRole::Coordinator,
+        vec![coordinator],
+        vec![],
+    );
+    state.write().unwrap().network_secret_key = Some(SecretKey::from_bytes(&[1; 32]));
+    let alpn = transport::mesh_alpn();
+    let (conn, remote) = tokio::join!(local.connect(other.addr(), &alpn), async {
+        other.accept().await.unwrap().await.unwrap()
+    });
+    let ip = derive_ipv6(&other.id());
+    registry.peers.add(ip, conn.unwrap(), other.id(), "home");
+
+    let invite = registry
+        .invite_create("home", 3600, None, false)
+        .await
+        .unwrap();
+    // The other coordinator's ledger, under its own name in the same directory.
+    let mut ledger = crate::invite::InviteStore::load("other-ledger").unwrap();
+    let ControlMsg::InviteShare {
+        id,
+        secret_hash,
+        expires,
+    } = invite_gossip(&remote).await
+    else {
+        panic!("expected InviteShare");
+    };
+    let hash = String::from_utf8(secret_hash).unwrap();
+    ledger.record_shared(id, hash, expires).unwrap();
+
+    let IpcMessage::Ok { message } = registry.invite_revoke("home", &invite.id).await else {
+        panic!("revoke failed");
+    };
+    assert!(message.contains("offline"), "{message}");
+    let ControlMsg::InviteUsed { secret_hash } = invite_gossip(&remote).await else {
+        panic!("expected InviteUsed");
+    };
+    ledger
+        .burn_by_hash(&String::from_utf8(secret_hash).unwrap())
+        .unwrap();
+    let secret = crate::invite::decode_invite_code(&invite.code)
+        .unwrap()
+        .secret;
+    assert!(ledger.redeem(&secret, coordinator_id).is_err());
+}

@@ -255,12 +255,35 @@ impl NetworkRegistry {
             let _guard = lock.lock().await;
             crate::invite::InviteStore::load(network).and_then(|mut store| store.revoke(id))
         };
-        match result {
-            Ok(()) => IpcMessage::Ok {
-                message: format!("revoked invite '{id}'"),
-            },
-            Err(e) => ipc_err(format!("{e:#}")),
+        let secret_hash = match result {
+            Ok(hash) => hash,
+            Err(e) => return ipc_err(format!("{e:#}")),
+        };
+        let mut message = format!("revoked invite '{id}'");
+        let (members, net_pubkey) = {
+            let s = state.read().unwrap();
+            (s.roster(), s.network_public_key)
+        };
+        let me = self.transport.endpoint.id();
+        if !gossip_targets(&members, me).is_empty() {
+            // Burning it is how the other coordinators already handle a spent
+            // invite, so a revoke needs no message of its own.
+            gossip_to_coordinators(
+                &self.peers,
+                network,
+                net_pubkey,
+                &members,
+                me,
+                &ControlMsg::InviteUsed {
+                    secret_hash: secret_hash.into_bytes(),
+                },
+            )
+            .await;
+            message.push_str(
+                "\nanother coordinator that is offline now can still accept the code until it expires",
+            );
         }
+        IpcMessage::Ok { message }
     }
 
     pub fn list_requests(&self, network: &str) -> OpResult<Vec<ipc::PendingRequestInfo>> {
