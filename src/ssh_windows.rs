@@ -44,6 +44,7 @@ use tokio_util::task::TaskTracker;
 use tracing::{debug, warn};
 
 use crate::daemon::NetworkRegistry;
+use crate::listener::accept_retrying;
 use authz::{UserPolicy, peer_policy};
 use limits::{SessionTasks, SshLimits};
 use login::{LoginInfo, resolve_login};
@@ -135,11 +136,7 @@ async fn accept_connections(listener: TcpListener, context: ConnectionContext) {
             completed = connections.join_next(), if !connections.is_empty() => {
                 if let Some(Err(error)) = completed { warn!(%error, "Windows SSH connection task failed"); }
             }
-            accepted = listener.accept() => {
-                let (stream, source) = match accepted {
-                    Ok(accepted) => accepted,
-                    Err(error) => { warn!(%error, "Windows SSH accept failed"); break; }
-                };
+            (stream, source) = accept_retrying("Windows mesh SSH", || listener.accept()) => {
                 let Some(total) = context.slots.admit() else { continue };
                 let IpAddr::V6(ip) = source.ip() else { continue };
                 if ip == context.registry.transport.identity.local_ipv6() { continue; }
@@ -649,10 +646,7 @@ impl Handler for SshHandler {
             loop {
                 let (stream, origin) = tokio::select! {
                     _ = cancel.cancelled() => break,
-                    accepted = listener.accept() => match accepted {
-                        Ok(value) => value,
-                        Err(error) => { debug!(%error, "Windows SSH reverse accept failed"); break; }
-                    }
+                    accepted = accept_retrying("Windows SSH reverse forward", || listener.accept()) => accepted,
                 };
                 let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else { continue };
                 let handle = handle.clone();
