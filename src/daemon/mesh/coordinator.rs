@@ -660,6 +660,9 @@ impl NetworkRegistry {
     }
 }
 
+/// How long one coordinator has to take a gossiped message.
+const GOSSIP_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Send `msg` to each coordinator peer (per [`gossip_targets`]) that has a live
 /// connection on `network`. Best-effort: a target without a live connection is
 /// skipped (it will reconverge invite state from a future share/redeem or, for
@@ -680,9 +683,12 @@ pub(crate) async fn gossip_to_coordinators(
         if !targets.contains(&eid) {
             continue;
         }
-        if let Ok((mut send, _)) = conn.open_bi().await {
-            let _ = control::send_msg(&mut send, Some(net_pubkey), msg).await;
-        }
+        // Bounded: a command such as `ray invite revoke` waits for this.
+        let _ = tokio::time::timeout(GOSSIP_TIMEOUT, async {
+            let (mut send, _) = conn.open_bi().await?;
+            control::send_msg(&mut send, Some(net_pubkey), msg).await
+        })
+        .await;
     }
 }
 
