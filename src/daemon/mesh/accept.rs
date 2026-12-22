@@ -255,28 +255,29 @@ pub(crate) enum HelloIdentity {
     /// record in the `device_user_map`; `None` means the peer speaks only for
     /// its own transport key.
     Accept(Option<EndpointId>),
-    /// Refuse the frame: the cert does not hold up, or it does not back the
-    /// identity the sender claimed.
+    /// Refuse the frame: the cert does not hold up, or the sender claimed an
+    /// identity other than the key that dialed.
     Reject,
 }
 
 /// Decide what a `MeshHello` proved about who is sending it.
 ///
 /// The `device_user_map` this feeds is daemon-wide and is what the inbound
-/// firewall (`forward::evaluate_inbound`), mesh SSH (`ssh::resolve_user_policy`),
-/// own-device file auto-accept, and member-leave pruning all authorize on. So a
+/// firewall (`forward::evaluate_inbound`), mesh SSH (`ssh::resolve_user_policy`)
+/// and own-device file auto-accept all authorize on. So a
 /// cert only ever earns a binding here after its signature is checked and after
 /// it is confirmed to name *this* transport key: a peer that presents a cert it
 /// did not receive must not inherit the rights of the identity that signed it.
 ///
-/// The two rules are independent, which is what the earlier version of this code
-/// missed. Verifying the cert is not conditional on the sender claiming a
-/// *different* identity: a sender claiming its own transport key still hands us a
+/// The claimed identity must be the transport key, cert or not. The peer table
+/// routes a mesh address to the connection registered for it, so a device that
+/// claimed its user identity would receive that user's traffic. Every sender
+/// claims its transport key. The cert is verified all the same: it hands us a
 /// `user_identity` we would otherwise store on its word alone.
 ///
 /// A nullified device (`ray unpair`) keeps its valid signature forever, so the
-/// revocation has to be applied here too: its binding is dropped, and a claim
-/// that rests on it is refused outright. `revoked` is asked across every network
+/// revocation has to be applied here too: its binding is dropped. `revoked` is
+/// asked across every network
 /// this node runs, because the binding it guards is daemon-wide.
 pub(crate) fn check_hello_identity(
     transport_id: EndpointId,
@@ -294,8 +295,7 @@ pub(crate) fn check_hello_identity(
         Some(c) => Some(c.user_identity),
         None => None,
     };
-    if peer_identity != transport_id && binding != Some(peer_identity) {
-        // Claiming to be someone else takes a live binding that names them.
+    if peer_identity != transport_id {
         return HelloIdentity::Reject;
     }
     HelloIdentity::Accept(binding)
@@ -2557,7 +2557,7 @@ mod hello_identity_tests {
     }
 
     /// The legitimate case: a cert signed by the user over this very device key
-    /// binds it, whether or not the sender also claims the user identity.
+    /// binds it, but does not let the sender claim the user identity.
     #[test]
     fn valid_cert_binds_its_own_device() {
         let user = key(1);
@@ -2568,10 +2568,11 @@ mod hello_identity_tests {
             check_hello_identity(device, device, Some(&cert), false),
             HelloIdentity::Accept(Some(user.public())),
         );
-        // Speaking as its user identity, which the cert backs.
+        // Speaking as its user identity is refused: the route would be for the
+        // user's address over this device's connection.
         assert_eq!(
             check_hello_identity(device, user.public(), Some(&cert), false),
-            HelloIdentity::Accept(Some(user.public())),
+            HelloIdentity::Reject,
         );
     }
 
@@ -2593,8 +2594,7 @@ mod hello_identity_tests {
 
     /// `ray unpair` cannot invalidate a signature, so the nullifier set is the
     /// only thing standing between a revoked device and the user's rights. A
-    /// still-valid revoked cert earns no binding, and a claim resting on it is
-    /// refused rather than downgraded.
+    /// still-valid revoked cert earns no binding.
     #[test]
     fn nullified_device_earns_no_binding() {
         let user = key(1);
