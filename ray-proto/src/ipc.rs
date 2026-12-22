@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fmt;
 #[cfg(unix)]
-use std::io::{IoSlice, IoSliceMut};
+use std::io::IoSlice;
 use std::marker::PhantomData;
 use std::net::{Ipv4Addr, Ipv6Addr};
 #[cfg(unix)]
@@ -2185,14 +2185,101 @@ pub async fn send_with_fd(stream: &UnixStream, msg: &IpcMessage, fd: BorrowedFd<
     Ok(())
 }
 
+/// Room in the receive control buffer, in descriptors. It is above what one
+/// message can carry (`SCM_MAX_FD` is 253 on Linux, and XNU limits the
+/// control data of one message to a 2048 byte cluster), so the kernel never
+/// has to truncate it.
+#[cfg(unix)]
+const SCM_FD_ROOM: usize = 512;
+
+/// One `recvmsg`, with every SCM_RIGHTS descriptor it delivered already owned.
+#[cfg(unix)]
+struct Received {
+    len: usize,
+    fds: Vec<OwnedFd>,
+    /// The control data did not fit, so some descriptors are missing.
+    truncated: bool,
+}
+
+/// This reads the control data itself: nix refuses to iterate a truncated
+/// buffer, which would leak the descriptors the kernel did install.
+#[cfg(unix)]
+fn recv_chunk(socket: RawFd, chunk: &mut [u8], control_len: usize) -> std::io::Result<Received> {
+    use nix::libc;
+
+    // `u64` elements give the buffer the alignment of `cmsghdr`.
+    let mut control = vec![0u64; control_len.div_ceil(size_of::<u64>())];
+    let mut iov = libc::iovec {
+        iov_base: chunk.as_mut_ptr().cast(),
+        iov_len: chunk.len(),
+    };
+    // SAFETY: an all-zero `msghdr` is valid: no name, no buffers, no flags.
+    let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
+    header.msg_iov = &mut iov;
+    header.msg_iovlen = 1;
+    header.msg_control = control.as_mut_ptr().cast();
+    header.msg_controllen = control_len as _;
+    // CLOEXEC on Linux/Android so a received fd never leaks into a spawned
+    // child; macOS has no MSG_CMSG_CLOEXEC.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let flags = libc::MSG_CMSG_CLOEXEC;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let flags = 0;
+    // SAFETY: `header` points at `iov` and `control`, which are writable for
+    // the lengths given and outlive the call.
+    let len = unsafe { libc::recvmsg(socket, &mut header, flags) };
+    let len = usize::try_from(len).map_err(|_| std::io::Error::last_os_error())?;
+
+    let mut fds = Vec::new();
+    let end = control.as_ptr() as usize + header.msg_controllen as usize;
+    // SAFETY: `header` describes the control data `recvmsg` just wrote.
+    let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&header) };
+    while !cmsg.is_null() {
+        // SAFETY: `CMSG_FIRSTHDR` and `CMSG_NXTHDR` return only headers that
+        // lie within the control data.
+        let (level, kind, cmsg_len) = unsafe {
+            (
+                (*cmsg).cmsg_level,
+                (*cmsg).cmsg_type,
+                (*cmsg).cmsg_len as usize,
+            )
+        };
+        if level == libc::SOL_SOCKET && kind == libc::SCM_RIGHTS {
+            // SAFETY: the data of a header starts inside the control buffer
+            // or at its end.
+            let data = unsafe { libc::CMSG_DATA(cmsg) };
+            // A truncated message may claim more than was written.
+            // SAFETY: `CMSG_LEN` only computes a size.
+            let claimed = cmsg_len.saturating_sub(unsafe { libc::CMSG_LEN(0) } as usize);
+            let count = claimed.min(end.saturating_sub(data as usize)) / size_of::<RawFd>();
+            for index in 0..count {
+                // SAFETY: `count` keeps the read inside the control data. The
+                // kernel just installed this descriptor, and nothing else
+                // owns it.
+                fds.push(unsafe {
+                    OwnedFd::from_raw_fd(data.cast::<RawFd>().add(index).read_unaligned())
+                });
+            }
+        }
+        // SAFETY: `cmsg` is a header of `header`.
+        cmsg = unsafe { libc::CMSG_NXTHDR(&header, cmsg) };
+    }
+    Ok(Received {
+        len,
+        fds,
+        truncated: header.msg_flags & libc::MSG_CTRUNC != 0,
+    })
+}
+
 /// Read one request frame, capturing any SCM_RIGHTS descriptors delivered
 /// with it. The daemon reads every request through this (not through the
 /// framed codec) because ancillary data is only surfaced by `recvmsg` with a
 /// control buffer; any other read on the socket would drop the descriptors.
 #[cfg(unix)]
 pub async fn recv_with_fds(stream: &UnixStream) -> Result<(IpcMessage, Vec<OwnedFd>)> {
-    use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg};
-
+    // SAFETY: `CMSG_SPACE` only computes a size.
+    let control_len =
+        unsafe { nix::libc::CMSG_SPACE((SCM_FD_ROOM * size_of::<RawFd>()) as _) } as usize;
     let mut buf: Vec<u8> = Vec::new();
     let mut fds: Vec<OwnedFd> = Vec::new();
     loop {
@@ -2208,38 +2295,20 @@ pub async fn recv_with_fds(stream: &UnixStream) -> Result<(IpcMessage, Vec<Owned
         }
 
         let mut chunk = [0u8; 8192];
-        let (n, mut got) = stream
+        let mut received = stream
             .async_io(Interest::READABLE, || {
-                let mut iov = [IoSliceMut::new(&mut chunk)];
-                let mut cmsg_buf = nix::cmsg_space!([RawFd; MAX_IPC_FDS]);
-                // CLOEXEC on Linux/Android so a received fd never leaks into a
-                // spawned child; macOS has no MSG_CMSG_CLOEXEC.
-                #[cfg(any(target_os = "linux", target_os = "android"))]
-                let flags = MsgFlags::MSG_CMSG_CLOEXEC;
-                #[cfg(not(any(target_os = "linux", target_os = "android")))]
-                let flags = MsgFlags::empty();
-                let msg = recvmsg::<()>(stream.as_raw_fd(), &mut iov, Some(&mut cmsg_buf), flags)
-                    .map_err(std::io::Error::from)?;
-                let mut received = Vec::new();
-                for cmsg in msg.cmsgs().map_err(std::io::Error::from)? {
-                    if let ControlMessageOwned::ScmRights(raw) = cmsg {
-                        // SAFETY: the kernel just installed these descriptors in
-                        // our fd table for this process; we are their sole owner.
-                        received.extend(raw.iter().map(|&r| unsafe { OwnedFd::from_raw_fd(r) }));
-                    }
-                }
-                Ok((msg.bytes, received))
+                recv_chunk(stream.as_raw_fd(), &mut chunk, control_len)
             })
             .await?;
-        if n == 0 {
-            anyhow::bail!("connection closed mid-frame");
-        }
-        buf.extend_from_slice(&chunk[..n]);
-        fds.append(&mut got);
-        if fds.len() > MAX_IPC_FDS {
-            // Dropping the OwnedFds closes everything the client pushed.
+        fds.append(&mut received.fds);
+        // Dropping the OwnedFds closes everything the client pushed.
+        if received.truncated || fds.len() > MAX_IPC_FDS {
             anyhow::bail!("too many file descriptors in IPC request");
         }
+        if received.len == 0 {
+            anyhow::bail!("connection closed mid-frame");
+        }
+        buf.extend_from_slice(&chunk[..received.len]);
     }
 }
 
@@ -2411,6 +2480,76 @@ mod tests {
     }
 
     #[cfg(unix)]
+    /// Send one request with `count` descriptors, all write ends of one pipe.
+    /// Returns the read end, which reaches end of file only once every copy
+    /// of them is closed.
+    #[cfg(unix)]
+    fn send_pipe_writers(sender: &UnixStream, count: usize) -> std::io::PipeReader {
+        use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
+
+        let (reader, writer) = std::io::pipe().unwrap();
+        let fds = vec![writer.as_raw_fd(); count];
+        let body = rmp_serde::to_vec_named(&IpcMessage::Status).unwrap();
+        let mut frame = u32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
+        frame.extend_from_slice(&body);
+        let sent = sendmsg::<()>(
+            sender.as_raw_fd(),
+            &[IoSlice::new(&frame)],
+            &[ControlMessage::ScmRights(&fds)],
+            MsgFlags::empty(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(sent, frame.len());
+        // SAFETY: `reader` is an open descriptor, and this only changes its
+        // status flags, so that a leaked writer fails the test instead of
+        // blocking it.
+        let rc = unsafe {
+            nix::libc::fcntl(
+                reader.as_raw_fd(),
+                nix::libc::F_SETFL,
+                nix::libc::O_NONBLOCK,
+            )
+        };
+        assert_eq!(rc, 0);
+        reader
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_truncated_control_message_still_hands_over_its_descriptors() {
+        use std::io::Read;
+
+        let (client, server) = UnixStream::pair().unwrap();
+        client.writable().await.unwrap();
+        let mut reader = send_pipe_writers(&client, 6);
+        server.readable().await.unwrap();
+
+        // Room for two descriptors only.
+        // SAFETY: `CMSG_SPACE` only computes a size.
+        let room = unsafe { nix::libc::CMSG_SPACE(8) } as usize;
+        let received = recv_chunk(server.as_raw_fd(), &mut [0; 64], room).unwrap();
+        assert!(received.truncated);
+        assert!(!received.fds.is_empty());
+        drop(received);
+        assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn excess_descriptors_are_refused_and_closed() {
+        use std::io::Read;
+
+        for count in [MAX_IPC_FDS + 1, 6, 64] {
+            let (client, server) = UnixStream::pair().unwrap();
+            client.writable().await.unwrap();
+            let mut reader = send_pipe_writers(&client, count);
+
+            assert!(recv_with_fds(&server).await.is_err(), "{count}");
+            assert_eq!(reader.read(&mut [0]).unwrap(), 0, "{count}");
+        }
+    }
+
     #[tokio::test]
     async fn recv_with_fds_handles_plain_frames() {
         use futures::SinkExt;
