@@ -1,6 +1,7 @@
 //! Network runtime handlers for `Daemon`: coordinator restore, nuke,
 //! connect-all, activate/deactivate (data plane), teardown, leave. Split out of `daemon/mod.rs`.
 
+use super::super::diagnostics::short_network_key;
 use super::super::*;
 use std::future::Future;
 // The desktop-gated `start_ssh` binds SSH listeners on concrete IPs, and the
@@ -124,13 +125,13 @@ async fn resume_pending_join<Check, Join, Attempt>(
                 };
                 match response {
                     Err(error) => {
-                        tracing::warn!(net = %network_key, %error, retry_in = ?backoff, "pending join resume failed, retrying");
+                        tracing::warn!(net = %short_network_key(network_key), %error, retry_in = ?backoff, "pending join resume failed, retrying");
                     }
                     Ok(_) => return,
                 }
             }
             Err(error) => {
-                tracing::warn!(net = %network_key, %error, retry_in = ?backoff, "could not read pending join state, retrying");
+                tracing::warn!(net = %short_network_key(network_key), %error, retry_in = ?backoff, "could not read pending join state, retrying");
             }
         }
         tokio::select! {
@@ -378,7 +379,7 @@ impl NetworkRegistry {
             self.admin_grant_nudge.notify_one();
         }
 
-        tracing::info!(name = %name, key = %net_public_key, ip = %my_ip, "network restored (coordinator)");
+        tracing::info!(name = %name, key = %net_public_key.fmt_short(), ip = %my_ip, "network restored (coordinator)");
 
         Ok(CreatedNetwork {
             name: name.to_string(),

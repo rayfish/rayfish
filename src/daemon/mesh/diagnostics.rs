@@ -329,6 +329,14 @@ mod connection_history_tests {
     }
 }
 
+/// A network key as it may be written to a log or a report bundle.
+pub(crate) fn short_network_key(key: &str) -> String {
+    key.parse::<EndpointId>().map_or_else(
+        |_| key.chars().take(10).collect(),
+        |key| key.fmt_short().to_string(),
+    )
+}
+
 #[cfg(test)]
 mod connection_quality_tests {
     use super::*;
@@ -711,9 +719,10 @@ impl Daemon {
     /// daemon-side because the log files are root-owned; the resulting bundle is
     /// chowned to the calling user so an unprivileged `ray report` can attach it.
     ///
-    /// Sanitization: the bundle is built only from already-public material: the
-    /// `StatusResponse` (which never carries secret keys), counters, and the log
-    /// files. It never touches `secret_key` or `network_secret_key`.
+    /// Sanitization: the bundle is meant for a public issue. It never touches
+    /// `secret_key` or `network_secret_key`. A network's public key is enough to
+    /// join an open network, so `status.txt` holds only its short form, and log
+    /// lines must write it that way too (see [`short_network_key`]).
     ///
     /// Running `uname`, reading the logs and compressing the bundle all block,
     /// so that part runs on the blocking pool rather than an async worker.
@@ -748,8 +757,8 @@ impl Daemon {
             let _ = writeln!(metrics, "  drop[{reason}]: {count}");
         }
 
-        // --- status.txt (sanitized: StatusResponse carries no secrets) ---
-        let status = format!("{:#?}", self.status());
+        // --- status.txt (no secret keys, network keys shortened) ---
+        let status = self.report_status();
 
         let written = tokio::task::spawn_blocking(move || {
             let uname = std::process::Command::new("uname")
@@ -828,6 +837,26 @@ impl Daemon {
             issue_title,
             issue_body,
         }
+    }
+
+    /// The status for a report bundle, with every network key shortened. Keys
+    /// appear as fields and also as the name of an unnamed pending join or
+    /// inside an error message, so they are replaced in the formatted text.
+    fn report_status(&self) -> String {
+        let saved = config::load().unwrap_or_default();
+        let live = self.registry.networks.iter().map(|h| h.network_key);
+        let keys = saved
+            .networks
+            .iter()
+            .filter_map(|network| network.network_public_key)
+            .chain(live)
+            .map(|key| key.to_string())
+            .chain(saved.pending_joins.iter().map(|p| p.network_key.clone()));
+        let mut status = format!("{:#?}", self.status());
+        for key in keys {
+            status = status.replace(&key, &short_network_key(&key));
+        }
+        status
     }
 
     pub(crate) fn gather_conn_info(
@@ -1865,5 +1894,113 @@ mod saved_network_tests {
             ..Default::default()
         };
         assert!(saved_network_status(&cfg, me).role.is_direct());
+    }
+}
+
+#[cfg(test)]
+mod report_redaction_tests {
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    use tracing_subscriber::fmt::format::FmtSpan;
+
+    use super::*;
+    use crate::daemon::mesh::destruction::tests::{Relay, create};
+
+    /// The `status.txt` of a freshly written report bundle.
+    async fn status_txt(daemon: &Daemon) -> String {
+        let IpcMessage::ReportBundle { path, .. } = daemon.build_report(None).await else {
+            panic!("report failed");
+        };
+        let file = std::fs::File::open(&path).unwrap();
+        let mut bundle = tar::Archive::new(flate2::read::GzDecoder::new(file));
+        let mut status = String::new();
+        for entry in bundle.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            if entry.path().unwrap().ends_with("status.txt") {
+                entry.read_to_string(&mut status).unwrap();
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+        status
+    }
+
+    /// A network key is enough to join an open network, and the bundle is meant
+    /// for a public issue.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn status_in_the_report_holds_no_full_network_key() {
+        let _env = config::TestConfigDir::new();
+        let relay = Relay::start().await;
+        relay.configure();
+        let daemon = build_headless(false).await.unwrap();
+        create(&daemon, "home").await;
+        let live = daemon.registry.networks.get("home").unwrap().network_key;
+        let pending = SecretKey::generate().public();
+        config::add_pending_join(config::PendingJoinEntry {
+            network_key: pending.to_string(),
+            name: None,
+            transport: None,
+        })
+        .unwrap();
+
+        let status = status_txt(&daemon).await;
+
+        for key in [live, pending] {
+            assert!(!status.contains(&key.to_string()), "{status}");
+            assert!(status.contains(&key.fmt_short().to_string()), "{status}");
+        }
+        daemon.shutdown_and_close().await;
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The daemon's log files go into the same bundle.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn join_span_holds_no_full_network_key() {
+        let _env = config::TestConfigDir::new();
+        let daemon = build_headless(false).await.unwrap();
+        let key = SecretKey::generate().public();
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_span_events(FmtSpan::NEW)
+            .with_writer(move || writer.clone())
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+
+        // Refused for its hostname, which is after the span opens.
+        let refused = daemon
+            .registry
+            .join_network(
+                &key.to_string(),
+                None,
+                Some("not a hostname".into()),
+                None,
+                None,
+                false,
+                false,
+                None,
+            )
+            .await;
+        drop(guard);
+
+        assert!(refused.is_err());
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("join_network"), "{log}");
+        assert!(!log.contains(&key.to_string()), "{log}");
+        daemon.shutdown_and_close().await;
     }
 }

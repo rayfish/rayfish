@@ -1,6 +1,7 @@
 //! Network create + join handlers for `Daemon`: `create_network*`, the join
 //! handshake (`join_network*`, dial/fetch/restore-roster helpers). Split out of `daemon/mod.rs`.
 
+use super::super::diagnostics::short_network_key;
 use super::super::network_registry::RegistrationClaim;
 use super::super::*;
 use futures::StreamExt;
@@ -368,7 +369,10 @@ pub(crate) fn save_network_transport(
 impl NetworkRegistry {
     /// Join an existing network by key (optionally with an invite/coordinator).
     #[allow(clippy::too_many_arguments)]
-    #[tracing::instrument(skip(self, hostname, invite), fields(net = name.unwrap_or(network_key)))]
+    #[tracing::instrument(
+        skip(self, network_key, hostname, invite),
+        fields(net = %name.map_or_else(|| short_network_key(network_key), str::to_string))
+    )]
     pub async fn join_network(
         self: &Arc<Self>,
         network_key: &str,
@@ -530,9 +534,9 @@ impl NetworkRegistry {
                 Ok(TryJoin::Joined(joined)) => {
                     let _ = config::remove_pending_join(&nk);
                     if let Err(e) = save_network_transport(&joined.name, transport.as_ref()) {
-                        tracing::error!(net = %nk, error = %e, "could not save the network transport");
+                        tracing::error!(net = %short_network_key(&nk), error = %e, "could not save the network transport");
                     }
-                    tracing::info!(net = %nk, "approval granted - joined");
+                    tracing::info!(net = %short_network_key(&nk), "approval granted - joined");
                     return;
                 }
                 Ok(TryJoin::Pending) => continue,
@@ -540,7 +544,7 @@ impl NetworkRegistry {
                     if self.record_join_denial(&nk, &e) {
                         return;
                     }
-                    tracing::warn!(net = %nk, error = %e, "join retry failed");
+                    tracing::warn!(net = %short_network_key(&nk), error = %e, "join retry failed");
                 }
             }
         }
@@ -662,7 +666,7 @@ impl NetworkRegistry {
         if let Some(cert) = self.current_device_cert()
             && self_is_nullified(&cert, &data.members, &data.nullifiers)
         {
-            tracing::warn!(network = %network_key, "this device is nullified by its primary in the signed blob; unpairing self");
+            tracing::warn!(network = %short_network_key(network_key), "this device is nullified by its primary in the signed blob; unpairing self");
             let registry = Arc::clone(self);
             tokio::spawn(async move {
                 registry.unpair_nullified(cert).await;
@@ -1329,7 +1333,7 @@ impl NetworkRegistry {
             &state,
         );
 
-        tracing::info!(network = %display_name, key = %net_pubkey, "joined network");
+        tracing::info!(network = %display_name, key = %net_pubkey.fmt_short(), "joined network");
 
         Ok(TryJoin::Joined(JoinedNetwork {
             name: display_name.to_string(),

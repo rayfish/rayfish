@@ -13,3 +13,4 @@
 - `ray admin add` now refuses a name that is one member's hostname and also another member's alias or id, so a renamed member cannot receive the network key in its place.
 - A paired device can no longer claim its owner's identity in a mesh hello and receive traffic sent to the owner's address.
 - `ray controller revoke` now removes the SSH access that controller granted. Grants applied before this version are removed once no controller remains.
+- `ray report` and the logs in its bundle now show network keys in short form, so attaching it to a public issue does not hand out a way to join.

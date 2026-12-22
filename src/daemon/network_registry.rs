@@ -1520,7 +1520,7 @@ impl NetworkRegistry {
             .await;
         anyhow::ensure!(installed, "network '{name}' is already active");
 
-        tracing::info!(name = %name, key = %net_public_key, ip = %my_ip, "network created");
+        tracing::info!(name = %name, key = %net_public_key.fmt_short(), ip = %my_ip, "network created");
 
         Ok(CreatedNetwork {
             name,
