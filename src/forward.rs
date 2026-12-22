@@ -384,7 +384,8 @@ fn evaluate_inbound(
             let admitted = if returning {
                 // Our outbound flow was tracked before its source became the
                 // wire address, so look the reply up as the TUN will see it.
-                firewall.admits_reply(&delivered_info(info))
+                let delivered = delivered_info(info);
+                firewall.admits_reply(&delivered) || firewall.admits_error(&delivered, packet)
             } else {
                 !firewall
                     .evaluate_packet(

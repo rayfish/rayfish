@@ -244,3 +244,39 @@ async fn a_full_table_pushes_out_unanswered_flows_first() {
     assert!(firewall.conntrack.len() <= MAX_FLOWS);
     assert_eq!(evaluate(&firewall, Direction::In, ACK), Action::Allow);
 }
+
+#[test]
+fn an_icmp_error_is_admitted_only_for_a_flow_this_host_opened() {
+    // A port unreachable from `router` that quotes a UDP datagram from `src`.
+    fn unreachable(router: [u8; 4], to: [u8; 4], src: [u8; 4], port: u8) -> Vec<u8> {
+        let mut p = vec![0u8; 56];
+        (p[0], p[9], p[20], p[21]) = (0x45, 1, 3, 3);
+        p[12..16].copy_from_slice(&router);
+        p[16..20].copy_from_slice(&to);
+        (p[28], p[37]) = (0x45, 17);
+        p[40..44].copy_from_slice(&src);
+        p[44..48].copy_from_slice(&[192, 0, 2, 2]);
+        (p[48], p[49], p[51]) = (0xc3, 0x50, port);
+        p
+    }
+
+    let firewall = firewall();
+    let (local, router) = ([192, 0, 2, 1], [192, 0, 2, 9]);
+    let out = udp_pkt(local.into(), 50000, [192, 0, 2, 2].into(), 53);
+    firewall.evaluate_packet(Direction::Out, &out, &test_id(2), |_| false);
+    let admits = |packet: &[u8]| firewall.admits_error(&parse_packet_info(packet).unwrap(), packet);
+
+    assert!(admits(&unreachable(router, local, local, 53)));
+    assert!(
+        !admits(&unreachable(router, local, local, 54)),
+        "no such flow"
+    );
+    assert!(
+        !admits(&unreachable(router, router, local, 53)),
+        "not sent to the host that opened the flow"
+    );
+    assert!(
+        !admits(&unreachable(router, local, local, 53)[..40]),
+        "truncated"
+    );
+}

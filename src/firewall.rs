@@ -72,6 +72,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use crate::exit_node::ipv4;
 use crate::peers::FastDashMap;
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
@@ -900,6 +901,39 @@ impl SharedFirewall {
     pub fn admits_reply(&self, info: &PacketInfo) -> bool {
         self.inner.load().disabled
             || self.track_packet(Direction::In, &Flow::of(Direction::In, info), info)
+    }
+
+    /// Whether `packet` is an ICMP error about a flow this host opened, such as
+    /// a port unreachable or a packet too big. A router sends it, so only the
+    /// packet it quotes can name the flow: that packet must have left from the
+    /// address the error is sent to. The flow is not refreshed.
+    pub fn admits_error(&self, info: &PacketInfo, packet: &[u8]) -> bool {
+        // ICMPv4: unreachable, time exceeded, parameter problem. ICMPv6 has
+        // these and packet too big as types 1 to 4.
+        if !matches!(
+            (info.protocol, info.icmp_type),
+            (1, 3 | 11 | 12) | (58, 1..=4)
+        ) {
+            return false;
+        }
+        // The quoted packet follows the 8-byte ICMP header.
+        let Some(mut quoted) = info
+            .transport_offset
+            .checked_add(8)
+            .and_then(|start| packet.get(start..))
+            .and_then(parse_packet_info)
+        else {
+            return false;
+        };
+        // An IPv4 exit return still quotes the wire client address.
+        if quoted.src_ip == IpAddr::V4(ipv4::WIRE_CLIENT_ADDR) {
+            quoted.src_ip = IpAddr::V4(ipv4::LOCAL_CLIENT_ADDR);
+        }
+        quoted.src_ip == info.dst_ip
+            && self
+                .conntrack
+                .get(&Flow::of(Direction::Out, &quoted))
+                .is_some_and(|state| state.active(quoted.protocol, Instant::now()))
     }
 
     /// How [`Self::evaluate_packet`] would decide `info` as a new packet, and
