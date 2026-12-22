@@ -2227,14 +2227,16 @@ impl Daemon {
     /// must not block: after [`SHUTDOWN_LIFECYCLE_WAIT`] it reverts anyway, so
     /// the host does not keep our DNS once the process is gone.
     pub(crate) async fn deactivate_for_shutdown(&self) {
-        if tokio::time::timeout(SHUTDOWN_LIFECYCLE_WAIT, self.deactivate())
-            .await
-            .is_ok()
-        {
-            return;
+        // Only the wait for the lock is bounded: cancelling a revert half way
+        // would lose what it still had to restore.
+        let lifecycle =
+            tokio::time::timeout(SHUTDOWN_LIFECYCLE_WAIT, self.data_plane_lifecycle.lock()).await;
+        let was_active = self.active.swap(false, Ordering::SeqCst);
+        match lifecycle {
+            Ok(_) if !was_active => return,
+            Ok(_) => {}
+            Err(_) => tracing::warn!("data plane setup did not finish; reverting it anyway"),
         }
-        tracing::warn!("data plane setup did not finish; reverting it anyway");
-        self.active.store(false, Ordering::SeqCst);
         self.deactivate_data_plane().await;
     }
 
