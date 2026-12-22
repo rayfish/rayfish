@@ -153,24 +153,25 @@ struct PublishRetries {
 }
 
 impl PublishRetries {
-    fn failed(&mut self, hash: blake3::Hash, now: Instant) -> Option<(blake3::Hash, Instant)> {
+    /// When to try `hash` again. After [`RECORD_PUBLISH_RETRY_LIMIT`] failures it
+    /// waits as long as between two renewals. It never gives up: the record
+    /// expires, and after an outage nothing else would publish it again.
+    fn failed(&mut self, hash: blake3::Hash, now: Instant) -> (blake3::Hash, Instant) {
         if self.hash != Some(hash) {
             self.hash = Some(hash);
             self.failures = 0;
         }
-        self.failures += 1;
+        self.failures = self.failures.saturating_add(1);
         if self.failures >= RECORD_PUBLISH_RETRY_LIMIT {
-            tracing::error!(%hash, "network record publication failed repeatedly; waiting for a change or restart");
-            return None;
+            if self.failures == RECORD_PUBLISH_RETRY_LIMIT {
+                tracing::error!(%hash, "network record publication failed repeatedly; retrying less often");
+            }
+            return (hash, now + RECORD_REPUBLISH_INTERVAL);
         }
         let delay = RECORD_PUBLISH_RETRY_INTERVAL
             .saturating_mul(1 << (self.failures - 1).min(4))
             .min(RECORD_PUBLISH_RETRY_MAX);
-        Some((hash, now + delay))
-    }
-
-    fn exhausted(&self, target: Option<blake3::Hash>) -> bool {
-        self.hash == target && self.hash.is_some() && self.failures >= RECORD_PUBLISH_RETRY_LIMIT
+        (hash, now + delay)
     }
 }
 
@@ -319,13 +320,6 @@ pub(crate) fn spawn_network_publisher(
             let needs_persistence = group_hash_needing_persistence(&state, &network_name, false);
             let configured = configured_group_hash(&network_name);
             let target = needs_persistence.or(configured);
-            if failures.exhausted(target) {
-                tokio::select! {
-                    _ = token.cancelled() => break,
-                    _ = notify.notified() => {}
-                }
-                continue;
-            }
             let due = target.is_some_and(|hash| {
                 !retry_pending(retry, hash, now)
                     && (needs_persistence.is_some()
@@ -342,7 +336,7 @@ pub(crate) fn spawn_network_publisher(
                         Err(error) => {
                             tracing::warn!(%error, "cannot verify network destruction status");
                             if let Some(hash) = target {
-                                retry = failures.failed(hash, Instant::now());
+                                retry = Some(failures.failed(hash, Instant::now()));
                             }
                             continue;
                         }
@@ -364,7 +358,7 @@ pub(crate) fn spawn_network_publisher(
                         if let Err(error) = outcome {
                             tracing::warn!(%error, "deferring network record renewal");
                         }
-                        retry = target.and_then(|hash| failures.failed(hash, Instant::now()));
+                        retry = target.map(|hash| failures.failed(hash, Instant::now()));
                         continue;
                     }
                 }
@@ -384,7 +378,7 @@ pub(crate) fn spawn_network_publisher(
                         persist_group_hash_locked(&state, &blob_store, &network_name, hash, false)
                             .await;
                     if !persistence_ready {
-                        retry = failures.failed(hash, Instant::now());
+                        retry = Some(failures.failed(hash, Instant::now()));
                     }
                 }
 
@@ -407,11 +401,11 @@ pub(crate) fn spawn_network_publisher(
                             Ok(packet) => prepared = Some((hash, packet, seed_peers.len())),
                             Err(e) => {
                                 tracing::warn!(error = %e, "failed to build network record");
-                                retry = failures.failed(hash, Instant::now());
+                                retry = Some(failures.failed(hash, Instant::now()));
                             }
                         }
                     } else {
-                        retry = failures.failed(hash, Instant::now());
+                        retry = Some(failures.failed(hash, Instant::now()));
                     }
                 }
                 drop(commit_guard);
@@ -437,7 +431,7 @@ pub(crate) fn spawn_network_publisher(
                             if let Err(e) = outcome {
                                 tracing::warn!(error = %e, "failed to publish network record");
                             }
-                            retry = failures.failed(hash, Instant::now());
+                            retry = Some(failures.failed(hash, Instant::now()));
                         }
                     }
                 }
@@ -991,22 +985,19 @@ mod tests {
     }
 
     #[test]
-    fn publication_failures_back_off_and_stop_for_the_same_snapshot() {
+    fn publication_failures_back_off_to_the_renewal_interval() {
         let hash = blake3::hash(b"group");
         let now = Instant::now();
         let mut retries = PublishRetries::default();
         for expected in [5, 10, 20, 40, 60, 60, 60, 60, 60, 60, 60] {
-            let (_, deadline) = retries.failed(hash, now).unwrap();
+            let (_, deadline) = retries.failed(hash, now);
             assert_eq!(deadline - now, Duration::from_secs(expected));
         }
-        assert!(retries.failed(hash, now).is_none());
-        assert!(retries.exhausted(Some(hash)));
+        for _ in 0..2 {
+            assert_eq!(retries.failed(hash, now).1 - now, RECORD_REPUBLISH_INTERVAL);
+        }
         let next = blake3::hash(b"new group");
-        assert!(!retries.exhausted(Some(next)));
-        assert_eq!(
-            retries.failed(next, now).unwrap().1 - now,
-            Duration::from_secs(5)
-        );
+        assert_eq!(retries.failed(next, now).1 - now, Duration::from_secs(5));
     }
 
     #[tokio::test]
