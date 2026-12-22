@@ -1348,6 +1348,24 @@
       renderFirewallView();
     }
 
+    // Rules are removed by index, and a new rule shifts them. Read the list
+    // again so that the command removes the rule the user clicked.
+    async function removeFirewallRule(index) {
+      const shown = JSON.stringify(lastFirewall?.rules?.[index]);
+      if (!shown || !confirm("Remove this firewall rule?")) return;
+      try {
+        const res = await call(["firewall", "show"], true);
+        if (res.success && JSON.stringify(JSON.parse(res.stdout).rules?.[index]) === shown) {
+          await act(["firewall", "remove", String(index)], "rule removed");
+        } else {
+          toast("The firewall rules changed. Check the list and try again.", true);
+          await refreshFirewall();
+        }
+      } catch (err) {
+        toast(String(err), true);
+      }
+    }
+
     function renderRuleRow(item, scopedNet) {
       const r = item.rule;
       const dir = r.direction === "out" ? "Outbound" : "Inbound";
@@ -1746,9 +1764,7 @@
       } else if (t.dataset.act != null) {
         act(JSON.parse(t.dataset.act), t.dataset.ok);
       } else if (t.dataset.firewallRemove != null) {
-        if (confirm("Remove this firewall rule?")) {
-          act(["firewall", "remove", t.dataset.firewallRemove], "rule removed");
-        }
+        removeFirewallRule(Number(t.dataset.firewallRemove));
       } else if (t.dataset.run != null) {
         run(splitArgs(t.dataset.run));
       } else if (t.dataset.close != null) {

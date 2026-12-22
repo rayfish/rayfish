@@ -12,3 +12,4 @@
 - Windows app: a click on a peer without a hostname copies its address, not a domain that does not exist.
 - Windows app: the tray state stays current while the window is closed.
 - The Devices tab of `ray gui` lists your managed machines.
+- `ray gui` checks that the rule did not move before it removes a firewall rule.
