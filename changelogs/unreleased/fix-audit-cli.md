@@ -5,3 +5,4 @@
 - The console in `ray gui` no longer waits for input on the terminal. `kick` fails at once when it needs a confirmation, and `pair backup` and `pair restore` are refused.
 - `ray gui` shows why it refused a command, and large or non-ASCII output no longer breaks a request.
 - The `kick` confirmation and `admin list` escape control characters in peer names.
+- `ray status` escapes control characters in the reason a peer gives to deny a connection.

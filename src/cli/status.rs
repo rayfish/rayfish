@@ -437,7 +437,7 @@ impl DisplayOut for StatusOutput<'_> {
             println!(
                 "\n  {}: {}",
                 style::value(&error.peer.fmt_short().to_string()),
-                style::red(&error.message)
+                style::red(&style::printable(&error.message))
             );
         }
 
