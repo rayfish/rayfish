@@ -9,3 +9,4 @@
 - macOS: removing a firewall rule no longer removes a different rule when the list changes during the confirmation.
 - macOS: an error message no longer disappears at the next status update.
 - iOS: a file offer no longer disappears when the folder for it cannot be created.
+- macOS: installing the shell command keeps a symlinked configuration file and no longer removes lines after an incomplete block.

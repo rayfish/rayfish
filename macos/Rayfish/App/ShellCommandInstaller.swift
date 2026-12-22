@@ -25,7 +25,8 @@ enum ShellCommandInstaller {
             in: existing, executable: executable.path, shell: shellName(environment: environment))
         try FileManager.default.createDirectory(
             at: configuration.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try contents.write(to: configuration, atomically: true, encoding: .utf8)
+        // An atomic write replaces a symlink with a file, so write to its target.
+        try contents.write(to: configuration.resolvingSymlinksInPath(), atomically: true, encoding: .utf8)
         return configuration
     }
 
@@ -68,14 +69,11 @@ enum ShellCommandInstaller {
                    lines[index].hasPrefix("alias ray=") || lines[index].hasPrefix("alias ray ") {
                     index += 1
                 }
-                if index < lines.count, lines[index] == completionMarker {
-                    index += 1
-                    while index < lines.count, lines[index] != endMarker {
-                        index += 1
-                    }
-                    if index < lines.count {
-                        index += 1
-                    }
+                // Without the end line the block has no known end, and the
+                // lines after it can be the user's own.
+                if index < lines.count, lines[index] == completionMarker,
+                   let end = lines[index...].firstIndex(of: endMarker) {
+                    index = end + 1
                 }
                 continue
             }

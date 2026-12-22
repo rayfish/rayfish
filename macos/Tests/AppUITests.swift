@@ -277,6 +277,21 @@ struct AppUITests {
         _ = try ShellCommandInstaller.install(executable: executable, home: home, environment: environment)
         let reinstalled = try String(contentsOf: customInstalled, encoding: .utf8)
         precondition(reinstalled == contents)
+        let target = home.appendingPathComponent("dotfiles/config.fish")
+        try FileManager.default.createDirectory(
+            at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try settings.write(to: target, atomically: true, encoding: .utf8)
+        try FileManager.default.removeItem(at: customInstalled)
+        try FileManager.default.createSymbolicLink(at: customInstalled, withDestinationURL: target)
+        _ = try ShellCommandInstaller.install(executable: executable, home: home, environment: environment)
+        precondition((try? FileManager.default.destinationOfSymbolicLink(atPath: customInstalled.path)) != nil,
+                     "the configuration stays a link")
+        precondition(try String(contentsOf: target, encoding: .utf8) == contents)
+
+        let unterminated = "# Rayfish command\nalias ray='old'\n# Rayfish completion\nset -gx KEEP 1\n"
+        precondition(ShellCommandInstaller.replacingCommand(
+            in: unterminated, executable: executable.path, shell: "fish").contains("set -gx KEEP 1"),
+            "lines after a block without an end line stay")
         print("PASS: fish installation creates its config directory and preserves settings on reinstall")
     }
 
