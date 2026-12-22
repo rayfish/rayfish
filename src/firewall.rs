@@ -228,6 +228,19 @@ pub fn dedup_by_selector(rules: Vec<FirewallRule>) -> Vec<FirewallRule> {
     deduped
 }
 
+/// Where a suggested rule goes among the rules of its network. The first match
+/// wins, so a rule that names a peer goes before one for all peers except some,
+/// which goes before one for any peer. At the same level a deny goes first. Both
+/// "allow bob, deny everyone else" and "allow everyone, deny eve" then work.
+fn suggestion_rank(rule: &FirewallRule) -> (u8, bool) {
+    let peer = match rule.peer {
+        PeerFilter::Identity(_) => 0,
+        PeerFilter::Except { .. } => 1,
+        PeerFilter::Any => 2,
+    };
+    (peer, rule.action.is_allow())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FirewallRule {
     pub direction: Direction,
@@ -329,7 +342,9 @@ impl FirewallConfig {
 
     /// Replace the rules installed from network `net`'s suggestions with
     /// `new_rules`, leaving `Local` rules and other networks' rules untouched.
-    pub fn replace_network_rules(&mut self, net: &str, new_rules: Vec<FirewallRule>) {
+    /// The new rules are stored in [`suggestion_rank`] order.
+    pub fn replace_network_rules(&mut self, net: &str, mut new_rules: Vec<FirewallRule>) {
+        new_rules.sort_by_key(suggestion_rank);
         self.rules
             .retain(|r| !matches!(&r.origin, RuleOrigin::Network(n) if n == net));
         self.rules.extend(new_rules);
@@ -348,6 +363,33 @@ impl FirewallConfig {
             .collect();
         rules.extend(accepted);
         self.replace_network_rules(net, dedup_by_selector(rules));
+    }
+
+    /// Put each network's suggested rules in [`suggestion_rank`] order, in the
+    /// positions they hold now. For a file saved by a build that kept allows
+    /// first.
+    fn order_network_rules(&mut self) {
+        let mut networks: Vec<(usize, String)> = self
+            .rules
+            .iter()
+            .enumerate()
+            .filter_map(|(index, rule)| match &rule.origin {
+                RuleOrigin::Network(net) => Some((index, net.clone())),
+                _ => None,
+            })
+            .collect();
+        // Stable, so the positions of one network stay in ascending order.
+        networks.sort_by(|a, b| a.1.cmp(&b.1));
+        for group in networks.chunk_by(|a, b| a.1 == b.1) {
+            let mut rules: Vec<FirewallRule> = group
+                .iter()
+                .map(|(index, _)| self.rules[*index].clone())
+                .collect();
+            rules.sort_by_key(suggestion_rank);
+            for ((index, _), rule) in group.iter().zip(rules) {
+                self.rules[*index] = rule;
+            }
+        }
     }
 
     /// Follow a network renamed on this node from `from` to `to`: rules scoped
@@ -963,7 +1005,10 @@ pub fn load_firewall() -> Result<FirewallConfig> {
     }
     let content =
         std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-    toml::from_str(&content).with_context(|| format!("parse {}", path.display()))
+    let mut config: FirewallConfig =
+        toml::from_str(&content).with_context(|| format!("parse {}", path.display()))?;
+    config.order_network_rules();
+    Ok(config)
 }
 
 pub fn save_firewall(config: &FirewallConfig) -> Result<()> {
@@ -1134,7 +1179,7 @@ pub fn probe_packet(
 /// `default_inbound` (Deny by default) already covers anything an allow-list
 /// leaves out, so no catch-all deny is appended. Each port spec token is
 /// `proto:ports` or a bare proto keyword (`icmp`, `any`, `tcp`); a comma-separated
-/// value yields one rule per token.
+/// value yields one rule per token. The rules come in [`suggestion_rank`] order.
 pub fn materialize_suggestions(
     net: &str,
     my_hostname: &str,
@@ -1215,6 +1260,7 @@ pub(crate) fn materialize_suggestions_with_exclusion_resolver(
     // so we don't append a network-scoped catch-all deny, it would only be
     // redundant under the deny default and would surprise operators reviewing
     // `ray firewall pending` with a rule they never suggested.
+    rules.sort_by_key(suggestion_rank);
     rules
 }
 

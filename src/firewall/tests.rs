@@ -1359,6 +1359,61 @@ fn outbound_rules_match_the_device_identity_only() {
     );
 }
 
+fn decides(rules: Vec<FirewallRule>, peer: EndpointId) -> Action {
+    let config = config(Deny, Allow, rules);
+    SharedFirewall::match_rule(&config, In, 6, 22, (&peer).into(), |_| true)
+        .map_or(Deny, |(_, rule)| rule.action)
+}
+
+#[test]
+fn suggested_rules_order_named_peers_first() {
+    let bob = test_id(2);
+    let eve = test_id(3);
+    let resolve = resolver(&[("bob", bob), ("eve", eve)]);
+
+    let mut suggestions = suggest("me", &[("*", "any")]);
+    suggestions
+        .get_mut("me")
+        .unwrap()
+        .denies
+        .insert("eve".into(), "any".into());
+    let rules = materialize_suggestions("prod", "me", &suggestions, &resolve);
+    assert_eq!(decides(rules.clone(), eve), Deny);
+    assert_eq!(decides(rules, bob), Allow);
+
+    let mut suggestions = suggest("me", &[("bob", "tcp:22")]);
+    suggestions
+        .get_mut("me")
+        .unwrap()
+        .denies
+        .insert("*".into(), "any".into());
+    let rules = materialize_suggestions("prod", "me", &suggestions, &resolve);
+    assert_eq!(decides(rules.clone(), bob), Allow);
+    assert_eq!(decides(rules, eve), Deny);
+}
+
+#[test]
+fn loading_reorders_suggested_rules_saved_allows_first() {
+    let _env = crate::config::TestConfigDir::new();
+    let eve = test_id(3);
+    let suggested = |action, peer| FirewallRule {
+        network: Some("prod".into()),
+        origin: RuleOrigin::Network("prod".into()),
+        ..rule(In, action, Tcp, Some((22, 22)), peer)
+    };
+    let allow = suggested(Allow, PeerFilter::Any);
+    let deny = suggested(Deny, PeerFilter::Identity(eve));
+    let local = rule(In, Allow, Icmp, None, PeerFilter::Any);
+    save_firewall(&config(
+        Deny,
+        Allow,
+        vec![allow.clone(), local.clone(), deny.clone()],
+    ))
+    .unwrap();
+
+    assert_eq!(load_firewall().unwrap().rules, vec![deny, local, allow]);
+}
+
 #[test]
 fn malformed_excluded_peer_selector_is_rejected() {
     assert!(parse_excluded_peers("*-").is_err());
