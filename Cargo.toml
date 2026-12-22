@@ -179,6 +179,8 @@ russh = { version = "0.64.1", default-features = false, features = ["ring", "fla
 # Build the mesh SSH listener socket with SO_REUSEADDR/SO_REUSEPORT so binding
 # a specific mesh IP's port 22 coexists with a host sshd on 0.0.0.0:22.
 socket2 = { version = "0.6", features = ["all"] }
+# The private launch file of `ray gui`.
+tempfile = "3"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
