@@ -605,7 +605,14 @@ final class TunnelController: ObservableObject {
                                       peer: peer, network: network), toast: "Firewall rule added") != nil
     }
 
-    func removeFirewallRule(at index: UInt32) async {
+    func removeFirewallRule(_ rule: ProviderFirewallRule, at index: UInt32) async {
+        // The list can change while the question is on screen, and the core
+        // removes by position.
+        guard await perform(ProviderRequest(action: .firewallShow)) != nil else { return }
+        guard let rules = firewall?.rules, rules.indices.contains(Int(index)), rules[Int(index)] == rule else {
+            error = "The firewall rules changed, so nothing was removed."
+            return
+        }
         _ = await perform(ProviderRequest(action: .firewallRemove, ruleIndex: index), toast: "Firewall rule removed")
     }
 

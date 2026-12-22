@@ -233,7 +233,7 @@ struct FirewallPageView: View {
             presenting: removingRule
         ) { item in
             Button("Remove rule", role: .destructive) {
-                Task { await controller.removeFirewallRule(at: item.index) }
+                Task { await controller.removeFirewallRule(item.rule, at: item.index) }
                 removingRule = nil
             }
         } message: { item in

@@ -11,6 +11,7 @@ struct TunnelControllerTests {
         await networkGroupsFlows()
         await networkFormDisplaysBusyAndErrorStates()
         await firewallSettingsAndFileFlows()
+        await staleFirewallRemovalDoesNothing()
         await disconnectAndQuitCleanState()
         print("PASS: TunnelController and MockBackend flows")
     }
@@ -114,6 +115,29 @@ struct TunnelControllerTests {
         let succeeded = await form.submit(using: controller)
         precondition(succeeded)
         precondition(!form.isSubmitting)
+
+        _ = await controller.prepareToQuit()
+    }
+
+    @MainActor
+    private static func staleFirewallRemovalDoesNothing() async {
+        let controller = makeController()
+        await controller.connect()
+        for port in ["80", "443"] {
+            _ = await controller.addFirewallRule(
+                direction: "in", action: "allow", protocolName: "tcp", port: port, peer: nil, network: nil)
+        }
+        let shown = controller.firewall!.rules
+        precondition(shown.count == 3)
+
+        // The list shifts while the question about rule 1 is on screen.
+        await controller.removeFirewallRule(shown[0], at: 0)
+        await controller.removeFirewallRule(shown[1], at: 1)
+        precondition(controller.firewall?.rules == Array(shown.dropFirst()))
+        precondition(controller.error != nil)
+
+        await controller.removeFirewallRule(shown[1], at: 0)
+        precondition(controller.firewall?.rules == [shown[2]])
 
         _ = await controller.prepareToQuit()
     }
