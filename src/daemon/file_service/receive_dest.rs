@@ -255,10 +255,11 @@ const MAX_LINKS: usize = 40;
 ///
 /// The owner decides where a link in the path may lead (see
 /// [`DirTrust::Configured`]), so it must not be read through a link that a
-/// user could have aimed: that user would pick the owner. A link is followed
-/// only when the directory holding it belongs to root and nobody else may
-/// write to it, which covers `/tmp` on macOS and `/home` where it is a link.
-/// Any other link gives `None`.
+/// user could have aimed: that user would pick the owner. A link that only root
+/// can have made is followed, which covers `/tmp` on macOS and `/home` where it
+/// is a link. A link in a user's own directory (`~/Downloads` on another disk)
+/// is followed when the path ends on a directory of that same user. Any other
+/// link gives `None`.
 pub(crate) fn configured_dir_owner(path: &Path) -> Option<(u32, u32)> {
     let mut rest: VecDeque<OsString> = absolute(path)
         .ok()?
@@ -267,6 +268,8 @@ pub(crate) fn configured_dir_owner(path: &Path) -> Option<(u32, u32)> {
         .collect();
     let mut dir = open_dir_at(None, OsStr::new("/"), true).ok()?;
     let mut links = 0;
+    // The user who could have aimed a link in the path.
+    let mut aimed_by = None;
     while let Some(name) = rest.pop_front() {
         // A link target may start again at the root.
         let base = (name != "/").then_some(&dir);
@@ -276,8 +279,16 @@ pub(crate) fn configured_dir_owner(path: &Path) -> Option<(u32, u32)> {
                 let holder = fstat(&dir).ok()?;
                 let root_only = holder.st_uid == 0 && holder.st_mode & 0o022 == 0;
                 links += 1;
-                if !root_only || links > MAX_LINKS {
+                if links > MAX_LINKS {
                     return None;
+                }
+                if !root_only {
+                    // Anybody may add to a shared directory of root's.
+                    let other = aimed_by.is_some_and(|uid| uid != holder.st_uid);
+                    if holder.st_uid == 0 || other {
+                        return None;
+                    }
+                    aimed_by = Some(holder.st_uid);
                 }
                 // Fails for anything that is not a link.
                 let target = read_link_at(&dir, &name).ok()?;
@@ -288,7 +299,9 @@ pub(crate) fn configured_dir_owner(path: &Path) -> Option<(u32, u32)> {
         }
     }
     let st = fstat(&dir).ok()?;
-    Some((st.st_uid, st.st_gid))
+    aimed_by
+        .is_none_or(|uid| uid == st.st_uid)
+        .then_some((st.st_uid, st.st_gid))
 }
 
 fn fstat(fd: &OwnedFd) -> io::Result<libc::stat> {
