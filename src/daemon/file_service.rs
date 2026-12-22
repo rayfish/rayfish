@@ -10,6 +10,7 @@
 
 use super::transfers;
 use super::*;
+use iroh_blobs::api::blobs::BlobStatus;
 use std::hint::black_box;
 use std::path::{Component, PathBuf};
 
@@ -1210,8 +1211,8 @@ impl FileService {
         let file_path = Path::new(path);
         // Same guard the fd path applies: a FIFO or a character device would
         // stall or balloon the import.
-        let size = match std::fs::metadata(file_path) {
-            Ok(m) if m.is_file() => m.len(),
+        match std::fs::metadata(file_path) {
+            Ok(m) if m.is_file() => {}
             Ok(_) => return op_err(format!("not a regular file: '{}'", file_path.display())),
             Err(e) => return op_err(format!("cannot read '{}': {e}", file_path.display())),
         };
@@ -1245,7 +1246,7 @@ impl FileService {
             Ok(t) => t,
             Err(e) => return op_err(format!("blob store error: {e}")),
         };
-        self.queue_offer(peer_id, peer, filename, size, temp).await
+        self.queue_offer(peer_id, peer, filename, temp).await
     }
 
     /// `send_file` for a descriptor received over IPC (`SendFileFd`): the
@@ -1262,8 +1263,8 @@ impl FileService {
         let file = File::from(fd);
         // fstat before reading: an fd is attacker-chosen input, and reading a
         // FIFO or a device (/dev/zero) here would stall or balloon the daemon.
-        let size = match file.metadata() {
-            Ok(m) if m.is_file() => m.len(),
+        match file.metadata() {
+            Ok(m) if m.is_file() => {}
             Ok(_) => return op_err("not a regular file"),
             Err(e) => return op_err(format!("cannot stat file: {e}")),
         };
@@ -1294,7 +1295,7 @@ impl FileService {
             Ok(t) => t,
             Err(e) => return op_err(format!("blob store error: {e}")),
         };
-        self.queue_offer(peer_id, peer, filename, size, temp).await
+        self.queue_offer(peer_id, peer, filename, temp).await
     }
 
     /// Shared tail of the send flow: pin the imported blob with a durable tag,
@@ -1314,7 +1315,6 @@ impl FileService {
         peer_id: EndpointId,
         peer: &str,
         filename: String,
-        size: u64,
         temp: iroh_blobs::api::TempTag,
     ) -> OpResult<Done> {
         if self.outbox.lock().unwrap().len() >= MAX_PENDING_FILES {
@@ -1326,6 +1326,17 @@ impl FileService {
         if let Err(e) = self.tag_blob(blob_tag.clone(), temp).await {
             return op_err(e);
         }
+        // The size of what was imported: the file may have changed since the
+        // caller opened it, and the receiver refuses any other size.
+        let size = match self.transport.blob_store.blobs().status(hash).await {
+            Ok(BlobStatus::Complete { size }) => size,
+            status => {
+                self.reclaim_blob(blob_tag);
+                return op_err(format!(
+                    "blob store error: import is not complete: {status:?}"
+                ));
+            }
+        };
 
         // Register the transfer now, before the peer can possibly learn the hash:
         // it is only after the import above that the blob exists to be pulled,
@@ -2381,6 +2392,38 @@ mod tests {
 
         assert!(sender.outbox.lock().unwrap().is_empty());
         assert_eq!(receiver.pending_files.lock().unwrap().len(), 1);
+    }
+
+    /// The offered size must be what was imported, not what the file held
+    /// when it was looked at. A descriptor that does not start at the
+    /// beginning stands in for a file that changes during the import.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_offered_size_is_that_of_the_imported_bytes() {
+        use std::io::{Seek, SeekFrom};
+
+        let tmp = tempfile::tempdir().unwrap();
+        config::set_thread_config_dir(tmp.path().join("config"));
+        let endpoint = file_endpoint(iroh::address_lookup::memory::MemoryLookup::new()).await;
+        let service = file_service(endpoint, &tmp.path().join("sender")).await;
+        let peer = crate::membership::test_id(7);
+        crate::daemon::accept_handler_tests::hold_network(
+            &service.registry,
+            "net",
+            NetworkRole::Member,
+            vec![Member::for_test(peer)],
+            vec![],
+        );
+        let path = tmp.path().join("log.txt");
+        std::fs::write(&path, b"0123456789").unwrap();
+        let mut file = File::open(&path).unwrap();
+        file.seek(SeekFrom::Start(4)).unwrap();
+
+        let sent = service
+            .send_file_fd(file.into(), "log.txt", &peer.to_string())
+            .await;
+        assert!(sent.is_ok());
+        assert_eq!(service.outbox.lock().unwrap()[0].size, 6);
     }
 
     #[tokio::test]

@@ -7,3 +7,4 @@
 - A canceled file send is no longer offered to the peer by a delivery that was already running. When the offer is on its way at that moment, the reply says so.
 - A local user can no longer get ownership of another file by replacing a directory while a received file is saved.
 - Auto-accept without `download-user` no longer follows a link in the download directory path into another user's directory. Links that only root can create still work.
+- Sending a file that changes while it is read, such as a log, no longer offers a size that the receiver then refuses.
