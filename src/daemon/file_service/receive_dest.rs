@@ -258,8 +258,8 @@ const MAX_LINKS: usize = 40;
 /// user could have aimed: that user would pick the owner. A link that only root
 /// can have made is followed, which covers `/tmp` on macOS and `/home` where it
 /// is a link. A link in a user's own directory (`~/Downloads` on another disk)
-/// is followed when the path ends on a directory of that same user. Any other
-/// link gives `None`.
+/// is followed when nobody else may write to that directory and the path ends
+/// on a directory of that same user. Any other link gives `None`.
 pub(crate) fn configured_dir_owner(path: &Path) -> Option<(u32, u32)> {
     let mut rest: VecDeque<OsString> = absolute(path)
         .ok()?
@@ -277,15 +277,16 @@ pub(crate) fn configured_dir_owner(path: &Path) -> Option<(u32, u32)> {
             Ok(next) => dir = next,
             Err(_) => {
                 let holder = fstat(&dir).ok()?;
-                let root_only = holder.st_uid == 0 && holder.st_mode & 0o022 == 0;
+                let private = holder.st_mode & 0o022 == 0;
+                let root_only = holder.st_uid == 0 && private;
                 links += 1;
                 if links > MAX_LINKS {
                     return None;
                 }
                 if !root_only {
-                    // Anybody may add to a shared directory of root's.
+                    // Others may add links to a directory they can write to.
                     let other = aimed_by.is_some_and(|uid| uid != holder.st_uid);
-                    if holder.st_uid == 0 || other {
+                    if !private || other {
                         return None;
                     }
                     aimed_by = Some(holder.st_uid);

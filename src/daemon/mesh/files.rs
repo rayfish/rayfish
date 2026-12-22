@@ -495,7 +495,13 @@ mod tests {
     fn a_users_link_gives_an_owner_only_within_their_own_directories() {
         use std::os::unix::fs::symlink;
 
+        let set_mode = |path: &std::path::Path, mode| {
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+            std::fs::set_permissions(path, mode).unwrap();
+        };
         let tmp = tempfile::tempdir().unwrap();
+        // The umask can leave it open to the group.
+        set_mode(tmp.path(), 0o755);
         let other = tmp.path().join("other");
         std::fs::create_dir_all(other.join("sub")).unwrap();
         symlink(&other, tmp.path().join("link")).unwrap();
@@ -505,6 +511,15 @@ mod tests {
         let owner = super::dir_owner(&other);
         assert_eq!(super::dir_owner(&tmp.path().join("link")), owner);
         assert_eq!(super::dir_owner(&tmp.path().join("link/sub")), owner);
+
+        // Another user could have put a link in a shared directory.
+        let shared = tmp.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        symlink(&other, shared.join("link")).unwrap();
+        for (mode, expected) in [(0o755, owner), (0o775, None), (0o1777, None)] {
+            set_mode(&shared, mode);
+            assert_eq!(super::dir_owner(&shared.join("link")), expected);
+        }
 
         symlink("/usr", tmp.path().join("aimed")).unwrap();
         if owner.is_some_and(|(uid, _)| uid != 0) {
