@@ -294,6 +294,8 @@ pub(crate) fn format_ttl(secs: u64) -> String {
         format!("{}d", secs / 86_400)
     } else if secs.is_multiple_of(3_600) {
         format!("{}h", secs / 3_600)
+    } else if secs.is_multiple_of(60) {
+        format!("{}m", secs / 60)
     } else {
         format!("{secs}s")
     }

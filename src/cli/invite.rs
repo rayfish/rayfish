@@ -204,15 +204,7 @@ impl DisplayOut for InviteCreatedOutput<'_> {
             println!("  {}", style::faint("add --qr for a scannable QR code"));
         }
         println!();
-        let days = expires_secs / 86400;
-        let hours = (expires_secs % 86400) / 3600;
-        let ttl = if days > 0 {
-            format!("{days}d")
-        } else if hours > 0 {
-            format!("{hours}h")
-        } else {
-            format!("{}m", expires_secs / 60)
-        };
+        let ttl = format_ttl(expires_secs);
         if reusable_requested {
             println!("  reusable (multi-use), expires in {ttl}");
             println!(
@@ -336,7 +328,15 @@ pub(crate) async fn ipc_invitations(action: Option<InvitationAction>) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use super::{InviteCreatedOutput, parse_duration_secs};
+    use super::{InviteCreatedOutput, format_ttl, parse_duration_secs};
+
+    #[test]
+    fn invite_expiry_keeps_the_remainder() {
+        assert_eq!(format_ttl(129_600), "36h");
+        assert_eq!(format_ttl(5_400), "90m");
+        assert_eq!(format_ttl(172_800), "2d");
+        assert_eq!(format_ttl(61), "61s");
+    }
 
     #[test]
     fn created_invites_serialize_for_json() {
