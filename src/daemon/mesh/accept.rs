@@ -999,14 +999,6 @@ impl CoordinatorAcceptState {
         authoritative: bool,
     ) -> AdmissionResult {
         let peer_ip = derive_ipv6(&remote_id);
-        let final_hostname = match self.validate_admission(remote_id, hostname, authoritative) {
-            Ok(hostname) => hostname,
-            Err(reason) => {
-                self.deny(conn, send, reason).await;
-                return AdmissionResult::Denied;
-            }
-        };
-
         // A direct (`ray connect`) network is a symmetric 2-peer link, so the
         // pre-approved requester is made a co-coordinator: marked coordinator in
         // the roster here and granted the network key over its connection below.
@@ -1022,10 +1014,11 @@ impl CoordinatorAcceptState {
                 .flatten()
                 .is_some_and(|n| grants_direct_key(&n, remote_id, &self.state));
 
-        let (direct_record, direct_record_published) = match self
+        let (final_hostname, direct_record, direct_record_published) = match self
             .commit_admission(
                 remote_id,
-                &final_hostname,
+                hostname,
+                authoritative,
                 &device_cert,
                 was_approved,
                 grant_direct,
@@ -1033,16 +1026,12 @@ impl CoordinatorAcceptState {
             .await
         {
             AdmissionCommit::Committed {
+                hostname,
                 direct_record,
                 direct_record_published,
-            } => (direct_record, direct_record_published),
-            AdmissionCommit::Denied => {
-                self.deny(
-                    conn,
-                    send,
-                    "failed to durably commit the updated network roster".to_string(),
-                )
-                .await;
+            } => (hostname, direct_record, direct_record_published),
+            AdmissionCommit::Denied { reason } => {
+                self.deny(conn, send, reason).await;
                 return AdmissionResult::Denied;
             }
             AdmissionCommit::PendingDurability => {
@@ -1140,7 +1129,10 @@ impl CoordinatorAcceptState {
     async fn commit_admission(
         &self,
         remote_id: EndpointId,
-        final_hostname: &Option<String>,
+        // The name as claimed or bound. It is settled under the commit lock, so
+        // two admissions cannot both find it free.
+        hostname: Option<String>,
+        authoritative: bool,
         device_cert: &Option<control::DeviceCert>,
         was_approved: bool,
         grant_direct: bool,
@@ -1148,18 +1140,27 @@ impl CoordinatorAcceptState {
         let snapshot_commit = Arc::clone(&self.state.read().unwrap().snapshot_commit);
         let commit_guard = snapshot_commit.lock().await;
         let user_id_opt = device_cert.as_ref().map(|c| c.user_identity);
-        let tentative_member = Member {
-            identity: remote_id,
-            is_coordinator: grant_direct,
-            hostname: final_hostname.clone(),
-            user_identity: user_id_opt,
-            device_cert: device_cert.clone(),
-            last_seen: Some(crate::membership::now_secs()),
-            exit_node: false,
-            exit_families: ExitFamilies::Unknown,
-        };
-        let (displaced_member, removed_approved, removed_pending) = {
+        let (tentative_member, displaced_member, removed_approved, removed_pending) = {
             let mut s = self.state.write().unwrap();
+            let taken = s.taken_hostnames(remote_id);
+            let taken: Vec<&str> = taken.iter().map(String::as_str).collect();
+            let hostname = match hostname
+                .map(|desired| crate::hostname::admission_hostname(&desired, &taken, authoritative))
+                .transpose()
+            {
+                Ok(hostname) => hostname,
+                Err(reason) => return AdmissionCommit::Denied { reason },
+            };
+            let tentative_member = Member {
+                identity: remote_id,
+                is_coordinator: grant_direct,
+                hostname,
+                user_identity: user_id_opt,
+                device_cert: device_cert.clone(),
+                last_seen: Some(crate::membership::now_secs()),
+                exit_node: false,
+                exit_families: ExitFamilies::Unknown,
+            };
             let displaced_member = s.group.members.get(&remote_id).cloned();
             let removed_approved = if was_approved {
                 s.group.approved.remove(&remote_id)
@@ -1168,7 +1169,12 @@ impl CoordinatorAcceptState {
             };
             let removed_pending = s.pending.remove(&remote_id);
             s.group.members.add(tentative_member.clone());
-            (displaced_member, removed_approved, removed_pending)
+            (
+                tentative_member,
+                displaced_member,
+                removed_approved,
+                removed_pending,
+            )
         };
         let committed = self.commit_snapshot().await;
         if !committed {
@@ -1190,7 +1196,9 @@ impl CoordinatorAcceptState {
             }
             let rollback_durable = self.commit_snapshot().await;
             if rollback_durable {
-                return AdmissionCommit::Denied;
+                return AdmissionCommit::Denied {
+                    reason: "failed to durably commit the updated network roster".to_string(),
+                };
             }
 
             // The failed H2 write may have renamed H2 before its directory sync
@@ -1260,29 +1268,10 @@ impl CoordinatorAcceptState {
         let direct_record_published = published;
         let direct_record = signed.map(|(_, packet)| packet.as_bytes().to_vec());
         AdmissionCommit::Committed {
+            hostname: tentative_member.hostname.clone(),
             direct_record,
             direct_record_published,
         }
-    }
-
-    /// Decide a joiner's hostname against the current roster, or return a denial
-    /// reason. The address needs no deciding: it is derived from the identity, so
-    /// two coordinators admitting the same peer arrive at the same one and there is
-    /// nothing to collide. An invite-bound (`authoritative`) hostname already held
-    /// by a different identity is rejected (no silent rename); a joiner-chosen name
-    /// keeps collision resolution (`name`, then `name-1`, and so on).
-    fn validate_admission(
-        &self,
-        remote_id: EndpointId,
-        hostname: Option<String>,
-        authoritative: bool,
-    ) -> Result<Option<String>, String> {
-        let Some(desired) = hostname else {
-            return Ok(None);
-        };
-        let taken = self.state.read().unwrap().taken_hostnames(remote_id);
-        let taken_refs: Vec<&str> = taken.iter().map(|s| s.as_str()).collect();
-        crate::hostname::admission_hostname(&desired, &taken_refs, authoritative).map(Some)
     }
 }
 
@@ -1301,11 +1290,14 @@ fn valid_claim(peer: EndpointId, hostname: Option<String>) -> Option<String> {
 /// Result of writing a tentative admission while holding the snapshot lock.
 enum AdmissionCommit {
     Committed {
+        hostname: Option<String>,
         direct_record: Option<Vec<u8>>,
         direct_record_published: bool,
     },
     PendingDurability,
-    Denied,
+    Denied {
+        reason: String,
+    },
 }
 
 /// The coordinator's durable outcome for an attempted admission.
@@ -1616,13 +1608,9 @@ impl MemberAcceptState {
             )
         };
         if is_approved {
-            let final_hostname = valid_claim(peer_identity, hostname).map(|desired| {
-                let taken = self.state.read().unwrap().taken_hostnames(peer_identity);
-                let taken_refs: Vec<&str> = taken.iter().map(|s| s.as_str()).collect();
-                crate::hostname::resolve_collision(&desired, &taken_refs)
-            });
+            let claim = valid_claim(peer_identity, hostname);
             return self
-                .admit_approved_member(conn, send, peer_identity, final_hostname, device_cert)
+                .admit_approved_member(conn, send, peer_identity, claim, device_cert)
                 .await;
         }
         // A seated member's hostname claim is ignored here. Its name in our
@@ -1651,7 +1639,7 @@ impl MemberAcceptState {
         conn: &Connection,
         mut send: iroh::endpoint::SendStream,
         peer_identity: EndpointId,
-        final_hostname: Option<String>,
+        claim: Option<String>,
         device_cert: Option<control::DeviceCert>,
     ) -> Option<Ipv6Addr> {
         let snapshot_commit = Arc::clone(&self.state.read().unwrap().snapshot_commit);
@@ -1671,8 +1659,13 @@ impl MemberAcceptState {
             send_join_pending(&mut send, self.net_pubkey).await;
             return None;
         }
-        let (snap_bytes, member_ip) = {
+        let (snap_bytes, member_ip, final_hostname) = {
             let mut s = self.state.write().unwrap();
+            let final_hostname = claim.map(|desired| {
+                let taken = s.taken_hostnames(peer_identity);
+                let taken: Vec<&str> = taken.iter().map(String::as_str).collect();
+                crate::hostname::resolve_collision(&desired, &taken)
+            });
             s.group.approved.remove(&peer_identity);
             let user_id_opt = device_cert.as_ref().map(|c| c.user_identity);
             // The address is derived from the identity that dialed, so there is
@@ -1693,6 +1686,7 @@ impl MemberAcceptState {
             (
                 s.snapshot.as_ref().map(|snap| snap.msgpack_bytes.clone()),
                 member_ip,
+                final_hostname,
             )
         };
         if let Some(bytes) = snap_bytes {
@@ -2792,5 +2786,61 @@ mod signed_record_fast_path_tests {
         .expect("the replay returns without waiting on the commit lock");
         drop(held);
         fx.finish().await;
+    }
+}
+
+#[cfg(test)]
+mod concurrent_admission_tests {
+    use super::*;
+    use crate::daemon::accept_handler_tests::{hold_network, loopback_endpoint_on, test_registry};
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn admissions_waiting_on_one_commit_get_distinct_hostnames() {
+        let env = crate::config::TestConfigDir::new();
+        let (local, registry) = test_registry(env.dir.path()).await;
+        let state = hold_network(&registry, "home", NetworkRole::Coordinator, vec![], vec![]);
+        let handler = CoordinatorAcceptState {
+            registry,
+            network_name: "home".into(),
+            state: Arc::clone(&state),
+            dht_notify: None,
+            invite_lock: Arc::new(AsyncMutex::new(())),
+        };
+        let alpn = transport::mesh_alpn();
+        let mut joiners = Vec::new();
+        for _ in 0..2 {
+            let remote = loopback_endpoint_on(Default::default(), vec![alpn.clone()]).await;
+            let (conn, remote_conn) = tokio::join!(local.connect(remote.addr(), &alpn), async {
+                remote.accept().await.unwrap().await.unwrap()
+            });
+            let conn = conn.unwrap();
+            let (send, _recv) = conn.open_bi().await.unwrap();
+            joiners.push((conn, send, remote.id(), remote, remote_conn));
+        }
+        let second = joiners.pop().unwrap();
+        let first = joiners.pop().unwrap();
+
+        let commit = Arc::clone(&state.read().unwrap().snapshot_commit);
+        let guard = commit.lock().await;
+        let admit = |conn, send, id| {
+            handler.admit_peer(conn, send, id, Some("name".into()), None, false, false)
+        };
+        tokio::join!(
+            admit(&first.0, first.1, first.2),
+            admit(&second.0, second.1, second.2),
+            async { drop(guard) },
+        );
+
+        let mut names: Vec<String> = state
+            .read()
+            .unwrap()
+            .group
+            .members
+            .iter()
+            .filter_map(|m| m.hostname.clone())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["name", "name-1"]);
     }
 }

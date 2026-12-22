@@ -1,6 +1,7 @@
 ### Fixed
 
 - `ray leave` on a paired device now removes that device from the network, not your primary device.
+- Devices that join at the same moment with the same name now get different hostnames.
 
 ### Security
 
