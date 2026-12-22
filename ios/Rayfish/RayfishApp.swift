@@ -29,6 +29,7 @@ struct RootView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var tab = Tab.home
     @State private var pendingLink: String?
+    @State private var confirming: RayfishLink?
 
     var body: some View {
         Group {
@@ -43,6 +44,16 @@ struct RootView: View {
         }
         .rayfishPage()
         .overlay(alignment: .bottom) { ToastView() }
+        .alert(
+            confirming?.title ?? "",
+            isPresented: Binding(get: { confirming != nil }, set: { if !$0 { confirming = nil } }),
+            presenting: confirming
+        ) { link in
+            Button(link.action) { Task { await model.perform(.submitCode(link.uri)) } }
+            Button("Cancel", role: .cancel) {}
+        } message: { link in
+            Text(link.message)
+        }
         .task { await model.checkIdentity() }
         .onOpenURL { url in
             pendingLink = url.absoluteString
@@ -80,11 +91,57 @@ struct RootView: View {
         }
     }
 
-    /// Deep links wait for the identity gate, like everything that starts the node.
+    /// Deep links wait for the identity gate, like everything that starts the node,
+    /// and then for the user: any app or web page can open one.
     private func followPendingLink() {
-        guard model.hasIdentity == true, let link = pendingLink else { return }
+        guard model.hasIdentity == true, let uri = pendingLink else { return }
         pendingLink = nil
-        Task { await model.perform(.submitCode(link)) }
+        // A later link must not change the question already on screen.
+        guard confirming == nil else { return }
+        guard let link = RayfishLink(uri) else {
+            model.toast = "Link not recognized"
+            return
+        }
+        confirming = link
+    }
+}
+
+/// A `rayfish://` link, parsed as the core parses it, so the question names
+/// the action that will run.
+struct RayfishLink {
+    enum Verb: String {
+        case join, pair
+    }
+
+    let verb: Verb
+    let uri: String
+
+    init?(_ string: String) {
+        let uri = string.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard uri.hasPrefix("rayfish://") else { return nil }
+        var rest = uri.dropFirst("rayfish://".count)
+        if rest.hasSuffix("/") { rest = rest.dropLast() }
+        let parts = rest.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2, !parts[1].isEmpty, let verb = Verb(rawValue: String(parts[0])) else { return nil }
+        self.verb = verb
+        self.uri = uri
+    }
+
+    var title: String {
+        verb == .pair ? "Pair this device?" : "Join a network?"
+    }
+
+    var message: String {
+        switch verb {
+        case .pair:
+            "The other device becomes the owner identity of this one. Continue only if the other device is yours."
+        case .join:
+            "This device joins the network in the link. Devices in that network can then reach it. Continue only if you trust who sent the link."
+        }
+    }
+
+    var action: String {
+        verb == .pair ? "Pair" : "Join"
     }
 }
 
