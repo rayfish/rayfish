@@ -1418,6 +1418,7 @@ private struct ConnectPeerSheet: View {
             }
         }.rayfishSheet().frame(width: 480)
             .interactiveDismissDisabled(controller.isLoading)
+            .onAppear { controller.error = nil }
     }
 }
 
@@ -1454,6 +1455,7 @@ private struct SendInviteSheet: View {
             }
         }.rayfishSheet().frame(width: 480)
             .interactiveDismissDisabled(controller.isLoading)
+            .onAppear { controller.error = nil }
     }
 }
 

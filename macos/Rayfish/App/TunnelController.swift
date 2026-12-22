@@ -63,11 +63,15 @@ final class TunnelController: ObservableObject {
     @Published private(set) var isRefreshingMachines = false
     @Published var error: String? {
         didSet {
+            errorSince = error == nil ? nil : Date()
             if let error, error != oldValue { RayfishLog.app.error("\(error, privacy: .public)") }
         }
     }
+    private var errorSince: Date?
+    /// How long the failure of a command stays on screen.
+    private static let errorLifetime: TimeInterval = 30
     /// What the status poll reports. Kept apart from `error` so that a poll
-    /// does not erase the failure of a command.
+    /// does not erase the failure of a command at once.
     @Published private(set) var pollError: String? {
         didSet {
             if let pollError, pollError != oldValue { RayfishLog.app.error("\(pollError, privacy: .public)") }
@@ -248,6 +252,7 @@ final class TunnelController: ObservableObject {
             if let firewall = response.firewall { self.firewall = firewall }
             if backend.supportsSystemServices, status?.needsTCPHelper == true { try SSHHelper.register() }
             pollError = (backend.supportsSystemServices && status?.needsTCPHelper == true) ? SSHHelper.approvalMessage : nil
+            if let errorSince, Date().timeIntervalSince(errorSince) >= Self.errorLifetime { error = nil }
             if Date().timeIntervalSince(lastMachinesRefresh) >= 30 { refreshMachines() }
         } catch {
             if !isLoading, !isQuitting { pollError = error.localizedDescription }

@@ -146,5 +146,6 @@ private struct SSHRuleEditor: View {
                               || (accounts == .specific && (users.isEmpty || users.contains("*"))))
             }
         }.rayfishSheet().frame(width: 560).interactiveDismissDisabled(controller.isLoading)
+            .onAppear { controller.error = nil }
     }
 }
