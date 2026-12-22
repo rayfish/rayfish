@@ -807,6 +807,9 @@ pub(super) enum Reassert {
     /// The overlay we were merged with is gone from the file. Rebuild from what
     /// replaced it, so we stop forwarding to a resolver that left.
     Reclaim,
+    /// Something wrote other servers into the file: the host moved to another
+    /// network. Rebuild from them.
+    Replaced,
 }
 
 /// Decide what to do about the current contents, without touching the file.
@@ -817,7 +820,11 @@ pub(super) enum Reassert {
 /// is no longer ours can read: another VPN arrived, or the one we merged with
 /// left.
 #[cfg(any(target_os = "linux", test))]
-pub(super) fn reassert_decision(current: &str, merged_with: Option<Ipv4Addr>) -> Reassert {
+pub(super) fn reassert_decision(
+    current: &str,
+    merged_with: Option<Ipv4Addr>,
+    captured: &[IpAddr],
+) -> Reassert {
     if resolv_conf_is_ours(current) {
         return Reassert::Held;
     }
@@ -837,6 +844,7 @@ pub(super) fn reassert_decision(current: &str, merged_with: Option<Ipv4Addr>) ->
     // back through detection so the upstreams are captured and probed afresh.
     match merged_with {
         Some(_) => Reassert::Reclaim,
+        None if names_other_servers(current, captured) => Reassert::Replaced,
         None => Reassert::Rewrite,
     }
 }
@@ -849,7 +857,7 @@ pub(super) async fn reassert_resolv_conf(
 ) -> Result<Reassert> {
     let path = Path::new("/etc/resolv.conf");
     let current = tokio::fs::read_to_string(path).await.unwrap_or_default();
-    let decision = reassert_decision(&current, merged_with);
+    let decision = reassert_decision(&current, merged_with, fallbacks);
     if decision == Reassert::Rewrite {
         tracing::warn!("/etc/resolv.conf was overwritten; re-asserting rayfish DNS");
         write_resolv_file(
@@ -890,6 +898,9 @@ pub async fn run_resolv_reassert(
         IpAddr::V4(v4) if crate::membership::is_cgnat_range(*v4) => Some(*v4),
         _ => None,
     });
+    // Consecutive ticks on which the host had moved and no captured server
+    // answered.
+    let mut moved_misses = 0u32;
     // Consecutive liveness failures for `merged_with`. Two, so one lost packet
     // or a restart does not hand the file back.
     let mut shared_misses = 0u32;
@@ -933,21 +944,34 @@ pub async fn run_resolv_reassert(
                 // Hold off rather than answer their write with ours. Sleeping
                 // and re-reading (instead of exiting late) means what we finally
                 // merge with is their newest file, not the one that woke us.
-                Some(Recapture::Merge(ip)) if start.elapsed() < MERGE_COOLDOWN => {
+                // A program that keeps writing other servers is rate-limited the
+                // same way.
+                Some(exit @ (Recapture::Merge(_) | Recapture::Replaced))
+                    if start.elapsed() < MERGE_COOLDOWN =>
+                {
                     // Saturating: the guard and this line read the clock
                     // separately, and `Duration` subtraction panics if it went
                     // past the cooldown in between.
                     let wait = MERGE_COOLDOWN.saturating_sub(start.elapsed());
                     tracing::info!(
-                        resolver = %ip, ?wait,
-                        "another VPN rewrote /etc/resolv.conf; waiting out the merge cooldown"
+                        why = ?exit, ?wait,
+                        "/etc/resolv.conf was rewritten; waiting out the cooldown"
                     );
                     tokio::select! {
                         _ = token.cancelled() => return None,
                         _ = tokio::time::sleep(wait) => continue,
                     }
                 }
-                Some(exit) => return Some(exit),
+                Some(exit) => {
+                    // The backup still holds the previous network's file.
+                    if exit == Recapture::Replaced {
+                        let path = Path::new("/etc/resolv.conf");
+                        if let Err(e) = backup_resolv_file(path, &backup_path(path)) {
+                            tracing::warn!(error = %e, "failed to replace the DNS backup");
+                        }
+                    }
+                    return Some(exit);
+                }
                 None => {}
             }
         }
@@ -994,11 +1018,63 @@ pub async fn run_resolv_reassert(
                             return Some(Recapture::SharedResolverGone(ip));
                         }
                     }
+                } else if network_moved(&fallbacks).await {
+                    moved_misses += 1;
+                    if moved_misses >= 2 {
+                        let backup = backup_path(Path::new("/etc/resolv.conf"));
+                        if let Err(e) =
+                            backup_network_servers(Path::new(NM_RUNTIME_RESOLV), &backup)
+                        {
+                            tracing::warn!(error = %e, "failed to replace the DNS backup");
+                        }
+                        return Some(Recapture::NetworkMoved);
+                    }
+                } else {
+                    moved_misses = 0;
                 }
             }
         }
     }
     None
+}
+
+/// Where NetworkManager writes the servers of the current network, also when
+/// `dns=none` keeps it away from `/etc/resolv.conf`.
+#[cfg(target_os = "linux")]
+const NM_RUNTIME_RESOLV: &str = "/run/NetworkManager/resolv.conf";
+
+/// Whether NetworkManager, which we quieted, now has other servers than the
+/// captured ones and none of the captured ones answers. Nothing writes
+/// `/etc/resolv.conf` on such a host, so there is no file event to act on.
+#[cfg(target_os = "linux")]
+async fn network_moved(captured: &[IpAddr]) -> bool {
+    if captured.is_empty() || !Path::new(NM_DROPIN).exists() {
+        return false;
+    }
+    tokio::fs::read_to_string(NM_RUNTIME_RESOLV)
+        .await
+        .is_ok_and(|current| names_other_servers(&current, captured))
+        && crate::dns::resolver::live_upstreams(captured)
+            .await
+            .is_empty()
+}
+
+/// Make `ray down` restore the servers in `source`. A backup that is a symlink
+/// already follows the host and stays as it is.
+#[cfg(target_os = "linux")]
+pub(super) fn backup_network_servers(source: &Path, backup: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(backup).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Ok(());
+    }
+    backup_resolv_file(source, backup)
+}
+
+/// Whether `contents` names servers, and they are not the set we captured.
+#[cfg(any(target_os = "linux", test))]
+fn names_other_servers(contents: &str, captured: &[IpAddr]) -> bool {
+    let named: std::collections::HashSet<IpAddr> =
+        parse_resolv_nameserver_ips(contents).into_iter().collect();
+    !named.is_empty() && named != captured.iter().copied().collect()
 }
 
 /// Why the re-assert watcher stopped. Both reasons say the resolvers named in
@@ -1017,6 +1093,10 @@ pub enum Recapture {
     /// here can fix that: on this host we decline off-mesh names, so its
     /// address is where the rest of the machine's DNS was going.
     SharedResolverGone(Ipv4Addr),
+    /// Something wrote other servers into the file.
+    Replaced,
+    /// The host is on another network and the file still names the old servers.
+    NetworkMoved,
 }
 
 /// How long after our own last write we refuse to write again over another
@@ -1055,6 +1135,7 @@ pub(super) async fn pass(
     match reassert_resolv_conf(search, fallbacks, merged_with).await {
         Ok(Reassert::Merge(ip)) => Some(Recapture::Merge(ip)),
         Ok(Reassert::Reclaim) => Some(Recapture::Reclaim),
+        Ok(Reassert::Replaced) => Some(Recapture::Replaced),
         Ok(Reassert::Held | Reassert::Rewrite) => None,
         Err(e) => {
             tracing::warn!(error = %e, "resolv.conf re-assert failed");

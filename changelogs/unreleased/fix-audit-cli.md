@@ -15,3 +15,4 @@
 - `ray gui` checks that the rule did not move before it removes a firewall rule.
 - The command suggestions in `ray gui` and the QR code hint of `ray invite` are commands that work.
 - Windows app: Decline on a connection request no longer blocks the peer.
+- Linux hosts where rayfish writes `/etc/resolv.conf` pick up the DNS servers of a new network, also with NetworkManager, and `ray down` restores them.

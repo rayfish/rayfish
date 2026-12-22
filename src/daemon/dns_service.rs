@@ -414,11 +414,16 @@ impl DnsService {
         // way down is what gets DNS back, because it un-quiets NetworkManager
         // and hands the file to whatever regenerates it from DHCP. The retry
         // loop then takes it over again once that has happened.
-        if let dns_config::Recapture::SharedResolverGone(ip) = why {
+        // A host that moved takes the same way out: the file names servers it
+        // cannot reach, and only releasing it puts the current ones there.
+        if matches!(
+            why,
+            dns_config::Recapture::SharedResolverGone(_) | dns_config::Recapture::NetworkMoved
+        ) {
             tracing::warn!(
-                resolver = %ip,
-                "the resolver we shared /etc/resolv.conf with has gone and left the host \
-                 without one; releasing DNS so it can be regenerated"
+                ?why,
+                "the DNS servers behind /etc/resolv.conf are gone; releasing DNS so it \
+                 can be regenerated"
             );
             self.revert(&tun_name).await;
             if watcher.is_cancelled() {
@@ -435,7 +440,12 @@ impl DnsService {
             dns_config::Recapture::Reclaim => tracing::info!(
                 "the VPN sharing /etc/resolv.conf is gone; recapturing the host's own resolvers"
             ),
-            dns_config::Recapture::SharedResolverGone(_) => unreachable!("handled above"),
+            dns_config::Recapture::Replaced => {
+                tracing::info!("/etc/resolv.conf names other DNS servers; recapturing them")
+            }
+            dns_config::Recapture::SharedResolverGone(_) | dns_config::Recapture::NetworkMoved => {
+                unreachable!("handled above")
+            }
         }
         self.reassert_token.lock().unwrap().take();
         self.configurator.lock().unwrap().take();
