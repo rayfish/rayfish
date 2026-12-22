@@ -6,6 +6,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var node: Node?
     private var appliedDNS: Bool?
     private var appliedExit = false
+    /// Set by `stopTunnel`, which can run before the start callback has a node
+    /// to hand over. The lock makes the check and the hand-over one step.
+    private let stopLock = NSLock()
+    private var stopRequested = false
 
     override func startTunnel(
         options: [String: NSObject]?,
@@ -14,6 +18,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let started = DispatchTime.now().uptimeNanoseconds
         RayfishLog.tunnel.info("Starting tunnel build \(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "unknown", privacy: .public)")
         var startingNode: Node?
+        stopLock.withLock { stopRequested = false }
         do {
             let directory = try stateDirectory()
             let node = Node(configDir: directory.path)
@@ -53,11 +58,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     return
                 }
                 do {
+                    if self.stopLock.withLock({ self.stopRequested }) {
+                        throw ProviderError.stoppedDuringStart
+                    }
                     try node.activate()
                     RayfishLog.startup("packet forwarding activated", since: started, logger: RayfishLog.tunnel)
-                    self.node = node
-                    self.appliedDNS = status.services.dnsEnabled
-                    self.appliedExit = exitSelected
+                    try self.stopLock.withLock {
+                        if self.stopRequested { throw ProviderError.stoppedDuringStart }
+                        self.node = node
+                        self.appliedDNS = status.services.dnsEnabled
+                        self.appliedExit = exitSelected
+                    }
                     RayfishLog.tunnel.info("Tunnel is ready")
                     completionHandler(nil)
                 } catch {
@@ -78,10 +89,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         let started = DispatchTime.now().uptimeNanoseconds
         RayfishLog.tunnel.info("Stopping tunnel, reason \(reason.rawValue)")
-        let stoppingNode = node
-        node = nil
-        appliedDNS = nil
-        appliedExit = false
+        let stoppingNode = stopLock.withLock {
+            stopRequested = true
+            let current = node
+            node = nil
+            appliedDNS = nil
+            appliedExit = false
+            return current
+        }
         stoppingNode?.stop()
         let elapsedMs = (DispatchTime.now().uptimeNanoseconds - started) / 1_000_000
         RayfishLog.tunnel.info("Tunnel stopped in \(elapsedMs) ms")
@@ -513,6 +528,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
 private enum ProviderError: LocalizedError {
     case providerReleased
+    case stoppedDuringStart
     case notStarted
     case missingInviteCode
     case missingNetworkName
@@ -527,6 +543,8 @@ private enum ProviderError: LocalizedError {
         switch self {
         case .providerReleased:
             "Rayfish packet tunnel provider was released during startup"
+        case .stoppedDuringStart:
+            "Rayfish was turned off while it was starting"
         case .notStarted:
             "Rayfish is not connected"
         case .missingInviteCode:

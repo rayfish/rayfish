@@ -13,12 +13,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var pathMonitor: NWPathMonitor?
     private var lastPath: String?
     private var sleptAt: Date?
+    /// Set on `queue` by `stopTunnel`, which can run before the start callback
+    /// has a host to hand over.
+    private var stopRequested = false
     private let notifier = OfferNotifier()
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         RayfishLog.tunnel.info("Starting tunnel build \(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "unknown", privacy: .public)")
         Telemetry.apply()
         queue.async { [self] in
+            stopRequested = false
             let host: NodeHost
             do {
                 host = NodeHost(directory: try AppGroup.stateDirectory())
@@ -42,6 +46,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                         host.stop()
                         RayfishLog.tunnel.error("Network settings failed: \(error.localizedDescription, privacy: .public)")
                         completionHandler(error)
+                        return
+                    }
+                    if stopRequested {
+                        host.stop()
+                        completionHandler(StoppedDuringStart())
                         return
                     }
                     do {
@@ -70,6 +79,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         RayfishLog.tunnel.info("Stopping tunnel, reason \(reason.rawValue)")
         queue.async { [self] in
+            stopRequested = true
             pathMonitor?.cancel()
             pathMonitor = nil
             watch?.cancel()
@@ -160,6 +170,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         settings.mtu = 1500
         return settings
     }
+}
+
+private struct StoppedDuringStart: LocalizedError {
+    var errorDescription: String? { "Rayfish was turned off while it was starting" }
 }
 
 private final class FileListener: FileChangeListener, @unchecked Sendable {
