@@ -451,6 +451,16 @@ pub(crate) struct PendingFile {
     pub(crate) blob_hash: iroh_blobs::Hash,
 }
 
+impl PendingFile {
+    /// Cut the peer's strings to a bounded length. All offers are listed in one
+    /// IPC frame, which long ones would overflow.
+    fn fit_strings(&mut self) {
+        self.filename = dest_name::fitted_name(&self.filename);
+        let end = self.mime_type.floor_char_boundary(MAX_OFFER_MIME_BYTES);
+        self.mime_type.truncate(end);
+    }
+}
+
 /// Where an accepted receive is going, kept so it can restart after the daemon
 /// does. The directory ownership check runs again when the file is written.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -533,9 +543,8 @@ pub(crate) const MAX_PENDING_FILES: usize = 256;
 /// whole queue. An offer over this gets no reply, and the sender retries it.
 const MAX_PENDING_FILES_PER_SENDER: usize = 64;
 
-/// Longest file name and MIME type taken from an offer, in bytes. Both are
-/// listed in one IPC frame, which long strings would overflow.
-const MAX_OFFER_NAME_BYTES: usize = 255;
+/// Longest MIME type kept from an offer, in bytes. See
+/// [`PendingFile::fit_strings`].
 const MAX_OFFER_MIME_BYTES: usize = 255;
 
 /// Whether a peer-supplied file name is a single plain path component. The
@@ -775,9 +784,7 @@ impl FileService {
         let pending: Vec<_> = pending
             .into_iter()
             .map(|mut file| {
-                file.filename = dest_name::fitted_name(&file.filename);
-                let end = file.mime_type.floor_char_boundary(MAX_OFFER_MIME_BYTES);
-                file.mime_type.truncate(end);
+                file.fit_strings();
                 file
             })
             .collect();
@@ -912,7 +919,7 @@ impl FileService {
     fn queue_incoming_offer(
         &self,
         remote: EndpointId,
-        file: PendingFile,
+        mut file: PendingFile,
     ) -> Option<FileOfferOutcome> {
         let offer_id = file.offer_id;
         if file.from != remote {
@@ -924,12 +931,9 @@ impl FileService {
         if !is_safe_file_name(&file.filename) {
             return Some(FileOfferOutcome::declined(offer_id, "invalid file name"));
         }
-        if file.filename.len() > MAX_OFFER_NAME_BYTES {
-            return Some(FileOfferOutcome::declined(offer_id, "file name too long"));
-        }
-        if file.mime_type.len() > MAX_OFFER_MIME_BYTES {
-            return Some(FileOfferOutcome::declined(offer_id, "file type too long"));
-        }
+        // Cut, not declined: Windows and macOS allow names of 255 characters,
+        // which can be more bytes, and the file is saved under a cut name anyway.
+        file.fit_strings();
         let trusted = config::load()
             .map(|cfg| cfg.file_auto_accept_peers)
             .unwrap_or_default();
@@ -2926,17 +2930,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_offer_with_an_oversized_name_or_type_is_declined() {
+    async fn an_offer_with_an_oversized_name_or_type_is_cut() {
         let tmp = tempfile::tempdir().unwrap();
         let service = receiver_service(tmp.path()).await;
-        let mut long_name = offer_from(1, 1);
-        long_name.filename = "a".repeat(256);
-        let mut long_type = offer_from(1, 2);
-        long_type.mime_type = "a".repeat(256);
-        for file in [long_name, long_type] {
-            assert!(!offer(&service, file));
-        }
-        assert!(service.pending_files.lock().unwrap().is_empty());
+        let mut file = offer_from(1, 1);
+        file.filename = format!("{}.txt", "\u{3042}".repeat(200));
+        file.mime_type = "a".repeat(60_000);
+        assert!(offer(&service, file));
+        let queue = service.pending_files.lock().unwrap();
+        assert!(queue[0].filename.len() <= 255);
+        assert!(queue[0].filename.ends_with(".txt"));
+        assert_eq!(queue[0].mime_type.len(), MAX_OFFER_MIME_BYTES);
     }
 
     #[tokio::test]
@@ -2949,7 +2953,7 @@ mod tests {
         save_pending_files(&[file], &[]).unwrap();
         let service = receiver_service(tmp.path()).await;
         let listed = service.list_files().incoming.remove(0);
-        assert!(listed.filename.len() <= MAX_OFFER_NAME_BYTES);
+        assert!(listed.filename.len() <= 255);
         assert!(listed.filename.ends_with(".txt"));
         assert!(listed.mime_type.len() <= MAX_OFFER_MIME_BYTES);
     }
