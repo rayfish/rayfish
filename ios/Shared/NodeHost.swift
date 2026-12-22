@@ -185,8 +185,15 @@ final class NodeHost: @unchecked Sendable {
     func accept(_ id: UInt64) throws {
         let inserted = lock.withLock { acceptingIds.insert(id).inserted }
         guard inserted else { return }
-        let folder = try AppGroup.incoming().appendingPathComponent(String(id), isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let folder: URL
+        do {
+            folder = try AppGroup.incoming().appendingPathComponent(String(id), isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        } catch {
+            // Without this the offer stays hidden and cannot be tried again.
+            _ = lock.withLock { acceptingIds.remove(id) }
+            throw error
+        }
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             defer { _ = lock.withLock { acceptingIds.remove(id) } }
             do {
