@@ -80,10 +80,7 @@ impl DisplayOut for FilesOutput<'_> {
                 "cancel",
             );
             println!();
-            println!(
-                "  {}",
-                style::faint("queued sends (deliver when the peer comes online)")
-            );
+            println!("  {}", style::faint("sends not yet confirmed by the peer"));
             print!("{}", table(&["id", "to", "size", "file", ""], rows, 2));
         }
         if !self.transfers.is_empty() {

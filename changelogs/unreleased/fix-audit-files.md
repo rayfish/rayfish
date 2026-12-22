@@ -8,3 +8,4 @@
 - A local user can no longer get ownership of another file by replacing a directory while a received file is saved.
 - Auto-accept without `download-user` no longer follows a link in the download directory path into another user's directory. Links that only root can create still work.
 - Sending a file that changes while it is read, such as a log, no longer offers a size that the receiver then refuses.
+- A send that the peer received but never confirmed is now listed in `ray files`, and `ray files cancel` removes it.

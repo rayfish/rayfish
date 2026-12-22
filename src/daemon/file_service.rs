@@ -1709,11 +1709,11 @@ impl FileService {
         }
     }
 
-    /// `ray files cancel <id>`: drop a queued send that hasn't been delivered.
+    /// `ray files cancel <id>`: drop a send that the peer has not confirmed.
     pub(crate) fn cancel_send(&self, id: u64) -> OpResult<Done> {
         let removed = {
             let mut outbox = self.outbox.lock().unwrap();
-            let i = outbox.iter().position(|e| e.id == id && !e.delivered);
+            let i = outbox.iter().position(|e| e.id == id);
             i.map(|i| outbox.remove(i))
         };
         match removed {
@@ -1721,11 +1721,15 @@ impl FileService {
                 self.transfers.finish(entry.transfer_id, false);
                 self.save_outbox();
                 self.reclaim_send(&entry);
+                let (kind, note) = if entry.delivered {
+                    ("send", "; the peer already has the offer")
+                } else {
+                    ("queued send", in_flight_note(&entry))
+                };
                 Ok(Done(format!(
-                    "canceled queued send of {} to {}{}",
+                    "canceled {kind} of {} to {}{note}",
                     entry.filename,
-                    entry.peer.fmt_short(),
-                    in_flight_note(&entry)
+                    entry.peer.fmt_short()
                 )))
             }
             None => op_err(format!("no queued send with id {id}")),
@@ -1797,22 +1801,20 @@ impl FileService {
                 own_device: self.is_own_device_sender(f.from),
             })
             .collect();
-        let outbox = self
-            .outbox
-            .lock()
-            .unwrap()
+        let listed = self.transfers.list();
+        // A delivered send is listed with the transfers while its transfer is
+        // live. After that only this list shows it, until the peer confirms.
+        let live: HashSet<u64> = listed
             .iter()
-            .filter(|entry| !entry.delivered)
-            .map(|e| ipc::OutboxFileInfo {
-                id: e.id,
-                peer: e.peer.fmt_short().to_string(),
-                filename: e.filename.clone(),
-                size: e.size,
+            .filter(|t| {
+                matches!(
+                    t.state,
+                    transfers::TransferState::Offered | transfers::TransferState::Transferring
+                )
             })
+            .map(|t| t.id)
             .collect();
-        let transfers = self
-            .transfers
-            .list()
+        let transfers = listed
             .into_iter()
             .map(|t| ipc::TransferFileInfo {
                 id: t.id,
@@ -1829,6 +1831,19 @@ impl FileService {
                 },
                 destination: t.destination,
                 error: t.error,
+            })
+            .collect();
+        let outbox = self
+            .outbox
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|entry| !entry.delivered || !live.contains(&entry.transfer_id))
+            .map(|e| ipc::OutboxFileInfo {
+                id: e.id,
+                peer: e.peer.fmt_short().to_string(),
+                filename: e.filename.clone(),
+                size: e.size,
             })
             .collect();
         FileQueues {
@@ -2424,6 +2439,30 @@ mod tests {
             .await;
         assert!(sent.is_ok());
         assert_eq!(service.outbox.lock().unwrap()[0].size, 6);
+    }
+
+    /// A peer that pulled the file and never answered must not leave a send
+    /// that holds a slot and cannot be seen or canceled.
+    #[tokio::test]
+    async fn a_delivered_send_without_confirmation_can_be_canceled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = receiver_service(tmp.path()).await;
+        let peer = crate::membership::test_id(7);
+        let mut entry = outgoing(&service, peer, 1);
+        entry.delivered = true;
+        service.outbox.lock().unwrap().push(entry);
+        // While the transfer is live it is listed and canceled as a transfer.
+        assert!(service.list_files().outbox.is_empty());
+
+        service
+            .transfers
+            .provider_finished(blake3::hash(b"payload").into(), peer, true);
+        assert_eq!(service.list_files().outbox.len(), 1);
+        let Ok(Done(message)) = service.cancel_send(1) else {
+            panic!("the unconfirmed send is cancelable");
+        };
+        assert!(message.contains("already has the offer"), "{message}");
+        assert!(service.outbox.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

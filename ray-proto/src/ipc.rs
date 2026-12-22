@@ -313,8 +313,8 @@ pub enum IpcMessage {
         done: bool,
     },
     ListFiles,
-    /// Cancel a queued outbound send (`ray files cancel <id>`). Only reaches
-    /// sends still waiting in the outbox; a delivered offer is the peer's now.
+    /// Cancel an outbound send in the outbox (`ray files cancel <id>`): one
+    /// still waiting for its peer, or one the peer has not confirmed.
     CancelSend {
         id: u64,
     },
@@ -1346,7 +1346,8 @@ pub struct PendingRequestInfo {
     pub waiting_secs: u64,
 }
 
-/// An outbound send waiting in the daemon's outbox for its peer to come online.
+/// An outbound send in the daemon's outbox: waiting for its peer to come
+/// online, or delivered and not confirmed after its transfer ended.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct OutboxFileInfo {
     pub id: u64,
