@@ -5,10 +5,11 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use dashmap::DashMap;
+use dashmap::mapref::entry::Entry;
 use smol_str::SmolStr;
 
 use std::borrow::Cow;
@@ -64,9 +65,9 @@ pub struct Resolver {
     /// lookups leave by the exit node rather than around it. See
     /// [`set_tunnel_upstreams`](Resolver::set_tunnel_upstreams).
     tunnel_upstreams: ArcSwapOption<Vec<SocketAddr>>,
-    /// Per-name forwarding counters for [`LOOP_WINDOW`], kept only for names
-    /// sent to another mesh's resolver. See [`Resolver::loop_guard_allows`].
-    overlay_forwards: DashMap<SmolStr, (Instant, u32)>,
+    /// How many forwards of each question to another mesh's resolver are waiting
+    /// for a reply. See [`Resolver::enter_loop_guard`].
+    overlay_in_flight: DashMap<QuestionKey, u32>,
     /// Whether the stub has another nameserver listed after ours, so a name
     /// outside `.ray` can be declined instead of forwarded. See
     /// [`Resolver::set_defer_off_mesh`].
@@ -77,8 +78,8 @@ pub struct Resolver {
     short_names: AtomicBool,
 }
 
-/// How many times one name may go to another mesh's resolver inside
-/// [`LOOP_WINDOW`] before we stop sending it there.
+/// How many forwards of one question to another mesh's resolver may be waiting
+/// for a reply before we stop sending it there.
 ///
 /// A resolver we share `/etc/resolv.conf` with can be pointed straight back at
 /// us, and then a name neither mesh owns bounces between the two until
@@ -89,17 +90,35 @@ pub struct Resolver {
 /// our file is in place adopts our magic IP as its upstream and neither side's
 /// filter catches it.
 ///
-/// The threshold is a circuit breaker, not a rate limit: it has to sit above
-/// what a busy host legitimately asks for (glibc does not cache, so every
-/// `getaddrinfo` is a query and parallel connections to one host are normal),
-/// and a loop blows past it inside a millisecond because each hop multiplies.
-const LOOP_LIMIT: u32 = 10;
-const LOOP_WINDOW: Duration = Duration::from_secs(5);
+/// In a loop every hop is still waiting when the query comes back, so the count
+/// climbs. Lookups that follow each other do not add up, however many there are.
+/// The transaction id cannot identify a loop: we pass it on unchanged, but the
+/// other forwarder may give each hop a new one. The limit stays well under the
+/// number of DNS queries the TUN path holds at once, so a loop cannot use up
+/// every slot before it is cut.
+const LOOP_DEPTH_LIMIT: u32 = 32;
 
-/// Cap on distinct names tracked at once, so a host resolving endlessly many
-/// names cannot grow the map without bound. Well above the working set a loop
-/// produces (a loop hammers *one* name), so eviction never hides one.
-const LOOP_GUARD_MAX_NAMES: usize = 1024;
+/// A lowercased name and a query type.
+type QuestionKey = (SmolStr, u16);
+
+/// One forward that is waiting for a reply, uncounted again when dropped.
+struct InFlight<'a> {
+    resolver: &'a Resolver,
+    question: QuestionKey,
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        if let Entry::Occupied(mut entry) =
+            self.resolver.overlay_in_flight.entry(self.question.clone())
+        {
+            *entry.get_mut() -= 1;
+            if *entry.get() == 0 {
+                entry.remove();
+            }
+        }
+    }
+}
 
 impl Resolver {
     pub fn new(table: HostnameTable, reverse: ReverseLookupTable) -> Self {
@@ -108,7 +127,7 @@ impl Resolver {
             reverse,
             upstreams: ArcSwap::from_pointee(Vec::new()),
             tunnel_upstreams: ArcSwapOption::empty(),
-            overlay_forwards: DashMap::new(),
+            overlay_in_flight: DashMap::new(),
             defer_off_mesh: AtomicBool::new(false),
             short_names: AtomicBool::new(false),
         }
@@ -285,18 +304,23 @@ impl Resolver {
             return None;
         }
         let query = clamp_edns(query);
-        // The name is only needed to count loops, so it is parsed only when an
-        // upstream could loop. A host with ordinary resolvers pays nothing.
-        let name = upstreams
+        // The question is only needed to catch loops, so it is parsed only when
+        // an upstream could loop. A host with ordinary resolvers pays nothing.
+        // A query we cannot parse is forwarded: a loop does not have that shape.
+        let question = upstreams
             .iter()
             .any(|a| is_loopable_upstream(a.ip()))
-            .then(|| query_name(&query))
+            .then(|| parse_question(&query))
             .flatten();
+        // Held until this function returns, which is how long the hops of a
+        // loop stay nested.
+        let guard = question.map(|q| self.enter_loop_guard(q));
+        let looping = matches!(guard, Some(None));
         for up in upstreams.iter() {
-            // Skip another mesh's resolver once this name has been bounced off
-            // it, and fall through to the next upstream (a real server, if the
+            // Skip another mesh's resolver once it is bouncing this question
+            // back, and fall through to the next upstream (a real server, if the
             // capture found one) rather than feeding the loop another hop.
-            if is_loopable_upstream(up.ip()) && !self.loop_guard_allows(name.as_ref()) {
+            if looping && is_loopable_upstream(up.ip()) {
                 continue;
             }
             match forward_once(&query, *up, FORWARD_TIMEOUT).await {
@@ -308,61 +332,33 @@ impl Resolver {
         None
     }
 
-    /// Count one forward of this query's name to another mesh's resolver, and
-    /// say whether it is still under [`LOOP_LIMIT`] for the current window.
-    ///
-    /// Only asked about another mesh's resolver, so the map hit stays off the
-    /// path a host with ordinary resolvers takes. A query we could not parse a
-    /// name out of is allowed: it is not the shape a loop has, and guessing would
-    /// drop real traffic.
-    fn loop_guard_allows(&self, name: Option<&SmolStr>) -> bool {
-        let Some(name) = name else {
-            return true;
-        };
-        let now = Instant::now();
-        // Evict before inserting a new name, never on a hit, so a loop's own
-        // entry cannot be swept out from under the count that is tripping.
-        if self.overlay_forwards.len() >= LOOP_GUARD_MAX_NAMES
-            && !self.overlay_forwards.contains_key(name.as_str())
-        {
-            self.overlay_forwards
-                .retain(|_, (started, _)| now.duration_since(*started) < LOOP_WINDOW);
-        }
-        let mut entry = self
-            .overlay_forwards
-            .entry(name.clone())
-            .or_insert((now, 0));
-        let (started, count) = &mut *entry;
-        if now.duration_since(*started) >= LOOP_WINDOW {
-            // Window expired: start a fresh one. A loop that is still running
-            // gets to send exactly one more burst before tripping again, which
-            // is also what lets a genuinely transient trip heal.
-            *started = now;
-            *count = 1;
-            return true;
+    /// Count a forward of this question to another mesh's resolver, or say
+    /// with `None` that [`LOOP_DEPTH_LIMIT`] of them are already waiting.
+    fn enter_loop_guard(&self, question: QuestionKey) -> Option<InFlight<'_>> {
+        let mut count = self.overlay_in_flight.entry(question.clone()).or_insert(0);
+        if *count >= LOOP_DEPTH_LIMIT {
+            tracing::warn!(
+                name = %question.0,
+                "another mesh's resolver is forwarding this name back to us; \
+                 not sending it there"
+            );
+            return None;
         }
         *count += 1;
-        if *count > LOOP_LIMIT {
-            // Once per window, not once per query: a loop trips this thousands
-            // of times a second.
-            if *count == LOOP_LIMIT + 1 {
-                tracing::warn!(
-                    %name,
-                    "another mesh's resolver has been sent this name {LOOP_LIMIT} times in \
-                     {LOOP_WINDOW:?}; it is forwarding back to us, so no longer sending it there"
-                );
-            }
-            return false;
-        }
-        true
+        drop(count);
+        Some(InFlight {
+            resolver: self,
+            question,
+        })
     }
 }
 
-/// The first question's name in a DNS query, lowercased for comparison.
-fn query_name(query: &[u8]) -> Option<SmolStr> {
+/// The first question of a DNS query, its name lowercased for comparison.
+fn parse_question(query: &[u8]) -> Option<QuestionKey> {
     let packet = simple_dns::Packet::parse(query).ok()?;
-    let name = packet.questions.first()?.qname.to_string();
-    Some(SmolStr::new(name.to_ascii_lowercase()))
+    let question = packet.questions.first()?;
+    let name = question.qname.to_string().to_ascii_lowercase();
+    Some((SmolStr::new(name), question.qtype.into()))
 }
 
 /// How long to wait for an upstream to answer a forwarded query.
@@ -635,48 +631,78 @@ mod tests {
         );
     }
 
-    /// The circuit breaker opens for one name and only that name, and a query
-    /// with no question in it is never what trips it.
-    #[test]
-    fn loop_guard_trips_on_the_looping_name_alone() {
+    /// A loopback upstream is what Android always has. Asking for one name
+    /// again and again is normal there and must keep working.
+    #[tokio::test]
+    async fn repeat_lookups_through_a_loopback_upstream_keep_resolving() {
+        let up = fake_upstream(Ipv4Addr::new(93, 184, 216, 34)).await;
         let r = Resolver::new(HostnameTable::default(), ReverseLookupTable::default());
-        let looping = build_a_query("bounced.example.com");
-
-        // Everything up to the limit goes through: a busy host asking for one
-        // name repeatedly is normal, and this must not be a rate limit on it.
-        for i in 1..=LOOP_LIMIT {
+        r.set_upstream_addrs([up]);
+        for i in 0..100 {
             assert!(
-                r.loop_guard_allows(query_name(&looping).as_ref()),
-                "forward {i} of {LOOP_LIMIT} should be allowed"
+                r.resolve(&build_a_query("example.com")).await.is_some(),
+                "lookup {i}"
             );
         }
-        assert!(
-            !r.loop_guard_allows(query_name(&looping).as_ref()),
-            "the forward past the limit is the one that stops"
-        );
-        // Still shut on the next query, or a loop would get a hop per query.
-        assert!(!r.loop_guard_allows(query_name(&looping).as_ref()));
-
-        // A different name is unaffected: the breaker is per-name, so one
-        // looping lookup cannot take the host's other DNS down with it.
-        assert!(r.loop_guard_allows(query_name(&build_a_query("fine.example.com")).as_ref()));
-
-        // A malformed query has no name to count. Allowed, since dropping what
-        // we cannot parse would fail real traffic to protect against a shape a
-        // loop does not have.
-        assert!(r.loop_guard_allows(query_name(&[0u8; 4]).as_ref()));
     }
 
-    /// Names differing only in case are one name to DNS, so they have to be one
-    /// counter here: a loop that varies the case would otherwise never trip.
+    /// Another forwarder that sends the query back with an id of its own, as
+    /// dnsmasq does, is still cut off.
+    #[tokio::test]
+    async fn a_forwarding_loop_is_cut_off() {
+        let sock = Arc::new(tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
+        let r = Arc::new(Resolver::new(
+            HostnameTable::default(),
+            ReverseLookupTable::default(),
+        ));
+        r.set_upstream_addrs([sock.local_addr().unwrap()]);
+        let hops = Arc::new(std::sync::atomic::AtomicU16::new(0));
+        let other = {
+            let (r, hops) = (r.clone(), hops.clone());
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                while let Ok((n, from)) = sock.recv_from(&mut buf).await {
+                    let (r, sock) = (r.clone(), sock.clone());
+                    let mut query = buf[..n].to_vec();
+                    let hop = hops.fetch_add(1, Ordering::Relaxed);
+                    tokio::spawn(async move {
+                        let id = [query[0], query[1]];
+                        query[..2].copy_from_slice(&hop.to_be_bytes());
+                        let mut reply = match r.resolve(&query).await {
+                            Some(reply) => reply,
+                            None => servfail(&query).expect("servfail"),
+                        };
+                        reply[..2].copy_from_slice(&id);
+                        let _ = sock.send_to(&reply, from).await;
+                    });
+                }
+            })
+        };
+
+        let query = build_a_query("bounced.example.com");
+        r.resolve(&query).await;
+        assert_eq!(hops.load(Ordering::Relaxed), 32);
+        // The loop's count unwinds with it, so the next lookup starts clean.
+        assert!(r.overlay_in_flight.is_empty());
+        other.abort();
+    }
+
+    /// The guard is per question, so one looping lookup cannot take the host's
+    /// other DNS down with it, and names differing only in case are one name.
     #[test]
-    fn loop_guard_counts_a_name_case_insensitively() {
+    fn loop_guard_counts_one_question_alone() {
         let r = Resolver::new(HostnameTable::default(), ReverseLookupTable::default());
-        for _ in 1..=5 {
-            assert!(r.loop_guard_allows(query_name(&build_a_query("Mixed.Example.Com")).as_ref()));
-            assert!(r.loop_guard_allows(query_name(&build_a_query("mixed.example.com")).as_ref()));
-        }
-        assert!(!r.loop_guard_allows(query_name(&build_a_query("MIXED.EXAMPLE.COM")).as_ref()));
+        let enter = |name: &str| {
+            r.enter_loop_guard(parse_question(&build_a_query(name)).expect("question"))
+        };
+        let held: Vec<_> = (0..LOOP_DEPTH_LIMIT)
+            .map(|_| enter("Mixed.Example.Com").expect("under the limit"))
+            .collect();
+        assert!(enter("mixed.example.com").is_none());
+        assert!(enter("fine.example.com").is_some());
+        drop(held);
+        assert!(enter("mixed.example.com").is_some());
+        assert!(r.overlay_in_flight.is_empty());
     }
 
     /// An A record in a response. Still meaningful for *upstream* answers: the
@@ -1401,7 +1427,7 @@ mod tests {
     /// Another mesh's resolver is kept, not filtered. It is a real server that
     /// really answers, and on a host where it is the only nameserver the capture
     /// found, dropping it would leave off-mesh names with nowhere to go. The
-    /// loop it can form is bounded by `loop_guard_allows` instead, and that
+    /// loop it can form is bounded by `enter_loop_guard` instead, and that
     /// guard is dead code the moment such an upstream cannot reach the list.
     #[tokio::test]
     async fn a_foreign_mesh_resolver_survives_the_filter() {
