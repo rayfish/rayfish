@@ -263,6 +263,10 @@ fn prepare_ray_args(mut args: Vec<String>, json: bool) -> Result<Vec<String>> {
     // leading `ray --json <cmd>` form no longer parses. It is also only accepted
     // by the commands that render JSON, so a command that takes none is left
     // alone rather than handed a flag that would fail to parse.
+    // These read a password from the terminal that runs the server.
+    if command == Some("pair") && args.iter().any(|a| a == "backup" || a == "restore") {
+        anyhow::bail!("the GUI cannot ask for a password; run this command in a terminal");
+    }
     if json && command.is_some_and(help::supports_json) && !args.iter().any(|arg| arg == "--json") {
         args.push("--json".into());
     }
@@ -306,6 +310,8 @@ struct TimedOutput {
 /// block on write and never exit, so it would always hit the timeout.
 fn run_with_timeout(mut command: ProcessCommand, timeout: Duration) -> Result<TimedOutput> {
     let mut child = command
+        // A child must not prompt on the server's terminal.
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
@@ -582,6 +588,25 @@ mod tests {
     fn prepare_args_leaves_json_off_commands_that_do_not_take_it() {
         let args = prepare_ray_args(vec!["up".into()], true).unwrap();
         assert_eq!(args, ["up"]);
+    }
+
+    /// Fails only when the test itself has a stdin to leak: run it with a pipe.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn child_commands_get_a_null_stdin() {
+        let mut command = ProcessCommand::new("sh");
+        command.args(["-c", "test \"$(readlink /proc/self/fd/0)\" = /dev/null"]);
+        let output = run_with_timeout(command, Duration::from_secs(30)).unwrap();
+        assert!(output.status.success());
+    }
+
+    #[test]
+    fn prepare_args_blocks_commands_that_ask_for_a_password() {
+        for args in [["pair", "backup"], ["pair", "restore"]] {
+            let args = args.map(String::from).to_vec();
+            assert!(prepare_ray_args(args, false).is_err());
+        }
+        assert!(prepare_ray_args(vec!["pair".into(), "list".into()], false).is_ok());
     }
 
     #[test]
