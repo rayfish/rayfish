@@ -869,9 +869,12 @@ pub async fn download_and_swap(
 
     let exe = std::env::current_exe().context("failed to determine current executable path")?;
     let staged = StagedBinary::create(&exe, asset, &bytes, expected)?;
+    staged.preflight().await?;
     self_replace::self_replace(staged.path()).context("failed to replace the running binary")?;
     Ok(())
 }
+
+const PREFLIGHT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// A downloaded binary staged next to the executable it replaces. The file is
 /// created fresh under a random name (never reusing or following an existing
@@ -928,6 +931,40 @@ impl StagedBinary {
         anyhow::ensure!(
             actual == expected,
             "staged binary checksum mismatch\n  expected: {expected}\n  got:      {actual}"
+        );
+        Ok(())
+    }
+
+    /// Run the staged binary once. One that cannot start on this host (a newer
+    /// libc, a wrong build) would replace a working service with a crash loop.
+    async fn preflight(&self) -> Result<()> {
+        let mut command = tokio::process::Command::new(&self.path);
+        command
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        // A process forked while the file was open for writing holds it open
+        // until it execs, and the file cannot be run until then.
+        let mut attempts = 0;
+        let status = loop {
+            match tokio::time::timeout(PREFLIGHT_TIMEOUT, command.status()).await {
+                Ok(Err(e))
+                    if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 20 =>
+                {
+                    attempts += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                result => break result,
+            }
+        };
+        let status = status
+            .context("the new binary did not answer `--version` in time")?
+            .context("the new binary does not run on this host")?;
+        anyhow::ensure!(
+            status.success(),
+            "the new binary failed to run `--version`: {status}"
         );
         Ok(())
     }
@@ -1008,6 +1045,20 @@ pub fn trigger_detached_restart() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_download_that_does_not_run_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe = dir.path().join("ray");
+        let stage = |bytes: &[u8]| {
+            StagedBinary::create(&exe, "ray-linux", bytes, &sha256_hex(bytes)).expect("stage")
+        };
+        stage(b"#!/bin/sh\nexit 0\n").preflight().await.unwrap();
+        for bytes in [&b"#!/bin/sh\nexit 1\n"[..], b"#!/no/such/loader\n"] {
+            assert!(stage(bytes).preflight().await.is_err());
+        }
+    }
 
     #[cfg(unix)]
     #[test]

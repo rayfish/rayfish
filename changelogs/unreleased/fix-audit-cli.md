@@ -19,3 +19,4 @@
 - Repeated lookups of one name no longer fail when the only DNS upstream is on the loopback address, as on Android.
 - A network named like a top-level domain can no longer take over public names with `dns=on`. A public name now wins over a `<host>.<network>` peer name.
 - A hostname that two of your networks hold now goes to the network you joined first, every time.
+- `ray update` and auto-update run the new binary once before they replace the old one, and refuse an update that does not start.
