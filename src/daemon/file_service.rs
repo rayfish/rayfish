@@ -497,17 +497,29 @@ pub(crate) struct PairingSession {
     opened: Instant,
 }
 
-/// Cap on the queue of unaccepted incoming file offers.
+/// Cap on incoming file offers, queued and running together. It also bounds
+/// the send outbox and the decisions waiting to reach their senders.
 ///
 /// `FILES_ALPN` takes an offer from any dialer that knows our endpoint id, and
-/// each one appends attacker-sized `filename` and `mime_type` strings, so the
-/// queue is memory a stranger can grow one dial at a time. Same policy as the
-/// join and connect queues: at the cap the oldest unanswered offer makes way.
+/// each one appends attacker-sized strings, so the queue is memory a stranger
+/// can grow one dial at a time. At the cap, the oldest queued offer of an
+/// unknown sender makes way: one that shares no network with us, is not our own
+/// device and is not trusted. A known sender's offer is never dropped, because
+/// it was told the offer arrived and will not send it again. With no unknown
+/// offer to drop, the newcomer gets no reply and retries later.
 ///
 /// The offer is only a description; the bytes are not fetched until `ray files
-/// accept`, so an evicted entry costs nothing that was not already the sender's
-/// to retry.
+/// accept`.
 pub(crate) const MAX_PENDING_FILES: usize = 256;
+
+/// Queued and running offers one sender may hold, so that it cannot take the
+/// whole queue. An offer over this gets no reply, and the sender retries it.
+const MAX_PENDING_FILES_PER_SENDER: usize = 64;
+
+/// Longest file name and MIME type taken from an offer, in bytes. Both are
+/// listed in one IPC frame, which long strings would overflow.
+const MAX_OFFER_NAME_BYTES: usize = 255;
+const MAX_OFFER_MIME_BYTES: usize = 255;
 
 /// Whether a peer-supplied file name is a single plain path component. The
 /// name is joined onto the receiver's download directory by a root daemon, so
@@ -724,6 +736,16 @@ impl FileService {
                     .any(|entry| entry.peer == file.from && entry.offer_id == file.offer_id)
             })
             .collect();
+        // An older daemon saved strings of any length.
+        let pending: Vec<_> = pending
+            .into_iter()
+            .map(|mut file| {
+                file.filename = dest_name::fitted_name(&file.filename);
+                let end = file.mime_type.floor_char_boundary(MAX_OFFER_MIME_BYTES);
+                file.mime_type.truncate(end);
+                file
+            })
+            .collect();
         // Preserve incoming IDs because receive blob tags are derived from them.
         for file in &pending {
             ids.fetch_max(file.id.saturating_add(1), Ordering::Relaxed);
@@ -773,7 +795,7 @@ impl FileService {
                     mime_type,
                     blob_hash,
                     offer_id,
-                } => self.queue_incoming_offer(
+                } => match self.queue_incoming_offer(
                     remote_id,
                     PendingFile {
                         id: self.file_id_counter.fetch_add(1, Ordering::Relaxed),
@@ -785,7 +807,15 @@ impl FileService {
                         mime_type,
                         blob_hash: blob_hash.into(),
                     },
-                ),
+                ) {
+                    Some(outcome) => outcome,
+                    None => {
+                        // No reply: a sender takes a decline as final, and
+                        // retries an exchange that failed.
+                        conn.close(VarInt::from_u32(0), b"file offer queue full");
+                        return Ok(None);
+                    }
+                },
                 control::ControlMsg::FileCompleted { offer_id } => {
                     match self
                         .record_remote_outcome(remote_id, offer_id, |t, id| t.finish(id, true))
@@ -842,20 +872,38 @@ impl FileService {
         }
     }
 
-    fn queue_incoming_offer(&self, remote: EndpointId, file: PendingFile) -> FileOfferOutcome {
+    /// `None` when there is no room for the offer now, and the sender should
+    /// get no reply.
+    fn queue_incoming_offer(
+        &self,
+        remote: EndpointId,
+        file: PendingFile,
+    ) -> Option<FileOfferOutcome> {
         let offer_id = file.offer_id;
         if file.from != remote {
-            return FileOfferOutcome::declined(offer_id, "file offer sender identity mismatch");
+            return Some(FileOfferOutcome::declined(
+                offer_id,
+                "file offer sender identity mismatch",
+            ));
         }
         if !is_safe_file_name(&file.filename) {
-            return FileOfferOutcome::declined(offer_id, "invalid file name");
+            return Some(FileOfferOutcome::declined(offer_id, "invalid file name"));
         }
+        if file.filename.len() > MAX_OFFER_NAME_BYTES {
+            return Some(FileOfferOutcome::declined(offer_id, "file name too long"));
+        }
+        if file.mime_type.len() > MAX_OFFER_MIME_BYTES {
+            return Some(FileOfferOutcome::declined(offer_id, "file type too long"));
+        }
+        let trusted = config::load()
+            .map(|cfg| cfg.file_auto_accept_peers)
+            .unwrap_or_default();
         let decisions = self.declines.lock().unwrap();
         if let Some(decision) = decisions
             .iter()
             .find(|entry| entry.peer == remote && entry.offer_id == offer_id)
         {
-            return if decision.accepted {
+            return Some(if decision.accepted {
                 FileOfferOutcome {
                     offer_id,
                     reply: control::FileReply::Completed,
@@ -863,50 +911,81 @@ impl FileService {
                 }
             } else {
                 FileOfferOutcome::declined(offer_id, "recipient declined the file")
-            };
+            });
         }
-        let unanswered = decisions.iter().filter(|entry| !entry.delivered).count();
         drop(decisions);
         let mut queue = self.pending_files.lock().unwrap();
         if let Some(existing) = queue
             .iter()
             .find(|entry| entry.from == remote && entry.offer_id == offer_id)
         {
-            return FileOfferOutcome {
+            return Some(FileOfferOutcome {
                 offer_id,
                 reply: control::FileReply::Received,
                 auto_accept: Some(existing.id),
-            };
+            });
         }
         let active = self.active_files.lock().unwrap();
         if active
             .iter()
             .any(|entry| entry.from == remote && entry.offer_id == offer_id)
         {
-            return FileOfferOutcome {
+            return Some(FileOfferOutcome {
                 offer_id,
                 reply: control::FileReply::Received,
                 auto_accept: None,
-            };
+            });
         }
-        if queue.len() + active.len() + unanswered >= MAX_PENDING_FILES {
-            return FileOfferOutcome::declined(offer_id, "recipient file offer queue is full");
+        let held = queue
+            .iter()
+            .chain(active.iter())
+            .filter(|entry| entry.from == remote)
+            .count();
+        if held >= MAX_PENDING_FILES_PER_SENDER {
+            return None;
         }
+        let evicted = if queue.len() + active.len() >= MAX_PENDING_FILES {
+            let index = queue
+                .iter()
+                .position(|entry| !self.is_known_sender(entry.from, &trusted))?;
+            Some((index, queue.remove(index)))
+        } else {
+            None
+        };
         let id = file.id;
         queue.push(file);
         if let Err(error) = save_pending_files(&queue, &active) {
             queue.pop();
-            return FileOfferOutcome::declined(
+            if let Some((index, entry)) = evicted {
+                queue.insert(index, entry);
+            }
+            return Some(FileOfferOutcome::declined(
                 offer_id,
                 format!("could not save file offer: {error}"),
+            ));
+        }
+        if let Some((_, entry)) = evicted {
+            tracing::warn!(
+                evicted = entry.id,
+                from = %entry.from.fmt_short(),
+                "file offer queue full; dropped the oldest offer of an unknown sender"
             );
+            self.reclaim_blob(blob_tags::recv(&entry.blob_hash, entry.id));
         }
         self.transfers.changed();
-        FileOfferOutcome {
+        Some(FileOfferOutcome {
             offer_id,
             reply: control::FileReply::Received,
             auto_accept: Some(id),
-        }
+        })
+    }
+
+    /// Whether offers from `from` are protected when the queue is full: it
+    /// shares a network with us, is one of our devices, or is `trusted`.
+    fn is_known_sender(&self, from: EndpointId, trusted: &[EndpointId]) -> bool {
+        trusted.contains(&from)
+            || self.is_own_device_sender(from)
+            || self.registry.roster_standing(from).known
     }
 
     /// Whether a file sender resolves to *our own* user identity (a paired
@@ -1721,10 +1800,8 @@ impl FileService {
         let Some(file) = pending.iter().find(|file| file.id == id) else {
             return op_err(format!("no pending file with id {id}"));
         };
-        match self.record_decision(file, false) {
-            Ok(()) => {}
-            Err(None) => return op_err("file decline queue is full; retry after peers reconnect"),
-            Err(Some(error)) => return op_err(format!("could not save file decline: {error}")),
+        if let Err(error) = self.record_decision(file, false) {
+            return op_err(format!("could not save file decline: {error}"));
         }
         let file =
             take_pending(&mut pending, id).expect("the offer remains locked until it is taken");
@@ -1748,21 +1825,20 @@ impl FileService {
 
     fn record_completed_offer(&self, file: &PendingFile) -> Result<(), String> {
         self.record_decision(file, true)
-            .map_err(|error| error.unwrap_or_else(|| "file decision queue is full".to_string()))
     }
 
-    /// Queue the decision on `file` for its sender, dropping a delivered one
-    /// when the queue is full, and save it. `Err(None)` when every queued
-    /// decision is still undelivered; `Err(Some(error))` when the save failed,
-    /// which takes the decision back out.
-    fn record_decision(&self, file: &PendingFile, accepted: bool) -> Result<(), Option<String>> {
+    /// Queue the decision on `file` for its sender and save it. A full queue
+    /// drops a delivered decision, or else the oldest one: a sender that never
+    /// comes back must not stop later decisions. A failed save takes the new
+    /// decision back out.
+    fn record_decision(&self, file: &PendingFile, accepted: bool) -> Result<(), String> {
         {
             let mut decisions = self.declines.lock().unwrap();
             if decisions.len() >= MAX_PENDING_FILES {
                 let index = decisions
                     .iter()
                     .position(|entry| entry.delivered)
-                    .ok_or(None)?;
+                    .unwrap_or(0);
                 decisions.remove(index);
             }
             decisions.push(FileDecision {
@@ -1777,7 +1853,7 @@ impl FileService {
                 .lock()
                 .unwrap()
                 .retain(|entry| entry.peer != file.from || entry.offer_id != file.offer_id);
-            return Err(Some(error));
+            return Err(error);
         }
         Ok(())
     }
@@ -2303,7 +2379,7 @@ mod tests {
         let file = pending(1);
         service.record_completed_offer(&file).unwrap();
         let restarted = file_service(endpoint, &tmp.path().join("restarted")).await;
-        let outcome = restarted.queue_incoming_offer(file.from, file);
+        let outcome = restarted.queue_incoming_offer(file.from, file).unwrap();
         assert!(matches!(outcome.reply, control::FileReply::Completed));
         assert!(outcome.auto_accept.is_none());
         assert!(restarted.pending_files.lock().unwrap().is_empty());
@@ -2369,7 +2445,7 @@ mod tests {
         let second = pending(2);
         service.queue_incoming_offer(second.from, second);
         assert_eq!(load_pending_files().len(), 2);
-        let outcome = service.queue_incoming_offer(from, pending(1));
+        let outcome = service.queue_incoming_offer(from, pending(1)).unwrap();
         assert!(matches!(outcome.reply, control::FileReply::Received));
         assert!(outcome.auto_accept.is_none());
         assert_eq!(service.pending_files.lock().unwrap().len(), 1);
@@ -2543,24 +2619,177 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_or_full_file_offers_receive_an_explicit_decline() {
+    async fn an_offer_from_a_mismatched_sender_receives_an_explicit_decline() {
         let tmp = tempfile::tempdir().unwrap();
         config::set_thread_config_dir(tmp.path().join("config"));
         let endpoint = file_endpoint(iroh::address_lookup::memory::MemoryLookup::new()).await;
         let service = file_service(endpoint, &tmp.path().join("receiver")).await;
         let from = pending(1).from;
         assert!(matches!(
-            service.queue_incoming_offer(from, pending(2)).reply,
-            control::FileReply::Declined { .. }
+            service.queue_incoming_offer(from, pending(2)),
+            Some(FileOfferOutcome {
+                reply: control::FileReply::Declined { .. },
+                ..
+            })
         ));
-        *service.pending_files.lock().unwrap() =
-            (1..=MAX_PENDING_FILES as u64).map(pending).collect();
-        let mut file = pending(999);
-        file.offer_id = control::FileOfferId::new();
-        assert!(matches!(
-            service.queue_incoming_offer(file.from, file).reply,
-            control::FileReply::Declined { .. }
-        ));
+    }
+
+    /// Offer number `n` from the sender with key `seed`.
+    fn offer_from(seed: u8, n: u16) -> PendingFile {
+        let mut offer = pending(u64::from(n));
+        offer.from = SecretKey::from([seed; 32]).public();
+        offer.offer_id.0[..2].copy_from_slice(&n.to_le_bytes());
+        offer
+    }
+
+    /// Whether the offer was queued and receipted.
+    fn offer(service: &FileService, file: PendingFile) -> bool {
+        matches!(
+            service.queue_incoming_offer(file.from, file),
+            Some(FileOfferOutcome {
+                reply: control::FileReply::Received,
+                ..
+            })
+        )
+    }
+
+    fn trust(seeds: &[u8]) {
+        config::update_settings(|cfg| {
+            for seed in seeds {
+                cfg.file_auto_accept_peers
+                    .push(SecretKey::from([*seed; 32]).public());
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    async fn receiver_service(tmp: &Path) -> Arc<FileService> {
+        config::set_thread_config_dir(tmp.join("config"));
+        let endpoint = file_endpoint(iroh::address_lookup::memory::MemoryLookup::new()).await;
+        file_service(endpoint, &tmp.join("receiver")).await
+    }
+
+    #[tokio::test]
+    async fn one_sender_cannot_fill_the_offer_queue() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = receiver_service(tmp.path()).await;
+        let cap = MAX_PENDING_FILES_PER_SENDER as u16;
+        for n in 0..cap {
+            assert!(offer(&service, offer_from(1, n)), "{n}");
+        }
+        let over = offer_from(1, cap);
+        assert!(service.queue_incoming_offer(over.from, over).is_none());
+        assert!(offer(&service, offer_from(2, 0)));
+    }
+
+    #[tokio::test]
+    async fn a_full_queue_makes_way_only_at_the_cost_of_unknown_senders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = receiver_service(tmp.path()).await;
+        trust(&[1, 2, 3, 4, 5]);
+        let per_sender = MAX_PENDING_FILES_PER_SENDER as u16;
+        let strangers = 2;
+        for n in 0..MAX_PENDING_FILES as u16 {
+            let seed = match n {
+                n if n < strangers => 100 + n as u8,
+                n => 1 + ((n - strangers) / per_sender) as u8,
+            };
+            assert!(offer(&service, offer_from(seed, n)), "{n}");
+        }
+        // Each newcomer takes the place of the oldest unknown sender's offer.
+        assert!(offer(&service, offer_from(5, 1000)));
+        assert!(offer(&service, offer_from(102, 1001)));
+        assert!(offer(&service, offer_from(5, 1002)));
+        // Only trusted senders are left, so nobody makes way: no reply.
+        for newcomer in [offer_from(5, 1004), offer_from(103, 1005)] {
+            assert!(
+                service
+                    .queue_incoming_offer(newcomer.from, newcomer)
+                    .is_none()
+            );
+        }
+        let queue = service.pending_files.lock().unwrap();
+        assert_eq!(queue.len(), MAX_PENDING_FILES);
+        assert!(queue.iter().all(|file| {
+            service.is_known_sender(file.from, &config::load().unwrap().file_auto_accept_peers)
+        }));
+    }
+
+    #[tokio::test]
+    async fn undelivered_decisions_do_not_block_new_offers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = receiver_service(tmp.path()).await;
+        for n in 0..MAX_PENDING_FILES as u16 + 1 {
+            let file = offer_from(1, n);
+            service.record_decision(&file, false).unwrap();
+        }
+        assert!(offer(&service, offer_from(2, 0)));
+        let declines = service.declines.lock().unwrap();
+        assert_eq!(declines.len(), MAX_PENDING_FILES);
+        assert_eq!(declines[0].offer_id, offer_from(1, 1).offer_id);
+    }
+
+    #[tokio::test]
+    async fn an_offer_with_an_oversized_name_or_type_is_declined() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = receiver_service(tmp.path()).await;
+        let mut long_name = offer_from(1, 1);
+        long_name.filename = "a".repeat(256);
+        let mut long_type = offer_from(1, 2);
+        long_type.mime_type = "a".repeat(256);
+        for file in [long_name, long_type] {
+            assert!(!offer(&service, file));
+        }
+        assert!(service.pending_files.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn saved_offers_with_oversized_strings_are_cut_on_load() {
+        let tmp = tempfile::tempdir().unwrap();
+        config::set_thread_config_dir(tmp.path().join("config"));
+        let mut file = pending(1);
+        file.filename = format!("{}.txt", "\u{e9}".repeat(30_000));
+        file.mime_type = "\u{e9}".repeat(30_000);
+        save_pending_files(&[file], &[]).unwrap();
+        let service = receiver_service(tmp.path()).await;
+        let listed = service.list_files().incoming.remove(0);
+        assert!(listed.filename.len() <= MAX_OFFER_NAME_BYTES);
+        assert!(listed.filename.ends_with(".txt"));
+        assert!(listed.mime_type.len() <= MAX_OFFER_MIME_BYTES);
+    }
+
+    /// The sender must keep an offer the recipient has no room for.
+    #[tokio::test]
+    async fn an_offer_there_is_no_room_for_stays_in_the_senders_outbox() {
+        let tmp = tempfile::tempdir().unwrap();
+        config::set_thread_config_dir(tmp.path().join("config"));
+        let lookup = iroh::address_lookup::memory::MemoryLookup::new();
+        let sender_endpoint = file_endpoint(lookup.clone()).await;
+        let receiver_endpoint = file_endpoint(lookup.clone()).await;
+        lookup.add_endpoint_info(sender_endpoint.addr());
+        lookup.add_endpoint_info(receiver_endpoint.addr());
+        let from = sender_endpoint.id();
+        let sender = file_service(sender_endpoint, &tmp.path().join("sender")).await;
+        let receiver = file_service(receiver_endpoint.clone(), &tmp.path().join("receiver")).await;
+        for n in 0..MAX_PENDING_FILES_PER_SENDER as u16 {
+            let mut file = offer_from(1, n);
+            file.from = from;
+            assert!(offer(&receiver, file));
+        }
+        let peer = receiver_endpoint.id();
+        sender
+            .outbox
+            .lock()
+            .unwrap()
+            .push(outgoing(&sender, peer, 200));
+        let ((), ()) = tokio::join!(Arc::clone(&sender).flush_outbox_for(peer), async {
+            let conn = receiver_endpoint.accept().await.unwrap().await.unwrap();
+            receiver.accept_file_offer(conn).await;
+        });
+        let outbox = sender.outbox.lock().unwrap();
+        assert_eq!(outbox.len(), 1);
+        assert!(!outbox[0].delivered);
     }
 
     #[test]
@@ -2634,7 +2863,7 @@ mod tests {
         let service = file_service(endpoint, &tmp.path().join("receiver")).await;
         let mut file = pending(1);
         file.filename = "../../etc/cron.d/evil".into();
-        let outcome = service.queue_incoming_offer(file.from, file);
+        let outcome = service.queue_incoming_offer(file.from, file).unwrap();
         assert!(matches!(outcome.reply, control::FileReply::Declined { .. }));
         assert!(service.pending_files.lock().unwrap().is_empty());
         assert!(load_pending_files().is_empty());
