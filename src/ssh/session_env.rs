@@ -80,6 +80,9 @@ pub(super) struct Launch {
 struct ScopeTools {
     systemd_run: PathBuf,
     setpriv: PathBuf,
+    /// Whether this `systemd-run` knows `--expand-environment`. Versions
+    /// before 254 do not, and never expanded `$` in a scope's command line.
+    expand_option: bool,
 }
 
 /// The shell invocation for a session, run in its own transient systemd scope
@@ -116,25 +119,43 @@ pub(super) async fn shell_launch(info: &LoginInfo, command: Option<&str>) -> Lau
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn scoped_launch(tools: &ScopeTools, info: &LoginInfo, shell_args: Vec<OsString>) -> Launch {
-    let mut args: Vec<OsString> = vec![
-        "--scope".into(),
-        "--quiet".into(),
-        "--collect".into(),
-        format!("--description=rayfish SSH session for {}", info.name).into(),
-        "--".into(),
-        tools.setpriv.clone().into(),
-        format!("--reuid={}", info.uid).into(),
-        format!("--regid={}", info.gid).into(),
-        "--init-groups".into(),
-        "--".into(),
-        info.shell.clone().into(),
-    ];
-    args.extend(shell_args);
+    let mut command: Vec<OsString> = vec![info.shell.clone().into()];
+    command.extend(shell_args);
+    let description = format!("rayfish SSH session for {}", info.name);
     Launch {
         program: tools.systemd_run.clone(),
-        args,
+        args: scope_args(tools, &description, info.uid, info.gid, command),
         drop_in_child: false,
     }
+}
+
+/// The `systemd-run` arguments that run `command` in a scope as `uid` and
+/// `gid`. Sessions and the probe share them, so the probe tests what runs.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn scope_args(
+    tools: &ScopeTools,
+    description: &str,
+    uid: u32,
+    gid: u32,
+    command: Vec<OsString>,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec!["--scope".into(), "--quiet".into(), "--collect".into()];
+    // The command must reach the shell byte for byte: since 258 `systemd-run`
+    // otherwise expands `${VAR}` and `$$` in it.
+    if tools.expand_option {
+        args.push("--expand-environment=no".into());
+    }
+    args.extend([
+        format!("--description={description}").into(),
+        "--".into(),
+        tools.setpriv.clone().into(),
+        format!("--reuid={uid}").into(),
+        format!("--regid={gid}").into(),
+        "--init-groups".into(),
+        "--".into(),
+    ]);
+    args.extend(command);
+    args
 }
 
 #[cfg(target_os = "linux")]
@@ -149,18 +170,25 @@ fn scope_tools() -> Option<ScopeTools> {
             .map(|dir| Path::new(dir).join(name))
             .find(|path| is_executable(path))
     };
-    let tools = ScopeTools {
+    let mut tools = ScopeTools {
         systemd_run: find("systemd-run")?,
         setpriv: find("setpriv")?,
+        expand_option: true,
     };
     // The binaries can exist while the wrapper still fails: no access to PID 1
     // in a container, an SELinux denial, or a busybox `setpriv` without
     // `--reuid` and `--init-groups`. It would then exit 1 after the session
     // started, so check once that the whole wrapper really runs.
-    static SCOPES_WORK: OnceLock<bool> = OnceLock::new();
-    SCOPES_WORK
-        .get_or_init(|| probe_scope(&tools, find("true").as_deref()))
-        .then_some(tools)
+    static EXPAND_OPTION: OnceLock<Option<bool>> = OnceLock::new();
+    let form = EXPAND_OPTION.get_or_init(|| {
+        let test_bin = find("test")?;
+        [true, false].into_iter().find(|&expand_option| {
+            tools.expand_option = expand_option;
+            probe_scope(&tools, &test_bin)
+        })
+    });
+    tools.expand_option = (*form)?;
+    Some(tools)
 }
 
 /// Find the scope tools and run their probe now, off the session path, so the
@@ -170,17 +198,17 @@ pub(super) fn warm_scope_tools() {
     tokio::task::spawn_blocking(scope_tools);
 }
 
-/// Run `true` through the same wrapper a session uses, switching to root as
+/// Run a command through the same wrapper a session uses, switching to root as
 /// root (a no-op), within a short bound. This blocks, but only once per daemon.
+///
+/// The command is `test '$$' != '$'`: it fails if `$$` arrives expanded, so a
+/// wrapper that would rewrite commands is never used.
 #[cfg(target_os = "linux")]
-fn probe_scope(tools: &ScopeTools, true_bin: Option<&Path>) -> bool {
+fn probe_scope(tools: &ScopeTools, test_bin: &Path) -> bool {
     const TIMEOUT: Duration = Duration::from_secs(3);
-    let true_bin = true_bin.unwrap_or(Path::new("true"));
+    let command = vec![test_bin.into(), "$$".into(), "!=".into(), "$".into()];
     let spawned = Command::new(&tools.systemd_run)
-        .args(["--scope", "--quiet", "--collect", "--"])
-        .arg(&tools.setpriv)
-        .args(["--reuid=0", "--regid=0", "--init-groups", "--"])
-        .arg(true_bin)
+        .args(scope_args(tools, "rayfish SSH probe", 0, 0, command))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -302,11 +330,56 @@ mod tests {
         assert_eq!(session_dir(&missing), Path::new("/"));
     }
 
+    /// Runs the real `systemd-run` arguments against the user manager, which
+    /// needs no root. `setpriv` does, so it is cut out of the command line.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_scope_hands_the_command_to_the_shell_unchanged() {
+        let user_scope = |args: &[OsString]| {
+            Command::new("systemd-run")
+                .arg("--user")
+                .args(args)
+                .output()
+        };
+        let trial = ["--scope", "--quiet", "--collect", "--", "true"].map(OsString::from);
+        if !user_scope(&trial).is_ok_and(|output| output.status.success()) {
+            eprintln!("skipped: no systemd user manager");
+            return;
+        }
+        let tools = ScopeTools {
+            systemd_run: "/usr/bin/systemd-run".into(),
+            setpriv: "/usr/bin/setpriv".into(),
+            expand_option: true,
+        };
+        let info = LoginInfo {
+            uid: 1000,
+            gid: 1001,
+            home: "/".into(),
+            shell: "/bin/sh".into(),
+            name: "user".into(),
+            groups: Vec::new(),
+        };
+        let command = r#"x=5; printf '[%s]' "${x}" "$x""#;
+        let mut args = scoped_launch(&tools, &info, vec!["-c".into(), command.into()]).args;
+        let setpriv = args
+            .iter()
+            .position(|arg| arg == "/usr/bin/setpriv")
+            .expect("setpriv in the command line");
+        let shell = args
+            .iter()
+            .position(|arg| arg == "/bin/sh")
+            .expect("shell in the command line");
+        args.drain(setpriv..shell);
+        let output = user_scope(&args).expect("running systemd-run");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "[5][5]");
+    }
+
     #[test]
     fn scoped_launch_execs_the_shell_as_the_user_inside_a_scope() {
         let tools = ScopeTools {
             systemd_run: "/usr/bin/systemd-run".into(),
             setpriv: "/usr/bin/setpriv".into(),
+            expand_option: true,
         };
         let info = LoginInfo {
             uid: 1000,
@@ -330,6 +403,7 @@ mod tests {
                 "--scope",
                 "--quiet",
                 "--collect",
+                "--expand-environment=no",
                 "--description=rayfish SSH session for user",
                 "--",
                 "/usr/bin/setpriv",
