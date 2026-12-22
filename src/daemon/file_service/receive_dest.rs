@@ -20,6 +20,7 @@
 //! so it never leaves a truncated file under the name a retry would then have
 //! to number around.
 
+use std::collections::VecDeque;
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::File;
 use std::io;
@@ -246,6 +247,80 @@ fn walk_without_links(path: &Path) -> io::Result<Option<(OwnedFd, usize)>> {
     Ok(Some((dir, components.len())))
 }
 
+/// Links followed at most before a configured path counts as a loop.
+const MAX_LINKS: usize = 40;
+
+/// The (uid, gid) that owns the download directory root configured, for when
+/// no `download-user` says whose files land there.
+///
+/// The owner decides where a link in the path may lead (see
+/// [`DirTrust::Configured`]), so it must not be read through a link that a
+/// user could have aimed: that user would pick the owner. A link is followed
+/// only when the directory holding it belongs to root and nobody else may
+/// write to it, which covers `/tmp` on macOS and `/home` where it is a link.
+/// Any other link gives `None`.
+pub(crate) fn configured_dir_owner(path: &Path) -> Option<(u32, u32)> {
+    let mut rest: VecDeque<OsString> = absolute(path)
+        .ok()?
+        .components()
+        .map(|component| component.as_os_str().to_os_string())
+        .collect();
+    let mut dir = open_dir_at(None, OsStr::new("/"), true).ok()?;
+    let mut links = 0;
+    while let Some(name) = rest.pop_front() {
+        // A link target may start again at the root.
+        let base = (name != "/").then_some(&dir);
+        match open_dir_at(base, &name, true) {
+            Ok(next) => dir = next,
+            Err(_) => {
+                let holder = fstat(&dir).ok()?;
+                let root_only = holder.st_uid == 0 && holder.st_mode & 0o022 == 0;
+                links += 1;
+                if !root_only || links > MAX_LINKS {
+                    return None;
+                }
+                // Fails for anything that is not a link.
+                let target = read_link_at(&dir, &name).ok()?;
+                for component in target.components().rev() {
+                    rest.push_front(component.as_os_str().to_os_string());
+                }
+            }
+        }
+    }
+    let st = fstat(&dir).ok()?;
+    Some((st.st_uid, st.st_gid))
+}
+
+fn fstat(fd: &OwnedFd) -> io::Result<libc::stat> {
+    // SAFETY: an all-zero `stat` is a valid value for the out-parameter.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is an open descriptor and `st` is a valid, writable `stat`
+    // that lives for the call.
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(st)
+}
+
+/// The target of the symbolic link `name` in `dir`.
+fn read_link_at(dir: &OwnedFd, name: &OsStr) -> io::Result<PathBuf> {
+    let c = c_name(name)?;
+    let mut target = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: `dir` is open, `c` is NUL-terminated and `target` is writable
+    // for the length given.
+    let len = unsafe {
+        libc::readlinkat(
+            dir.as_raw_fd(),
+            c.as_ptr(),
+            target.as_mut_ptr().cast(),
+            target.len(),
+        )
+    };
+    let len = usize::try_from(len).map_err(|_| io::Error::last_os_error())?;
+    target.truncate(len);
+    Ok(PathBuf::from(OsString::from_vec(target)))
+}
+
 /// Whether `name` in `dir` is a symbolic link.
 fn is_link_at(dir: &OwnedFd, name: &OsStr) -> io::Result<bool> {
     let c = c_name(name)?;
@@ -326,13 +401,7 @@ fn check_dir(dir: &OwnedFd, trust: DirTrust, link_free: bool, path: &Path) -> io
             ));
         }
     };
-    // SAFETY: an all-zero `stat` is a valid value for the out-parameter.
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `dir` is an open descriptor and `st` is a valid, writable
-    // `stat` that lives for the call.
-    if unsafe { libc::fstat(dir.as_raw_fd(), &mut st) } != 0 {
-        return Err(with_path(io::Error::last_os_error(), path));
-    }
+    let st = fstat(dir).map_err(|e| with_path(e, path))?;
     if st.st_uid != uid {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,

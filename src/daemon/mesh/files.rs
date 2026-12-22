@@ -416,12 +416,12 @@ fn user_downloads(_uid: u32) -> Option<(PathBuf, (u32, u32))> {
     None
 }
 
-/// (uid, gid) that currently owns `path`, if it exists.
+/// (uid, gid) that owns the configured directory `path`, if it exists and is
+/// reached through no link that a user other than root could have made (see
+/// [`configured_dir_owner`](super::super::file_service::configured_dir_owner)).
 #[cfg(unix)]
 fn dir_owner(path: &std::path::Path) -> Option<(u32, u32)> {
-    use std::os::unix::fs::MetadataExt;
-    let m = std::fs::metadata(path).ok()?;
-    Some((m.uid(), m.gid()))
+    super::super::file_service::configured_dir_owner(path)
 }
 
 #[cfg(not(unix))]
@@ -472,6 +472,35 @@ mod tests {
 
     fn dl(p: &str) -> PathBuf {
         PathBuf::from(p)
+    }
+
+    /// The owner of a configured directory must not come through a link that
+    /// a user other than root could have made.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_a_users_directory_gives_no_owner() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let other = tmp.path().join("other");
+        std::fs::create_dir_all(other.join("sub")).unwrap();
+        symlink(&other, tmp.path().join("link")).unwrap();
+
+        assert!(super::dir_owner(&other).is_some());
+        assert!(super::dir_owner(&other.join("sub/..")).is_some());
+        assert_eq!(super::dir_owner(&tmp.path().join("link")), None);
+        assert_eq!(super::dir_owner(&tmp.path().join("link/sub")), None);
+    }
+
+    /// `/tmp` on macOS and `/home` on some distributions are links that only
+    /// root can have made, and a directory behind one keeps its owner.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_link_only_root_could_make_is_followed() {
+        let bin = std::path::Path::new("/bin");
+        if bin.is_symlink() {
+            assert_eq!(super::dir_owner(bin), Some((0, 0)));
+        }
     }
 
     #[test]
