@@ -81,88 +81,82 @@ pub(crate) fn intercept() {
 /// Includes networks joined but not yet admitted (`pending_networks`): they are
 /// exactly what you would name in a `ray leave` to give up waiting.
 pub(crate) fn networks() -> ArgValueCompleter {
-    ArgValueCompleter::new(|current: &OsStr| candidates(prefixed(current, network_names())))
+    completer(|| plain(network_names()))
 }
 
 /// Network names, plus `*` for commands that apply across all shared networks.
 pub(crate) fn networks_or_any() -> ArgValueCompleter {
-    ArgValueCompleter::new(|current: &OsStr| {
-        let mut found = network_names();
-        found.push("*".to_string());
-        candidates(prefixed(current, found))
-    })
+    completer_or_any(|| plain(network_names()))
 }
 
 /// Peers, scoped to the network already named on the line when there is one.
 pub(crate) fn peers() -> ArgValueCompleter {
-    ArgValueCompleter::new(|current: &OsStr| peer_candidates(current, PeerFilter::Any))
+    completer(|| peer_candidates(PeerFilter::Any))
 }
 
 /// Peers, plus the `*` every rule-shaped argument accepts as "anyone".
 pub(crate) fn peers_or_any() -> ArgValueCompleter {
-    ArgValueCompleter::new(|current: &OsStr| {
-        let mut found = peer_candidates(current, PeerFilter::Any);
-        found.extend(candidates(prefixed(current, ["*".to_string()])));
-        found
-    })
+    completer_or_any(|| peer_candidates(PeerFilter::Any))
 }
 
 /// Only the peers advertising themselves as exit nodes, for `exit-node use`.
 pub(crate) fn exit_peers() -> ArgValueCompleter {
-    ArgValueCompleter::new(|current: &OsStr| peer_candidates(current, PeerFilter::ExitNodes))
+    completer(|| peer_candidates(PeerFilter::ExitNodes))
 }
 
 /// This user's other paired devices, for `ray unpair`.
 pub(crate) fn paired_devices() -> ArgValueCompleter {
-    ArgValueCompleter::new(|current: &OsStr| {
+    completer(|| {
         let devices = ask(IpcMessage::ListPairedDevices, |reply| match reply {
             IpcMessage::PairedDevices { devices } => Some(devices),
             _ => None,
         })
         .unwrap_or_default();
-        described(
-            current,
-            devices
-                .into_iter()
-                .map(|d| (d.hostname.unwrap_or(d.short_id), d.networks.join(", "))),
-        )
+        devices
+            .into_iter()
+            .map(|d| (peer_value(d.hostname, &d.short_id), d.networks.join(", ")))
+            .collect()
     })
 }
 
 /// Peers waiting for admission, for `ray requests <net> accept|deny <name>`.
 pub(crate) fn join_requests() -> ArgValueCompleter {
-    ArgValueCompleter::new(|current: &OsStr| {
+    completer(|| {
         let Some(network) = scoped_network() else {
             return Vec::new();
         };
-        waiting_peers(current, IpcMessage::Requests { network })
+        waiting_peers(IpcMessage::Requests { network })
     })
 }
 
 /// Peers waiting for a direct link, for `ray connect approve <name>`.
 pub(crate) fn connect_requests() -> ArgValueCompleter {
-    ArgValueCompleter::new(|current: &OsStr| waiting_peers(current, IpcMessage::Connections))
+    completer(|| waiting_peers(IpcMessage::Connections))
 }
 
 /// The two queues share a reply type, and a joiner and a would-be peer read
 /// the same on screen: an id, who it is, and how long they have been waiting.
-fn waiting_peers(current: &OsStr, request: IpcMessage) -> Vec<CompletionCandidate> {
+fn waiting_peers(request: IpcMessage) -> Rows {
     let requests = ask(request, |reply| match reply {
         IpcMessage::PendingRequests { requests } => Some(requests),
         _ => None,
     })
     .unwrap_or_default();
-    described(
-        current,
-        requests.into_iter().map(|req| {
-            let value = req.hostname.clone().unwrap_or_else(|| req.short_id.clone());
+    request_rows(requests)
+}
+
+fn request_rows(requests: Vec<ipc::PendingRequestInfo>) -> Rows {
+    requests
+        .into_iter()
+        .map(|req| {
+            let value = peer_value(req.hostname.clone(), &req.short_id);
             let who = req.hostname.unwrap_or_else(|| "unnamed".to_string());
             (
                 value,
                 format!("{who}, {}, waiting {}s", req.short_id, req.waiting_secs),
             )
-        }),
-    )
+        })
+        .collect()
 }
 
 /// Invites still worth revoking, for `ray invite <net> revoke <id>`.
@@ -174,7 +168,7 @@ fn waiting_peers(current: &OsStr, request: IpcMessage) -> Vec<CompletionCandidat
 /// for root and the operator and comes back empty for anyone else, which is the
 /// same set that can run the command it completes.
 pub(crate) fn invite_ids() -> ArgValueCompleter {
-    ArgValueCompleter::new(|current: &OsStr| {
+    completer(|| {
         let Some(network) = scoped_network() else {
             return Vec::new();
         };
@@ -183,33 +177,31 @@ pub(crate) fn invite_ids() -> ArgValueCompleter {
             _ => None,
         })
         .unwrap_or_default();
-        described(
-            current,
-            invites
-                .into_iter()
-                .filter(|invite| invite.status == "pending")
-                .map(|invite| {
-                    let kind = match invite.reusable {
-                        true => "reusable",
-                        false => "one-time",
-                    };
-                    let help = match invite.hostname {
-                        Some(host) => format!("{kind}, bound to {host}"),
-                        None => kind.to_string(),
-                    };
-                    (invite.id, help)
-                }),
-        )
+        invites
+            .into_iter()
+            .filter(|invite| invite.status == "pending")
+            .map(|invite| {
+                let kind = match invite.reusable {
+                    true => "reusable",
+                    false => "one-time",
+                };
+                let help = match invite.hostname {
+                    Some(host) => format!("{kind}, bound to {host}"),
+                    None => kind.to_string(),
+                };
+                (invite.id, help)
+            })
+            .collect()
     })
 }
 
 /// Incoming transfers awaiting a decision, for `ray files accept|reject <id>`.
 pub(crate) fn incoming_files() -> ArgValueCompleter {
-    ArgValueCompleter::new(|current: &OsStr| {
+    completer(|| {
         let (files, _) = file_queues();
-        described(
-            current,
-            files.into_iter().map(|file| {
+        files
+            .into_iter()
+            .map(|file| {
                 (
                     file.id.to_string(),
                     format!(
@@ -219,8 +211,8 @@ pub(crate) fn incoming_files() -> ArgValueCompleter {
                         format_size(file.size)
                     ),
                 )
-            }),
-        )
+            })
+            .collect()
     })
 }
 
@@ -229,11 +221,11 @@ pub(crate) fn incoming_files() -> ArgValueCompleter {
 /// The outbox, not the inbox: cancelling takes back something of ours that has
 /// not left yet, and offering an incoming id here would only ever fail.
 pub(crate) fn queued_sends() -> ArgValueCompleter {
-    ArgValueCompleter::new(|current: &OsStr| {
+    completer(|| {
         let (_, outbox) = file_queues();
-        described(
-            current,
-            outbox.into_iter().map(|file| {
+        outbox
+            .into_iter()
+            .map(|file| {
                 (
                     file.id.to_string(),
                     format!(
@@ -243,8 +235,8 @@ pub(crate) fn queued_sends() -> ArgValueCompleter {
                         format_size(file.size)
                     ),
                 )
-            }),
-        )
+            })
+            .collect()
     })
 }
 
@@ -262,15 +254,16 @@ fn file_queues() -> (Vec<ipc::PendingFileInfo>, Vec<ipc::OutboxFileInfo>) {
 /// renumbered by every removal, so each candidate carries the rule it would
 /// take out.
 pub(crate) fn firewall_rules() -> ArgValueCompleter {
-    ArgValueCompleter::new(|current: &OsStr| {
+    completer(|| {
         let rules = ask(IpcMessage::FirewallShow, |reply| match reply {
             IpcMessage::FirewallState { rules, .. } => Some(rules),
             _ => None,
         })
         .unwrap_or_default();
-        described(
-            current,
-            rules.into_iter().enumerate().map(|(index, rule)| {
+        rules
+            .into_iter()
+            .enumerate()
+            .map(|(index, rule)| {
                 (
                     index.to_string(),
                     format!(
@@ -278,14 +271,14 @@ pub(crate) fn firewall_rules() -> ArgValueCompleter {
                         rule.direction, rule.action, rule.protocol, rule.port, rule.peer
                     ),
                 )
-            }),
-        )
+            })
+            .collect()
     })
 }
 
 /// Node-local aliases on the network named on the line, for `alias remove`.
 pub(crate) fn aliases() -> ArgValueCompleter {
-    ArgValueCompleter::new(|current: &OsStr| {
+    completer(|| {
         let networks = status().map(|(nets, _)| nets).unwrap_or_default();
         let named = scope(&networks);
         let found = networks
@@ -293,7 +286,7 @@ pub(crate) fn aliases() -> ArgValueCompleter {
             .filter(|net| named.is_none_or(|name| name == net.name))
             .flat_map(|net| net.aliases.iter())
             .map(|(alias, identity)| (alias.clone(), identity.clone()));
-        described(current, found)
+        found.collect()
     })
 }
 
@@ -302,12 +295,7 @@ pub(crate) fn aliases() -> ArgValueCompleter {
 /// Suggestions only. The argument takes any `Nh`/`Nd`/`Nw` duration, so this
 /// must not restrict what is accepted the way a `PossibleValuesParser` would.
 pub(crate) fn ephemeral_args() -> ArgValueCompleter {
-    ArgValueCompleter::new(|current: &OsStr| {
-        candidates(prefixed(
-            current,
-            ["show", "off", "24h", "7d", "30d"].map(String::from),
-        ))
-    })
+    completer(|| plain(["show", "off", "24h", "7d", "30d"].map(String::from)))
 }
 
 /// A fixed set of words the argument accepts, for an argument the parser still
@@ -387,14 +375,17 @@ enum PeerFilter {
     ExitNodes,
 }
 
-fn peer_candidates(current: &OsStr, filter: PeerFilter) -> Vec<CompletionCandidate> {
+fn peer_candidates(filter: PeerFilter) -> Rows {
     let Some((networks, _)) = status() else {
         return Vec::new();
     };
     // The completer is handed the current word and nothing else, so the network
     // this peer belongs to has to be read back off the line being completed.
-    let named = scope(&networks);
-    let mut found: Vec<(String, String)> = networks
+    peer_rows(&networks, scope(&networks), filter)
+}
+
+fn peer_rows(networks: &[NetworkStatus], named: Option<&str>, filter: PeerFilter) -> Rows {
+    let mut found: Rows = networks
         .iter()
         .filter(|net| named.is_none_or(|name| name == net.name))
         .flat_map(|net| net.peers.iter())
@@ -404,6 +395,7 @@ fn peer_candidates(current: &OsStr, filter: PeerFilter) -> Vec<CompletionCandida
         })
         .filter_map(|peer| {
             let name = peer.hostname.clone()?;
+            let name = peer_value(Some(name), &peer.endpoint_id.fmt_short().to_string());
             Some((name, format!("{}, {}", peer.ipv6, peer.state)))
         })
         .collect();
@@ -424,7 +416,7 @@ fn peer_candidates(current: &OsStr, filter: PeerFilter) -> Vec<CompletionCandida
     found.sort();
     found.dedup_by(|a, b| a.0 == b.0);
 
-    described(current, found)
+    found
 }
 
 /// The network named on the line being completed, if exactly one is.
@@ -539,32 +531,76 @@ fn blocking<T>(budget: Duration, work: impl Future<Output = T>) -> Option<T> {
     runtime.block_on(async { tokio::time::timeout(budget, work).await.ok() })
 }
 
-fn prefixed<I>(current: &OsStr, values: I) -> Vec<String>
-where
-    I: IntoIterator<Item = String>,
-{
-    let Some(current) = current.to_str() else {
-        return Vec::new();
-    };
+/// What a completer hands back: each value with its description, which may be
+/// empty. [`described`] turns rows into candidates, so no completer can offer a
+/// value that skipped its check.
+type Rows = Vec<(String, String)>;
+
+fn completer(rows: impl Fn() -> Rows + Send + Sync + 'static) -> ArgValueCompleter {
+    ArgValueCompleter::new(move |current: &OsStr| described(current, rows()))
+}
+
+/// [`completer`], plus the built-in `*`.
+fn completer_or_any(rows: impl Fn() -> Rows + Send + Sync + 'static) -> ArgValueCompleter {
+    ArgValueCompleter::new(move |current: &OsStr| {
+        let mut found = described(current, rows());
+        let shell = std::env::var_os(VAR);
+        let any = CompletionCandidate::new(any_value(shell.as_deref()));
+        if starts_with(&any, current) {
+            found.push(any);
+        }
+        found
+    })
+}
+
+/// The bash script expands our output unquoted, so a bare `*` turns into the
+/// file names of the current directory. The other shells quote it themselves.
+fn any_value(shell: Option<&OsStr>) -> &'static str {
+    match shell.and_then(OsStr::to_str) {
+        Some("bash") => "'*'",
+        _ => "*",
+    }
+}
+
+/// Whether a shell reads `value` as one plain word. Bash inserts a candidate
+/// into the command line as it is, and names come from other people.
+fn is_inert(value: &str) -> bool {
+    !value.starts_with('-')
+        && !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// How to name a peer on the command line: its hostname when that is safe to
+/// insert, else its short id, which the commands accept too.
+fn peer_value(hostname: Option<String>, short_id: &str) -> String {
+    hostname
+        .filter(|name| is_inert(name))
+        .unwrap_or_else(|| short_id.to_string())
+}
+
+fn plain(values: impl IntoIterator<Item = String>) -> Rows {
     values
         .into_iter()
-        .filter(|value| value.starts_with(current))
+        .map(|value| (value, String::new()))
         .collect()
 }
 
-fn candidates(values: Vec<String>) -> Vec<CompletionCandidate> {
-    values.into_iter().map(CompletionCandidate::new).collect()
-}
-
 /// Candidates carrying a second column, which is what tells two offline peers
-/// apart in the list a shell shows.
+/// apart in the list a shell shows. Unsafe values are dropped, and control
+/// characters in the description are escaped: fish splits candidates on them.
 fn described<I>(current: &OsStr, values: I) -> Vec<CompletionCandidate>
 where
     I: IntoIterator<Item = (String, String)>,
 {
     values
         .into_iter()
-        .map(|(value, help)| CompletionCandidate::new(value).help(Some(help.into())))
+        .filter(|(value, _)| is_inert(value))
+        .map(|(value, help)| {
+            let help = (!help.is_empty()).then(|| style::printable(&help).into_owned().into());
+            CompletionCandidate::new(value).help(help)
+        })
         .filter(|c| starts_with(c, current))
         .collect()
 }
@@ -1234,5 +1270,81 @@ mod system_install_tests {
         for path in &written {
             assert!(!path.exists(), "left behind: {}", path.display());
         }
+    }
+}
+
+#[cfg(test)]
+mod inert_value_tests {
+    use super::*;
+
+    const HOSTILE: &str = "$(x)";
+
+    fn values(rows: Vec<(String, String)>) -> Vec<String> {
+        described(OsStr::new(""), rows)
+            .iter()
+            .map(|c| c.get_value().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn request(hostname: &str) -> ipc::PendingRequestInfo {
+        ipc::PendingRequestInfo {
+            short_id: "a1b2c3d4e5".to_string(),
+            hostname: Some(hostname.to_string()),
+            waiting_secs: 1,
+        }
+    }
+
+    /// Connect requests and join requests share these rows.
+    #[test]
+    fn a_hostile_request_hostname_completes_as_the_short_id() {
+        assert_eq!(values(request_rows(vec![request(HOSTILE)])), ["a1b2c3d4e5"]);
+        assert_eq!(values(request_rows(vec![request("laptop")])), ["laptop"]);
+    }
+
+    #[test]
+    fn a_hostile_roster_hostname_completes_as_the_short_id() {
+        let id = iroh::SecretKey::from_bytes(&[7; 32]).public();
+        let network: NetworkStatus = serde_json::from_value(serde_json::json!({
+            "name": "home",
+            "role": "Member",
+            "network_key": null,
+            "my_ipv6": "200::1",
+            "member_count": 1,
+            "my_hostname": null,
+            "peers": [{
+                "endpoint_id": id,
+                "ipv6": "200::2",
+                "hostname": HOSTILE,
+                "user_identity": null,
+                "connection": null,
+            }],
+        }))
+        .unwrap();
+        let rows = peer_rows(&[network], None, PeerFilter::Any);
+        assert_eq!(values(rows), [id.fmt_short().to_string()]);
+    }
+
+    #[test]
+    fn the_any_wildcard_is_quoted_for_bash_only() {
+        assert_eq!(any_value(Some(OsStr::new("bash"))), "'*'");
+        assert_eq!(any_value(Some(OsStr::new("fish"))), "*");
+    }
+
+    #[test]
+    fn unsafe_values_are_dropped_and_descriptions_stay_on_one_line() {
+        let found = described(
+            OsStr::new(""),
+            [
+                ("a;b".to_string(), String::new()),
+                ("-rf".to_string(), String::new()),
+                ("*".to_string(), String::new()),
+                ("7".to_string(), "bad\nname\x1b".to_string()),
+            ],
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[0].get_help().unwrap().to_string(),
+            "bad\\x0aname\\x1b"
+        );
     }
 }
