@@ -347,4 +347,10 @@
     <plurals name="fw_pending_badge">
         <item quantity="other">%d 条建议</item>
     </plurals>
+    <string name="error_link_unknown">无法识别的链接</string>
+    <string name="link_pair_title">要配对此设备吗？</string>
+    <string name="link_pair_body">对方设备将成为本设备的所有者身份。仅当对方是你自己的设备时才继续。</string>
+    <string name="link_join_title">要加入网络吗？</string>
+    <string name="link_join_body">此设备将加入链接中的网络，该网络中的设备随后可以访问它。仅当你信任发送链接的人时才继续。</string>
+    <string name="action_pair">配对</string>
 </resources>

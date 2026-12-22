@@ -402,4 +402,10 @@
     <string name="toast_group_updated">Updated group %s</string>
     <string name="toast_network_moved">Moved %1$s to %2$s</string>
     <string name="toast_network_ungrouped">Moved %s to Ungrouped</string>
+    <string name="error_link_unknown">Link not recognized</string>
+    <string name="link_pair_title">Pair this device?</string>
+    <string name="link_pair_body">The other device becomes the owner identity of this one. Continue only if the other device is yours.</string>
+    <string name="link_join_title">Join a network?</string>
+    <string name="link_join_body">This device joins the network in the link. Devices in that network can then reach it. Continue only if you trust who sent the link.</string>
+    <string name="action_pair">Pair</string>
 </resources>

@@ -25,8 +25,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
 import xyz.rayfish.android.NodeHolder
 import xyz.rayfish.android.R
+import xyz.rayfish.android.RayfishLink
 import xyz.rayfish.android.RayfishVpnService
 import xyz.rayfish.android.ui.components.SectionCard
 import xyz.rayfish.android.ui.screens.*
@@ -124,8 +127,10 @@ fun RayfishApp(initialLinkUri: String?, alreadyHandled: (String) -> Boolean, mar
 
     fun toast(msg: String) { scope.launch { snackbar.showSnackbar(msg) } }
 
-    // Deep links: unchanged behavior, route to the joined/paired result.
-    fun followLink(uri: String) {
+    // Any app or web page can open a rayfish:// link, so nothing runs until the
+    // user has seen what it does and agreed.
+    var confirming by remember { mutableStateOf<RayfishLink?>(null) }
+    fun runLink(uri: String) {
         scope.launch {
             try {
                 NodeHolder.ensureStarted(context)
@@ -134,6 +139,44 @@ fun RayfishApp(initialLinkUri: String?, alreadyHandled: (String) -> Boolean, mar
                 toast(context.messageForLinkAction(action, R.string.toast_paired))
             } catch (t: Throwable) { toast(context.getString(R.string.error_link_failed, t.userMessage)) }
         }
+    }
+    fun followLink(uri: String) {
+        // A later link must not change the question already on screen.
+        if (confirming != null) return
+        val link = RayfishLink.parse(uri)
+        if (link == null) toast(context.getString(R.string.error_link_unknown)) else confirming = link
+    }
+    confirming?.let { link ->
+        val pair = link.verb == RayfishLink.Verb.PAIR
+        AlertDialog(
+            onDismissRequest = { confirming = null },
+            containerColor = Rf.Sheet,
+            title = {
+                Text(
+                    stringResource(if (pair) R.string.link_pair_title else R.string.link_join_title),
+                    fontFamily = Chakra, fontWeight = FontWeight.Bold, color = Rf.Heading,
+                )
+            },
+            text = {
+                Text(
+                    stringResource(if (pair) R.string.link_pair_body else R.string.link_join_body),
+                    fontFamily = Chakra, fontSize = 14.sp, color = Rf.Body,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { confirming = null; runLink(link.uri) }) {
+                    Text(
+                        stringResource(if (pair) R.string.action_pair else R.string.action_join),
+                        color = Rf.Rose400, fontFamily = Chakra, fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirming = null }) {
+                    Text(stringResource(R.string.action_cancel), color = Rf.Body, fontFamily = Chakra)
+                }
+            },
+        )
     }
     LaunchedEffect(initialLinkUri) {
         val uri = initialLinkUri

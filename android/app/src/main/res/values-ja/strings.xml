@@ -347,4 +347,10 @@
     <plurals name="fw_pending_badge">
         <item quantity="other">%d 件の提案</item>
     </plurals>
+    <string name="error_link_unknown">認識できないリンクです</string>
+    <string name="link_pair_title">このデバイスをペアリングしますか？</string>
+    <string name="link_pair_body">相手のデバイスが、このデバイスの所有者 ID になります。相手が自分のデバイスである場合にのみ続行してください。</string>
+    <string name="link_join_title">ネットワークに参加しますか？</string>
+    <string name="link_join_body">このデバイスはリンクのネットワークに参加し、そのネットワークのデバイスからアクセスできるようになります。送信者を信頼できる場合にのみ続行してください。</string>
+    <string name="action_pair">ペアリング</string>
 </resources>
