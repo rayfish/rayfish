@@ -759,7 +759,8 @@ pub(crate) enum InviteAction {
         #[arg(long)]
         expires: Option<String>,
         /// Hostname the coordinator assigns authoritatively on redemption
-        /// (single-use only). The holder joins with no `--hostname`.
+        /// (single-use only). The holder joins with no `--hostname`. Only the
+        /// coordinator that mints the code can redeem it, so it must be online.
         #[arg(long, conflicts_with = "reusable")]
         hostname: Option<String>,
         /// Mint a reusable (multi-use, expiring) key that rides the signed blob,

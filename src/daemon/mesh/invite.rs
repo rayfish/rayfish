@@ -59,6 +59,7 @@ impl NetworkRegistry {
                 .await;
         }
         let (net_pubkey, lock) = self.coordinator_handle(network)?;
+        let bound = hostname.is_some();
         let minted = {
             let _guard = lock.lock().await;
             crate::invite::InviteStore::load(network)
@@ -72,9 +73,13 @@ impl NetworkRegistry {
         // coordinators so any of them can later redeem it. The wire field
         // carries the hex hash's UTF-8 bytes; receivers decode back to the
         // ledger's hex `String`.
+        //
+        // A hostname-bound invite is not shared: the message has no field for the
+        // name, so another coordinator would let the holder pick any name. Only
+        // this node can redeem it.
         let secret_hash = crate::invite::hash_secret(&secret);
         let expires = now_secs().saturating_add(expires_secs);
-        if let Some(handle) = self.networks.get(network) {
+        if !bound && let Some(handle) = self.networks.get(network) {
             let members = handle.state.read().unwrap().roster();
             let me = self.transport.endpoint.id();
             let net_pubkey = handle.network_key;
@@ -255,8 +260,8 @@ impl NetworkRegistry {
             let _guard = lock.lock().await;
             crate::invite::InviteStore::load(network).and_then(|mut store| store.revoke(id))
         };
-        let secret_hash = match result {
-            Ok(hash) => hash,
+        let revoked = match result {
+            Ok(invite) => invite,
             Err(e) => return ipc_err(format!("{e:#}")),
         };
         let mut message = format!("revoked invite '{id}'");
@@ -275,13 +280,16 @@ impl NetworkRegistry {
                 &members,
                 me,
                 &ControlMsg::InviteUsed {
-                    secret_hash: secret_hash.into_bytes(),
+                    secret_hash: revoked.secret_hash.into_bytes(),
                 },
             )
             .await;
-            message.push_str(
-                "\nanother coordinator that is offline now can still accept the code until it expires",
-            );
+            // A hostname-bound invite was never shared.
+            if revoked.hostname.is_none() {
+                message.push_str(
+                    "\nanother coordinator that is offline now can still accept the code until it expires",
+                );
+            }
         }
         IpcMessage::Ok { message }
     }

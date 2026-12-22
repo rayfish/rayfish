@@ -218,6 +218,32 @@ async fn kick_drops_the_route_of_an_offline_member() {
     assert!(registry.resolve_route(target).is_none());
 }
 
+/// Coordinate `home` with `other` as a second, connected coordinator. Returns
+/// `other`'s end of the connection.
+async fn coordinate_with(
+    registry: &NetworkRegistry,
+    local: &Endpoint,
+    other: &Endpoint,
+) -> iroh::endpoint::Connection {
+    let mut coordinator = Member::for_test(other.id());
+    coordinator.is_coordinator = true;
+    let state = hold_network(
+        registry,
+        "home",
+        NetworkRole::Coordinator,
+        vec![coordinator],
+        vec![],
+    );
+    state.write().unwrap().network_secret_key = Some(SecretKey::from_bytes(&[1; 32]));
+    let alpn = transport::mesh_alpn();
+    let (conn, remote) = tokio::join!(local.connect(other.addr(), &alpn), async {
+        other.accept().await.unwrap().await.unwrap()
+    });
+    let ip = derive_ipv6(&other.id());
+    registry.peers.add(ip, conn.unwrap(), other.id(), "home");
+    remote
+}
+
 /// The next control message on `conn` that carries invite state.
 async fn invite_gossip(conn: &iroh::endpoint::Connection) -> ControlMsg {
     loop {
@@ -244,22 +270,7 @@ async fn revoked_invite_is_burned_on_the_other_coordinator() {
     let (local, registry) = test_registry(env.dir.path()).await;
     let other = mesh_endpoint().await;
     let coordinator_id = other.id();
-    let mut coordinator = Member::for_test(other.id());
-    coordinator.is_coordinator = true;
-    let state = hold_network(
-        &registry,
-        "home",
-        NetworkRole::Coordinator,
-        vec![coordinator],
-        vec![],
-    );
-    state.write().unwrap().network_secret_key = Some(SecretKey::from_bytes(&[1; 32]));
-    let alpn = transport::mesh_alpn();
-    let (conn, remote) = tokio::join!(local.connect(other.addr(), &alpn), async {
-        other.accept().await.unwrap().await.unwrap()
-    });
-    let ip = derive_ipv6(&other.id());
-    registry.peers.add(ip, conn.unwrap(), other.id(), "home");
+    let remote = coordinate_with(&registry, &local, &other).await;
 
     let invite = registry
         .invite_create("home", 3600, None, false)
@@ -292,4 +303,30 @@ async fn revoked_invite_is_burned_on_the_other_coordinator() {
         .unwrap()
         .secret;
     assert!(ledger.redeem(&secret, coordinator_id).is_err());
+}
+
+/// The share carries no hostname, so another coordinator would let the holder
+/// pick any name.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn hostname_bound_invite_is_not_shared() {
+    let env = TestConfigDir::new();
+    let (local, registry) = test_registry(env.dir.path()).await;
+    let other = mesh_endpoint().await;
+    let remote = coordinate_with(&registry, &local, &other).await;
+
+    let bound = registry
+        .invite_create("home", 3600, Some("db".into()), false)
+        .await
+        .unwrap();
+    let plain = registry
+        .invite_create("home", 3600, None, false)
+        .await
+        .unwrap();
+
+    let ControlMsg::InviteShare { id, .. } = invite_gossip(&remote).await else {
+        panic!("expected InviteShare");
+    };
+    assert_ne!(id, bound.id);
+    assert_eq!(id, plain.id);
 }

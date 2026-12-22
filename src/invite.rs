@@ -402,9 +402,8 @@ impl InviteStore {
     }
 
     /// Revoke an unused invite by id (exact match, or unambiguous prefix).
-    /// Returns the invite's secret hash, which other coordinators know it by.
-    /// Revoking a revoked invite returns it again.
-    pub fn revoke(&mut self, id: &str) -> Result<String> {
+    /// Returns the revoked invite. Revoking a revoked invite returns it again.
+    pub fn revoke(&mut self, id: &str) -> Result<Invite> {
         let candidates = (self.invites.iter().enumerate()).map(|(idx, i)| (idx, i.id.as_str()));
         let idx = crate::membership::find_by_id_prefix(candidates, id, "invite")?;
         if matches!(self.invites[idx].status, InviteStatus::Redeemed { .. }) {
@@ -412,7 +411,7 @@ impl InviteStore {
         }
         self.invites[idx].status = InviteStatus::Revoked;
         self.save()?;
-        Ok(self.invites[idx].secret_hash.clone())
+        Ok(self.invites[idx].clone())
     }
 
     /// Insert an invite known only by its hash (shared from another coordinator).
