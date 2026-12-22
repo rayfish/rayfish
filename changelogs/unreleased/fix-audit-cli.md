@@ -6,3 +6,4 @@
 - `ray gui` shows why it refused a command, and large or non-ASCII output no longer breaks a request.
 - The `kick` confirmation and `admin list` escape control characters in peer names.
 - `ray status` escapes control characters in the reason a peer gives to deny a connection.
+- `ray join --group` now says that it did not assign the group when the join waits for approval.

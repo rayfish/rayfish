@@ -75,6 +75,16 @@ async fn assign_group(network: &str, group: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// The join request carries no group, so a join that waits for approval cannot
+/// assign one.
+fn pending_group_warning(group: Option<&str>) -> Option<String> {
+    let group = group.map(str::trim).filter(|name| !name.is_empty())?;
+    Some(format!(
+        "group not assigned; after approval run `ray group assign <network> '{}'`",
+        style::printable(group)
+    ))
+}
+
 pub(crate) async fn ipc_join(
     network_key: &str,
     name: Option<&str>,
@@ -114,6 +124,9 @@ pub(crate) async fn ipc_join(
     match resp {
         ipc::IpcMessage::Ok { message } => {
             println!("{}", style::printable_lines(&message));
+            if let Some(warning) = pending_group_warning(group.as_deref()) {
+                eprintln!("{}  {warning}", style::red("  !"));
+            }
         }
         ipc::IpcMessage::Joined { name, my_ipv6 } => {
             assign_group(&name, group.as_deref()).await?;
@@ -403,5 +416,21 @@ mod kick_name_tests {
             primary: true,
         };
         assert_eq!(kick_name(&target), "\\x1b[2K\\x0dok");
+    }
+}
+
+#[cfg(test)]
+mod pending_group_tests {
+    use super::*;
+
+    #[test]
+    fn a_pending_join_says_the_group_was_not_assigned() {
+        let warning = pending_group_warning(Some("work")).unwrap();
+        assert!(
+            warning.contains("ray group assign <network> 'work'"),
+            "{warning}"
+        );
+        assert_eq!(pending_group_warning(Some("  ")), None);
+        assert_eq!(pending_group_warning(None), None);
     }
 }
