@@ -770,19 +770,17 @@ impl Dashboard {
             );
         }
         let filter_query = self.network_filter.trim().to_ascii_lowercase();
-        let all_entries: Vec<(&NetworkStatus, Option<&InactiveNetwork>)> = networks
+        let all_entries: Vec<Entry> = networks
             .iter()
             .map(|network| (network, None))
             .chain(inactive.iter().filter_map(|inactive| {
                 inactive.saved.as_ref().map(|saved| (saved, Some(inactive)))
             }))
             .collect();
-        let mut shown_networks = 0usize;
-        let mut shown_groups = 0usize;
+        let mut shown = false;
 
         let mut render_card = |ui: &mut Ui,
-                               network: &NetworkStatus,
-                               restoring: Option<&InactiveNetwork>,
+                               (network, restoring): Entry,
                                peers_to_show: Vec<&PeerStatus>,
                                dialog: &mut Option<Dialog>| {
             let collapsed =
@@ -941,18 +939,15 @@ impl Dashboard {
         };
 
         if !has_groups {
-            for (network, restoring) in &all_entries {
-                let Some(peers_to_show) =
-                    visible_peers(network, &filter_query, filter_query.is_empty())
-                else {
-                    continue;
-                };
-                shown_networks += 1;
-                render_card(ui, network, *restoring, peers_to_show, &mut dialog);
+            for (entry, peers) in
+                visible_entries(&all_entries, &filter_query, filter_query.is_empty())
+            {
+                shown = true;
+                render_card(ui, entry, peers, &mut dialog);
             }
         } else {
             for group_name in &ordered_groups {
-                let group_entries: Vec<(&NetworkStatus, Option<&InactiveNetwork>)> = all_entries
+                let group_entries: Vec<Entry> = all_entries
                     .iter()
                     .copied()
                     .filter(|(net, _)| {
@@ -961,25 +956,13 @@ impl Dashboard {
                             .is_some_and(|g| g.eq_ignore_ascii_case(group_name))
                     })
                     .collect();
-                let group_name_matches = !filter_query.is_empty()
-                    && group_name.to_ascii_lowercase().contains(&filter_query);
-                let visible_in_group: Vec<(
-                    &NetworkStatus,
-                    Option<&InactiveNetwork>,
-                    Vec<&PeerStatus>,
-                )> = group_entries
-                    .iter()
-                    .filter_map(|(net, restoring)| {
-                        let show_all = filter_query.is_empty() || group_name_matches;
-                        visible_peers(net, &filter_query, show_all)
-                            .map(|peers| (*net, *restoring, peers))
-                    })
-                    .collect();
-                if !filter_query.is_empty() && !group_name_matches && visible_in_group.is_empty() {
+                let show_all = filter_query.is_empty()
+                    || group_name.to_ascii_lowercase().contains(&filter_query);
+                let visible_in_group = visible_entries(&group_entries, &filter_query, show_all);
+                if !show_all && visible_in_group.is_empty() {
                     continue;
                 }
-                shown_groups += 1;
-                shown_networks += visible_in_group.len();
+                shown = true;
                 let is_collapsed =
                     filter_query.is_empty() && self.collapsed_groups.contains(group_name);
                 let active_peers: usize = group_entries
@@ -1096,14 +1079,8 @@ impl Dashboard {
                                         }
                                     });
                                 } else {
-                                    for (net, restoring, peers_to_show) in visible_in_group {
-                                        render_card(
-                                            ui,
-                                            net,
-                                            restoring,
-                                            peers_to_show,
-                                            &mut dialog,
-                                        );
+                                    for (entry, peers) in visible_in_group {
+                                        render_card(ui, entry, peers, &mut dialog);
                                     }
                                 }
                             }
@@ -1112,27 +1089,15 @@ impl Dashboard {
                 ui.add_space(8.0);
             }
 
-            let ungrouped_entries: Vec<(&NetworkStatus, Option<&InactiveNetwork>)> = all_entries
+            let ungrouped_entries: Vec<Entry> = all_entries
                 .iter()
                 .copied()
                 .filter(|(net, _)| net.group.is_none())
                 .collect();
-            let visible_ungrouped: Vec<(
-                &NetworkStatus,
-                Option<&InactiveNetwork>,
-                Vec<&PeerStatus>,
-            )> = ungrouped_entries
-                .iter()
-                .filter_map(|(net, restoring)| {
-                    visible_peers(net, &filter_query, filter_query.is_empty())
-                        .map(|peers| (*net, *restoring, peers))
-                })
-                .collect();
-            if !visible_ungrouped.is_empty()
-                || (filter_query.is_empty() && !ungrouped_entries.is_empty())
-            {
-                shown_groups += 1;
-                shown_networks += visible_ungrouped.len();
+            let visible_ungrouped =
+                visible_entries(&ungrouped_entries, &filter_query, filter_query.is_empty());
+            if !visible_ungrouped.is_empty() {
+                shown = true;
                 let is_collapsed =
                     filter_query.is_empty() && self.collapsed_groups.contains(UNGROUPED);
                 Frame::new()
@@ -1176,19 +1141,15 @@ impl Dashboard {
                         });
                         if !is_collapsed {
                             ui.add_space(6.0);
-                            for (net, restoring, peers_to_show) in visible_ungrouped {
-                                render_card(ui, net, restoring, peers_to_show, &mut dialog);
+                            for (entry, peers) in visible_ungrouped {
+                                render_card(ui, entry, peers, &mut dialog);
                             }
                         }
                     });
                 ui.add_space(8.0);
             }
         }
-        if !filter_query.is_empty()
-            && shown_networks == 0
-            && shown_groups == 0
-            && (visible_networks_count > 0 || has_groups)
-        {
+        if !filter_query.is_empty() && !shown && (visible_networks_count > 0 || has_groups) {
             empty(
                 ui,
                 "No matching groups, networks, or peers.",
@@ -2774,6 +2735,21 @@ fn peer_matches_filter(peer: &PeerStatus, network_name: &str, query: &str) -> bo
             .to_string()
             .to_ascii_lowercase()
             .contains(query)
+}
+
+/// A network to draw and, while it reconnects, the inactive entry that holds it.
+type Entry<'a> = (&'a NetworkStatus, Option<&'a InactiveNetwork>);
+
+/// The `entries` that [`visible_peers`] keeps, each with its peers to show.
+fn visible_entries<'a>(
+    entries: &[Entry<'a>],
+    query: &str,
+    show_all: bool,
+) -> Vec<(Entry<'a>, Vec<&'a PeerStatus>)> {
+    entries
+        .iter()
+        .filter_map(|entry| Some((*entry, visible_peers(entry.0, query, show_all)?)))
+        .collect()
 }
 
 /// The peers to show for `network` under `query`, or `None` to hide it. With
