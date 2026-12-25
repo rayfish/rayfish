@@ -1,87 +1,41 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Result, bail};
-use ray_proto::ipc::{
-    ConnectionErrorInfo, FirewallRuleView, InactiveNetwork, IpcMessage, ManagedMachineInfo,
-    NetworkGroup, NetworkStatus, NodeStatus,
-};
+use ray_proto::ipc::{FirewallRuleView, IpcMessage, ManagedMachineInfo, NetworkStatus, NodeStatus};
 use ray_proto::{Action, NetworkKey};
 use serde_json::{Map, Value};
 
-#[derive(Debug)]
-pub(crate) struct Status {
-    pub active: bool,
-    pub identity: Option<String>,
-    pub networks: Vec<NetworkStatus>,
-    pub network_groups: Vec<NetworkGroup>,
-    pub inactive_networks: Vec<InactiveNetwork>,
-    pub connection_errors: Vec<ConnectionErrorInfo>,
-    pub pending_networks: Vec<String>,
-    pub managed_machines: Option<Vec<ManagedMachineInfo>>,
-    pub pending: PendingCounts,
+pub(crate) fn status_from_response(response: IpcMessage) -> Result<NodeStatus> {
+    match response {
+        IpcMessage::StatusResponse(status) => Ok(status),
+        _ => bail!("The daemon returned an unexpected status response."),
+    }
 }
 
-impl Status {
-    pub fn from_response(response: IpcMessage) -> Result<Self> {
-        match response {
-            IpcMessage::StatusResponse(NodeStatus {
-                active,
-                identity,
-                networks,
-                network_groups,
-                inactive_networks,
-                connection_errors,
-                pending_networks,
-                pending_files,
-                pending_connects,
-                ..
-            }) => Ok(Self {
-                active,
-                identity: identity.map(|identity| identity.to_string()),
-                networks,
-                network_groups,
-                inactive_networks,
-                connection_errors,
-                pending_networks,
-                managed_machines: None,
-                pending: PendingCounts {
-                    connects: pending_connects,
-                    files: pending_files,
-                },
-            }),
-            _ => bail!("The daemon returned an unexpected status response."),
-        }
-    }
-
-    pub fn visible_networks(&self) -> impl Iterator<Item = &NetworkStatus> {
-        self.networks.iter().chain(
-            self.inactive_networks
-                .iter()
-                .filter_map(|network| network.saved.as_ref()),
-        )
-    }
-
-    pub fn ordered_groups(&self) -> Vec<String> {
-        let mut list: Vec<String> = self
-            .network_groups
+/// The live networks, then the reconnecting ones that have a saved status.
+pub(crate) fn visible_networks(status: &NodeStatus) -> impl Iterator<Item = &NetworkStatus> {
+    status.networks.iter().chain(
+        status
+            .inactive_networks
             .iter()
-            .map(|group| group.name.clone())
-            .collect();
-        for net in self.visible_networks() {
-            if let Some(group) = net.group.as_deref()
-                && !list.iter().any(|g| g.eq_ignore_ascii_case(group))
-            {
-                list.push(group.to_string());
-            }
-        }
-        list
-    }
+            .filter_map(|network| network.saved.as_ref()),
+    )
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct PendingCounts {
-    pub connects: usize,
-    pub files: usize,
+pub(crate) fn ordered_groups(status: &NodeStatus) -> Vec<String> {
+    let mut list: Vec<String> = status
+        .network_groups
+        .iter()
+        .map(|group| group.name.clone())
+        .collect();
+    for net in visible_networks(status) {
+        if let Some(group) = net.group.as_deref()
+            && !list.iter().any(|g| g.eq_ignore_ascii_case(group))
+        {
+            list.push(group.to_string());
+        }
+    }
+    list
 }
 
 #[derive(Debug)]
@@ -241,7 +195,8 @@ impl PendingItem {
 
 #[derive(Debug)]
 pub(crate) struct Snapshot {
-    pub status: Status,
+    pub status: NodeStatus,
+    pub managed_machines: Vec<ManagedMachineInfo>,
     pub config: Result<Map<String, Value>, String>,
     pub firewall: Result<Firewall, String>,
     pub ssh: Result<SshState, String>,
@@ -271,7 +226,7 @@ pub(crate) fn words(args: &[&str]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use ray_proto::ipc::SshAllowView;
+    use ray_proto::ipc::{InactiveNetwork, SshAllowView};
     use ray_proto::{Direction, Protocol};
 
     use super::*;
@@ -281,50 +236,34 @@ mod tests {
         let mut saved = fixture.networks[0].clone();
         saved.name = "saved-example".into();
         IpcMessage::StatusResponse(NodeStatus {
-            endpoint_id: "5866666666666666666666666666666666666666666666666666666666666666"
-                .parse()
-                .unwrap(),
-            mdns_enabled: true,
-            auto_update: true,
-            active: true,
-            identity: None,
-            daemon_version: "0.0.0".into(),
-            networks: fixture.networks,
-            packets_rx: 0,
-            packets_tx: 0,
-            bytes_rx: 0,
-            bytes_tx: 0,
             pending_files: 2,
             pending_connects: 3,
-            connection_errors: Vec::new(),
             pending_networks: vec!["pending-example".into()],
             inactive_networks: vec![InactiveNetwork {
                 name: saved.name.clone(),
                 reason: Some("Example coordinator is reconnecting.".into()),
                 saved: Some(saved),
             }],
-            lan_peers: Vec::new(),
-            network_groups: Vec::new(),
+            ..fixture
         })
     }
 
     #[test]
     fn direct_status_keeps_live_saved_and_pending_networks() {
-        let status = Status::from_response(status_response()).unwrap();
+        let status = status_from_response(status_response()).unwrap();
         assert!(status.active);
         assert_eq!(status.networks[0].name, "example");
         assert_eq!(status.inactive_networks[0].name, "saved-example");
-        assert_eq!(status.visible_networks().count(), 2);
+        assert_eq!(visible_networks(&status).count(), 2);
         assert_eq!(status.pending_networks, ["pending-example"]);
-        assert_eq!(status.pending.files, 2);
-        assert_eq!(status.pending.connects, 3);
-        assert!(status.managed_machines.is_none());
+        assert_eq!(status.pending_files, 2);
+        assert_eq!(status.pending_connects, 3);
     }
 
     #[test]
     fn unexpected_status_responses_are_errors() {
         assert!(
-            Status::from_response(IpcMessage::Ok {
+            status_from_response(IpcMessage::Ok {
                 message: "example".into()
             })
             .is_err()

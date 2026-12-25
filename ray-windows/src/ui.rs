@@ -14,7 +14,7 @@ use ray_proto::ipc::{
 use ray_proto::{Action as FirewallAction, FirewallKey, GlobalKey, NetworkKey, NodeKey};
 
 use crate::forms::{FirewallPreset, FormKind, SshAccounts, SshEditor, SshPeerScope, console_args};
-use crate::model::{PendingItem, PendingKind, Snapshot, SshRule};
+use crate::model::{PendingItem, PendingKind, Snapshot, SshRule, ordered_groups, visible_networks};
 
 const BACKGROUND: Color32 = color(0x18181b);
 const PANEL: Color32 = color(0x1c1c20);
@@ -389,7 +389,7 @@ impl Dashboard {
                                 if let Some(snapshot) = &self.snapshot {
                                     ui.horizontal(|ui| {
                                         if let Some(network) =
-                                            snapshot.status.visible_networks().next()
+                                            visible_networks(&snapshot.status).next()
                                         {
                                             let ip = network.my_ipv6.to_string();
                                             if ui
@@ -404,9 +404,7 @@ impl Dashboard {
                                             }
                                             ui.add_space(8.0);
                                         }
-                                        let peers: usize = snapshot
-                                            .status
-                                            .visible_networks()
+                                        let peers: usize = visible_networks(&snapshot.status)
                                             .map(|network| network.peers.len())
                                             .sum();
                                         let count = snapshot.status.networks.len()
@@ -652,13 +650,11 @@ impl Dashboard {
             actions,
             &mut dialog,
         );
-        let visible_networks_count = snapshot.status.visible_networks().count();
-        let total_peers: usize = snapshot
-            .status
-            .visible_networks()
+        let visible_networks_count = visible_networks(&snapshot.status).count();
+        let total_peers: usize = visible_networks(&snapshot.status)
             .map(|network| network.peers.len())
             .sum();
-        let ordered_groups = snapshot.status.ordered_groups();
+        let ordered_groups = ordered_groups(&snapshot.status);
         let has_groups = !ordered_groups.is_empty();
         ui.horizontal(|ui| {
             ui.label(heading("Networks", 17.0));
@@ -679,11 +675,7 @@ impl Dashboard {
                 }
                 if has_groups {
                     let mut group_keys = ordered_groups.clone();
-                    if snapshot
-                        .status
-                        .visible_networks()
-                        .any(|n| n.group.is_none())
-                    {
+                    if visible_networks(&snapshot.status).any(|n| n.group.is_none()) {
                         group_keys.push(UNGROUPED.into());
                     }
                     if !self.collapsed_groups.is_empty()
@@ -707,9 +699,7 @@ impl Dashboard {
                     if self.collapsed_networks.len() < visible_networks_count
                         && button(ui, "Collapse all", Kind::Secondary, true)
                     {
-                        self.collapsed_networks = snapshot
-                            .status
-                            .visible_networks()
+                        self.collapsed_networks = visible_networks(&snapshot.status)
                             .map(|network| network.name.clone())
                             .collect();
                     }
@@ -1218,12 +1208,13 @@ impl Dashboard {
                 }
             });
         });
-        if let Some(identity) = &snapshot.status.identity {
+        if let Some(identity) = snapshot.status.identity {
+            let identity = identity.to_string();
             card().show(ui, |ui| {
                 ui.label(RichText::new("Your identity").color(MUTED));
                 ui.horizontal(|ui| {
                     ui.add(
-                        egui::Label::new(mono(identity, 11.0))
+                        egui::Label::new(mono(&identity, 11.0))
                             .truncate()
                             .selectable(true),
                     );
@@ -1255,11 +1246,7 @@ impl Dashboard {
                 }
             });
         });
-        let machines = snapshot
-            .status
-            .managed_machines
-            .as_deref()
-            .unwrap_or_default();
+        let machines = &snapshot.managed_machines;
         if machines.is_empty() {
             empty(
                 ui,
@@ -1427,9 +1414,7 @@ impl Dashboard {
         let Some(snapshot) = &self.snapshot else {
             return;
         };
-        let active_networks: Vec<&str> = snapshot
-            .status
-            .visible_networks()
+        let active_networks: Vec<&str> = visible_networks(&snapshot.status)
             .map(|network| network.name.as_str())
             .collect();
         if let FirewallScope::Network(selected) = &self.firewall_scope
@@ -1545,9 +1530,7 @@ impl Dashboard {
             .count();
         if let FirewallScope::Network(net_name) = &self.firewall_scope {
             let net_name = net_name.clone();
-            let net_pending_count = snapshot
-                .status
-                .visible_networks()
+            let net_pending_count = visible_networks(&snapshot.status)
                 .find(|network| network.name == net_name)
                 .map(|network| network.pending_suggestions)
                 .unwrap_or(0);
@@ -1835,7 +1818,7 @@ impl Dashboard {
         let network = self
             .snapshot
             .as_ref()
-            .and_then(|snapshot| snapshot.status.visible_networks().next())
+            .and_then(|snapshot| visible_networks(&snapshot.status).next())
             .map(|network| network.name.as_str());
         self.dialog = Some(Dialog::SshEditor(Box::new(SshEditor::new(network))));
     }
@@ -2255,7 +2238,7 @@ impl Dashboard {
                         }
                         if !is_rename
                             && let Some(snap) = snapshot
-                            && snap.status.visible_networks().next().is_some()
+                            && visible_networks(&snap.status).next().is_some()
                         {
                             ui.add_space(8.0);
                             ui.label(
@@ -2267,7 +2250,7 @@ impl Dashboard {
                                 .id_salt("group-create-nets")
                                 .max_height(180.0)
                                 .show(ui, |ui| {
-                                    for net in snap.status.visible_networks() {
+                                    for net in visible_networks(&snap.status) {
                                         let mut checked = selected_networks.contains(&net.name);
                                         let suffix = net
                                             .group
@@ -2339,7 +2322,7 @@ impl Dashboard {
                                 .id_salt("group-assign-nets")
                                 .max_height(240.0)
                                 .show(ui, |ui| {
-                                    for net in snap.status.visible_networks() {
+                                    for net in visible_networks(&snap.status) {
                                         let mut checked = selected_networks.contains(&net.name);
                                         let suffix = match net.group.as_deref() {
                                             Some(g) if g.eq_ignore_ascii_case(group) => {
@@ -2366,7 +2349,7 @@ impl Dashboard {
                                 if button(ui, "Save", Kind::Primary, !self.busy) {
                                     if let Some(snap) = snapshot {
                                         let mut batch = Vec::new();
-                                        for net in snap.status.visible_networks() {
+                                        for net in visible_networks(&snap.status) {
                                             let was_in = net
                                                 .group
                                                 .as_deref()
@@ -2406,9 +2389,7 @@ impl Dashboard {
                         );
                         ui.add_space(6.0);
                         if let Some(snap) = snapshot {
-                            let current = snap
-                                .status
-                                .visible_networks()
+                            let current = visible_networks(&snap.status)
                                 .find(|n| n.name == *network)
                                 .and_then(|n| n.group.as_deref());
                             if button(
@@ -2428,7 +2409,7 @@ impl Dashboard {
                                 }));
                                 close = true;
                             }
-                            for grp in snap.status.ordered_groups() {
+                            for grp in ordered_groups(&snap.status) {
                                 let label = if current
                                     .is_some_and(|c| c.eq_ignore_ascii_case(&grp))
                                 {
@@ -2564,7 +2545,7 @@ impl Dashboard {
                 });
             }
             ui.add_space(8.0);
-            let network = snapshot.status.visible_networks().next().map(|network| network.name.as_str());
+            let network = visible_networks(&snapshot.status).next().map(|network| network.name.as_str());
             if button(ui, "Add access rule", Kind::Primary, ready && network.is_some()) {
                 self.dialog = Some(Dialog::SshEditor(Box::new(SshEditor::new(network))));
                 self.error = None;
@@ -2811,15 +2792,13 @@ fn resolve_rule_peer(snapshot: &Snapshot, rule: &FirewallRuleView) -> String {
         None
     };
     if scope_label(&rule.network) != "Any"
-        && let Some(network) = snapshot
-            .status
-            .visible_networks()
-            .find(|network| network.name == rule.network)
+        && let Some(network) =
+            visible_networks(&snapshot.status).find(|network| network.name == rule.network)
         && let Some(resolved) = find_in(network)
     {
         return resolved;
     }
-    for network in snapshot.status.visible_networks() {
+    for network in visible_networks(&snapshot.status) {
         if let Some(resolved) = find_in(network) {
             return resolved;
         }
@@ -3061,7 +3040,7 @@ fn ssh_editor(
                     .selected_text(if form.network.is_empty() { "Choose a network" } else { &form.network })
                     .show_ui(ui, |ui| {
                         if let Some(snapshot) = snapshot {
-                            for network in snapshot.status.visible_networks() {
+                            for network in visible_networks(&snapshot.status) {
                                 ui.selectable_value(&mut form.network, network.name.clone(), &network.name);
                             }
                         }
@@ -3091,7 +3070,7 @@ fn ssh_editor(
                             form.peer.clear();
                             ui.close();
                         }
-                        if let Some(network) = snapshot.and_then(|snapshot| snapshot.status.visible_networks().find(|network| network.name == form.network)) {
+                        if let Some(network) = snapshot.and_then(|snapshot| visible_networks(&snapshot.status).find(|network| network.name == form.network)) {
                             ui.separator();
                             for peer in &network.peers {
                                 let identity = peer.user_identity.unwrap_or(peer.endpoint_id).to_string();
@@ -3156,9 +3135,7 @@ fn ssh_editor(
 }
 
 fn ssh_peer<'a>(snapshot: &'a Snapshot, network: &str, identity: &str) -> Option<&'a PeerStatus> {
-    snapshot
-        .status
-        .visible_networks()
+    visible_networks(&snapshot.status)
         .find(|item| item.name == network)
         .and_then(|network| {
             network

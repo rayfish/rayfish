@@ -12,8 +12,9 @@ use ray_proto::NetworkKey;
 use ray_proto::ipc::{IpcMessage, PendingRequestInfo};
 
 use crate::model::{
-    Firewall, PendingItem, PendingKind, Snapshot, SshState, Status,
-    auto_accept_firewall_from_response, config_from_response, pending_rules_from_response, words,
+    Firewall, PendingItem, PendingKind, Snapshot, SshState, auto_accept_firewall_from_response,
+    config_from_response, pending_rules_from_response, status_from_response, visible_networks,
+    words,
 };
 
 mod rpc;
@@ -269,7 +270,7 @@ fn snapshot(client: &Client, cancelled: &AtomicBool, start_service: bool) -> Res
     }
     #[cfg(not(windows))]
     let _ = start_service;
-    let mut status = Status::from_response(client.read(IpcMessage::Status, cancelled)?)?;
+    let status = status_from_response(client.read(IpcMessage::Status, cancelled)?)?;
     let config = client
         .read(IpcMessage::ConfigGet { key: None }, cancelled)
         .and_then(config_from_response)
@@ -339,7 +340,7 @@ fn snapshot(client: &Client, cancelled: &AtomicBool, start_service: bool) -> Res
         }
     }
     if let Ok(fw) = &mut firewall {
-        for network in status.visible_networks() {
+        for network in visible_networks(&status) {
             if let Ok(auto_accept) = client
                 .read(
                     IpcMessage::NetConfigGet {
@@ -355,7 +356,7 @@ fn snapshot(client: &Client, cancelled: &AtomicBool, start_service: bool) -> Res
             }
         }
     }
-    if status.pending.connects > 0 {
+    if status.pending_connects > 0 {
         match client
             .read(IpcMessage::Connections, cancelled)
             .and_then(pending_requests)
@@ -377,7 +378,7 @@ fn snapshot(client: &Client, cancelled: &AtomicBool, start_service: bool) -> Res
             Err(error) => warnings.push(format!("Could not read connection requests: {error:#}")),
         }
     }
-    if status.pending.files > 0 {
+    if status.pending_files > 0 {
         match client.read(IpcMessage::ListFiles, cancelled) {
             Ok(IpcMessage::FileList { files, .. }) => {
                 for file in files {
@@ -396,10 +397,9 @@ fn snapshot(client: &Client, cancelled: &AtomicBool, start_service: bool) -> Res
             Err(error) => warnings.push(format!("Could not read file offers: {error:#}")),
         }
     }
+    let mut managed_machines = Vec::new();
     match client.read(IpcMessage::ManagedMachines { probe: false }, cancelled) {
-        Ok(IpcMessage::ManagedMachinesResponse { machines }) => {
-            status.managed_machines = Some(machines)
-        }
+        Ok(IpcMessage::ManagedMachinesResponse { machines }) => managed_machines = machines,
         Ok(_) => warnings.push(
             "Could not read managed machines: the service returned an unexpected response.".into(),
         ),
@@ -419,6 +419,7 @@ fn snapshot(client: &Client, cancelled: &AtomicBool, start_service: bool) -> Res
     };
     Ok(Snapshot {
         status,
+        managed_machines,
         config,
         firewall,
         ssh,

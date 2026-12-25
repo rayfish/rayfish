@@ -7,12 +7,13 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 use anyhow::{Context, Result};
 use eframe::egui::{self, ViewportCommand};
 use ray_proto::ipc::{
-    FirewallRuleView, InactiveNetwork, NetworkRole, NetworkStatus, PeerState, PeerStatus,
+    FirewallRuleView, InactiveNetwork, NetworkRole, NetworkStatus, NodeStatus, PeerState,
+    PeerStatus,
 };
 use ray_proto::{Action, Direction, Protocol};
 use serde_json::{Map, json};
 
-use crate::model::{Firewall, PendingCounts, Snapshot, SshRule, SshState, Status};
+use crate::model::{Firewall, Snapshot, SshRule, SshState};
 use crate::ui::{Dashboard, Page};
 
 pub(crate) enum PreviewState {
@@ -146,6 +147,8 @@ fn save(image: &egui::ColorImage, path: &Path) -> Result<()> {
     .context("saving the desktop preview")
 }
 
+const ENDPOINT_ID: &str = "5866666666666666666666666666666666666666666666666666666666666666";
+
 pub(crate) fn fixture(populated: bool) -> Snapshot {
     let networks = if populated {
         vec![NetworkStatus {
@@ -176,17 +179,27 @@ pub(crate) fn fixture(populated: bool) -> Snapshot {
     config.insert("auto-update".into(), json!(true));
     config.insert("ssh".into(), json!(true));
     Snapshot {
-        status: Status {
+        status: NodeStatus {
+            endpoint_id: ENDPOINT_ID.parse().expect("The fabricated key is valid."),
+            mdns_enabled: true,
+            auto_update: true,
             active: true,
             identity: None,
+            daemon_version: "0.0.0".into(),
             networks,
-            network_groups: Vec::new(),
-            inactive_networks: Vec::new(),
-            pending_networks: Vec::new(),
+            packets_rx: 0,
+            packets_tx: 0,
+            bytes_rx: 0,
+            bytes_tx: 0,
+            pending_files: 0,
+            pending_connects: 0,
             connection_errors: Vec::new(),
-            managed_machines: None,
-            pending: PendingCounts::default(),
+            pending_networks: Vec::new(),
+            inactive_networks: Vec::new(),
+            lan_peers: Vec::new(),
+            network_groups: Vec::new(),
         },
+        managed_machines: Vec::new(),
         config: Ok(config),
         firewall: Ok(Firewall {
             default_inbound: Action::Deny,
@@ -241,7 +254,7 @@ pub(crate) fn fixture(populated: bool) -> Snapshot {
 
 fn peer(index: u8) -> PeerStatus {
     serde_json::from_value(json!({
-        "endpoint_id": "5866666666666666666666666666666666666666666666666666666666666666",
+        "endpoint_id": ENDPOINT_ID,
         "ipv6": Ipv6Addr::from(u128::from(index)).to_string(),
         "hostname": format!("workstation-{index}"),
         "user_identity": null,

@@ -228,7 +228,7 @@ mod tests {
     use ray_proto::ipc::{InactiveNetwork, NodeStatus, SshAllowView};
     use tokio::io::duplex;
 
-    use crate::model::{SshRule, SshState, Status};
+    use crate::model::{SshRule, SshState, status_from_response};
 
     use super::*;
 
@@ -310,7 +310,7 @@ mod tests {
             );
             match client.request(IpcMessage::Status, &cancelled, remaining.min(READ_TIMEOUT)) {
                 Ok(response) => {
-                    Status::from_response(response).unwrap();
+                    status_from_response(response).unwrap();
                     break;
                 }
                 Err(error)
@@ -334,7 +334,7 @@ mod tests {
         );
         client.run(IpcMessage::Down, &cancelled).unwrap();
         let standby =
-            Status::from_response(client.read(IpcMessage::Status, &cancelled).unwrap()).unwrap();
+            status_from_response(client.read(IpcMessage::Status, &cancelled).unwrap()).unwrap();
         assert!(
             !standby.active,
             "The installed service did not enter standby before Up."
@@ -347,7 +347,7 @@ mod tests {
             .run(IpcMessage::Up { hostname: None }, &cancelled)
             .unwrap();
         let active =
-            Status::from_response(client.read(IpcMessage::Status, &cancelled).unwrap()).unwrap();
+            status_from_response(client.read(IpcMessage::Status, &cancelled).unwrap()).unwrap();
         assert!(
             active.active,
             "Up did not activate the installed VPN service."
@@ -358,7 +358,7 @@ mod tests {
         );
         client.run(IpcMessage::Down, &cancelled).unwrap();
         let inactive =
-            Status::from_response(client.read(IpcMessage::Status, &cancelled).unwrap()).unwrap();
+            status_from_response(client.read(IpcMessage::Status, &cancelled).unwrap()).unwrap();
         assert!(
             !inactive.active,
             "Down did not put the installed VPN service on standby."
@@ -368,7 +368,7 @@ mod tests {
             "The service restarted while disconnecting the VPN."
         );
         let refreshed =
-            Status::from_response(client.read(IpcMessage::Status, &cancelled).unwrap()).unwrap();
+            status_from_response(client.read(IpcMessage::Status, &cancelled).unwrap()).unwrap();
         assert!(
             !refreshed.active,
             "A read-only status request reactivated the VPN."
@@ -381,34 +381,17 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn status_networks_arrive_as_shared_types_without_cli_json() {
-        let mut snapshot = crate::preview::fixture(true);
-        let network = snapshot.status.networks.remove(0);
-        let endpoint_id = network.peers[0].endpoint_id;
-        let mut saved = network.clone();
+        let status = crate::preview::fixture(true).status;
+        let mut saved = status.networks[0].clone();
         saved.name = "saved-example".into();
         let response = IpcMessage::StatusResponse(NodeStatus {
-            endpoint_id,
-            mdns_enabled: true,
-            auto_update: true,
-            active: true,
-            identity: None,
-            daemon_version: "0.0.0".into(),
-            networks: vec![network],
-            packets_rx: 0,
-            packets_tx: 0,
-            bytes_rx: 0,
-            bytes_tx: 0,
-            pending_files: 0,
-            pending_connects: 0,
-            connection_errors: Vec::new(),
             pending_networks: vec!["waiting-example".into()],
             inactive_networks: vec![InactiveNetwork {
                 name: saved.name.clone(),
                 reason: None,
                 saved: Some(saved),
             }],
-            lan_peers: Vec::new(),
-            network_groups: Vec::new(),
+            ..status
         });
         let (client, server) = duplex(8192);
         let daemon = async move {
@@ -421,7 +404,7 @@ mod tests {
         };
         let request = async move { exchange(&mut ipc::framed(client), IpcMessage::Status).await };
         let (response, ()) = tokio::join!(request, daemon);
-        let status = Status::from_response(response.unwrap()).unwrap();
+        let status = status_from_response(response.unwrap()).unwrap();
         assert_eq!(status.networks.len(), 1);
         assert_eq!(status.networks[0].name, "example");
         assert_eq!(status.networks[0].peers.len(), 6);
