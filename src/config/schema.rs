@@ -663,6 +663,20 @@ pub struct PendingJoinEntry {
     pub transport: Option<TransportMode>,
 }
 
+/// A `ray connect` request this node sent that the peer has not approved or
+/// denied yet. The daemon keeps retrying it, across restarts, until the peer
+/// answers or `ray connect cancel` drops it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutgoingConnectEntry {
+    /// The peer endpoint the request goes to.
+    pub peer: EndpointId,
+    /// Our hostname on the direct network, sent with the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    /// When the request was first sent.
+    pub since: UnixTimestampSecs,
+}
+
 /// An unpair of this device from its primary that has not finished. See
 /// [`AppConfig::pending_unpairs`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -878,6 +892,10 @@ pub struct AppConfig {
     /// admission. See [`PendingJoinEntry`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_joins: Vec<PendingJoinEntry>,
+    /// `ray connect` requests sent and not yet answered. Persisted so the
+    /// retry survives a restart. See [`OutgoingConnectEntry`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outgoing_connects: Vec<OutgoingConnectEntry>,
     /// The generation certificates carried before pairings were numbered, left
     /// from an earlier revocation scheme and normally `0`. A device paired
     /// before then still holds it, so it counts as that device's generation
@@ -970,6 +988,7 @@ impl Default for AppConfig {
             download_user: None,
             networks: Vec::new(),
             pending_joins: Vec::new(),
+            outgoing_connects: Vec::new(),
             cert_generation: 0,
             device_generations: Vec::new(),
             revoked_devices: Vec::new(),

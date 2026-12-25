@@ -848,7 +848,10 @@ impl Daemon {
             }
             IpcMessage::Requests { network } => {
                 reply_with(self.registry.list_requests(&network), |requests| {
-                    IpcMessage::PendingRequests { requests }
+                    IpcMessage::PendingRequests {
+                        requests,
+                        outgoing: Vec::new(),
+                    }
                 })
             }
             IpcMessage::AcceptRequest { network, id } => {
@@ -867,10 +870,12 @@ impl Daemon {
             IpcMessage::Connect { peer, hostname } => reply(self.connect(&peer, hostname).await),
             IpcMessage::Connections => IpcMessage::PendingRequests {
                 requests: self.list_connections(),
+                outgoing: self.connect.list_outgoing(),
             },
             IpcMessage::ApproveConnection { id } => reply(self.approve_connection(&id).await),
             IpcMessage::ConnectDeny { id } => reply(self.connect.deny_connection(&id).await),
             IpcMessage::ConnectReject { id } => reply(self.connect.reject_connection(&id)),
+            IpcMessage::ConnectCancel { peer } => reply(self.connect.cancel_connect(&peer)),
             IpcMessage::Invitations => {
                 reply_with(self.connect.list_invitations().await, |invitations| {
                     IpcMessage::InvitationsResponse { invitations }
@@ -999,6 +1004,9 @@ mod tests {
             },
             IpcMessage::ConnectReject {
                 id: "example-id".into(),
+            },
+            IpcMessage::ConnectCancel {
+                peer: "example-id".into(),
             },
             IpcMessage::InviteDeliver {
                 network: ipc::NetworkName::new("sample-net".into()),

@@ -134,11 +134,28 @@ pub(crate) fn connect_requests() -> ArgValueCompleter {
     completer(|| waiting_peers(IpcMessage::Connections))
 }
 
+/// Requests this node sent and is still retrying, for `ray connect cancel`.
+pub(crate) fn outgoing_connects() -> ArgValueCompleter {
+    ArgValueCompleter::new(|current: &OsStr| {
+        let outgoing = ask(IpcMessage::Connections, |reply| match reply {
+            IpcMessage::PendingRequests { outgoing, .. } => Some(outgoing),
+            _ => None,
+        })
+        .unwrap_or_default();
+        described(
+            current,
+            outgoing
+                .into_iter()
+                .map(|req| (req.short_id, format!("sent, waiting {}s", req.waiting_secs))),
+        )
+    })
+}
+
 /// The two queues share a reply type, and a joiner and a would-be peer read
 /// the same on screen: an id, who it is, and how long they have been waiting.
 fn waiting_peers(request: IpcMessage) -> Rows {
     let requests = ask(request, |reply| match reply {
-        IpcMessage::PendingRequests { requests } => Some(requests),
+        IpcMessage::PendingRequests { requests, .. } => Some(requests),
         _ => None,
     })
     .unwrap_or_default();

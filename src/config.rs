@@ -422,6 +422,46 @@ fn remove_pending_join_in(dir: &Path, network_key: &str) -> Result<()> {
     Ok(())
 }
 
+/// Record an outgoing `ray connect` request so its retry survives a restart.
+/// Idempotent per peer: asking again keeps the original `since` and updates
+/// the hostname.
+pub fn add_outgoing_connect(peer: EndpointId, hostname: Option<String>) -> Result<()> {
+    add_outgoing_connect_in(&config_dir()?, peer, hostname)
+}
+
+fn add_outgoing_connect_in(dir: &Path, peer: EndpointId, hostname: Option<String>) -> Result<()> {
+    update_settings_in(dir, |cfg| {
+        if let Some(existing) = cfg.outgoing_connects.iter_mut().find(|e| e.peer == peer) {
+            existing.hostname = hostname;
+        } else {
+            cfg.outgoing_connects.push(OutgoingConnectEntry {
+                peer,
+                hostname,
+                since: now_unix_secs(),
+            });
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Drop an outgoing `ray connect` request once it is answered or cancelled.
+/// Returns whether one was stored.
+pub fn remove_outgoing_connect(peer: EndpointId) -> Result<bool> {
+    remove_outgoing_connect_in(&config_dir()?, peer)
+}
+
+fn remove_outgoing_connect_in(dir: &Path, peer: EndpointId) -> Result<bool> {
+    let mut removed = false;
+    update_settings_in(dir, |cfg| {
+        let before = cfg.outgoing_connects.len();
+        cfg.outgoing_connects.retain(|e| e.peer != peer);
+        removed = cfg.outgoing_connects.len() != before;
+        Ok(())
+    })?;
+    Ok(removed)
+}
+
 /// Current wall-clock time as whole seconds since the Unix epoch.
 pub fn now_unix_secs() -> UnixTimestampSecs {
     UnixTimestampSecs::from_secs(crate::membership::now_secs())

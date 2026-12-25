@@ -430,7 +430,7 @@ fn snapshot(client: &Client, cancelled: &AtomicBool, start_service: bool) -> Res
 
 fn pending_requests(response: IpcMessage) -> Result<Vec<PendingRequestInfo>> {
     match response {
-        IpcMessage::PendingRequests { requests } => Ok(requests),
+        IpcMessage::PendingRequests { requests, .. } => Ok(requests),
         _ => bail!("The Rayfish service returned an unexpected pending request response."),
     }
 }

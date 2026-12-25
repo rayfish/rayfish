@@ -231,7 +231,7 @@ pub(crate) async fn ipc_requests(network: &str) -> Result<()> {
     })
     .await?
     {
-        ipc::IpcMessage::PendingRequests { requests } => print_pending_requests(
+        ipc::IpcMessage::PendingRequests { requests, .. } => print_pending_requests(
             &requests,
             "no pending join requests",
             &format!("admit with: ray requests {network} accept <name>"),

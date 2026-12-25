@@ -347,19 +347,62 @@ pub(crate) async fn ipc_connections(action: Option<ConnectAction>) -> Result<()>
             ipc_mutate(ipc::IpcMessage::ApproveConnection { id }).await
         }
         ConnectAction::Deny { id } => ipc_mutate(ipc::IpcMessage::ConnectDeny { id }).await,
+        ConnectAction::Cancel { peer } => ipc_mutate(ipc::IpcMessage::ConnectCancel { peer }).await,
     }
 }
 
 pub(crate) async fn ipc_connections_list() -> Result<()> {
     match ipc_request(ipc::IpcMessage::Connections).await? {
-        ipc::IpcMessage::PendingRequests { requests } => print_pending_requests(
-            &requests,
-            "no pending connection requests",
-            "approve with: ray connect approve <name>, or refuse with: ray connect deny <name>",
-        )?,
+        ipc::IpcMessage::PendingRequests { requests, outgoing } => {
+            print_pending_requests(
+                &requests,
+                "no pending connection requests",
+                "approve with: ray connect approve <name>, or refuse with: ray connect deny <name>",
+            )?;
+            // The JSON form stays the incoming array it always was.
+            if !json_enabled() && !outgoing.is_empty() {
+                print_outgoing_requests(&outgoing);
+            }
+        }
         other => fail_reply("error", other),
     }
     Ok(())
+}
+
+/// The requests this node sent that are still waiting on their peer.
+fn print_outgoing_requests(outgoing: &[ipc::OutgoingConnectInfo]) {
+    let rows = outgoing
+        .iter()
+        .map(|request| {
+            let wait = waited(request.waiting_secs);
+            let error = style::printable(request.last_error.as_deref().unwrap_or(""));
+            vec![
+                layout::Cell::new(&request.short_id, style::rose(&request.short_id)),
+                layout::Cell::right(wait.clone(), style::faint(&wait)),
+                layout::Cell::new(&*error, style::faint(&error)),
+            ]
+        })
+        .collect();
+    println!(
+        "  {}",
+        style::faint("sent, waiting on them (retried until they answer)")
+    );
+    println!();
+    print!("{}", table(&["id", "waiting", "last attempt"], rows, 2));
+    println!(
+        "\n  {}",
+        style::faint("stop retrying with: ray connect cancel <id>")
+    );
+}
+
+/// A wait in its largest whole unit: `45s`, `12m`, `3h`, `2d`.
+fn waited(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 => format!("{}m", secs / 60),
+        3600..86400 => format!("{}h", secs / 3600),
+        _ => format!("{}d", secs / 86400),
+    }
 }
 
 /// `ray mdns scan`: the rayfish nodes mDNS has seen on this LAN.

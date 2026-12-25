@@ -100,6 +100,7 @@ pub async fn run_daemon(token: CancellationToken, stats: Arc<ForwardMetrics>) ->
     // node stays online to peers.
     daemon.registry.connect_all_networks().await;
     tokio::spawn(Arc::clone(&daemon.registry).run_restore_supervisor());
+    daemon.connect.resume_outgoing_connects();
     daemon.spawn_exit_reapply_listener();
     daemon.spawn_exit_kernel_watch();
     #[cfg(target_os = "linux")]
@@ -164,6 +165,7 @@ pub async fn run_rootless(
         daemon.registry.connect_all_networks().await;
         // This supervisor is owned by the shutdown token and the registry.
         let restore = tokio::spawn(Arc::clone(&daemon.registry).run_restore_supervisor());
+        daemon.connect.resume_outgoing_connects();
         if let IpcMessage::Error { message } = daemon.activate(None).await {
             restore.abort();
             anyhow::bail!("{message}");
@@ -253,6 +255,7 @@ pub async fn build_headless(on_demand: bool) -> Result<Arc<Daemon>> {
     // Bring the saved networks' control plane up, matching `run_daemon`.
     daemon.registry.connect_all_networks().await;
     tokio::spawn(Arc::clone(&daemon.registry).run_restore_supervisor());
+    daemon.connect.resume_outgoing_connects();
     daemon.spawn_exit_reapply_listener();
     daemon.spawn_exit_kernel_watch();
     // Control readers and the join path now run their network ops (promotion,

@@ -1655,3 +1655,32 @@ fn networks_are_ordered_by_age_and_then_name() {
     sort_by_age(&mut names, &networks);
     assert_eq!(names, ["lab", "work", "home"]);
 }
+
+#[test]
+fn outgoing_connect_round_trip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    save_settings_in(dir, &AppConfig::default()).unwrap();
+    let peer = SecretKey::from([51; 32]).public();
+    let other = SecretKey::from([52; 32]).public();
+
+    add_outgoing_connect_in(dir, peer, Some("laptop".into())).unwrap();
+    add_outgoing_connect_in(dir, other, None).unwrap();
+    let first = load_in(dir).unwrap().outgoing_connects;
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[0].peer, peer);
+    assert_eq!(first[0].hostname.as_deref(), Some("laptop"));
+
+    // Asking again keeps one entry and its first-sent time.
+    add_outgoing_connect_in(dir, peer, Some("desk".into())).unwrap();
+    let again = load_in(dir).unwrap().outgoing_connects;
+    assert_eq!(again.len(), 2);
+    assert_eq!(again[0].since, first[0].since);
+    assert_eq!(again[0].hostname.as_deref(), Some("desk"));
+
+    assert!(remove_outgoing_connect_in(dir, peer).unwrap());
+    assert!(!remove_outgoing_connect_in(dir, peer).unwrap());
+    let left = load_in(dir).unwrap().outgoing_connects;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].peer, other);
+}

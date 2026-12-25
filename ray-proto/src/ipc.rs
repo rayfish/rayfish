@@ -514,6 +514,11 @@ pub enum IpcMessage {
     ConnectReject {
         id: String,
     },
+    /// `ray connect cancel <peer>`: stop retrying an outgoing connect request.
+    /// `peer` is the peer's identity or a prefix of it.
+    ConnectCancel {
+        peer: String,
+    },
     /// `ray mdns scan`: list rayfish nodes seen on the LAN over mDNS. A sighting
     /// is not a relationship, so this is an open read.
     /// Reply: [`IpcMessage::LanPeersList`].
@@ -791,9 +796,12 @@ pub enum IpcMessage {
     InviteListResponse {
         invites: Vec<InviteInfo>,
     },
-    /// The list of peers awaiting live approval.
+    /// The list of peers awaiting live approval. For `Connections`, also the
+    /// requests this node sent that are still waiting on their peer.
     PendingRequests {
         requests: Vec<PendingRequestInfo>,
+        #[serde(default)]
+        outgoing: Vec<OutgoingConnectInfo>,
     },
     /// The list of network key-holders (reply to `AdminList`): the local node
     /// plus every identity it has granted the key to.
@@ -1349,6 +1357,20 @@ pub struct PendingRequestInfo {
     pub short_id: String,
     pub hostname: Option<String>,
     pub waiting_secs: u64,
+}
+
+/// A `ray connect` request this node sent that the peer has not answered.
+/// The daemon keeps retrying it until they do or it is cancelled.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct OutgoingConnectInfo {
+    pub short_id: String,
+    /// The full identity the request goes to.
+    pub identity: String,
+    /// Seconds since the request was first sent.
+    pub waiting_secs: u64,
+    /// What the last attempt ran into, if it failed.
+    #[serde(default)]
+    pub last_error: Option<String>,
 }
 
 /// An outbound send in the daemon's outbox: waiting for its peer to come

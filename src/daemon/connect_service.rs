@@ -8,6 +8,8 @@
 //! mint and join networks over the core registry.
 
 use super::*;
+use dashmap::mapref::entry::Entry;
+use tokio_util::sync::CancellationToken;
 
 /// Cap on the queue of unapproved incoming `ray connect` requests.
 ///
@@ -82,16 +84,48 @@ pub(crate) fn evict_oldest_connect(
     Some(oldest)
 }
 
+/// How long an unanswered `ray connect` is retried on the fast backoff
+/// (`BACKOFF_INITIAL` doubling to `BACKOFF_MAX`) before it settles to
+/// [`CONNECT_RETRY_SLOW`].
+const CONNECT_RETRY_FAST_PHASE: Duration = Duration::from_secs(60 * 60);
+
+/// The interval between attempts after the fast phase. A request is never
+/// dropped on a timer: it is retried until the peer approves or denies it, or
+/// `ray connect cancel` drops it. The peer may be offline for days.
+const CONNECT_RETRY_SLOW: Duration = Duration::from_secs(30 * 60);
+
+/// The wait before the next connect attempt, `elapsed` after the loop started.
+fn connect_retry_delay(elapsed: Duration, backoff: Duration) -> Duration {
+    if elapsed < CONNECT_RETRY_FAST_PHASE {
+        backoff
+    } else {
+        CONNECT_RETRY_SLOW
+    }
+}
+
+/// A running connect retry loop: how to stop it, and what its last attempt
+/// ran into, for `ray connect list`.
+struct ConnectRetry {
+    /// Tells this loop apart from a later one for the same peer, so a loop
+    /// that ends after a cancel and a new `ray connect` does not unregister
+    /// its successor.
+    id: u64,
+    cancel: CancellationToken,
+    last_error: Option<String>,
+}
+
 /// Marks a peer's connect retry loop as running until the loop ends, however
 /// it ends.
 struct RetryRunning {
-    retries: Arc<DashSet<EndpointId>>,
+    retries: Arc<DashMap<EndpointId, ConnectRetry>>,
     peer: EndpointId,
+    id: u64,
 }
 
 impl Drop for RetryRunning {
     fn drop(&mut self) {
-        self.retries.remove(&self.peer);
+        self.retries
+            .remove_if(&self.peer, |_, retry| retry.id == self.id);
     }
 }
 
@@ -114,7 +148,8 @@ pub(crate) struct ConnectService {
     pub(crate) outgoing_connects: DashSet<EndpointId>,
     /// Peers with a connect retry loop running, so asking again while one
     /// waits for approval does not start a second loop for the same peer.
-    connect_retries: Arc<DashSet<EndpointId>>,
+    connect_retries: Arc<DashMap<EndpointId, ConnectRetry>>,
+    next_retry_id: AtomicU64,
     /// Rejected requests remain terminal when a cooperative requester polls.
     rejected_connects: DashMap<EndpointId, Instant>,
     connect_decision_lock: Mutex<()>,
@@ -139,7 +174,8 @@ impl ConnectService {
             pending_connects: DashMap::new(),
             approved_connects: DashMap::new(),
             outgoing_connects: DashSet::new(),
-            connect_retries: Arc::new(DashSet::new()),
+            connect_retries: Arc::new(DashMap::new()),
+            next_retry_id: AtomicU64::new(0),
             rejected_connects: DashMap::new(),
             connect_decision_lock: Mutex::new(()),
             connection_errors: DashMap::new(),
@@ -227,6 +263,8 @@ impl ConnectService {
                 self.pending_connects.remove(&peer);
                 self.approved_connects
                     .insert(peer, (network_key, self.transport.endpoint.id()));
+                // Our own request to them, if any, is answered by this network.
+                self.stop_outgoing(peer);
                 Ok(Done(format!(
                     "approved — direct connection '{name}' created"
                 )))
@@ -236,8 +274,10 @@ impl ConnectService {
     }
 
     /// `ray connect <identity>`: dial that identity over CONNECT_ALPN and send a
-    /// request. If approved immediately we join the minted direct network; if
-    /// pending we retry on a backoff.
+    /// request. If approved immediately we join the minted direct network.
+    /// Otherwise the request is saved and retried (see
+    /// [`spawn_connect_retry`](Self::spawn_connect_retry)) until the peer
+    /// answers, also when the peer cannot be reached yet.
     ///
     /// The argument may also be a neighbour from `ray mdns scan`, which works on
     /// a LAN with no internet. Approval is recipient-only either way.
@@ -257,37 +297,153 @@ impl ConnectService {
         });
         self.connection_errors.remove(&peer);
         if let Some(name) = self.registry.existing_direct_network_with(&peer) {
+            self.stop_outgoing(peer);
             return Ok(ConnectOutcome::Done(Done(format!(
                 "already connected to this peer on '{name}'"
             ))));
         }
         self.outgoing_connects.insert(peer);
+        // Saved before the first attempt, so a restart during it still retries.
+        if let Err(error) = config::add_outgoing_connect(peer, hostname.clone()) {
+            tracing::warn!(%error, "could not save the connect request; it will not survive a restart");
+        }
+        let short = peer.fmt_short();
+        let retrying = format!("retrying until they answer; stop with: ray connect cancel {short}");
         match self.send_connect_request(peer, hostname.clone()).await {
             Ok(control::ConnectMsg::Approved {
                 room_id,
                 coordinator,
-            }) => {
-                self.outgoing_connects.remove(&peer);
-                Ok(ConnectOutcome::Joined(
-                    self.join_direct(room_id, coordinator, hostname).await?,
-                ))
-            }
+            }) => match self
+                .join_direct(room_id, coordinator, hostname.clone())
+                .await
+            {
+                Ok(joined) => {
+                    self.stop_outgoing(peer);
+                    Ok(ConnectOutcome::Joined(joined))
+                }
+                Err(error) => {
+                    // The approval stands; the retry loop joins once it can.
+                    self.spawn_connect_retry(peer, hostname);
+                    Err(error)
+                }
+            },
             Ok(control::ConnectMsg::Pending) => {
                 self.spawn_connect_retry(peer, hostname);
-                Ok(ConnectOutcome::Done(Done(
-                    "connect request sent — waiting for approval".to_string(),
-                )))
+                Ok(ConnectOutcome::Done(Done(format!(
+                    "connect request sent, waiting for approval ({retrying})"
+                ))))
             }
             Ok(control::ConnectMsg::Denied { reason }) => {
-                self.outgoing_connects.remove(&peer);
+                self.stop_outgoing(peer);
                 op_err(format!("connection denied: {reason}"))
             }
-            Ok(_) => op_err("unexpected response from peer".to_string()),
+            Ok(_) => {
+                self.stop_outgoing(peer);
+                op_err("unexpected response from peer".to_string())
+            }
             Err(e) => {
-                self.outgoing_connects.remove(&peer);
-                op_err(format!("failed to reach peer: {e}"))
+                self.spawn_connect_retry(peer, hostname);
+                let message = format!("could not reach peer: {e}");
+                self.note_retry_error(peer, message.clone());
+                Ok(ConnectOutcome::Done(Done(format!(
+                    "{message} ({retrying})"
+                ))))
             }
         }
+    }
+
+    /// Forget an outgoing request for good: stop its retry loop and drop the
+    /// saved copy. Called once the peer answered, a direct network with it
+    /// exists, or the user cancelled.
+    fn stop_outgoing(&self, peer: EndpointId) {
+        if let Some((_, retry)) = self.connect_retries.remove(&peer) {
+            retry.cancel.cancel();
+        }
+        self.outgoing_connects.remove(&peer);
+        if let Err(error) = config::remove_outgoing_connect(peer) {
+            tracing::warn!(%error, peer = %peer.fmt_short(), "could not drop the saved connect request");
+        }
+    }
+
+    /// Record what the last attempt of `peer`'s retry loop ran into.
+    fn note_retry_error(&self, peer: EndpointId, error: String) {
+        if let Some(mut retry) = self.connect_retries.get_mut(&peer) {
+            retry.last_error = Some(error);
+        }
+    }
+
+    /// Restart the retry loops of the requests saved before a restart.
+    pub(crate) fn resume_outgoing_connects(self: &Arc<Self>) {
+        let saved = match config::load() {
+            Ok(cfg) => cfg.outgoing_connects,
+            Err(error) => {
+                tracing::warn!(%error, "could not load saved connect requests");
+                return;
+            }
+        };
+        for entry in saved {
+            if self
+                .registry
+                .existing_direct_network_with(&entry.peer)
+                .is_some()
+            {
+                self.stop_outgoing(entry.peer);
+                continue;
+            }
+            tracing::info!(peer = %entry.peer.fmt_short(), "resuming a saved connect request");
+            self.outgoing_connects.insert(entry.peer);
+            self.spawn_connect_retry(entry.peer, entry.hostname);
+        }
+    }
+
+    /// `ray connect cancel <peer>`: stop retrying an outgoing request, matched
+    /// by identity or its prefix.
+    pub(crate) fn cancel_connect(&self, selector: &str) -> OpResult<Done> {
+        let saved = config::load()
+            .map(|cfg| cfg.outgoing_connects)
+            .unwrap_or_default();
+        let mut peers: Vec<EndpointId> = saved.iter().map(|entry| entry.peer).collect();
+        peers.extend(self.connect_retries.iter().map(|entry| *entry.key()));
+        peers.sort_unstable();
+        peers.dedup();
+        let matches: Vec<EndpointId> = peers
+            .into_iter()
+            .filter(|peer| !selector.is_empty() && peer.to_string().starts_with(selector))
+            .collect();
+        let peer = match matches.as_slice() {
+            [peer] => *peer,
+            [] => return op_err(format!("no outgoing connect request matches '{selector}'")),
+            _ => {
+                return op_err(format!(
+                    "'{selector}' matches several outgoing requests; use more of the identity"
+                ));
+            }
+        };
+        self.stop_outgoing(peer);
+        Ok(Done(format!(
+            "cancelled the connect request to {}",
+            peer.fmt_short()
+        )))
+    }
+
+    /// Outgoing `ray connect` requests still waiting on the peer.
+    pub(crate) fn list_outgoing(&self) -> Vec<ipc::OutgoingConnectInfo> {
+        let saved = config::load()
+            .map(|cfg| cfg.outgoing_connects)
+            .unwrap_or_default();
+        let now = config::now_unix_secs().as_secs();
+        saved
+            .into_iter()
+            .map(|entry| ipc::OutgoingConnectInfo {
+                short_id: entry.peer.fmt_short().to_string(),
+                identity: entry.peer.to_string(),
+                waiting_secs: now.saturating_sub(entry.since.as_secs()),
+                last_error: self
+                    .connect_retries
+                    .get(&entry.peer)
+                    .and_then(|retry| retry.last_error.clone()),
+            })
+            .collect()
     }
 
     /// Send a single connect request to `peer` over `CONNECT_ALPN` and return the
@@ -350,7 +506,12 @@ impl ConnectService {
         resp
     }
 
-    /// Retry a pending connect request on a backoff until approved/denied.
+    /// Retry an outgoing connect request until the peer approves or denies it:
+    /// on the fast backoff for [`CONNECT_RETRY_FAST_PHASE`], then every
+    /// [`CONNECT_RETRY_SLOW`]. It also ends when a direct network with the peer
+    /// appears some other way, on `ray connect cancel`, and at shutdown (the
+    /// saved request resumes at the next start).
+    ///
     /// One loop per peer: while one runs, a repeated `ray connect` to the same
     /// peer starts nothing and returns `None`.
     pub(crate) fn spawn_connect_retry(
@@ -358,30 +519,45 @@ impl ConnectService {
         peer: EndpointId,
         hostname: Option<String>,
     ) -> Option<tokio::task::JoinHandle<()>> {
-        if !self.connect_retries.insert(peer) {
-            return None;
+        let id = self.next_retry_id.fetch_add(1, Ordering::Relaxed);
+        let cancel = self.registry.shutdown_token.child_token();
+        match self.connect_retries.entry(peer) {
+            Entry::Occupied(_) => return None,
+            Entry::Vacant(slot) => {
+                slot.insert(ConnectRetry {
+                    id,
+                    cancel: cancel.clone(),
+                    last_error: None,
+                });
+            }
         }
         let me = Arc::clone(self);
         let running = RetryRunning {
             retries: Arc::clone(&self.connect_retries),
             peer,
+            id,
         };
         Some(tokio::spawn(async move {
             let _running = running;
+            let started = tokio::time::Instant::now();
             let mut backoff = BACKOFF_INITIAL;
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(60 * 60);
             loop {
+                let delay = connect_retry_delay(started.elapsed(), backoff);
                 tokio::select! {
-                    _ = tokio::time::sleep_until(deadline) => {
-                        me.record_connection_error(peer, "connect request timed out; try again".to_string());
-                        me.outgoing_connects.remove(&peer);
-                        return;
-                    }
-                    _ = me.registry.shutdown_token.cancelled() => return,
-                    _ = tokio::time::sleep(backoff) => {}
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(delay) => {}
                 }
                 backoff = (backoff * 2).min(BACKOFF_MAX);
-                match me.send_connect_request(peer, hostname.clone()).await {
+                if let Some(name) = me.registry.existing_direct_network_with(&peer) {
+                    tracing::info!(peer = %peer.fmt_short(), network = %name, "already linked; connect request done");
+                    me.stop_outgoing(peer);
+                    return;
+                }
+                let reply = me.send_connect_request(peer, hostname.clone()).await;
+                if cancel.is_cancelled() {
+                    return;
+                }
+                match reply {
                     Ok(control::ConnectMsg::Approved {
                         room_id,
                         coordinator,
@@ -389,20 +565,30 @@ impl ConnectService {
                         Ok(_) => {
                             tracing::info!(peer = %peer.fmt_short(), "direct connect join ok");
                             me.connection_errors.remove(&peer);
-                            me.outgoing_connects.remove(&peer);
+                            me.stop_outgoing(peer);
                             return;
                         }
                         Err(e) => {
                             tracing::warn!(peer = %peer.fmt_short(), error = %e, "direct connect join failed");
+                            me.note_retry_error(peer, format!("approved, but joining failed: {e}"));
                         }
                     },
                     Ok(control::ConnectMsg::Denied { reason }) => {
                         tracing::warn!(reason, peer = %peer.fmt_short(), "connect request denied");
                         me.record_connection_error(peer, format!("connection denied: {reason}"));
-                        me.outgoing_connects.remove(&peer);
+                        me.stop_outgoing(peer);
                         return;
                     }
-                    _ => {} // Pending or transient error, keep retrying.
+                    Ok(control::ConnectMsg::Pending) => {
+                        if let Some(mut retry) = me.connect_retries.get_mut(&peer) {
+                            retry.last_error = None;
+                        }
+                    }
+                    Ok(_) => me.note_retry_error(peer, "unexpected response from peer".to_string()),
+                    Err(e) => {
+                        tracing::debug!(peer = %peer.fmt_short(), error = %e, "connect attempt failed; retrying");
+                        me.note_retry_error(peer, format!("could not reach peer: {e}"));
+                    }
                 }
             }
         }))
@@ -1035,5 +1221,83 @@ mod pending_connect_cap_tests {
         }
         assert_eq!(evict_oldest_connect(&pending, eid(1), 4, |_| true), None);
         assert_eq!(pending.len(), 4);
+    }
+
+    /// A request is retried on the fast backoff for an hour, then every 30
+    /// minutes, and the schedule has no end.
+    #[test]
+    fn connect_retry_settles_to_thirty_minutes_and_never_stops() {
+        assert_eq!(
+            connect_retry_delay(Duration::ZERO, BACKOFF_INITIAL),
+            BACKOFF_INITIAL
+        );
+        assert_eq!(
+            connect_retry_delay(Duration::from_secs(59 * 60), BACKOFF_MAX),
+            BACKOFF_MAX
+        );
+        let slow = Duration::from_secs(30 * 60);
+        assert_eq!(
+            connect_retry_delay(Duration::from_secs(60 * 60), BACKOFF_MAX),
+            slow
+        );
+        assert_eq!(
+            connect_retry_delay(Duration::from_secs(30 * 24 * 60 * 60), BACKOFF_MAX),
+            slow
+        );
+    }
+
+    /// `ray connect cancel` ends the loop without a shutdown and forgets the
+    /// saved request. A new request afterwards keeps its own loop registered
+    /// even though the cancelled one finishes later.
+    #[tokio::test]
+    async fn cancel_stops_the_retry_and_forgets_the_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (endpoint, service) = test_service(tmp.path()).await;
+        let peer = eid(7);
+        config::add_outgoing_connect(peer, None).unwrap();
+        service.outgoing_connects.insert(peer);
+        let cancelled = service.spawn_connect_retry(peer, None).unwrap();
+        assert_eq!(service.list_outgoing().len(), 1);
+
+        let prefix = peer.to_string()[..10].to_string();
+        service.cancel_connect(&prefix).unwrap();
+        let again = service.spawn_connect_retry(peer, None).unwrap();
+        cancelled.await.unwrap();
+        assert!(service.connect_retries.contains_key(&peer));
+        assert!(config::load().unwrap().outgoing_connects.is_empty());
+        assert!(!service.outgoing_connects.contains(&peer));
+        assert!(service.list_outgoing().is_empty());
+
+        service.stop_outgoing(peer);
+        again.await.unwrap();
+        assert!(service.cancel_connect(&prefix).is_err());
+        endpoint.close().await;
+    }
+
+    /// Saved requests restart their loops when the daemon starts, and a
+    /// shutdown keeps them saved for the next start.
+    #[tokio::test]
+    async fn saved_requests_resume_and_survive_shutdown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (endpoint, service) = test_service(tmp.path()).await;
+        let peer = eid(7);
+        config::add_outgoing_connect(peer, Some("desk".into())).unwrap();
+
+        service.resume_outgoing_connects();
+        assert!(service.connect_retries.contains_key(&peer));
+        assert!(service.outgoing_connects.contains(&peer));
+
+        service.registry.shutdown_token.cancel();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while service.connect_retries.contains_key(&peer) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("shutdown ends the loop");
+        let saved = config::load().unwrap().outgoing_connects;
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].hostname.as_deref(), Some("desk"));
+        endpoint.close().await;
     }
 }

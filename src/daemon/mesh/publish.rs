@@ -838,7 +838,7 @@ impl Daemon {
     }
 
     /// Decline a pending connect request: drop it without minting a network or
-    /// blocking. The requester's retry loop eventually times out.
+    /// blocking. The requester's retry loop is told so on its next attempt.
     pub fn reject_connect(&self, id_prefix: &str) -> OpResult<Done> {
         self.connect.reject_connection(id_prefix)
     }

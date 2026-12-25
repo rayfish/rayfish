@@ -996,6 +996,15 @@ pub(crate) enum ConnectAction {
         #[arg(add = complete::connect_requests())]
         id: String,
     },
+    /// Stop retrying a connect request you sent
+    ///
+    /// `ray connect` keeps retrying until the peer approves or denies, also
+    /// across restarts. This drops the request instead.
+    Cancel {
+        /// Identity of the peer, or the start of it
+        #[arg(add = complete::outgoing_connects())]
+        peer: String,
+    },
 }
 
 /// `--help` text for a `ray config` key argument: the lead line plus the
