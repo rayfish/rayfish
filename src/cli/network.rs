@@ -271,47 +271,39 @@ pub(crate) fn format_ttl(secs: u64) -> String {
 /// `ray ephemeral <net> <duration|off|show>`: set, clear, or print a network's
 /// ephemeral auto-kick TTL.
 pub(crate) async fn ipc_ephemeral(network: &str, arg: &str) -> Result<()> {
-    // Parse before connecting so a bad duration fails without a daemon round trip.
-    let ttl_secs = match arg {
-        "show" | "off" => None,
-        _ => Some(parse_ephemeral_duration(arg).map_err(anyhow::Error::msg)?),
-    };
-    let mut stream = connect_daemon().await?;
-    if arg == "show" {
-        ipc::send(
-            &mut stream,
-            ipc::IpcMessage::NetConfigGet {
+    let value = match arg {
+        "show" => {
+            let reply = ipc_request(ipc::IpcMessage::NetConfigGet {
                 network: network.to_string(),
                 key: Some(NetworkKey::EphemeralTtl),
-            },
-        )
-        .await?;
-        match ipc::recv(&mut stream).await? {
+            })
+            .await?;
+            let ipc::IpcMessage::ConfigValues { rows } = reply else {
+                fail_reply("error", reply);
+            };
             // The key renders as the TTL in seconds, or empty when the policy is off.
-            ipc::IpcMessage::ConfigValues { rows } => {
-                match rows.first().map(|(_, v)| v.as_str()).unwrap_or("") {
-                    "" => println!("ephemeral policy on '{network}': off"),
-                    ttl => match ttl.parse::<u64>() {
-                        Ok(s) => println!("ephemeral policy on '{network}': {}", format_ttl(s)),
-                        Err(_) => eprintln!("Unexpected ephemeral ttl: {ttl}"),
-                    },
-                }
+            match rows.first().map(|(_, v)| v.as_str()).unwrap_or("") {
+                "" => println!("ephemeral policy on '{network}': off"),
+                ttl => match ttl.parse::<u64>() {
+                    Ok(s) => println!("ephemeral policy on '{network}': {}", format_ttl(s)),
+                    Err(_) => eprintln!("Unexpected ephemeral ttl: {ttl}"),
+                },
             }
-            other => fail_reply("error", other),
+            return Ok(());
         }
-        return Ok(());
-    }
-    ipc::send(
-        &mut stream,
-        ipc::IpcMessage::NetConfigSet {
-            network: network.to_string(),
-            key: NetworkKey::EphemeralTtl,
-            // Empty disables the policy, matching `ConfigUnset` semantics.
-            value: ttl_secs.map(|s| s.to_string()).unwrap_or_default(),
-        },
-    )
-    .await?;
-    print_ok_reply(ipc::recv(&mut stream).await?)
+        // Empty disables the policy, matching `ConfigUnset` semantics.
+        "off" => String::new(),
+        // Parse before connecting so a bad duration fails without a daemon round trip.
+        _ => parse_ephemeral_duration(arg)
+            .map_err(anyhow::Error::msg)?
+            .to_string(),
+    };
+    ipc_mutate(ipc::IpcMessage::NetConfigSet {
+        network: network.to_string(),
+        key: NetworkKey::EphemeralTtl,
+        value,
+    })
+    .await
 }
 
 /// Parse a human duration (`Nh`/`Nd`/`Nw`) into seconds, enforcing a 1-hour
