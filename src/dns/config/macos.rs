@@ -18,7 +18,8 @@ use system_configuration::sys::schema_definitions::{
 
 use async_trait::async_trait;
 
-use super::{DNS_DOMAIN, DnsConfigurator};
+use super::backend::{DnsConfigurator, SearchDomain, resolver_addr};
+use crate::DNS_DOMAIN;
 
 const SC_DNS_KEY: &str = "State:/Network/Service/rayfish/DNS";
 /// The IPv6 half of the same service, written alongside the DNS key; see
@@ -125,7 +126,7 @@ pub fn dns_key_state() -> DnsKeyState {
             CFArray::<CFType>::wrap_under_get_rule(servers.as_concrete_TypeRef())
         })
         .is_some_and(|servers| {
-            let mine = CFString::new(&super::resolver_addr().to_string());
+            let mine = CFString::new(&resolver_addr().to_string());
             servers
                 .iter()
                 .filter_map(|v| v.downcast::<CFString>())
@@ -155,12 +156,12 @@ pub fn remove_dns_config() {
     tracing::info!("removed SCDynamicStore DNS configuration");
 }
 
-pub fn write_dns_config(search_domains: &[super::SearchDomain], tun_name: &str) -> Result<()> {
+pub fn write_dns_config(search_domains: &[SearchDomain], tun_name: &str) -> Result<()> {
     let store = get_or_init_store()?;
     let store = store.lock().unwrap();
 
     let server_key = unsafe { CFString::wrap_under_get_rule(kSCPropNetDNSServerAddresses) };
-    let server_val = CFArray::from_CFTypes(&[CFString::new(&super::resolver_addr().to_string())]);
+    let server_val = CFArray::from_CFTypes(&[CFString::new(&resolver_addr().to_string())]);
 
     // Route .ray to our resolver. Only .ray: a bare network name as a match
     // domain would hijack the public domain of the same name.
@@ -381,7 +382,7 @@ impl DnsConfigurator for MacosDynamicStoreDns {
         if !self.tun_name.is_empty() {
             write_service_config(&self.tun_name, self.mesh_v6)?;
         }
-        write_dns_config(&[super::SearchDomain::root()], &self.tun_name)?;
+        write_dns_config(&[SearchDomain::root()], &self.tun_name)?;
         tracing::info!(
             key = SC_DNS_KEY,
             interface = %self.tun_name,

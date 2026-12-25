@@ -1,4 +1,10 @@
-use super::*;
+use std::net::{IpAddr, Ipv4Addr};
+
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+
+use super::backend::{DnsConfigurator, SearchDomain, resolver_addr};
+use crate::DNS_DOMAIN;
 
 // ---------------------------------------------------------------------------
 // Windows: Wintun adapter DNS + NRPT split-DNS rules
@@ -412,4 +418,177 @@ async fn reconcile_windows_dns(rayfish_domains: &[String], nrpt_domains: &[Strin
         )),
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_dns_upstreams_cover_zero_one_many_and_invalid_values() {
+        use serde_json::json;
+
+        assert!(parse_dns_server_values(serde_json::Value::Null).is_empty());
+        assert_eq!(
+            parse_dns_server_values(json!("1.1.1.1")),
+            vec!["1.1.1.1".parse::<Ipv4Addr>().unwrap()]
+        );
+        assert_eq!(
+            parse_dns_server_values(json!(["8.8.8.8", "not-an-ip", "9.9.9.9"])),
+            vec![
+                "8.8.8.8".parse::<Ipv4Addr>().unwrap(),
+                "9.9.9.9".parse::<Ipv4Addr>().unwrap()
+            ]
+        );
+    }
+
+    #[test]
+    fn zombie_windows_dns_reconcile_is_scoped_transactional_and_quotes_boundaries() {
+        assert_eq!(ps_quote(""), "");
+        assert_eq!(ps_quote("O'Brien"), "O''Brien");
+
+        let zero = windows_dns_reconcile_script(&[], &[], &[], "txn-zero");
+        assert!(zero.contains("DisplayName -like 'rayfish:*'"));
+        assert!(!zero.contains("Where-Object { $_.DisplayName -notlike"));
+        assert!(zero.contains("ManagedDnsSuffixes"));
+        assert!(zero.contains("$foreign=@($current | Where-Object"));
+        assert!(windows_dns_snapshot_script().starts_with("$ErrorActionPreference='Stop';"));
+        assert!(windows_dns_snapshot_script().contains("ConvertTo-Json"));
+
+        let one = windows_dns_reconcile_script(
+            &["corp.ray".to_string()],
+            &["corp.ray".to_string()],
+            &["corp.ray".to_string()],
+            "txn-one",
+        );
+        assert!(one.contains("$desired=@('corp.ray')"));
+        assert!(one.contains("$matches.Count -ne 1 -or $valid.Count -ne 1"));
+        assert!(one.contains("@($_.Namespace).Count -eq 1"));
+        assert!(one.contains("@($_.Namespace)[0] -eq $namespace"));
+        assert!(one.contains("@($_.NameServers).Count -eq 1"));
+        // Both spellings of the nameserver, because the script's own comment
+        // promises they are rendered from one value and cannot drift apart.
+        let resolver = resolver_addr();
+        assert!(one.contains(&format!("@($_.NameServers)[0] -eq '{resolver}'")));
+        assert!(one.contains(&format!("-NameServers '{resolver}'")));
+        assert!(one.contains("foreach ($rule in $matches)"));
+        assert!(one.contains("-Comment $txnMarker"));
+
+        let many = windows_dns_reconcile_script(
+            &["a.ray".to_string(), "O'Brian.ray".to_string()],
+            &["a.ray".to_string(), "O'Brian.ray".to_string()],
+            &["a.ray".to_string(), "O'Brian.ray".to_string()],
+            "txn-many",
+        );
+        assert!(many.contains("$desired=@('a.ray','O''Brian.ray')"));
+        assert!(many.contains("$display='rayfish:'+$domain"));
+
+        let nrpt_domains = windows_nrpt_domains(
+            &["corp.ray".to_owned(), "ray".to_owned()],
+            &["corp".to_owned(), "other".to_owned()],
+        );
+        assert_eq!(nrpt_domains, ["ray", "corp.ray", "corp", "other"]);
+        assert_eq!(windows_nrpt_domains(&[], &[]), ["ray"]);
+        let match_domains = windows_dns_reconcile_script(
+            &nrpt_domains,
+            &["corp.ray".to_owned(), "ray".to_owned()],
+            &["corp.ray".to_owned(), "ray".to_owned()],
+            "txn-match",
+        );
+        assert!(match_domains.contains("$desired=@('ray','corp.ray','corp','other')"));
+        assert!(match_domains.contains("$suffixDesired=@('corp.ray','ray')"));
+        assert!(match_domains.contains("$nextManaged=@('corp.ray','ray')"));
+        assert!(match_domains.contains("$next=@($foreign + $suffixDesired"));
+        assert!(!match_domains.contains("$suffixDesired=@('corp.ray','ray','corp','other')"));
+
+        let snapshot = WindowsDnsSnapshot {
+            nrpt_rules: vec![WindowsNrptRuleSnapshot {
+                name: "prior-rule-guid".to_owned(),
+                display_name: "rayfish:old.ray".to_owned(),
+                namespace: vec![".old.ray".to_owned()],
+                name_servers: vec!["100.100.100.53".to_owned()],
+                comment: Some("operator note".to_owned()),
+            }],
+            suffix_search_list: vec!["foreign.example".to_owned(), "old.ray".to_owned()],
+            managed_suffixes: Some(vec!["old.ray".to_owned()]),
+        };
+        let touched = touched_rule_displays(&snapshot, &[]);
+        let rollback = windows_dns_rollback_script(
+            &snapshot,
+            &touched,
+            &["new.ray".to_owned()],
+            "txn-rollback",
+        );
+        assert!(rollback.contains("DisplayName 'rayfish:old.ray'"));
+        assert!(rollback.contains("Comment -eq $txnMarker"));
+        assert!(!rollback.contains("DisplayName -like 'rayfish:*'"));
+        assert!(rollback.contains("$markerMatches -and $recordMatches -and $suffixMatches"));
+        assert!(rollback.contains("ManagedDnsSuffixExpected"));
+        assert!(rollback.contains("Set-DnsClientGlobalSetting -SuffixSearchList $priorSuffix"));
+        assert!(rollback.contains("$current.Count -eq 0"));
+        assert!(rollback.contains("$priorNames=@('prior-rule-guid')"));
+        assert!(rollback.contains("ManagedDnsSuffixes"));
+
+        let desired = vec!["foreign.example".to_owned(), "new.ray".to_owned()];
+        assert_eq!(next_managed_suffixes(&snapshot, &desired), vec!["new.ray"]);
+    }
+
+    #[tokio::test]
+    async fn ddd_failed_or_timed_out_mutation_always_runs_external_rollback() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let rolled_back = Arc::new(AtomicBool::new(false));
+        let marker = Arc::clone(&rolled_back);
+        let result = rollback_on_error(Err(anyhow::anyhow!("timed out")), async move {
+            marker.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .await;
+        assert!(result.is_err());
+        assert!(rolled_back.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn zombie_dns_transaction_lock_serializes_snapshot_through_rollback() {
+        let first = WINDOWS_DNS_TRANSACTION.lock().await;
+        let mut waiter = tokio::spawn(async {
+            let _second = WINDOWS_DNS_TRANSACTION.lock().await;
+            true
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(25), &mut waiter)
+                .await
+                .is_err(),
+            "second reconcile entered while the first transaction was live"
+        );
+        drop(first);
+        // The waiter can queue behind other tests' daemons, which take this
+        // lock for every DNS update and hold it while PowerShell runs.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(30), waiter)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn ddd_wintun_cleanup_resets_adapter_dns_instead_of_copying_host_upstreams() {
+        let reset = reset_wintun_dns_script("Rayfish Tunnel");
+        assert!(reset.contains("-ResetServerAddresses"));
+        assert!(!reset.contains("-ServerAddresses '192."));
+    }
+
+    #[test]
+    fn windows_dns_adapter_exposes_stable_interface_contract() {
+        let dns = WindowsDns {
+            interface_alias: "Rayfish Tunnel".to_string(),
+            upstreams: vec!["192.168.1.1".parse().unwrap()],
+        };
+        assert_eq!(dns.name(), "windows-powershell-dns");
+        assert_eq!(dns.captured_upstreams(), [IpAddr::V4(dns.upstreams[0])]);
+    }
 }

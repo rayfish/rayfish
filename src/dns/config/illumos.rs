@@ -13,10 +13,10 @@ use std::sync::Mutex;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 
+use super::backend::{DnsConfigurator, SearchDomain, resolver_addr};
 use super::resolv_file::{
     backup_resolv_file, exists_no_follow, restore_resolv_backup, write_resolv_file,
 };
-use super::{DnsConfigurator, SearchDomain, resolver_addr};
 
 const RESOLV_CONF: &str = "/etc/resolv.conf";
 const BACKUP: &str = "/etc/resolv.conf.before-rayfish";
@@ -231,8 +231,7 @@ mod tests {
     }
 
     fn sd(s: &str) -> SearchDomain {
-        // The field is private to `config`, which is an ancestor of this module.
-        SearchDomain(smol_str::SmolStr::new(s))
+        SearchDomain::from_host(s)
     }
 
     fn strs(v: &[&str]) -> Vec<String> {

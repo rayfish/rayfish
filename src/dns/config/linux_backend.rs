@@ -1,53 +1,139 @@
-use super::*;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering as AtomicOrdering};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use arc_swap::ArcSwap;
+use async_trait::async_trait;
+use zbus::Connection;
+
+use super::backend::{DnsConfigurator, SearchDomain, SearchDomains, join_domains, resolver_addr};
+use super::resolv_conf::*;
+use super::resolv_file::{
+    backup_resolv_file, exists_no_follow, restore_resolv_backup, write_resolv_file,
+};
+use crate::DNS_DOMAIN;
+
+/// Pick the backend this host's resolution path goes through, and apply it.
+pub(super) async fn detect_and_configure(tun_name: &str) -> Result<Box<dyn DnsConfigurator>> {
+    // Every backend below hands `.ray` to a DNS manager, which only helps if
+    // the C library actually asks that manager. When resolved is running but
+    // out of the resolution path, all three resolved-backed paths (D-Bus,
+    // resolvectl, and the resolvconf shim that redirects into resolved) apply
+    // cleanly and resolve nothing: `resolvectl query x.ray` answers while
+    // `getent hosts x.ray` fails. Skip them so we fall through to writing
+    // resolv.conf ourselves, which is what the host is really reading.
+    let resolved_in_path = resolved_is_in_resolution_path().await;
+    if !resolved_in_path {
+        tracing::info!(
+            "systemd-resolved is not in this host's resolution path \
+             (/etc/resolv.conf does not point at its stub, or it is not running); \
+             configuring /etc/resolv.conf directly instead"
+        );
+    }
+
+    if resolved_in_path && let Some(c) = try_systemd_resolved_dbus(tun_name).await {
+        c.apply().await?;
+        return Ok(Box::new(c) as Box<dyn DnsConfigurator>);
+    }
+    // NetworkManager is deliberately not a rung: it sets nameservers through
+    // `IP4Config.Nameservers`, a `u32` array that cannot carry the IPv6
+    // address the mesh resolver answers on. The ladder falls through to
+    // resolvconf or a direct `resolv.conf`, both of which take either family.
+    if resolved_in_path && let Some(c) = try_systemd_resolved_cli(tun_name) {
+        c.apply().await?;
+        return Ok(Box::new(c) as Box<dyn DnsConfigurator>);
+    }
+    if (resolved_in_path || !resolvconf_is_resolved_shim())
+        && let Some(c) = try_resolvconf()
+    {
+        c.apply().await?;
+        return Ok(Box::new(c) as Box<dyn DnsConfigurator>);
+    }
+    let c = DirectResolvConf::new().await;
+    c.apply().await?;
+    Ok(Box::new(c) as Box<dyn DnsConfigurator>)
+}
+
+/// Put back what a previous crash left behind: the host's `/etc/resolv.conf`, and
+/// NetworkManager's DNS management.
+pub(super) fn restore_stale_backups() {
+    let path = PathBuf::from("/etc/resolv.conf");
+    let backup = backup_path(&path);
+    if exists_no_follow(&backup) {
+        // A hard kill skips the panic hook, so the file left behind can be
+        // one we merged into another VPN's. Copying the backup over it would
+        // undo their DNS as well as ours; subtract our lines instead. Same
+        // rule as `restore_file`, arrived at from the other direction.
+        //
+        // The backup goes only once it is no longer needed: a restore that
+        // failed (a read-only bind mount, a full disk) keeps it for the
+        // next start or the panic hook to try again, rather than losing
+        // the host's own file for good.
+        let current = std::fs::read_to_string(&path).ok();
+        let done = match stale_backup_action(current.as_deref()) {
+            StaleBackup::StripOurs(ip) => {
+                tracing::info!(
+                    resolver = %ip,
+                    "stale DNS backup, but another VPN's resolver is in the live file; \
+                     removing only our entries"
+                );
+                let current = current.unwrap_or_default();
+                match write_resolv_file(&path, strip_our_resolv_entries(&current).as_bytes()) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "failed to remove our DNS entries; keeping the backup");
+                        false
+                    }
+                }
+            }
+            StaleBackup::Restore => {
+                tracing::info!(path = %path.display(), "restoring stale DNS backup from previous crash");
+                match restore_resolv_backup(&backup, &path) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "failed to restore DNS backup; keeping it");
+                        false
+                    }
+                }
+            }
+            StaleBackup::Discard => {
+                tracing::info!(
+                    path = %path.display(),
+                    "stale DNS backup, but something else has rewritten the live file since; \
+                     discarding the backup and leaving the file alone"
+                );
+                true
+            }
+        };
+        if done {
+            let _ = std::fs::remove_file(&backup);
+        }
+    }
+    // Drop a stale `dns=none` NM snippet left by a hard kill (a panic would
+    // have cleaned it via emergency_restore_resolv_conf). Marker-guarded so
+    // we never touch an operator's own NM config. If we're about to
+    // re-activate, apply() reinstalls it; if we boot into standby, this stops
+    // NM staying quieted while the VPN is down.
+    // NM keeps `dns=none` until it rereads conf.d, so reload it, bounded,
+    // the same way the panic hook does.
+    if std::fs::read_to_string(NM_DROPIN)
+        .map(|c| resolv_conf_is_ours(&c))
+        .unwrap_or(false)
+    {
+        tracing::info!("removing stale NetworkManager dns=none drop-in from previous crash");
+        if std::fs::remove_file(NM_DROPIN).is_ok() {
+            nm_reload_blocking();
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Linux: search domains
 // ---------------------------------------------------------------------------
 
-/// The `(domain, routing_only)` list resolved gets for our link.
-///
-/// Each domain goes in once. resolved keys its per-link list by name and a
-/// repeat overwrites the flag of the first, so the old `~ray` followed by a
-/// plain `ray` search entry left no routing-only domain at all.
-///
-/// When `ray` is a search domain (short names on), it is sent as a plain search
-/// domain: resolved routes on search domains too, so `.ray` still comes to us,
-/// and a bare name still gets `.ray` appended. When it is not, `~ray` is sent
-/// routing-only. Tailscale makes the same choice for a domain that is both. The
-/// cost is that a link with no routing-only domain is one resolved would make a
-/// default DNS route on its own, which is why `apply` also turns DefaultRoute
-/// off explicitly.
-#[cfg(any(target_os = "linux", test))]
-pub(super) fn resolved_link_domains(search: &[SearchDomain]) -> Vec<(String, bool)> {
-    let root = SearchDomain::root();
-    let mut domains = Vec::with_capacity(search.len() + 1);
-    if !search.contains(&root) {
-        domains.push((root.to_string(), true));
-    }
-    // A selected exit takes every lookup, so the link becomes the default DNS route.
-    if crate::exit_node::full_tunnel_active() {
-        domains.push((".".to_owned(), true));
-    }
-    for d in search {
-        let entry = (d.to_string(), false);
-        if !domains.contains(&entry) {
-            domains.push(entry);
-        }
-    }
-    domains
-}
-
-/// [`resolved_link_domains`] spelled the way `resolvectl domain` takes it, a
-/// `~` prefix marking a routing-only domain.
-#[cfg(any(target_os = "linux", test))]
-pub(super) fn resolvectl_domain_args(search: &[SearchDomain]) -> Vec<String> {
-    resolved_link_domains(search)
-        .into_iter()
-        .map(|(d, route_only)| if route_only { format!("~{d}") } else { d })
-        .collect()
-}
-
-#[cfg(target_os = "linux")]
 pub(super) async fn set_search_domains_linux(
     rayfish_domains: &[SearchDomain],
     tun_name: &str,
@@ -91,7 +177,6 @@ pub(super) async fn set_search_domains_linux(
 /// per-link settings `apply` made. Used on the way down, where an empty search
 /// list has to mean no `.ray` routing either, which `SetLinkDomains` with our
 /// list cannot say (it always carries `.ray`).
-#[cfg(target_os = "linux")]
 pub(super) async fn revert_resolved_link(tun_name: &str) {
     let Some(idx) = get_ifindex(tun_name) else {
         return; // the link is gone, and resolved forgot it with it
@@ -106,15 +191,11 @@ pub(super) async fn revert_resolved_link(tun_name: &str) {
     resolvectl_best_effort(&["revert", tun_name]).await;
 }
 
-#[cfg(target_os = "linux")]
 const RESOLVED_BUS: &str = "org.freedesktop.resolve1";
-#[cfg(target_os = "linux")]
 const RESOLVED_PATH: &str = "/org/freedesktop/resolve1";
-#[cfg(target_os = "linux")]
 const RESOLVED_MANAGER: &str = "org.freedesktop.resolve1.Manager";
 
 /// Call one of resolved's manager methods.
-#[cfg(target_os = "linux")]
 async fn resolved_call<B>(conn: &Connection, method: &str, body: &B) -> zbus::Result<()>
 where
     B: serde::Serialize + zbus::zvariant::DynamicType,
@@ -136,7 +217,6 @@ where
 /// that make `.ray` reach us, so a resolved that refuses one still resolves our
 /// names. An old systemd that lacks the method entirely (DefaultRoute arrived
 /// in 240) is expected and only logged at debug.
-#[cfg(target_os = "linux")]
 async fn resolved_best_effort<B>(conn: &Connection, method: &str, body: &B)
 where
     B: serde::Serialize + zbus::zvariant::DynamicType,
@@ -153,7 +233,6 @@ where
 }
 
 /// The `resolvectl` counterpart of [`resolved_best_effort`].
-#[cfg(target_os = "linux")]
 async fn resolvectl_best_effort(args: &[&str]) {
     use std::process::Stdio;
     use tokio::process::Command;
@@ -179,7 +258,6 @@ async fn resolvectl_best_effort(args: &[&str]) {
 /// signs nothing and has no neighbours to multicast to; a global `DNSSEC=yes`
 /// would fail every `.ray` answer. DNS over TLS is off because the magic
 /// resolver answers plain UDP only.
-#[cfg(target_os = "linux")]
 const RESOLVED_LINK_SETTINGS: [LinkSetting; 5] = [
     LinkSetting {
         method: "SetLinkDefaultRoute",
@@ -208,21 +286,18 @@ const RESOLVED_LINK_SETTINGS: [LinkSetting; 5] = [
     },
 ];
 
-#[cfg(target_os = "linux")]
 struct LinkSetting {
     method: &'static str,
     verb: &'static str,
     value: LinkValue,
 }
 
-#[cfg(target_os = "linux")]
 #[derive(Clone, Copy)]
 enum LinkValue {
     False,
     No,
 }
 
-#[cfg(target_os = "linux")]
 impl LinkValue {
     fn cli(self) -> &'static str {
         match self {
@@ -232,7 +307,6 @@ impl LinkValue {
     }
 }
 
-#[cfg(target_os = "linux")]
 async fn apply_link_settings_dbus(conn: &Connection, ifindex: i32) {
     for s in &RESOLVED_LINK_SETTINGS {
         match s.value {
@@ -243,7 +317,6 @@ async fn apply_link_settings_dbus(conn: &Connection, ifindex: i32) {
     resolved_best_effort(conn, "FlushCaches", &()).await;
 }
 
-#[cfg(target_os = "linux")]
 async fn apply_link_settings_cli(tun: &str) {
     for s in &RESOLVED_LINK_SETTINGS {
         resolvectl_best_effort(&[s.verb, tun, s.value.cli()]).await;
@@ -255,7 +328,6 @@ async fn apply_link_settings_cli(tun: &str) {
 // Linux: shared helpers
 // ---------------------------------------------------------------------------
 
-#[cfg(target_os = "linux")]
 fn get_ifindex(tun_name: &str) -> Option<u32> {
     use std::ffi::CString;
     let cname = CString::new(tun_name).ok()?;
@@ -269,7 +341,6 @@ fn get_ifindex(tun_name: &str) -> Option<u32> {
 
 /// The stub listeners systemd-resolved binds. A `nameserver` line naming either
 /// one means glibc queries reach resolved.
-#[cfg(target_os = "linux")]
 pub(super) const RESOLVED_STUB_IPS: [Ipv4Addr; 2] =
     [Ipv4Addr::new(127, 0, 0, 53), Ipv4Addr::new(127, 0, 0, 54)];
 
@@ -292,7 +363,6 @@ pub(super) const RESOLVED_STUB_IPS: [Ipv4Addr; 2] =
 /// And it has to be running: a stub address with no resolved behind it is a
 /// leftover, and choosing resolved there fails every apply (the resolvconf shim
 /// included) instead of falling through to writing the file.
-#[cfg(target_os = "linux")]
 pub(super) async fn resolved_is_in_resolution_path() -> bool {
     let path = Path::new("/etc/resolv.conf");
     let resolv = tokio::fs::read_to_string(path).await.unwrap_or_default();
@@ -302,12 +372,10 @@ pub(super) async fn resolved_is_in_resolution_path() -> bool {
 
 /// The pure half of [`resolved_is_in_resolution_path`]: `link` is the target of
 /// `/etc/resolv.conf` when it is a symlink.
-#[cfg(target_os = "linux")]
 pub(super) fn resolv_conf_owned_by_resolved(contents: &str, link: Option<&Path>) -> bool {
     resolv_conf_points_at_resolved(contents) || link.is_some_and(links_to_resolved_stub)
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn resolv_conf_points_at_resolved(contents: &str) -> bool {
     parse_resolv_nameservers(contents)
         .iter()
@@ -317,13 +385,11 @@ pub(super) fn resolv_conf_points_at_resolved(contents: &str) -> bool {
 /// `/run/systemd/resolve/stub-resolv.conf`, absolute or relative (the usual
 /// `../run/...`). resolved owns the directory and only the stub file routes
 /// lookups through it.
-#[cfg(target_os = "linux")]
 fn links_to_resolved_stub(target: &Path) -> bool {
     target.ends_with("run/systemd/resolve/stub-resolv.conf")
 }
 
 /// resolved answers on the system bus.
-#[cfg(target_os = "linux")]
 async fn resolved_reachable() -> bool {
     let Ok(conn) = Connection::system().await else {
         return false;
@@ -342,7 +408,6 @@ async fn resolved_reachable() -> bool {
 /// Whether the `resolvconf` binary is systemd's compatibility symlink to
 /// `resolvectl`. If it is, the resolvconf backend is just another door into
 /// resolved and inherits its "not in the resolution path" problem.
-#[cfg(target_os = "linux")]
 pub(super) fn resolvconf_is_resolved_shim() -> bool {
     ["/sbin/resolvconf", "/usr/sbin/resolvconf"]
         .iter()
@@ -350,12 +415,10 @@ pub(super) fn resolvconf_is_resolved_shim() -> bool {
         .any(|p| p.file_name().is_some_and(|n| n == "resolvectl"))
 }
 
-#[cfg(target_os = "linux")]
 pub(super) struct SystemdResolvedDBus {
     ifindex: i32,
 }
 
-#[cfg(target_os = "linux")]
 pub(super) async fn try_systemd_resolved_dbus(tun_name: &str) -> Option<SystemdResolvedDBus> {
     let ifindex = get_ifindex(tun_name)? as i32;
     resolved_reachable()
@@ -363,7 +426,6 @@ pub(super) async fn try_systemd_resolved_dbus(tun_name: &str) -> Option<SystemdR
         .then_some(SystemdResolvedDBus { ifindex })
 }
 
-#[cfg(target_os = "linux")]
 #[async_trait]
 impl DnsConfigurator for SystemdResolvedDBus {
     async fn apply(&self) -> Result<()> {
@@ -411,12 +473,10 @@ impl DnsConfigurator for SystemdResolvedDBus {
 // Linux: systemd-resolved via resolvectl CLI (fallback)
 // ---------------------------------------------------------------------------
 
-#[cfg(target_os = "linux")]
 pub(super) struct SystemdResolvedCli {
     tun_iface: String,
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn try_systemd_resolved_cli(tun_name: &str) -> Option<SystemdResolvedCli> {
     use std::process::Command;
     let output = Command::new("resolvectl").arg("status").output().ok()?;
@@ -428,7 +488,6 @@ pub(super) fn try_systemd_resolved_cli(tun_name: &str) -> Option<SystemdResolved
     })
 }
 
-#[cfg(target_os = "linux")]
 #[async_trait]
 impl DnsConfigurator for SystemdResolvedCli {
     async fn apply(&self) -> Result<()> {
@@ -476,7 +535,6 @@ impl DnsConfigurator for SystemdResolvedCli {
 // Linux: resolvconf (Debian and openresolv)
 // ---------------------------------------------------------------------------
 
-#[cfg(target_os = "linux")]
 #[derive(strum::IntoStaticStr)]
 #[strum(serialize_all = "lowercase")]
 pub(super) enum ResolvconfVariant {
@@ -484,7 +542,6 @@ pub(super) enum ResolvconfVariant {
     Openresolv,
 }
 
-#[cfg(target_os = "linux")]
 impl ResolvconfVariant {
     /// Tell the two apart by what `--version` prints. Anything that does not
     /// name openresolv, a failed run included, reads as Debian.
@@ -508,17 +565,14 @@ impl ResolvconfVariant {
 }
 
 /// The places a real `resolvconf` is installed.
-#[cfg(target_os = "linux")]
 const RESOLVCONF_PATHS: [&str; 2] = ["/sbin/resolvconf", "/usr/sbin/resolvconf"];
 
-#[cfg(target_os = "linux")]
 pub(super) struct Resolvconf {
     variant: ResolvconfVariant,
     /// The domains our stanza carries, so a join/leave can re-register it.
     search: SearchDomains,
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn try_resolvconf() -> Option<Resolvconf> {
     use std::process::Command;
     if !RESOLVCONF_PATHS.iter().any(|p| Path::new(p).exists()) {
@@ -534,7 +588,6 @@ pub(super) fn try_resolvconf() -> Option<Resolvconf> {
     })
 }
 
-#[cfg(target_os = "linux")]
 impl Resolvconf {
     fn iface_name(&self) -> &str {
         self.variant.record()
@@ -604,7 +657,6 @@ impl Resolvconf {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[async_trait]
 impl DnsConfigurator for Resolvconf {
     async fn apply(&self) -> Result<()> {
@@ -644,188 +696,7 @@ impl DnsConfigurator for Resolvconf {
 // Linux fallback: direct /etc/resolv.conf
 // ---------------------------------------------------------------------------
 
-// Pure helpers, NOT cfg-gated so their unit tests run on macOS (the dev host).
-
-/// Extract the `nameserver` entries from resolv.conf contents, either family,
-/// excluding our own magic addresses (so we never capture ourselves as an
-/// upstream, which would be a forward loop).
-///
-/// `resolv.conf(5)` separates the keyword from its value by any run of spaces or
-/// tabs, and plenty of generators emit a tab. Splitting on whitespace rather
-/// than matching `"nameserver "` matters more than it looks: missing an entry
-/// here doesn't degrade anything, it silently leaves the forwarder with nothing
-/// to forward to. A scoped link-local entry (`fe80::1%eth0`) does not parse and
-/// is skipped: the forwarder cannot name the interface.
-// This and the resolv.conf helpers below serve the Linux direct-write fallback
-// and their own tests, and nothing else: no other platform writes resolv.conf.
-#[cfg(any(target_os = "linux", test))]
-pub(super) fn parse_resolv_nameserver_ips(contents: &str) -> Vec<IpAddr> {
-    contents
-        .lines()
-        .filter_map(|l| {
-            let mut f = l.split_whitespace();
-            (f.next()? == "nameserver").then(|| f.next())?
-        })
-        .filter_map(|s| s.parse::<IpAddr>().ok())
-        .filter(|ip| {
-            *ip != IpAddr::V4(crate::dns::MAGIC_DNS_V4)
-                && *ip != IpAddr::V6(crate::dns::MAGIC_DNS_V6)
-        })
-        .collect()
-}
-
-/// The IPv4 half of [`parse_resolv_nameserver_ips`], used to identify other
-/// resolver services by their IPv4 addresses.
-#[cfg(any(target_os = "linux", test))]
-pub(super) fn parse_resolv_nameservers(contents: &str) -> Vec<Ipv4Addr> {
-    parse_resolv_nameserver_ips(contents)
-        .into_iter()
-        .filter_map(|ip| match ip {
-            IpAddr::V4(v4) => Some(v4),
-            IpAddr::V6(_) => None,
-        })
-        .collect()
-}
-
-/// The host's own DNS servers, read the way this platform stores them.
-///
-/// This is not the Magic DNS forwarder's upstream set (that one is captured by
-/// whichever backend takes DNS over, and only when one does). It answers a
-/// different question: which resolvers does the *daemon* use for its own names,
-/// the relay and the pkarr server. Called once, before the endpoint binds, so
-/// what it reads is the host's configuration rather than ours.
-///
-/// `None` on a platform where we have no way to read them (Android keeps its
-/// resolvers behind JNI, Windows behind the registry); the caller leaves such a
-/// host on iroh's own system-defaults reader. `Some(vec![])` is the different
-/// answer "we read the host's configuration and it holds nothing we can use",
-/// which is a host the daemon must still work on.
-/// A missing or unreadable resolv.conf also uses that empty set, so desktop
-/// startup can use public fallbacks without depending on the file.
-pub(crate) fn system_nameservers() -> Option<Vec<IpAddr>> {
-    #[cfg(target_os = "linux")]
-    let found = Some(parse_resolv_nameserver_ips(
-        &std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default(),
-    ));
-    #[cfg(target_os = "macos")]
-    let found = Some(macos::live_system_upstreams());
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let found: Option<Vec<IpAddr>> = None;
-
-    // Nothing inside an overlay range is a resolver we can lean on: ours would
-    // ask itself, and another VPN's answers only for as long as that VPN is up.
-    // Both magic addresses live in those ranges, so this is also what keeps the
-    // daemon's own lookups off its own data plane.
-    Some(
-        found?
-            .into_iter()
-            .filter(|ip| {
-                !crate::membership::is_overlay_ip(*ip)
-                    && !matches!(ip, IpAddr::V4(v4) if crate::membership::is_cgnat_range(*v4))
-            })
-            .collect(),
-    )
-}
-
-/// What glibc reads: entries past `MAXNS` are ignored in silence, so the render
-/// truncates deliberately rather than write a list the resolver will cut short.
-#[cfg(any(target_os = "linux", test))]
-pub(super) const MAX_NAMESERVERS: usize = 3;
-
-/// Render a direct-mode resolv.conf pointing at the magic resolver IP, with the
-/// servers we captured listed after it.
-///
-/// Those servers are what keeps a box that trusts us from losing DNS outright:
-/// if our resolver is dead, wedged, or the daemon is gone, the libc resolver
-/// moves on to a real one instead of the machine having no DNS at all.
-///
-/// On a host we share with another mesh VPN they are load-bearing rather than a
-/// safety net. Their resolver is among them (it is what their file named, so it
-/// is what we captured), and the in-daemon resolver *declines* names outside
-/// `.ray` on such a host, which means these lines are the path every other name
-/// on the box takes. All of them are written, not just the first, because the
-/// second and third are what the stub tries next.
-#[cfg(any(target_os = "linux", test))]
-pub(super) fn render_direct_resolv_conf(search: &[SearchDomain], fallbacks: &[IpAddr]) -> String {
-    let mut s = String::from(HEADER_COMMENT);
-    s.push_str(&format!("nameserver {}\n", resolver_addr()));
-    for ip in fallbacks.iter().take(MAX_NAMESERVERS - 1) {
-        s.push_str(&format!("nameserver {ip}\n"));
-    }
-    if !search.is_empty() {
-        s.push_str(&format!("search {}\n", join_domains(search)));
-    }
-    s
-}
-
-#[cfg(target_os = "linux")]
 pub(super) const BACKUP_SUFFIX: &str = ".before-rayfish";
-#[cfg(any(target_os = "linux", test))]
-pub(super) const HEADER_COMMENT: &str = "# Added by rayfish - do not edit\n";
-
-/// True iff `/etc/resolv.conf` contents are ours (carry the rayfish marker).
-#[cfg(any(target_os = "linux", test))]
-pub(super) fn resolv_conf_is_ours(contents: &str) -> bool {
-    contents.contains(HEADER_COMMENT.trim_end())
-}
-
-/// What one re-assert pass makes of the current `/etc/resolv.conf`.
-#[cfg(any(target_os = "linux", test))]
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Reassert {
-    /// The file is ours. Nothing to do.
-    Held,
-    /// Something overwrote it that will not fight back (NetworkManager,
-    /// dhclient). Put ours back.
-    Rewrite,
-    /// Another overlay took the file. Rebuild ours on top of what it wrote.
-    Merge(Ipv4Addr),
-    /// The overlay we were merged with is gone from the file. Rebuild from what
-    /// replaced it, so we stop forwarding to a resolver that left.
-    Reclaim,
-    /// Something wrote other servers into the file: the host moved to another
-    /// network. Rebuild from them.
-    Replaced,
-}
-
-/// Decide what to do about the current contents, without touching the file.
-/// Split out from [`reassert_resolv_conf`] so the decision is testable.
-///
-/// `merged_with` is the overlay resolver we are currently forwarding to, if any
-/// (see [`run_resolv_reassert`]). It is what separates the two ways a file that
-/// is no longer ours can read: another VPN arrived, or the one we merged with
-/// left.
-#[cfg(any(target_os = "linux", test))]
-pub(super) fn reassert_decision(
-    current: &str,
-    merged_with: Option<Ipv4Addr>,
-    captured: &[IpAddr],
-) -> Reassert {
-    if resolv_conf_is_ours(current) {
-        return Reassert::Held;
-    }
-    // Another overlay took the file while we held it. Writing ours straight back
-    // over theirs is the rewrite war `apply` used to refuse to start, only with
-    // the roles swapped. Merging is what makes losing that race harmless: our
-    // write keeps their resolver as the next nameserver and their search domains
-    // beside ours, so whichever of us wrote last, the file still resolves both
-    // meshes. The caller rate-limits how often we do it.
-    if let Some(ip) = foreign_mesh_resolver(current) {
-        return Reassert::Merge(ip);
-    }
-    // No overlay resolver in the file, and the last one we rendered pointed at
-    // one: that VPN went down and restored the host's own servers. A plain
-    // rewrite would put our file back naming a resolver that is gone, from a
-    // forwarder still aimed at it, and take the host's DNS with it (#111). Go
-    // back through detection so the upstreams are captured and probed afresh.
-    match merged_with {
-        Some(_) => Reassert::Reclaim,
-        None if names_other_servers(current, captured) => Reassert::Replaced,
-        None => Reassert::Rewrite,
-    }
-}
-
-#[cfg(target_os = "linux")]
 pub(super) async fn reassert_resolv_conf(
     search: &ArcSwap<Vec<SearchDomain>>,
     fallbacks: &[IpAddr],
@@ -858,7 +729,6 @@ pub(super) async fn reassert_resolv_conf(
 /// Returns why it stopped, or `None` if it was cancelled. Both exit reasons mean
 /// the same thing to the caller: rebuild the backend from the file as it stands
 /// now, because the set of resolvers to forward to has changed.
-#[cfg(target_os = "linux")]
 pub async fn run_resolv_reassert(
     search: SearchDomains,
     fallbacks: Vec<IpAddr>,
@@ -1016,13 +886,11 @@ pub async fn run_resolv_reassert(
 
 /// Where NetworkManager writes the servers of the current network, also when
 /// `dns=none` keeps it away from `/etc/resolv.conf`.
-#[cfg(target_os = "linux")]
 const NM_RUNTIME_RESOLV: &str = "/run/NetworkManager/resolv.conf";
 
 /// Whether NetworkManager, which we quieted, now has other servers than the
 /// captured ones and none of the captured ones answers. Nothing writes
 /// `/etc/resolv.conf` on such a host, so there is no file event to act on.
-#[cfg(target_os = "linux")]
 async fn network_moved(captured: &[IpAddr]) -> bool {
     if captured.is_empty() || !Path::new(NM_DROPIN).exists() {
         return false;
@@ -1037,7 +905,6 @@ async fn network_moved(captured: &[IpAddr]) -> bool {
 
 /// Make `ray down` restore the servers in `source`. A backup that is a symlink
 /// already follows the host and stays as it is.
-#[cfg(target_os = "linux")]
 pub(super) fn backup_network_servers(source: &Path, backup: &Path) -> std::io::Result<()> {
     if std::fs::symlink_metadata(backup).is_ok_and(|meta| meta.file_type().is_symlink()) {
         return Ok(());
@@ -1045,19 +912,10 @@ pub(super) fn backup_network_servers(source: &Path, backup: &Path) -> std::io::R
     backup_resolv_file(source, backup)
 }
 
-/// Whether `contents` names servers, and they are not the set we captured.
-#[cfg(any(target_os = "linux", test))]
-fn names_other_servers(contents: &str, captured: &[IpAddr]) -> bool {
-    let named: std::collections::HashSet<IpAddr> =
-        parse_resolv_nameserver_ips(contents).into_iter().collect();
-    !named.is_empty() && named != captured.iter().copied().collect()
-}
-
 /// Why the re-assert watcher stopped. Both reasons say the resolvers named in
 /// `/etc/resolv.conf` are no longer the ones we captured, which is a thing only
 /// detection can fix: it re-reads the file, probes what it finds, and applies a
 /// backend built from that.
-#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Recapture {
     /// Another VPN's resolver is in the file now. Merge ours on top of it.
@@ -1085,7 +943,6 @@ pub enum Recapture {
 /// resolves both meshes); this is what stops the race itself. One write a
 /// minute converges just as surely, and the cost of being slow here is that
 /// `.ray` resolves through the stub a minute late.
-#[cfg(target_os = "linux")]
 pub(super) const MERGE_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// How often the re-assert pass runs regardless of inotify.
@@ -1097,12 +954,10 @@ pub(super) const MERGE_COOLDOWN: Duration = Duration::from_secs(60);
 /// share the file with, so losing it means `SharedResolverGone` never fires and
 /// the daemon keeps declining off-mesh names while pointing the stub at an
 /// address that stopped answering.
-#[cfg(target_os = "linux")]
 pub(super) const REASSERT_TICK: Duration = Duration::from_secs(30);
 
 /// One re-assert pass, reporting only the outcomes the loop acts on. Errors are
 /// logged and treated as "keep watching" (the next tick retries).
-#[cfg(target_os = "linux")]
 pub(super) async fn pass(
     search: &ArcSwap<Vec<SearchDomain>>,
     fallbacks: &[IpAddr],
@@ -1133,20 +988,11 @@ pub(super) async fn pass(
 // backstop for non-NM writers (dhclient).
 // ---------------------------------------------------------------------------
 
-#[cfg(target_os = "linux")]
 pub(super) const NM_CONF_DIR: &str = "/etc/NetworkManager/conf.d";
-#[cfg(target_os = "linux")]
 pub(super) const NM_DROPIN: &str = "/etc/NetworkManager/conf.d/rayfish-dns.conf";
-
-/// The `dns=none` drop-in that tells NetworkManager to stop managing resolv.conf.
-#[cfg(any(target_os = "linux", test))]
-pub(super) fn nm_dns_none_dropin() -> String {
-    format!("{HEADER_COMMENT}[main]\ndns=none\n")
-}
 
 /// True iff NetworkManager appears installed (its conf.d dir exists). Best-effort
 /// gate so we only quiet NM on hosts that actually run it.
-#[cfg(target_os = "linux")]
 pub(super) fn nm_present() -> bool {
     Path::new(NM_CONF_DIR).is_dir()
 }
@@ -1157,7 +1003,6 @@ pub(super) fn nm_present() -> bool {
 /// this is NM's configuration, not a service we manage, and the D-Bus call works
 /// the same under every init. `nmcli` is the fallback for an NM too old to have
 /// the method (it arrived in 1.22).
-#[cfg(target_os = "linux")]
 pub(super) async fn nm_reload() {
     use tokio::process::Command;
 
@@ -1188,7 +1033,6 @@ pub(super) async fn nm_reload() {
 /// Install the `dns=none` drop-in and reload NM (no-op if NM isn't present, or
 /// the drop-in already exists). Best-effort: logs and returns on any error so a
 /// failure here never blocks bringing the VPN up.
-#[cfg(target_os = "linux")]
 pub(super) async fn nm_quiet_install() {
     if !nm_present() {
         return;
@@ -1212,7 +1056,6 @@ pub(super) async fn nm_quiet_install() {
 /// Remove our `dns=none` drop-in and reload NM so it resumes managing DNS.
 /// Only removes a file carrying our marker, so we never delete an operator's
 /// own NM config. Best-effort.
-#[cfg(target_os = "linux")]
 pub(crate) async fn nm_quiet_remove() {
     let path = Path::new(NM_DROPIN);
     match tokio::fs::read_to_string(path).await {
@@ -1229,7 +1072,6 @@ pub(crate) async fn nm_quiet_remove() {
     nm_reload().await;
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn backup_path(original: &Path) -> PathBuf {
     let mut s = original.as_os_str().to_owned();
     s.push(BACKUP_SUFFIX);
@@ -1250,7 +1092,6 @@ pub(super) fn backup_path(original: &Path) -> PathBuf {
 /// Kept from the *first* apply onwards, including across a merge: the file it
 /// captures is the host as it was before us, and a merge revert never uses it
 /// anyway (it subtracts our lines in place, see [`restore_file`]).
-#[cfg(target_os = "linux")]
 pub(super) async fn backup_file(path: &Path) -> Result<()> {
     let backup = backup_path(path);
     if exists_no_follow(&backup) {
@@ -1268,7 +1109,6 @@ pub(super) async fn backup_file(path: &Path) -> Result<()> {
     backup_resolv_file(path, &backup).with_context(|| format!("backing up {}", path.display()))
 }
 
-#[cfg(target_os = "linux")]
 pub(super) async fn restore_file(path: &Path) -> Result<()> {
     let backup = backup_path(path);
     // Another VPN's resolver is in this file, so our write was additive and our
@@ -1325,54 +1165,6 @@ pub(super) async fn restore_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Drop everything [`DirectResolvConf`] adds (our marker comment, the
-/// `nameserver` line pointing at our resolver, and our own search domains) and
-/// keep the rest, so what is left is the file without us in it.
-///
-/// This is the undo for a write that was additive: a merged file carries the
-/// other VPN's resolver behind ours and its search domains beside ours, and
-/// removing our half has to leave that half standing. It is also the
-/// backup-less revert, where the alternative is deleting the file and taking
-/// the host's DNS with it.
-#[cfg(any(target_os = "linux", test))]
-pub(super) fn strip_our_resolv_entries(contents: &str) -> String {
-    // Both families: a file written by a build that answered on the IPv4 magic
-    // address still names it, and leaving it behind would point the host at a
-    // resolver that is no longer listening.
-    let magic_v4 = crate::dns::MAGIC_DNS_V4.to_string();
-    let magic_v6 = crate::dns::MAGIC_DNS_V6.to_string();
-    let mut kept: Vec<String> = Vec::new();
-    for line in contents.lines() {
-        let t = line.trim();
-        if t == HEADER_COMMENT.trim() || t.starts_with("# Added by rayfish") {
-            continue;
-        }
-        let fields: Vec<&str> = t.split_whitespace().collect();
-        match fields.as_slice() {
-            // `nameserver <our ip>` in any spacing; other nameservers stay.
-            ["nameserver", ip] if *ip == magic_v4 || *ip == magic_v6 => continue,
-            // A merged `search` line is part theirs. Keep their domains in the
-            // order they had them; drop the line only if all of it was ours.
-            [kw @ ("search" | "domain"), rest @ ..] => {
-                let theirs: Vec<&str> = rest
-                    .iter()
-                    .copied()
-                    .filter(|d| !SearchDomain::from_host(d).is_ours())
-                    .collect();
-                if !theirs.is_empty() {
-                    kept.push(format!("{kw} {}", theirs.join(" ")));
-                }
-            }
-            _ => kept.push(line.to_string()),
-        }
-    }
-    let mut out = kept.join("\n");
-    if !out.ends_with('\n') {
-        out.push('\n');
-    }
-    out
-}
-
 /// Synchronous emergency restore of the direct-mode DNS artifacts, safe to call
 /// from the panic hook just before `abort()`, and from `ray daemon --cleanup`
 /// after the daemon has exited. Undoes exactly what [`DirectResolvConf`]
@@ -1385,7 +1177,6 @@ pub(super) fn strip_our_resolv_entries(contents: &str) -> String {
 /// blackhole all DNS until the service restarts and `restore_stale_backups()`
 /// runs. Restoring synchronously here closes that window immediately. A no-op
 /// when no backup exists (split-DNS modes never overwrite resolv.conf).
-#[cfg(target_os = "linux")]
 pub fn emergency_restore_resolv_conf() {
     let path = Path::new("/etc/resolv.conf");
     let backup = backup_path(path);
@@ -1428,7 +1219,6 @@ pub fn emergency_restore_resolv_conf() {
 /// forgets the link with the interface). Deleting a record that was never
 /// added is a no-op for both variants, so this is safe when nothing was set
 /// up. Bounded and warn-only.
-#[cfg(target_os = "linux")]
 pub fn emergency_withdraw_resolvconf() {
     use std::io::Read;
     use std::process::{Command, Stdio};
@@ -1481,7 +1271,6 @@ pub fn emergency_withdraw_resolvconf() {
 /// hook, or a synchronous one such as the startup sweep. Only the `nmcli`
 /// path, since the D-Bus client here is async, and bounded so a hung NM cannot
 /// stall the abort.
-#[cfg(target_os = "linux")]
 pub(super) fn nm_reload_blocking() {
     use std::process::{Command, Stdio};
 
@@ -1497,7 +1286,6 @@ pub(super) fn nm_reload_blocking() {
     }
 }
 
-#[cfg(target_os = "linux")]
 pub(super) struct DirectResolvConf {
     /// Swapped rather than owned so [`Self::apply`] can narrow it: quieting
     /// NetworkManager can kill a server that answered at capture time, and both
@@ -1536,88 +1324,6 @@ pub(super) struct DirectResolvConf {
     foreign_resolver: Option<Ipv4Addr>,
 }
 
-/// The CGNAT-range resolver another mesh VPN installed in `contents`, if any.
-///
-/// Taking over `/etc/resolv.conf` means owning DNS for the whole host, and this
-/// backend backs that up with an inotify watch that rewrites the file whenever
-/// something else touches it. Against a peer VPN that does exactly the same,
-/// neither can own it outright, so what this address selects is *how* we write:
-/// additively, keeping it as the next nameserver and forwarding to it, on a
-/// cooldown (see [`MERGE_COOLDOWN`]) rather than by return of write.
-///
-/// A nameserver inside `100.64.0.0/10` that is not ours is the signal: nothing
-/// in that range is a real resolver, so it can only be another overlay's magic
-/// DNS. Deliberately not a check for any particular vendor's marker line.
-///
-/// Parsing goes through [`parse_resolv_nameservers`] for the reason stated
-/// there: `resolv.conf(5)` allows any run of whitespace after the keyword, and
-/// a hand-rolled `"nameserver "` match misses the generators that emit a tab.
-/// Missing an entry costs nothing there; here it costs us the whole check.
-#[cfg(any(target_os = "linux", test))]
-pub(super) fn foreign_mesh_resolver(contents: &str) -> Option<Ipv4Addr> {
-    if resolv_conf_is_ours(contents) {
-        return None;
-    }
-    other_overlay_resolver(contents)
-}
-
-/// The first overlay-range nameserver in `contents` that is not ours, whether or
-/// not the file itself is ours.
-///
-/// [`foreign_mesh_resolver`] answers "did someone else take this file", so it
-/// stops at our own marker. This answers the question that outlives the
-/// takeover: is another VPN's resolver *in* this file, including the merged one
-/// we wrote ourselves. That is what [`restore_file`] needs, since by then the
-/// file is ours by definition and their resolver is in it because we put it
-/// there.
-#[cfg(any(target_os = "linux", test))]
-pub(super) fn other_overlay_resolver(contents: &str) -> Option<Ipv4Addr> {
-    // `parse_resolv_nameservers` already drops our own magic IP.
-    parse_resolv_nameservers(contents)
-        .into_iter()
-        .find(|ip| crate::membership::is_cgnat_range(*ip))
-}
-
-/// The first `nameserver` in `contents`, whatever its family.
-///
-/// glibc queries resolvers in the order they are listed and stops at the first
-/// one that answers, and an authoritative NXDOMAIN is an answer. On a file that
-/// something else merged (resolvconf), first place is therefore the only place
-/// from which `.ray` queries ever reach us.
-#[cfg(any(target_os = "linux", test))]
-pub(super) fn first_nameserver(contents: &str) -> Option<IpAddr> {
-    contents.lines().find_map(|l| {
-        let mut f = l.split_whitespace();
-        let value = (f.next()? == "nameserver").then(|| f.next())??;
-        value.parse().ok()
-    })
-}
-
-/// The search domains a resolv.conf names, from its `search` and `domain`
-/// lines, minus our own.
-///
-/// Split on whitespace for the same reason as [`parse_resolv_nameservers`]:
-/// `search\tlan` is as valid as `search lan`.
-#[cfg(any(target_os = "linux", test))]
-pub(super) fn parse_resolv_search(contents: &str) -> Vec<SearchDomain> {
-    contents
-        .lines()
-        .flat_map(|l| {
-            let mut f = l.split_whitespace();
-            let keyword = f.next();
-            matches!(keyword, Some("search" | "domain"))
-                .then_some(f)
-                .into_iter()
-                .flatten()
-        })
-        .map(SearchDomain::from_host)
-        // Ours are re-derived from the joined networks on every refresh;
-        // keeping the ones this file already names would outlive a leave.
-        .filter(|d| !d.is_ours())
-        .collect()
-}
-
-#[cfg(target_os = "linux")]
 impl DirectResolvConf {
     /// Read the current resolv.conf to capture upstreams + existing search
     /// domains BEFORE we overwrite it, then keep only the upstreams that answer.
@@ -1663,54 +1369,6 @@ impl DirectResolvConf {
     }
 }
 
-/// What the resolver actually reads: glibc's `MAXDNSRCH`. Entries past it are
-/// ignored in silence, which is why the merge below truncates deliberately
-/// instead of rendering a list the host will quietly cut short.
-#[cfg(any(target_os = "linux", test))]
-pub(super) const MAX_SEARCH_DOMAINS: usize = 6;
-
-/// The host's own search domains followed by ours, without duplicates, capped
-/// at what the resolver reads.
-///
-/// Host first: on a box that already searched `lan`, a bare name that resolves
-/// there keeps resolving there. Ours only add candidates, they never take one
-/// away, and the cost of losing the race is one extra NXDOMAIN.
-///
-/// The cap inverts that priority for exactly one entry. `search_domains_for`
-/// puts the catch-all `ray` last, so a host with its own domains and several
-/// networks would overflow the list and lose precisely the entry that makes any
-/// bare mesh name resolve. `ray` is kept at the cost of the last thing that
-/// fits, and what got dropped is logged rather than silently cut.
-#[cfg(any(target_os = "linux", test))]
-pub(super) fn merge_search_domains(
-    captured: &[SearchDomain],
-    rayfish: &[SearchDomain],
-) -> Vec<SearchDomain> {
-    let mut out: Vec<SearchDomain> = Vec::with_capacity(captured.len() + rayfish.len());
-    for d in captured.iter().chain(rayfish) {
-        if !out.contains(d) {
-            out.push(d.clone());
-        }
-    }
-    if out.len() <= MAX_SEARCH_DOMAINS {
-        return out;
-    }
-    let root = SearchDomain::root();
-    let mut dropped = out.split_off(MAX_SEARCH_DOMAINS);
-    if rayfish.contains(&root) && !out.contains(&root) {
-        dropped.retain(|d| *d != root);
-        dropped.push(out.pop().expect("cap is non-zero"));
-        out.push(root);
-    }
-    tracing::warn!(
-        dropped = ?dropped.iter().map(SearchDomain::as_str).collect::<Vec<_>>(),
-        kept = ?out.iter().map(SearchDomain::as_str).collect::<Vec<_>>(),
-        "more search domains than the resolver reads ({MAX_SEARCH_DOMAINS}); \
-         bare names under the dropped ones need their full `.{DNS_DOMAIN}` name"
-    );
-    out
-}
-
 /// Set once [`NmQuietOutcome::Abort`] has been reached, so the retry loop stops
 /// re-running the experiment.
 ///
@@ -1724,7 +1382,6 @@ pub(super) fn merge_search_domains(
 /// Deliberately never cleared: an operator who changes NetworkManager's DNS mode
 /// in response to the message restarts the daemon, and the ladder re-runs from the
 /// top when they do.
-#[cfg(target_os = "linux")]
 pub(super) static NM_TAKEOVER_UNSAFE: AtomicBool = AtomicBool::new(false);
 
 /// Consecutive [`NmQuietOutcome::Abort`] verdicts. Two before [`NM_TAKEOVER_UNSAFE`]
@@ -1735,60 +1392,8 @@ pub(super) static NM_TAKEOVER_UNSAFE: AtomicBool = AtomicBool::new(false);
 /// NetworkManager reload, and both halves of that pair are network measurements
 /// that can be wrong once. A permanent decision deserves better evidence than a
 /// single pair, and the only thing a second look costs is one retry cycle.
-#[cfg(target_os = "linux")]
 pub(super) static NM_ABORTS: AtomicU32 = AtomicU32::new(0);
 
-/// What quieting NetworkManager did to the upstreams we captured before it.
-#[cfg(any(target_os = "linux", test))]
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum NmQuietOutcome {
-    /// Everything we captured still answers.
-    Proceed,
-    /// Some died, or all of them did while the operator's own `dns_upstreams`
-    /// still give the forwarder somewhere to go. Not a black hole, so the
-    /// takeover stands; the dead entries are named because they stay in the
-    /// file we are about to write and cost a timeout each.
-    Degraded(Vec<IpAddr>),
-    /// Nothing we captured answers any more and the operator named nothing.
-    /// Taking the file over now would own DNS for the host with no way to
-    /// resolve anything outside `.ray`.
-    Abort,
-}
-
-/// Classify the upstream set after [`nm_quiet_install`], given what it was before.
-///
-/// Both sets are live probes taken either side of the quiet, so the difference
-/// between them is attributable to the quiet and to nothing else. `apply` refuses
-/// an empty `before` on its own, before it touches anything, which is why an
-/// empty pair reads as [`NmQuietOutcome::Proceed`] here rather than as an abort:
-/// "there was nothing to lose" is not a verdict about NetworkManager.
-///
-/// Split out from `apply` because the ordering it guards is not otherwise
-/// observable. The operator's own `dns_upstreams` waives the abort for the same
-/// reason it waives the `ensure!`: the forwarder gets somewhere to send queries
-/// either way.
-#[cfg(any(target_os = "linux", test))]
-pub(super) fn nm_quiet_outcome(
-    before: &[IpAddr],
-    after: &[IpAddr],
-    operator_upstreams: bool,
-) -> NmQuietOutcome {
-    if after.len() == before.len() {
-        return NmQuietOutcome::Proceed;
-    }
-    if after.is_empty() && !operator_upstreams {
-        return NmQuietOutcome::Abort;
-    }
-    NmQuietOutcome::Degraded(
-        before
-            .iter()
-            .filter(|ip| !after.contains(ip))
-            .copied()
-            .collect(),
-    )
-}
-
-#[cfg(target_os = "linux")]
 #[async_trait]
 impl DnsConfigurator for DirectResolvConf {
     async fn apply(&self) -> Result<()> {
@@ -2002,9 +1607,9 @@ impl DnsConfigurator for DirectResolvConf {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
-    use super::ResolvconfVariant;
+    use super::*;
 
     /// The record a crash cleanup deletes must be the one `apply` added, for
     /// whichever resolvconf is installed.
@@ -2016,5 +1621,68 @@ mod tests {
         assert_eq!(debian.record(), "tun-rayfish.inet");
         let failed = ResolvconfVariant::from_version_output(b"", b"unknown option\n");
         assert_eq!(failed.record(), "tun-rayfish.inet");
+    }
+
+    #[test]
+    fn the_backup_takes_the_new_network_s_servers() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("runtime");
+        let backup = dir.path().join("backup");
+        std::fs::write(&runtime, "nameserver 10.0.0.1\n").unwrap();
+        std::fs::write(&backup, "nameserver 192.168.1.1\n").unwrap();
+        backup_network_servers(&runtime, &backup).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&backup).unwrap(),
+            "nameserver 10.0.0.1\n"
+        );
+
+        // A symlink already follows the host.
+        std::fs::remove_file(&backup).unwrap();
+        std::os::unix::fs::symlink("elsewhere", &backup).unwrap();
+        backup_network_servers(&runtime, &backup).unwrap();
+        assert_eq!(
+            std::fs::read_link(&backup).unwrap(),
+            std::path::Path::new("elsewhere")
+        );
+    }
+
+    #[test]
+    fn foreign_resolv_conf_does_not_count_as_reaching_resolved() {
+        // Verbatim from a Vultr Ubuntu image where resolved runs but nothing
+        // asks it: registering `.ray` on the tun link there resolves nothing.
+        let c = "nameserver 108.61.10.10\nnameserver 9.9.9.9\nnameserver 2001:19f0:300:1704::6\n";
+        assert!(!resolv_conf_points_at_resolved(c));
+        assert!(!resolv_conf_owned_by_resolved(c, None));
+    }
+
+    #[test]
+    fn stub_resolv_conf_counts_as_reaching_resolved() {
+        assert!(resolv_conf_points_at_resolved(
+            "nameserver 127.0.0.53\noptions edns0\n"
+        ));
+        assert!(resolv_conf_points_at_resolved("nameserver 127.0.0.54\n"));
+    }
+
+    /// A symlink to resolved's stub file counts even when the file cannot be
+    /// read; one to its uplink file does not, since that lists the upstreams
+    /// glibc then asks directly.
+    #[test]
+    fn a_link_to_the_stub_file_counts_as_reaching_resolved() {
+        use std::path::Path;
+        let stub = Path::new("../run/systemd/resolve/stub-resolv.conf");
+        assert!(resolv_conf_owned_by_resolved("", Some(stub)));
+        assert!(resolv_conf_owned_by_resolved(
+            "",
+            Some(Path::new("/run/systemd/resolve/stub-resolv.conf"))
+        ));
+        let uplink = Path::new("/run/systemd/resolve/resolv.conf");
+        assert!(!resolv_conf_owned_by_resolved(
+            "nameserver 192.0.2.1\n",
+            Some(uplink)
+        ));
+        assert!(!resolv_conf_owned_by_resolved(
+            "",
+            Some(Path::new("/run/NetworkManager/resolv.conf"))
+        ));
     }
 }

@@ -1,4 +1,4 @@
-use super::{SearchDomain, join_domains, resolver_addr};
+use super::backend::{SearchDomain, join_domains, resolver_addr};
 
 #[cfg(target_os = "freebsd")]
 const RAYFISH_MARKER: &str = "# Managed by rayfish.\n";
@@ -47,7 +47,7 @@ mod system {
         RAYFISH_MARKER, SearchDomain, local_resolver_in_use, render_resolvconf,
         resolvconf_updates_unbound,
     };
-    use crate::dns::config::DnsConfigurator;
+    use crate::dns::config::backend::DnsConfigurator;
 
     const SERVICE: &str = "/usr/sbin/service";
     const SYSRC: &str = "/usr/sbin/sysrc";
