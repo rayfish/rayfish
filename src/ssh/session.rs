@@ -156,33 +156,12 @@ fn sig_wire_name(sig: &Sig) -> &str {
     }
 }
 
-/// Builds the `Sig` russh would decode for `name`, so named variants stay
-/// named and everything else becomes `Custom`.
-fn sig_from_wire_name(name: &str) -> Sig {
-    match name {
-        "ABRT" => Sig::ABRT,
-        "ALRM" => Sig::ALRM,
-        "FPE" => Sig::FPE,
-        "HUP" => Sig::HUP,
-        "ILL" => Sig::ILL,
-        "INT" => Sig::INT,
-        "KILL" => Sig::KILL,
-        "PIPE" => Sig::PIPE,
-        "QUIT" => Sig::QUIT,
-        "SEGV" => Sig::SEGV,
-        "TERM" => Sig::TERM,
-        "USR1" => Sig::USR1,
-        other => Sig::Custom(other.to_string()),
-    }
-}
-
 /// Maps a local unix signal to the name reported in an SSH exit-signal.
-/// A signal outside the table falls back to its number.
+/// A signal outside the table falls back to its number. russh sends only the
+/// name, so `Custom` reaches the client the same as a named variant.
 fn signal_name(signal: i32) -> Sig {
-    match SIGNALS.iter().find(|s| s.1 == signal) {
-        Some(s) => sig_from_wire_name(s.0),
-        None => Sig::Custom(signal.to_string()),
-    }
+    let name = SIGNALS.iter().find(|s| s.1 == signal).map(|s| s.0);
+    Sig::Custom(name.map_or_else(|| signal.to_string(), str::to_string))
 }
 
 /// Maps a client's SSH signal request to its local unix signal number.
@@ -400,8 +379,26 @@ mod tests {
             let sig = signal_name(number);
             assert_eq!(sig_wire_name(&sig), name, "signal {number}");
             assert_eq!(signal_number(&sig), Some(number), "signal {name}");
-            let decoded = sig_from_wire_name(name);
-            assert_eq!(signal_number(&decoded), Some(number), "signal {name}");
+        }
+    }
+
+    #[test]
+    fn named_variants_from_russh_map_to_their_signal() {
+        for (sig, number) in [
+            (Sig::ABRT, libc::SIGABRT),
+            (Sig::ALRM, libc::SIGALRM),
+            (Sig::FPE, libc::SIGFPE),
+            (Sig::HUP, libc::SIGHUP),
+            (Sig::ILL, libc::SIGILL),
+            (Sig::INT, libc::SIGINT),
+            (Sig::KILL, libc::SIGKILL),
+            (Sig::PIPE, libc::SIGPIPE),
+            (Sig::QUIT, libc::SIGQUIT),
+            (Sig::SEGV, libc::SIGSEGV),
+            (Sig::TERM, libc::SIGTERM),
+            (Sig::USR1, libc::SIGUSR1),
+        ] {
+            assert_eq!(signal_number(&sig), Some(number), "signal {sig:?}");
         }
     }
 
