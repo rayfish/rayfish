@@ -1280,10 +1280,9 @@ resolver #2
     #[test]
     fn zombie_windows_dns_reconcile_is_scoped_transactional_and_quotes_boundaries() {
         use super::{
-            WindowsDnsSnapshot, WindowsNrptRuleSnapshot, expected_suffixes_after,
-            next_managed_suffixes, ps_quote, resolver_addr, suffix_rollback_cas_matches,
-            touched_rule_displays, windows_dns_reconcile_script, windows_dns_rollback_script,
-            windows_dns_snapshot_script, windows_nrpt_domains,
+            WindowsDnsSnapshot, WindowsNrptRuleSnapshot, next_managed_suffixes, ps_quote,
+            resolver_addr, touched_rule_displays, windows_dns_reconcile_script,
+            windows_dns_rollback_script, windows_dns_snapshot_script, windows_nrpt_domains,
         };
 
         assert_eq!(ps_quote(""), "");
@@ -1373,29 +1372,6 @@ resolver #2
 
         let desired = vec!["foreign.example".to_owned(), "new.ray".to_owned()];
         assert_eq!(next_managed_suffixes(&snapshot, &desired), vec!["new.ray"]);
-        let expected = expected_suffixes_after(&snapshot, &desired);
-        assert!(suffix_rollback_cas_matches(
-            Some("txn-rollback"),
-            "txn-rollback",
-            &expected,
-            &expected
-        ));
-        let mut external_add = expected.clone();
-        external_add.push("external-desired.ray".to_owned());
-        assert!(!suffix_rollback_cas_matches(
-            Some("txn-rollback"),
-            "txn-rollback",
-            &external_add,
-            &expected
-        ));
-        let retain_prior = vec!["foreign.example".to_owned(), "old.ray".to_owned()];
-        let after_external_remove = vec!["foreign.example".to_owned()];
-        assert!(!suffix_rollback_cas_matches(
-            Some("txn-rollback"),
-            "txn-rollback",
-            &after_external_remove,
-            &retain_prior
-        ));
     }
 
     #[cfg(windows)]

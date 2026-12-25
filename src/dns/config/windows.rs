@@ -193,20 +193,6 @@ pub(super) fn expected_suffixes_after(
     expected
 }
 
-#[cfg(test)]
-pub(super) fn suffix_rollback_cas_matches(
-    current_marker: Option<&str>,
-    transaction_id: &str,
-    current_suffixes: &[String],
-    expected_suffixes: &[String],
-) -> bool {
-    current_marker == Some(transaction_id)
-        && current_suffixes.len() == expected_suffixes.len()
-        && current_suffixes
-            .iter()
-            .all(|item| expected_suffixes.contains(item))
-}
-
 pub(super) fn touched_rule_displays(
     snapshot: &WindowsDnsSnapshot,
     desired: &[String],
