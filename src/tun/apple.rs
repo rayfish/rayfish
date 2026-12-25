@@ -6,12 +6,12 @@ use std::collections::VecDeque;
 use std::ffi::{c_int, c_uint, c_void};
 use std::io;
 use std::mem::{replace, transmute};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::ptr::null_mut;
 use std::sync::OnceLock;
 
 use bytes::{Bytes, BytesMut};
-use libc::{AF_INET, AF_INET6, F_DUPFD_CLOEXEC, F_GETFL, F_SETFL, O_NONBLOCK, fcntl, iovec};
+use libc::{AF_INET, AF_INET6, F_GETFL, F_SETFL, O_NONBLOCK, fcntl, iovec};
 use tokio::io::unix::AsyncFd;
 
 use super::TUN_MTU;
@@ -52,12 +52,12 @@ impl MsgHdrX {
 type RecvMsgX = unsafe extern "C" fn(RawFd, *mut MsgHdrX, c_uint, c_int) -> isize;
 type SendMsgX = unsafe extern "C" fn(RawFd, *const MsgHdrX, c_uint, c_int) -> isize;
 
-struct BatchSyscalls {
+pub(super) struct BatchSyscalls {
     recvmsg_x: RecvMsgX,
     sendmsg_x: SendMsgX,
 }
 
-fn batch_syscalls() -> Option<&'static BatchSyscalls> {
+pub(super) fn batch_syscalls() -> Option<&'static BatchSyscalls> {
     static SYSCALLS: OnceLock<Option<BatchSyscalls>> = OnceLock::new();
     SYSCALLS
         .get_or_init(|| {
@@ -80,16 +80,6 @@ fn batch_syscalls() -> Option<&'static BatchSyscalls> {
         .as_ref()
 }
 
-fn duplicate(fd: RawFd) -> io::Result<OwnedFd> {
-    // SAFETY: fcntl does not take ownership of fd and returns a new descriptor.
-    let duplicate = unsafe { fcntl(fd, F_DUPFD_CLOEXEC, 0) };
-    if duplicate < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: F_DUPFD_CLOEXEC returned a new owned descriptor.
-    Ok(unsafe { OwnedFd::from_raw_fd(duplicate) })
-}
-
 fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     // SAFETY: F_GETFL and F_SETFL only read and update the descriptor's status flags.
     let flags = unsafe { fcntl(fd, F_GETFL) };
@@ -106,16 +96,11 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn is_available() -> bool {
-    batch_syscalls().is_some()
-}
-
-pub(super) fn split(fd: OwnedFd) -> io::Result<(Reader, Writer)> {
-    let syscalls = batch_syscalls().expect("availability checked before splitting utun");
+pub(super) fn split(fd: OwnedFd, syscalls: &'static BatchSyscalls) -> io::Result<(Reader, Writer)> {
     // AsyncFd relies on EWOULDBLOCK. The duplicate shares this open file
     // description, so one call covers both halves.
     set_nonblocking(fd.as_raw_fd())?;
-    let writer = duplicate(fd.as_raw_fd())?;
+    let writer = fd.try_clone()?;
     Ok((Reader::new(fd, syscalls)?, Writer::new(writer, syscalls)?))
 }
 

@@ -33,7 +33,7 @@ use std::net::IpAddr;
 #[cfg(not(target_os = "android"))]
 use std::net::Ipv6Addr;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::{BorrowedFd, IntoRawFd, OwnedFd, RawFd};
 #[cfg(target_os = "windows")]
 use std::path::PathBuf;
 // Windows uses bounded subprocesses for interface administration and native
@@ -59,7 +59,7 @@ use futures::SinkExt;
 #[cfg(not(target_os = "android"))]
 use futures::StreamExt;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-use libc::{AF_SYSTEM, F_DUPFD_CLOEXEC, c_char, fcntl, getpeername, ioctl, sockaddr, socklen_t};
+use libc::{AF_SYSTEM, c_char, getpeername, ioctl, sockaddr, socklen_t};
 #[cfg(not(target_os = "android"))]
 use tun_rs::AsyncDevice;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -339,8 +339,9 @@ fn framed_reader(dev: Arc<AsyncDevice>) -> DeviceFramedRead<BytesCodec, Arc<Asyn
 pub fn open_packet_tunnel() -> Result<(TunReader, TunWriter)> {
     let fd = packet_tunnel_fd()?;
     #[cfg(target_os = "macos")]
-    if apple::is_available() {
-        let (reader, writer) = apple::split(fd).context("enable batched packet tunnel I/O")?;
+    if let Some(syscalls) = apple::batch_syscalls() {
+        let (reader, writer) =
+            apple::split(fd, syscalls).context("enable batched packet tunnel I/O")?;
         return Ok((
             TunReader {
                 inner: MacTunReader::Batched(reader),
@@ -436,13 +437,10 @@ fn packet_tunnel_fd() -> Result<OwnedFd> {
             continue;
         }
 
-        // SAFETY: `fd` was accepted by `getpeername`; fcntl returns a new owned fd.
-        let duplicate = unsafe { fcntl(fd, F_DUPFD_CLOEXEC, 0) };
-        if duplicate < 0 {
-            return Err(IoError::last_os_error()).context("duplicate packet tunnel utun fd");
-        }
-        // SAFETY: `duplicate` is a fresh descriptor returned by fcntl.
-        return Ok(unsafe { OwnedFd::from_raw_fd(duplicate) });
+        // SAFETY: `fd` was accepted by `getpeername`, so it is open here.
+        return unsafe { BorrowedFd::borrow_raw(fd) }
+            .try_clone_to_owned()
+            .context("duplicate packet tunnel utun fd");
     }
 
     Err(anyhow!("packet tunnel utun fd was not found"))
