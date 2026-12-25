@@ -2,7 +2,6 @@ use std::future::Future;
 use std::io::Error as IoError;
 use std::io::ErrorKind;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -11,6 +10,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::runtime::{Builder, Runtime};
 use tokio::time::{Instant, sleep, timeout};
 use tokio_util::codec::Framed;
+use tokio_util::sync::CancellationToken;
 
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 // DNS cleanup during disconnect can outlast one Windows subprocess deadline.
@@ -33,12 +33,16 @@ impl Client {
         })
     }
 
-    pub(super) fn read(&self, request: IpcMessage, cancelled: &AtomicBool) -> Result<IpcMessage> {
+    pub(super) fn read(
+        &self,
+        request: IpcMessage,
+        cancelled: &CancellationToken,
+    ) -> Result<IpcMessage> {
         self.request(request, cancelled, READ_TIMEOUT)
     }
 
-    pub(super) fn run(&self, request: IpcMessage, cancelled: &AtomicBool) -> Result<String> {
-        if cancelled.load(Ordering::Acquire) {
+    pub(super) fn run(&self, request: IpcMessage, cancelled: &CancellationToken) -> Result<String> {
+        if cancelled.is_cancelled() {
             bail!("The operation was cancelled.");
         }
         #[cfg(windows)]
@@ -59,7 +63,7 @@ impl Client {
     fn request(
         &self,
         request: IpcMessage,
-        cancelled: &AtomicBool,
+        cancelled: &CancellationToken,
         duration: Duration,
     ) -> Result<IpcMessage> {
         self.runtime.block_on(async {
@@ -127,22 +131,13 @@ fn missing_service(error: &anyhow::Error) -> bool {
 
 async fn checked_request(
     request: impl Future<Output = Result<IpcMessage>>,
-    cancelled: &AtomicBool,
+    cancelled: &CancellationToken,
     duration: Duration,
 ) -> Result<IpcMessage> {
-    if cancelled.load(Ordering::Acquire) {
-        bail!("The operation was cancelled.");
-    }
     tokio::select! {
         biased;
-        _ = cancellation(cancelled) => bail!("The operation was cancelled."),
+        _ = cancelled.cancelled() => bail!("The operation was cancelled."),
         response = timeout(duration, request) => response.context("The Rayfish service did not respond in time.")?,
-    }
-}
-
-async fn cancellation(cancelled: &AtomicBool) {
-    while !cancelled.load(Ordering::Acquire) {
-        sleep(Duration::from_millis(25)).await;
     }
 }
 
@@ -223,7 +218,7 @@ fn render(response: IpcMessage) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use std::future::pending;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use ray_proto::ipc::{InactiveNetwork, NodeStatus, SshAllowView};
     use tokio::io::duplex;
@@ -272,7 +267,7 @@ mod tests {
     #[ignore = "Requires installed test MSI service"]
     fn installed_service_smoke() {
         let client = Client::new().unwrap();
-        let cancelled = AtomicBool::new(false);
+        let cancelled = CancellationToken::new();
         assert!(
             crate::service::is_stopped().unwrap(),
             "The installer smoke test starts with a stopped service."
@@ -496,7 +491,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn disconnect_waits_for_windows_cleanup_but_remains_bounded() {
-        let cancelled = AtomicBool::new(false);
+        let cancelled = CancellationToken::new();
         let cleanup = async {
             sleep(Duration::from_secs(18)).await;
             Ok::<_, anyhow::Error>(IpcMessage::Ok {
@@ -563,14 +558,14 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn cancellation_drops_an_inflight_ipc_request() {
         let (client, server) = duplex(4096);
-        let cancelled = AtomicBool::new(false);
+        let cancelled = CancellationToken::new();
         let daemon = async {
             let mut connection = ipc::framed(server);
             assert!(matches!(
                 ipc::recv(&mut connection).await.unwrap(),
                 IpcMessage::Status
             ));
-            cancelled.store(true, Ordering::Release);
+            cancelled.cancel();
             assert!(ipc::recv(&mut connection).await.is_err());
         };
         let request = async {

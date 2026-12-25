@@ -2,7 +2,6 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -10,6 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use ray_proto::NetworkKey;
 use ray_proto::ipc::{IpcMessage, PendingRequestInfo};
+use tokio_util::sync::CancellationToken;
 
 use crate::model::{
     Firewall, PendingItem, PendingKind, Snapshot, SshState, auto_accept_firewall_from_response,
@@ -49,13 +49,13 @@ pub(crate) struct Update {
 struct Job {
     id: WorkId,
     work: Work,
-    cancelled: Arc<AtomicBool>,
+    cancelled: CancellationToken,
 }
 
 #[derive(Default)]
 struct Queue {
     pending: Option<Job>,
-    running: Option<Arc<AtomicBool>>,
+    running: Option<CancellationToken>,
     closing: bool,
 }
 
@@ -116,7 +116,7 @@ impl Worker {
     }
 
     fn start_with(
-        execute: impl Fn(WorkId, Work, &AtomicBool) -> Update + Send + 'static,
+        execute: impl Fn(WorkId, Work, &CancellationToken) -> Update + Send + 'static,
         notify: impl Fn() + Send + 'static,
     ) -> Result<Self> {
         let shared = Arc::new(Shared::default());
@@ -153,7 +153,7 @@ impl Worker {
                     if queue.closing {
                         return Ok(());
                     }
-                    if !job.cancelled.load(Ordering::Acquire) {
+                    if !job.cancelled.is_cancelled() {
                         // A single result slot keeps delivery bounded. A newer completion
                         // supersedes a result the UI has not consumed yet.
                         *owner
@@ -203,10 +203,10 @@ impl Worker {
         }
         if interrupt {
             if let Some(running) = &queue.running {
-                running.store(true, Ordering::Release);
+                running.cancel();
             }
             if let Some(pending) = queue.pending.take() {
-                pending.cancelled.store(true, Ordering::Release);
+                pending.cancelled.cancel();
             }
         } else if queue.pending.is_some() {
             bail!("The command queue is full.");
@@ -214,7 +214,7 @@ impl Worker {
         queue.pending = Some(Job {
             id,
             work,
-            cancelled: Arc::new(AtomicBool::new(false)),
+            cancelled: CancellationToken::new(),
         });
         self.next_id = id.0;
         self.shared.ready.notify_one();
@@ -244,7 +244,7 @@ impl Drop for Worker {
             .unwrap_or_else(|error| error.into_inner());
         queue.closing = true;
         if let Some(running) = &queue.running {
-            running.store(true, Ordering::Release);
+            running.cancel();
         }
         queue.pending = None;
         self.shared.ready.notify_one();
@@ -260,8 +260,12 @@ impl Drop for Worker {
     }
 }
 
-fn snapshot(client: &Client, cancelled: &AtomicBool, start_service: bool) -> Result<Snapshot> {
-    if cancelled.load(Ordering::Acquire) {
+fn snapshot(
+    client: &Client,
+    cancelled: &CancellationToken,
+    start_service: bool,
+) -> Result<Snapshot> {
+    if cancelled.is_cancelled() {
         bail!("The operation was cancelled.");
     }
     #[cfg(windows)]
@@ -436,11 +440,11 @@ fn pending_requests(response: IpcMessage) -> Result<Vec<PendingRequestInfo>> {
     }
 }
 
-fn run_ray(ray: &Path, args: &[String], cancelled: &AtomicBool) -> Result<String> {
+fn run_ray(ray: &Path, args: &[String], cancelled: &CancellationToken) -> Result<String> {
     process(ray, args, cancelled)?.into_result()
 }
 
-fn set_startup(app: &Path, enabled: bool, cancelled: &AtomicBool) -> Result<String> {
+fn set_startup(app: &Path, enabled: bool, cancelled: &CancellationToken) -> Result<String> {
     let args = if enabled {
         words(&[
             "/Create",
@@ -501,17 +505,21 @@ impl Drop for RunningChild {
     }
 }
 
-fn process(program: &Path, args: &[String], cancelled: &AtomicBool) -> Result<ProcessOutput> {
+fn process(
+    program: &Path,
+    args: &[String],
+    cancelled: &CancellationToken,
+) -> Result<ProcessOutput> {
     process_with_timeout(program, args, cancelled, Duration::from_secs(60))
 }
 
 fn process_with_timeout(
     program: &Path,
     args: &[String],
-    cancelled: &AtomicBool,
+    cancelled: &CancellationToken,
     timeout: Duration,
 ) -> Result<ProcessOutput> {
-    if cancelled.load(Ordering::Acquire) || timeout.is_zero() {
+    if cancelled.is_cancelled() || timeout.is_zero() {
         bail!("The command was cancelled.");
     }
     // Files avoid blocking the child on a full stdout/stderr pipe.
@@ -538,7 +546,7 @@ fn process_with_timeout(
         if let Some(status) = child.0.try_wait().context("waiting for the command")? {
             break status;
         }
-        if cancelled.load(Ordering::Acquire) {
+        if cancelled.is_cancelled() {
             bail!("The command was cancelled.");
         }
         if Instant::now() >= deadline {
@@ -602,7 +610,7 @@ mod tests {
         let output = process(
             Path::new("/bin/sh"),
             &words(&["-c", "head -c 262144 /dev/zero; printf error >&2"]),
-            &AtomicBool::new(false),
+            &CancellationToken::new(),
         )
         .unwrap();
         assert!(output.success);
@@ -612,15 +620,13 @@ mod tests {
 
     #[test]
     fn cancellation_does_not_start_a_process() {
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
         assert!(
-            process(
-                Path::new("nonexistent-command"),
-                &[],
-                &AtomicBool::new(true)
-            )
-            .unwrap_err()
-            .to_string()
-            .contains("cancelled")
+            process(Path::new("nonexistent-command"), &[], &cancelled)
+                .unwrap_err()
+                .to_string()
+                .contains("cancelled")
         );
     }
 
@@ -658,7 +664,7 @@ mod tests {
                 move |id, work, cancelled| match work {
                     Work::Request(_) => {
                         started.send(()).unwrap();
-                        while !cancelled.load(Ordering::Acquire) {
+                        while !cancelled.is_cancelled() {
                             thread::park();
                         }
                         Update {
@@ -705,7 +711,7 @@ mod tests {
         let worker = Worker::start_with(
             move |id, _, cancelled| {
                 started.send(()).unwrap();
-                while !cancelled.load(Ordering::Acquire) {
+                while !cancelled.is_cancelled() {
                     thread::park();
                 }
                 Update {
@@ -734,7 +740,7 @@ mod tests {
                 "/C",
                 "echo example output & echo example error 1>&2 & exit /b 7",
             ]),
-            &AtomicBool::new(false),
+            &CancellationToken::new(),
         )
         .unwrap();
         assert!(!output.success);
