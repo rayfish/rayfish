@@ -1130,27 +1130,54 @@ pub fn cleanup_after_exit() -> Result<CleanupOutcome> {
 /// unprivileged `ray` CLI (and the configured operator) out of a socket that
 /// is meant to be reachable. The mode is set explicitly, as the socket's 0666
 /// already is; only the system daemon's own runtime directory is touched.
+///
+/// 0755 is the intended mode for that directory on every start, not just the
+/// first one: a directory an earlier start (or an administrator) left at
+/// another mode is opened too. Reachability is not an access-control layer;
+/// the daemon restricts access with the operator grant.
 #[cfg(unix)]
 fn prepare_ipc_directory(socket: &Path) -> Result<()> {
+    prepare_ipc_directory_in(socket, system_ipc_dir())
+}
+
+/// The system daemon's runtime directory, the only directory
+/// [`prepare_ipc_directory`] opens. `None` where the socket lives directly in
+/// `/var/run` (macOS) and its parent is never ours to change.
+#[cfg(unix)]
+fn system_ipc_dir() -> Option<&'static Path> {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    {
+        Some(Path::new("/var/run/rayfish"))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    {
+        None
+    }
+}
+
+/// [`prepare_ipc_directory`] with the system directory as an argument, so
+/// tests exercise the comparison that decides whether to open the directory.
+#[cfg(unix)]
+fn prepare_ipc_directory_in(socket: &Path, system_dir: Option<&Path>) -> Result<()> {
     let Some(parent) = socket.parent() else {
         return Ok(());
     };
     std::fs::create_dir_all(parent)?;
-    #[cfg(target_os = "linux")]
-    {
-        // Rootless instances stay private (0700), and /var/run itself (the
-        // macOS parent) is never ours to change.
-        let default = ipc::socket_path();
-        if !crate::instance::is_rootless() && default.parent() == Some(parent) {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    if let Some(system_dir) = system_dir {
+        // Rootless instances stay private (0700).
+        if !crate::instance::is_rootless() && parent == system_dir {
             open_ipc_dir_to_local_users(parent);
         }
     }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    let _ = system_dir;
     Ok(())
 }
 
 /// Set the system daemon's IPC directory to 0755: the mode it gets from a
 /// default umask, and the mode its 0666 socket needs to be reachable.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn open_ipc_dir_to_local_users(parent: &Path) {
     use std::os::unix::fs::PermissionsExt;
     if let Err(error) = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755)) {
@@ -1158,39 +1185,44 @@ fn open_ipc_dir_to_local_users(parent: &Path) {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "freebsd")))]
 mod ipc_dir_tests {
     use super::*;
+
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn hardened_dir(path: &Path) {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    }
 
     /// A unit hardened with `UMask=0077` leaves the runtime directory 0700 on
     /// the first start; the next start must open it so unprivileged `ray`
     /// clients can reach the 0666 socket inside.
     #[test]
     fn ipc_socket_directory_is_traversable_after_a_hardened_umask() {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().join("rayfish");
-        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-        open_ipc_dir_to_local_users(&dir);
-        assert_eq!(
-            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
-            0o755
-        );
+        let system_dir = temp.path().join("rayfish");
+        hardened_dir(&system_dir);
+        prepare_ipc_directory_in(&system_dir.join("rayfish.sock"), Some(&system_dir)).unwrap();
+        assert_eq!(mode(&system_dir), 0o755);
     }
 
     /// Only the system daemon's own runtime directory is opened; any other
     /// parent (tests, a custom socket path, `/var/run` itself) keeps its mode.
     #[test]
     fn other_ipc_directories_keep_their_mode() {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         let temp = tempfile::tempdir().unwrap();
+        let system_dir = temp.path().join("rayfish");
         let dir = temp.path().join("private");
-        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-        prepare_ipc_directory(&dir.join("rayfish.sock")).unwrap();
-        assert_eq!(
-            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
+        hardened_dir(&system_dir);
+        hardened_dir(&dir);
+        prepare_ipc_directory_in(&dir.join("rayfish.sock"), Some(&system_dir)).unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&system_dir), 0o700);
     }
 }
 
