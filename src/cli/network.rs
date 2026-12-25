@@ -95,27 +95,17 @@ pub(crate) async fn ipc_join(
     group: Option<String>,
 ) -> Result<()> {
     let transport = tor.then_some(config::TransportMode::Tor);
-    // `ray join <arg>` accepts either a bare room id (the network public key) or
-    // a self-contained invite code. An invite decodes to the network key plus the
-    // coordinator to dial and a one-time secret to present.
-    let (network_key, invite, coordinator) = match invite::decode_invite_code(network_key) {
-        Ok(decoded) => (
-            decoded.network_key.to_string(),
-            Some(decoded.secret),
-            Some(decoded.coordinator),
-        ),
-        Err(_) => (network_key.to_string(), None, None),
-    };
+    let target = invite::DecodedInvite::join_target(network_key);
     // Joining dials the coordinator and runs the handshake daemon-side, so this
     // can take a few seconds, show a spinner while we wait.
     let spinner = progress::spinner("joining…");
     let resp = ipc_request(ipc::IpcMessage::Join {
-        network_key,
+        network_key: target.network_key,
         name: name.map(|s| s.to_string()),
         hostname,
         transport,
-        invite,
-        coordinator,
+        invite: target.invite,
+        coordinator: target.coordinator,
         auto_accept_firewall,
         auto_accept_files,
     })

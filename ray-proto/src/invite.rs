@@ -65,6 +65,33 @@ impl Debug for DecodedInvite {
     }
 }
 
+/// What to join: the network, and with an invite also the coordinator to dial
+/// and the one-time secret to present.
+pub struct JoinTarget {
+    pub network_key: String,
+    pub invite: Option<Vec<u8>>,
+    pub coordinator: Option<EndpointId>,
+}
+
+impl DecodedInvite {
+    /// Read `code` as an invite code, or else as a bare room id (the network
+    /// public key), passed on unchanged for the daemon to check.
+    pub fn join_target(code: &str) -> JoinTarget {
+        match decode_invite_code(code) {
+            Ok(decoded) => JoinTarget {
+                network_key: decoded.network_key.to_string(),
+                invite: Some(decoded.secret),
+                coordinator: Some(decoded.coordinator),
+            },
+            Err(_) => JoinTarget {
+                network_key: code.to_string(),
+                invite: None,
+                coordinator: None,
+            },
+        }
+    }
+}
+
 /// Decode an invite code into `(network_pubkey, coordinator, secret)`.
 ///
 /// Accepts both the checksummed form and the older unchecksummed one, so codes
@@ -137,6 +164,23 @@ mod tests {
         let legacy = decode_invite_code(&bs58::encode(&bytes).into_string()).unwrap();
         assert_eq!(legacy.secret, decoded.secret);
         assert_eq!(legacy.coordinator, decoded.coordinator);
+    }
+
+    #[test]
+    fn a_join_target_is_an_invite_or_an_unchanged_room_id() {
+        let network = SecretKey::from_bytes(&[1; 32]).public();
+        let coordinator = SecretKey::from_bytes(&[2; 32]).public();
+        let secret = [3; SECRET_LEN];
+        let code = encode_invite_code(&network, &coordinator, &secret);
+        let target = DecodedInvite::join_target(&code);
+        assert_eq!(target.network_key, network.to_string());
+        assert_eq!(target.invite.as_deref(), Some(&secret[..]));
+        assert_eq!(target.coordinator, Some(coordinator));
+
+        let target = DecodedInvite::join_target(" room id ");
+        assert_eq!(target.network_key, " room id ");
+        assert_eq!(target.invite, None);
+        assert_eq!(target.coordinator, None);
     }
 
     #[test]

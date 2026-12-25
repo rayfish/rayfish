@@ -85,7 +85,7 @@ use rayfish::deeplink::{self, RayfishLink};
 use rayfish::firewall::{Action, Direction, Protocol};
 use rayfish::hostname;
 use rayfish::identity;
-use rayfish::invite;
+use rayfish::invite::DecodedInvite;
 use rayfish::ipc;
 use rayfish::keybackup;
 use rayfish::membership::{self, GroupMode};
@@ -881,24 +881,13 @@ impl Node {
     pub fn join(&self, code: String) -> Result<NetworkInfo, RayError> {
         let state = self.state()?;
 
-        // `code` is either a self-contained invite (network key + coordinator +
-        // secret) or a bare room id (the network pubkey). Mirrors the CLI's
-        // `ipc_join` fallback: on decode failure, treat the input as a room id.
-        let (network_key, invite, coordinator) = match invite::decode_invite_code(&code) {
-            Ok(decoded) => (
-                decoded.network_key.to_string(),
-                Some(decoded.secret),
-                Some(decoded.coordinator),
-            ),
-            Err(_) => (code.clone(), None, None),
-        };
-
+        let target = DecodedInvite::join_target(&code);
         let result = self.runtime.block_on(state.join_network(
-            &network_key,
+            &target.network_key,
             None,
             None,
-            invite,
-            coordinator,
+            target.invite,
+            target.coordinator,
             false, // auto_accept_firewall
             true,  // auto_accept_files (own-device offers, identity-checked)
         ));
@@ -913,7 +902,7 @@ impl Node {
             // Closed network without a valid invite: queued for coordinator approval
             // and retried in the background. Report it as pending so the UI can say so.
             JoinOutcome::Queued(_) => Ok(NetworkInfo {
-                name: network_key,
+                name: target.network_key,
                 node_id: Self::node_id(&state),
                 ipv6: String::new(),
                 pending: true,

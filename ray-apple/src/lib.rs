@@ -21,7 +21,7 @@ use rayfish::daemon::{
     DaemonState, Done, FileQueues, FirewallView, OpError, OpResult, build_headless,
 };
 use rayfish::firewall::{Action, Direction, Protocol};
-use rayfish::invite;
+use rayfish::invite::DecodedInvite;
 use rayfish::ipc::{
     self, ConnectionIssue, InvitationInfo, InvitationStatus, IpcMessage, TransferFileState,
 };
@@ -971,20 +971,13 @@ impl Node {
 
     pub fn join_network(&self, code: String, hostname: Option<String>) -> Result<(), AppleError> {
         let state = self.state()?;
-        let (network_key, invite, coordinator) = match invite::decode_invite_code(&code) {
-            Ok(decoded) => (
-                decoded.network_key.to_string(),
-                Some(decoded.secret),
-                Some(decoded.coordinator),
-            ),
-            Err(_) => (code, None, None),
-        };
+        let target = DecodedInvite::join_target(&code);
         self.runtime.block_on(state.join_network(
-            &network_key,
+            &target.network_key,
             None,
             hostname,
-            invite,
-            coordinator,
+            target.invite,
+            target.coordinator,
             false,
             true,
         ))?;
