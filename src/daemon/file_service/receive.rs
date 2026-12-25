@@ -851,7 +851,7 @@ mod tests {
     use iroh_blobs::provider::events::{EventMask, EventSender, ProviderMessage, ThrottleMode};
 
     #[cfg(not(windows))]
-    use crate::daemon::file_service::tests::{file_endpoint, file_service};
+    use crate::daemon::file_service::tests::{file_endpoint, file_service, path_arg};
 
     #[cfg(not(windows))]
     /// Chunks the first sender lets through before it holds the transfer.
@@ -991,6 +991,36 @@ mod tests {
         }
     }
 
+    /// What a receive over the network needs: a scratch directory, the file's
+    /// bytes, address lookup, the sender's key, and the receiver.
+    #[cfg(not(windows))]
+    async fn fixture(
+        resume: ResumePolicy,
+    ) -> (
+        tempfile::TempDir,
+        Vec<u8>,
+        MemoryLookup,
+        SecretKey,
+        Arc<FileService>,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        config::set_thread_config_dir(tmp.path().join("config"));
+        let lookup = MemoryLookup::new();
+        let receiver = receiver_at(&lookup, &tmp.path().join("r"), resume).await;
+        (tmp, payload(), lookup, SecretKey::generate(), receiver)
+    }
+
+    #[cfg(not(windows))]
+    async fn receiver_at(
+        lookup: &MemoryLookup,
+        dir: &Path,
+        resume: ResumePolicy,
+    ) -> Arc<FileService> {
+        let mut receiver = file_service(file_endpoint(lookup.clone()).await, dir).await;
+        Arc::get_mut(&mut receiver).unwrap().resume = resume;
+        receiver
+    }
+
     #[cfg(not(windows))]
     /// Queue an offer of `data` from `from` as pending file 1.
     fn offer(service: &FileService, from: EndpointId, data: &[u8]) {
@@ -1054,11 +1084,7 @@ mod tests {
     #[cfg(not(windows))]
     #[tokio::test]
     async fn an_interrupted_receive_resumes_without_a_second_accept() {
-        let tmp = tempfile::tempdir().unwrap();
-        config::set_thread_config_dir(tmp.path().join("config"));
-        let data = payload();
-        let lookup = MemoryLookup::new();
-        let key = SecretKey::generate();
+        let (tmp, data, lookup, key, receiver) = fixture(quick_retries()).await;
         let (stalled_tx, stalled_rx) = oneshot::channel();
         let first = sender(
             &key,
@@ -1068,15 +1094,12 @@ mod tests {
             Some((CHUNKS_BEFORE_STALL, stalled_tx)),
         )
         .await;
-        let mut receiver =
-            file_service(file_endpoint(lookup.clone()).await, &tmp.path().join("r")).await;
-        Arc::get_mut(&mut receiver).unwrap().resume = quick_retries();
         offer(&receiver, key.public(), &data);
         let mut changes = receiver.transfers.subscribe();
         let downloads = tmp.path().join("downloads");
         let accept = tokio::spawn({
             let receiver = Arc::clone(&receiver);
-            let output = Some(downloads.to_string_lossy().into_owned());
+            let output = path_arg(&downloads);
             async move { receiver.accept_file(1, output, None).await }
         });
 
@@ -1121,11 +1144,7 @@ mod tests {
     #[cfg(not(windows))]
     #[tokio::test]
     async fn an_accepted_receive_resumes_after_a_restart() {
-        let tmp = tempfile::tempdir().unwrap();
-        config::set_thread_config_dir(tmp.path().join("config"));
-        let data = payload();
-        let lookup = MemoryLookup::new();
-        let key = SecretKey::generate();
+        let (tmp, data, lookup, key, receiver) = fixture(quick_retries()).await;
         let (stalled_tx, stalled_rx) = oneshot::channel();
         let first = sender(
             &key,
@@ -1135,13 +1154,10 @@ mod tests {
             Some((CHUNKS_BEFORE_STALL, stalled_tx)),
         )
         .await;
-        let mut receiver =
-            file_service(file_endpoint(lookup.clone()).await, &tmp.path().join("r")).await;
-        Arc::get_mut(&mut receiver).unwrap().resume = quick_retries();
         offer(&receiver, key.public(), &data);
         let mut changes = receiver.transfers.subscribe();
         let downloads = tmp.path().join("downloads");
-        let output = Some(downloads.to_string_lossy().into_owned());
+        let output = path_arg(&downloads);
         let recipient = Recipient {
             owner: None,
             caller_chose_dir: true,
@@ -1180,9 +1196,7 @@ mod tests {
             None,
         )
         .await;
-        let mut restarted =
-            file_service(file_endpoint(lookup.clone()).await, &tmp.path().join("r2")).await;
-        Arc::get_mut(&mut restarted).unwrap().resume = quick_retries();
+        let restarted = receiver_at(&lookup, &tmp.path().join("r2"), quick_retries()).await;
         let mut changes = restarted.transfers.subscribe();
         restarted.resume_accepted_receives();
         assert!(restarted.pending_files.lock().unwrap().is_empty());
@@ -1226,7 +1240,7 @@ mod tests {
         let offer_id = {
             let mut pending = receiver.pending_files.lock().unwrap();
             pending[0].accepted = Some(AcceptedReceive {
-                output: Some(downloads.to_string_lossy().into_owned()),
+                output: path_arg(&downloads),
                 recipient: Recipient {
                     owner: None,
                     caller_chose_dir: true,
@@ -1264,11 +1278,7 @@ mod tests {
     #[cfg(not(windows))]
     #[tokio::test]
     async fn starting_an_accept_returns_before_the_download_ends() {
-        let tmp = tempfile::tempdir().unwrap();
-        config::set_thread_config_dir(tmp.path().join("config"));
-        let data = payload();
-        let lookup = MemoryLookup::new();
-        let key = SecretKey::generate();
+        let (tmp, data, lookup, key, receiver) = fixture(quick_retries()).await;
         let (stalled_tx, stalled_rx) = oneshot::channel();
         // Holds every chunk, so the download cannot finish while we look.
         let _sender = sender(
@@ -1279,11 +1289,8 @@ mod tests {
             Some((0, stalled_tx)),
         )
         .await;
-        let mut receiver =
-            file_service(file_endpoint(lookup.clone()).await, &tmp.path().join("r")).await;
-        Arc::get_mut(&mut receiver).unwrap().resume = quick_retries();
         offer(&receiver, key.public(), &data);
-        let output = Some(tmp.path().join("downloads").to_string_lossy().into_owned());
+        let output = path_arg(&tmp.path().join("downloads"));
 
         let started = receiver
             .start_accepting_file(1, output, None)
@@ -1307,17 +1314,10 @@ mod tests {
     #[cfg(not(windows))]
     #[tokio::test]
     async fn a_sender_without_the_blob_ends_the_receive() {
-        let tmp = tempfile::tempdir().unwrap();
-        config::set_thread_config_dir(tmp.path().join("config"));
-        let data = payload();
-        let lookup = MemoryLookup::new();
-        let key = SecretKey::generate();
+        let (tmp, data, lookup, key, receiver) = fixture(quick_retries()).await;
         let _sender = sender(&key, &lookup, &tmp.path().join("sender"), None, None).await;
-        let mut receiver =
-            file_service(file_endpoint(lookup.clone()).await, &tmp.path().join("r")).await;
-        Arc::get_mut(&mut receiver).unwrap().resume = quick_retries();
         offer(&receiver, key.public(), &data);
-        let output = Some(tmp.path().join("downloads").to_string_lossy().into_owned());
+        let output = path_arg(&tmp.path().join("downloads"));
 
         let error = receiver.accept_file(1, output, None).await.unwrap_err();
         assert!(error.message().contains(SENDER_GONE), "{error}");
@@ -1337,18 +1337,11 @@ mod tests {
     #[cfg(not(windows))]
     #[tokio::test]
     async fn a_blob_larger_than_offered_ends_the_receive() {
-        let tmp = tempfile::tempdir().unwrap();
-        config::set_thread_config_dir(tmp.path().join("config"));
-        let data = payload();
-        let lookup = MemoryLookup::new();
-        let key = SecretKey::generate();
+        let (tmp, data, lookup, key, receiver) = fixture(quick_retries()).await;
         let _sender = sender(&key, &lookup, &tmp.path().join("sender"), Some(&data), None).await;
-        let mut receiver =
-            file_service(file_endpoint(lookup.clone()).await, &tmp.path().join("r")).await;
-        Arc::get_mut(&mut receiver).unwrap().resume = quick_retries();
         offer_sized(&receiver, key.public(), &data, 1024);
         let downloads = tmp.path().join("downloads");
-        let output = Some(downloads.to_string_lossy().into_owned());
+        let output = path_arg(&downloads);
 
         let error = receiver.accept_file(1, output, None).await.unwrap_err();
         let expected = format!("is {} bytes, not the 1024 it offered", data.len());
@@ -1372,11 +1365,11 @@ mod tests {
     #[cfg(not(windows))]
     #[tokio::test]
     async fn a_stalled_receive_is_retried_until_canceled() {
-        let tmp = tempfile::tempdir().unwrap();
-        config::set_thread_config_dir(tmp.path().join("config"));
-        let data = payload();
-        let lookup = MemoryLookup::new();
-        let key = SecretKey::generate();
+        let (tmp, data, lookup, key, receiver) = fixture(ResumePolicy {
+            idle_timeout: Duration::from_millis(200),
+            ..quick_retries()
+        })
+        .await;
         let (stalled_tx, stalled_rx) = oneshot::channel();
         // Holds every chunk: the connection stays up but nothing moves.
         let _sender = sender(
@@ -1387,17 +1380,11 @@ mod tests {
             Some((0, stalled_tx)),
         )
         .await;
-        let mut receiver =
-            file_service(file_endpoint(lookup.clone()).await, &tmp.path().join("r")).await;
-        Arc::get_mut(&mut receiver).unwrap().resume = ResumePolicy {
-            idle_timeout: Duration::from_millis(200),
-            ..quick_retries()
-        };
         offer(&receiver, key.public(), &data);
         let mut changes = receiver.transfers.subscribe();
         let accept = tokio::spawn({
             let receiver = Arc::clone(&receiver);
-            let output = Some(tmp.path().join("downloads").to_string_lossy().into_owned());
+            let output = path_arg(&tmp.path().join("downloads"));
             async move { receiver.accept_file(1, output, None).await }
         });
         stalled_rx.await.unwrap();

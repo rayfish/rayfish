@@ -747,8 +747,9 @@ mod tests {
         node.network.stack
     }
 
-    #[tokio::test]
-    async fn tcp_over_real_mesh_supports_large_transfers_half_close_and_parallel_connections() {
+    /// Run `test` with a client stack, connected over a real mesh link to a
+    /// server that exposes a port, that port's address, and what it accepts.
+    async fn over_mesh(test: impl AsyncFnOnce(Stack, SocketAddrV6, mpsc::Receiver<DuplexStream>)) {
         tokio::time::timeout(Duration::from_secs(30), async {
             let mut server = node(&[8022]).await;
             let client = node(&[]).await;
@@ -759,7 +760,7 @@ mod tests {
                 client.endpoint.connect(server.endpoint.addr(), &alpn),
                 async { server.endpoint.accept().await.unwrap().await.unwrap() }
             );
-            let mut accepted = server.network.listeners.remove(0).accepted;
+            let accepted = server.network.listeners.remove(0).accepted;
             let cancel = CancellationToken::new();
             let mut tasks = JoinSet::new();
             let _server = forward(server, inbound, &client_endpoint, &cancel, &mut tasks);
@@ -771,6 +772,21 @@ mod tests {
                 &mut tasks,
             );
             let remote = SocketAddrV6::new(derive_ipv6(&server_endpoint.id()), 8022, 0, 0);
+            test(client.clone(), remote, accepted).await;
+            cancel.cancel();
+            while let Some(result) = tasks.join_next().await {
+                result.unwrap().unwrap();
+            }
+            server_endpoint.close().await;
+            client_endpoint.close().await;
+        })
+        .await
+        .expect("TCP sessions must complete without a kernel TUN");
+    }
+
+    #[tokio::test]
+    async fn tcp_over_real_mesh_supports_large_transfers_half_close_and_parallel_connections() {
+        over_mesh(async |client, remote, mut accepted| {
             let service = tokio::spawn(async move {
                 let mut sessions = JoinSet::new();
                 for _ in 0..4 {
@@ -809,43 +825,15 @@ mod tests {
                     .await
                     .is_err()
             );
-            cancel.cancel();
-            while let Some(result) = tasks.join_next().await {
-                result.unwrap().unwrap();
-            }
-            server_endpoint.close().await;
-            client_endpoint.close().await;
         })
-        .await
-        .expect("TCP sessions must complete without a kernel TUN");
+        .await;
     }
 
     /// A connection the local side closes first waits in `TimeWait`. It is
     /// over, so it must not use up the connection limit.
     #[tokio::test]
     async fn closed_connections_do_not_use_the_flow_limit() {
-        tokio::time::timeout(Duration::from_secs(30), async {
-            let mut server = node(&[8022]).await;
-            let client = node(&[]).await;
-            let server_endpoint = server.endpoint.clone();
-            let client_endpoint = client.endpoint.clone();
-            let alpn = crate::transport::mesh_alpn();
-            let (outbound, inbound) = tokio::join!(
-                client.endpoint.connect(server.endpoint.addr(), &alpn),
-                async { server.endpoint.accept().await.unwrap().await.unwrap() }
-            );
-            let mut accepted = server.network.listeners.remove(0).accepted;
-            let cancel = CancellationToken::new();
-            let mut tasks = JoinSet::new();
-            let _server = forward(server, inbound, &client_endpoint, &cancel, &mut tasks);
-            let client = forward(
-                client,
-                outbound.unwrap(),
-                &server_endpoint,
-                &cancel,
-                &mut tasks,
-            );
-            let remote = SocketAddrV6::new(derive_ipv6(&server_endpoint.id()), 8022, 0, 0);
+        over_mesh(async |client, remote, mut accepted| {
             for _ in 0..MAX_FLOWS + 2 {
                 let mut stream = client.connect(remote).await.unwrap();
                 let mut peer = accepted.recv().await.unwrap();
@@ -854,15 +842,8 @@ mod tests {
                 peer.shutdown().await.unwrap();
                 assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
             }
-            cancel.cancel();
-            while let Some(result) = tasks.join_next().await {
-                result.unwrap().unwrap();
-            }
-            server_endpoint.close().await;
-            client_endpoint.close().await;
         })
-        .await
-        .unwrap();
+        .await;
     }
 
     #[tokio::test]
