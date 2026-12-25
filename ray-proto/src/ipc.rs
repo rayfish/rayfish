@@ -1034,6 +1034,18 @@ impl fmt::Display for UnixTimestampSecs {
     }
 }
 
+/// Whether `name` is a lowercase DNS label of at most 63 characters.
+pub fn is_valid_hostname(name: &str) -> bool {
+    if name.is_empty() || name.len() > 63 {
+        return false;
+    }
+    if name.starts_with('-') || name.ends_with('-') {
+        return false;
+    }
+    name.chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
 /// Valid lowercase DNS label used to identify a managed machine.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
@@ -1042,14 +1054,7 @@ pub struct MachineHostname(String);
 impl MachineHostname {
     /// Validates and creates a machine hostname.
     pub fn new(value: String) -> Result<Self, InvalidMachineHostname> {
-        if value.is_empty()
-            || value.len() > 63
-            || value.starts_with('-')
-            || value.ends_with('-')
-            || !value.chars().all(|character| {
-                character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
-            })
-        {
+        if !is_valid_hostname(&value) {
             return Err(InvalidMachineHostname);
         }
         Ok(Self(value))

@@ -1,6 +1,7 @@
 //! Hostname generation, validation, and collision handling for Magic DNS.
 
 use rand::RngExt;
+pub use ray_proto::ipc::is_valid_hostname;
 
 use crate::network_name::NOUNS_B;
 
@@ -111,17 +112,6 @@ pub fn mesh_form(raw: &str) -> Option<String> {
         true => Some(name),
         false => None,
     }
-}
-
-pub fn is_valid_hostname(name: &str) -> bool {
-    if name.is_empty() || name.len() > 63 {
-        return false;
-    }
-    if name.starts_with('-') || name.ends_with('-') {
-        return false;
-    }
-    name.chars()
-        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
 /// Decide the hostname to assign an admitted peer.
