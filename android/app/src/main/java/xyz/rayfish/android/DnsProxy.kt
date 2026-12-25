@@ -17,6 +17,15 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
+/** Networks with internet access. VPNs are skipped, so never our own tunnel. */
+internal fun ConnectivityManager.underlyingNetworks(): Sequence<Network> =
+    allNetworks.asSequence().filter { network ->
+        getNetworkCapabilities(network)?.let {
+            it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                !it.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        } == true
+    }
+
 /**
  * A tiny loopback UDP DNS proxy that forwards each raw query through
  * [DnsResolver.rawQuery] on the underlying (non-VPN) network. `rawQuery` goes
@@ -141,16 +150,8 @@ class DnsProxy private constructor(
     // rawQuery(network=null) would use our app's default network, which is already
     // the underlying one once the app is excluded from its own VPN; resolving it
     // explicitly keeps us correct regardless of exclusion ordering.
-    private fun underlyingNetwork(): Network? {
-        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return null
-        for (network in cm.allNetworks) {
-            val caps = cm.getNetworkCapabilities(network) ?: continue
-            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
-            return network
-        }
-        return null
-    }
+    private fun underlyingNetwork(): Network? =
+        context.getSystemService(ConnectivityManager::class.java)?.underlyingNetworks()?.firstOrNull()
 
     fun stop() {
         // Take the in-flight queries and close the door on new ones in one step, so

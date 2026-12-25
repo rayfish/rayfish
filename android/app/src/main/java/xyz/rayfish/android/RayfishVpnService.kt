@@ -8,7 +8,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.system.OsConstants
 import android.os.Build
@@ -748,10 +747,7 @@ class RayfishVpnService : VpnService() {
     private fun systemDnsServers(): List<String> {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return emptyList()
         val servers = mutableListOf<String>()
-        for (network in cm.allNetworks) {
-            val caps = cm.getNetworkCapabilities(network) ?: continue
-            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+        for (network in cm.underlyingNetworks()) {
             val props = cm.getLinkProperties(network) ?: continue
             for (addr in props.dnsServers) {
                 if (addr !is Inet4Address) continue
@@ -771,10 +767,7 @@ class RayfishVpnService : VpnService() {
     // own tunnel always has a 200::/7 address and would otherwise read as IPv6.
     private fun underlayHasGlobalIpv6(): Boolean {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return false
-        for (network in cm.allNetworks) {
-            val caps = cm.getNetworkCapabilities(network) ?: continue
-            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+        for (network in cm.underlyingNetworks()) {
             val props = cm.getLinkProperties(network) ?: continue
             val hasGlobalAddr = props.linkAddresses.any { la ->
                 val a = la.address
