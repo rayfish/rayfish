@@ -1158,11 +1158,11 @@ mod tests {
             ),
         ];
         let out = render_firewall_rules(
-            Some((firewall::Action::Allow, firewall::Action::Allow)),
+            (firewall::Action::Allow, firewall::Action::Allow),
             false,
             false,
             &rules,
-            None,
+            &resolve_firewall_peers(&rules, None),
         );
         assert!(out.contains("default in   allow"));
         assert!(out.contains("default out  allow"));
@@ -1179,11 +1179,11 @@ mod tests {
     fn empty_firewall_says_no_rules() {
         style::set_plain(true);
         let out = render_firewall_rules(
-            Some((firewall::Action::Deny, firewall::Action::Allow)),
+            (firewall::Action::Deny, firewall::Action::Allow),
             false,
             false,
             &[],
-            None,
+            &[],
         );
         assert!(out.contains("default in   deny"));
         assert!(out.contains("default out  allow"));
@@ -1196,11 +1196,11 @@ mod tests {
     fn disabled_firewall_shows_banner() {
         style::set_plain(true);
         let out = render_firewall_rules(
-            Some((firewall::Action::Deny, firewall::Action::Allow)),
+            (firewall::Action::Deny, firewall::Action::Allow),
             false,
             true,
             &[],
-            None,
+            &[],
         );
         assert!(out.contains("disabled"));
         assert!(out.contains("all packets allowed"));

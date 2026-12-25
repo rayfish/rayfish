@@ -263,7 +263,8 @@ fn push_summary_peer_names(dest: &mut Vec<String>, peer: &PeerDisplay) {
     }
 }
 
-fn style_action(action: Action, word: &str) -> String {
+/// `word` in the color of `action`: green for allow, red for deny.
+pub fn style_action(action: Action, word: &str) -> String {
     if action.is_deny() {
         style::red(word)
     } else {

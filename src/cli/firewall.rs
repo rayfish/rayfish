@@ -23,11 +23,11 @@ impl DisplayOut for FirewallStateOutput<'_> {
         print!(
             "{}",
             render_firewall_rules(
-                Some((self.default_inbound, self.default_outbound)),
+                (self.default_inbound, self.default_outbound),
                 self.reject,
                 self.disabled,
                 self.rules,
-                Some(self.peers),
+                self.peers,
             )
         );
     }
@@ -125,13 +125,6 @@ impl DisplayOut for PendingFirewallOutput<'_> {
     }
 }
 
-/// The packet a `ray firewall test` asked about, which its reply does not repeat.
-struct Probe {
-    direction: firewall::Direction,
-    protocol: firewall::Protocol,
-    port: Option<u16>,
-}
-
 #[derive(serde::Serialize)]
 struct FirewallTestOutput {
     peer: String,
@@ -160,11 +153,7 @@ impl DisplayOut for FirewallTestOutput {
         } else {
             self.action.to_string()
         };
-        let verdict = if self.action.is_deny() {
-            style::red(&word)
-        } else {
-            style::green(&word)
-        };
+        let verdict = term_firewall::style_action(self.action, &word);
         let port = self.port.map(|port| format!("/{port}")).unwrap_or_default();
         let towards = match self.direction {
             firewall::Direction::In => "from",
@@ -176,14 +165,10 @@ impl DisplayOut for FirewallTestOutput {
             self.protocol,
             style::value(&self.peer)
         );
-        match (self.rule_index, &self.rule) {
-            (Some(index), Some(rule)) => {
-                let peer = self
-                    .matched_peer
-                    .clone()
-                    .unwrap_or_else(|| term_firewall::PeerDisplay::from_resolved(&rule.peer, None));
+        match (self.rule_index, &self.rule, &self.matched_peer) {
+            (Some(index), Some(rule), Some(peer)) => {
                 let include_port = rule.protocol != firewall::Protocol::Icmp;
-                let line = layout::columns(&[rule_row(index, rule, &peer, include_port)], 2);
+                let line = layout::columns(&[rule_row(index, rule, peer, include_port)], 2);
                 println!("{}", indent(&line, 2));
             }
             _ if self.decided_by == "disabled" => println!(
@@ -243,14 +228,9 @@ pub(crate) async fn ipc_firewall(action: FirewallAction) -> Result<()> {
         protocol,
         port,
         ..
-    } = &req
+    } = req
     {
-        let probe = Probe {
-            direction: *direction,
-            protocol: *protocol,
-            port: *port,
-        };
-        return ipc_firewall_test(req, probe).await;
+        return ipc_firewall_test(req, direction, protocol, port).await;
     }
     match ipc_request(req).await? {
         ipc::IpcMessage::Ok { message } => print_message(&message)?,
@@ -287,7 +267,13 @@ pub(crate) async fn ipc_firewall(action: FirewallAction) -> Result<()> {
 }
 
 /// `ray firewall test`: send the request [`to_ipc`] built and print the verdict.
-async fn ipc_firewall_test(req: ipc::IpcMessage, probe: Probe) -> Result<()> {
+/// The reply does not repeat the packet, so it comes in separately.
+async fn ipc_firewall_test(
+    req: ipc::IpcMessage,
+    direction: firewall::Direction,
+    protocol: firewall::Protocol,
+    port: Option<u16>,
+) -> Result<()> {
     match ipc_request(req).await? {
         ipc::IpcMessage::FirewallTestResult {
             peer_name,
@@ -320,9 +306,9 @@ async fn ipc_firewall_test(req: ipc::IpcMessage, probe: Probe) -> Result<()> {
             printout(&FirewallTestOutput {
                 peer: peer_name,
                 identity,
-                direction: probe.direction,
-                protocol: probe.protocol,
-                port: probe.port,
+                direction,
+                protocol,
+                port,
                 action,
                 decided_by,
                 rule_index,
@@ -467,30 +453,18 @@ pub(crate) async fn ipc_firewall_ssh(action: SshAction) -> Result<()> {
             enabled,
             port,
             networks,
-        } => render_ssh_state(enabled, port, networks, filter.as_deref())?,
+        } => printout(&SshStateOutput {
+            enabled,
+            port,
+            networks: networks
+                .iter()
+                .filter(|(network, _)| filter.as_ref().is_none_or(|name| name == network))
+                .map(|(network, allow)| SshNetworkOutput { network, allow })
+                .collect(),
+        })?,
         other => fail_reply("ssh", other),
     }
     Ok(())
-}
-
-/// Render `ray firewall ssh show` output (or JSON), optionally filtered to one
-/// network.
-fn render_ssh_state(
-    enabled: bool,
-    port: u16,
-    networks: Vec<(String, Vec<ipc::SshAllowView>)>,
-    filter: Option<&str>,
-) -> Result<()> {
-    let networks = networks
-        .iter()
-        .filter(|(network, _)| filter.is_none_or(|name| name == network))
-        .map(|(network, allow)| SshNetworkOutput { network, allow })
-        .collect();
-    printout(&SshStateOutput {
-        enabled,
-        port,
-        networks,
-    })
 }
 
 /// Resolve within the rule's network, including local aliases and every device
@@ -536,17 +510,11 @@ fn firewall_peer_name(
             }
         }
     }
-    if identities.len() == 1 {
-        if !aliases.is_empty() {
-            aliases.into_iter().collect::<Vec<_>>().join(", ")
-        } else if !names.is_empty() {
-            names.into_iter().collect::<Vec<_>>().join(", ")
-        } else {
-            rule.peer.clone()
-        }
-    } else {
-        rule.peer.clone()
+    let names = if aliases.is_empty() { names } else { aliases };
+    if identities.len() != 1 || names.is_empty() {
+        return rule.peer.clone();
     }
+    names.into_iter().collect::<Vec<_>>().join(", ")
 }
 
 fn resolve_firewall_peer(
@@ -562,7 +530,7 @@ fn resolve_firewall_peer(
     }
 }
 
-fn resolve_firewall_peers(
+pub(crate) fn resolve_firewall_peers(
     rules: &[ipc::FirewallRuleView],
     status: Option<&(EndpointId, Vec<ipc::NetworkStatus>)>,
 ) -> Vec<term_firewall::PeerDisplay> {
@@ -572,80 +540,67 @@ fn resolve_firewall_peers(
         .collect()
 }
 
-/// Render firewall posture and rules in plain English. `default` is the
-/// catch-all action shown as a header.
+/// Render firewall posture and rules in plain English. The inbound and outbound
+/// `default` actions are shown as a header.
 pub(crate) fn render_firewall_rules(
-    default: Option<(firewall::Action, firewall::Action)>,
+    (inbound, outbound): (firewall::Action, firewall::Action),
     reject: bool,
     disabled: bool,
     rules: &[ipc::FirewallRuleView],
-    peers: Option<&[term_firewall::PeerDisplay]>,
+    peers: &[term_firewall::PeerDisplay],
 ) -> String {
-    let mut out = String::from("\n");
-    if default.is_some() {
-        // The rayfish firewall is separate from (and applies on top of) the host
-        // OS / kernel firewall; both must allow a packet for it to pass.
-        out.push_str(&format!(
-            "  {}\n\n",
-            style::faint("mesh firewall (separate from your host/kernel firewall)")
-        ));
-    }
-    if disabled && default.is_some() {
+    // The rayfish firewall is separate from (and applies on top of) the host
+    // OS / kernel firewall; both must allow a packet for it to pass.
+    let mut out = format!(
+        "\n  {}\n\n",
+        style::faint("mesh firewall (separate from your host/kernel firewall)")
+    );
+    if disabled {
         out.push_str(&format!(
             "  {}  {}\n\n",
             style::label("status     "),
             style::red("disabled (all packets allowed; ray firewall on to re-enable)")
         ));
     }
-    if let Some((inbound, outbound)) = default {
-        let styled = |a: firewall::Action| {
-            let s = a.to_string();
-            if a.is_deny() {
-                style::red(&s)
-            } else {
-                style::green(&s)
-            }
-        };
-        out.push_str(&format!(
-            "  {}  {}\n",
-            style::label("default in "),
-            styled(inbound)
-        ));
-        out.push_str(&format!(
-            "  {}  {}\n",
-            style::label("default out"),
-            styled(outbound)
-        ));
-        let reject_styled = if reject {
-            style::green("on")
-        } else {
-            style::faint("off")
-        };
-        out.push_str(&format!(
-            "  {}  {}\n\n",
-            style::label("reject     "),
-            reject_styled
-        ));
-    }
+    let styled = |a: firewall::Action| term_firewall::style_action(a, &a.to_string());
+    out.push_str(&format!(
+        "  {}  {}\n",
+        style::label("default in "),
+        styled(inbound)
+    ));
+    out.push_str(&format!(
+        "  {}  {}\n",
+        style::label("default out"),
+        styled(outbound)
+    ));
+    let reject_styled = if reject {
+        style::green("on")
+    } else {
+        style::faint("off")
+    };
+    out.push_str(&format!(
+        "  {}  {}\n\n",
+        style::label("reject     "),
+        reject_styled
+    ));
     if rules.is_empty() {
         out.push_str(&format!("  {}\n", style::faint("(no rules)")));
-        return out;
+    } else {
+        out.push_str(&rules_table(rules, peers));
     }
+    out
+}
+
+/// Every rule as a numbered row, followed by a blank line.
+fn rules_table(rules: &[ipc::FirewallRuleView], peers: &[term_firewall::PeerDisplay]) -> String {
     let include_port = rules.iter().any(|r| r.protocol != firewall::Protocol::Icmp);
     let rows: Vec<_> = rules
         .iter()
+        .zip(peers)
         .enumerate()
-        .map(|(i, r)| {
-            let peer = peers
-                .and_then(|list| list.get(i))
-                .cloned()
-                .unwrap_or_else(|| term_firewall::PeerDisplay::from_resolved(&r.peer, None));
-            rule_row(i, r, &peer, include_port)
-        })
+        .map(|(i, (r, peer))| rule_row(i, r, peer, include_port))
         .collect();
-    out.push_str(&indent(&layout::columns(&rows, 2), 4));
-    out.push_str("\n\n");
-    out
+    format!("{}\n\n", indent(&layout::columns(&rows, 2), 4))
 }
 
 /// Non-interactive (piped) output for `ray firewall pending`: header, collapsed
@@ -672,20 +627,7 @@ fn render_pending_rules(
         }
     }
     out.push('\n');
-    let include_port = rules.iter().any(|r| r.protocol != firewall::Protocol::Icmp);
-    let rows: Vec<_> = rules
-        .iter()
-        .enumerate()
-        .map(|(i, r)| {
-            let peer = peers
-                .get(i)
-                .cloned()
-                .unwrap_or_else(|| term_firewall::PeerDisplay::from_resolved(&r.peer, None));
-            rule_row(i, r, &peer, include_port)
-        })
-        .collect();
-    out.push_str(&indent(&layout::columns(&rows, 2), 4));
-    out.push_str("\n\n");
+    out.push_str(&rules_table(rules, peers));
     out
 }
 

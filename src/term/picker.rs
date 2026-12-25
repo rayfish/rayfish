@@ -155,18 +155,14 @@ fn render(
     let include_port = rules.iter().any(|r| r.protocol != Protocol::Icmp);
     let mut rows: Vec<Vec<layout::Cell>> = Vec::with_capacity(rules.len());
     let mut plain_rows: Vec<Vec<layout::Cell>> = Vec::with_capacity(rules.len());
-    for (i, r) in rules.iter().enumerate() {
+    for (i, (r, peer)) in rules.iter().zip(peers).enumerate() {
         let pointer = if i == cursor { "›" } else { " " };
         let (mark_plain, mark_styled) = match decisions[i] {
             Decision::Accept => ("✓", style::check()),
             Decision::Deny => ("✗", style::cross()),
             Decision::Undecided => ("·", style::faint("·")),
         };
-        let peer = peers
-            .get(i)
-            .cloned()
-            .unwrap_or_else(|| PeerDisplay::from_resolved(&r.peer, None));
-        let body_cells = describe_rule_cells(r, &peer, include_port);
+        let body_cells = describe_rule_cells(r, peer, include_port);
         let action_word = r.action.to_string();
 
         let mut plain_row = Vec::with_capacity(3 + body_cells.len());
