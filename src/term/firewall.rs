@@ -144,28 +144,6 @@ pub fn describe_rule_cells(
     cells
 }
 
-/// Plain-English description of a rule without its leading action verb:
-/// `tcp traffic on port 22 from build-box (1122334455) in work`.
-pub fn describe_rule_body(rule: &FirewallRuleView, peer: &PeerDisplay) -> StyledText {
-    let mut out = StyledText::default();
-    push_traffic(&mut out, rule.protocol, &[rule.port.as_str()]);
-    push_direction(&mut out, rule.direction);
-    push_peer(&mut out, peer);
-    push_network(&mut out, &rule.network);
-    out
-}
-
-/// Plain-English sentence for a single rule, including its action verb.
-pub fn describe_rule(rule: &FirewallRuleView, peer: &PeerDisplay) -> StyledText {
-    let mut out = StyledText::default();
-    out.push_action(rule.action);
-    out.push_plain(" ");
-    let body = describe_rule_body(rule, peer);
-    out.plain.push_str(&body.plain);
-    out.styled.push_str(&body.styled);
-    out
-}
-
 /// Collapse rules that share traffic/peer structure into concise plain-English
 /// sentences, preserving first-seen order.
 ///
@@ -497,6 +475,16 @@ mod tests {
         }
     }
 
+    /// The rule's cells as one line.
+    fn sentence(rule: &FirewallRuleView, resolved: &str) -> String {
+        let peer = PeerDisplay::from_resolved(&rule.peer, Some(resolved));
+        describe_rule_cells(rule, &peer, rule.protocol != Protocol::Icmp)
+            .iter()
+            .map(layout::Cell::plain_text)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     #[test]
     fn describes_single_rules_in_plain_english() {
         let r = rule(
@@ -508,8 +496,8 @@ mod tests {
             "team",
         );
         assert_eq!(
-            describe_rule(&r, &PeerDisplay::from_resolved(&r.peer, Some("any"))).plain,
-            "allow any protocol on any port from all peers in team"
+            sentence(&r, "any"),
+            "any protocol on any port from all peers in team"
         );
 
         let r = rule(
@@ -521,8 +509,8 @@ mod tests {
             "home",
         );
         assert_eq!(
-            describe_rule(&r, &PeerDisplay::from_resolved(&r.peer, Some("any"))).plain,
-            "allow any protocol on any port from all peers in home"
+            sentence(&r, "any"),
+            "any protocol on any port from all peers in home"
         );
 
         let r = rule(
@@ -534,8 +522,8 @@ mod tests {
             "staging",
         );
         assert_eq!(
-            describe_rule(&r, &PeerDisplay::from_resolved(&r.peer, Some("abcd1234ef"))).plain,
-            "allow tcp traffic on ports 4000-4004 from unknown peer (abcd1234ef) in staging"
+            sentence(&r, "abcd1234ef"),
+            "tcp traffic on ports 4000-4004 from unknown peer (abcd1234ef) in staging"
         );
 
         let r = rule(
@@ -547,8 +535,8 @@ mod tests {
             "work",
         );
         assert_eq!(
-            describe_rule(&r, &PeerDisplay::from_resolved(&r.peer, Some("build-box"))).plain,
-            "allow tcp traffic on port 22 from build-box (1122334455) in work"
+            sentence(&r, "build-box"),
+            "tcp traffic on port 22 from build-box (1122334455) in work"
         );
 
         let r = rule(
@@ -560,8 +548,8 @@ mod tests {
             "any",
         );
         assert_eq!(
-            describe_rule(&r, &PeerDisplay::from_resolved(&r.peer, Some(&r.peer))).plain,
-            "deny icmp traffic to all peers except gpu-box and build-box across all networks"
+            sentence(&r, &r.peer),
+            "icmp traffic to all peers except gpu-box and build-box across all networks"
         );
     }
 
