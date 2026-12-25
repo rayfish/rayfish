@@ -215,55 +215,29 @@ struct NetcheckOutput {
 
 impl DisplayOut for NetcheckOutput {
     fn print_human(&self) {
-        let na = || style::faint("—").to_string();
-        let port_note = if self.port_is_fixed {
-            style::faint("  (fixed, forwardable)")
+        let row = |label: &str, value: String| println!("  {label:<15}{value}");
+        let na = || style::faint("—");
+        let text = |value: &Option<String>| value.as_deref().map_or_else(na, style::value);
+        let port = style::value(&self.bound_port.to_string());
+        let port_note = style::faint(if self.port_is_fixed {
+            "  (fixed, forwardable)"
         } else {
-            style::faint("  (ephemeral fallback)")
+            "  (ephemeral fallback)"
+        });
+        let udp = if self.udp {
+            style::green("yes")
+        } else {
+            style::red("no")
         };
-        println!(
-            "  {:<15}{}{port_note}",
-            "UDP port",
-            style::value(&self.bound_port.to_string())
-        );
-        println!(
-            "  {:<15}{}",
-            "UDP working",
-            if self.udp {
-                style::green("yes")
-            } else {
-                style::red("no")
-            }
-        );
-        println!(
-            "  {:<15}{}",
-            "Home relay",
-            self.home_relay
-                .as_ref()
-                .map(|s| style::value(s))
-                .unwrap_or_else(na)
-        );
-        println!(
-            "  {:<15}{}",
+        row("UDP port", format!("{port}{port_note}"));
+        row("UDP working", udp);
+        row("Home relay", text(&self.home_relay));
+        row(
             "Relay latency",
-            self.relay_latency_ms.map(style::latency).unwrap_or_else(na)
+            self.relay_latency_ms.map_or_else(na, style::latency),
         );
-        println!(
-            "  {:<15}{}",
-            "Public IPv4",
-            self.public_ipv4
-                .as_ref()
-                .map(|s| style::value(s))
-                .unwrap_or_else(na)
-        );
-        println!(
-            "  {:<15}{}",
-            "Public IPv6",
-            self.public_ipv6
-                .as_ref()
-                .map(|s| style::value(s))
-                .unwrap_or_else(na)
-        );
+        row("Public IPv4", text(&self.public_ipv4));
+        row("Public IPv6", text(&self.public_ipv6));
     }
 }
 
