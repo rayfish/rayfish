@@ -1114,9 +1114,7 @@ pub enum CleanupOutcome {
 #[cfg(unix)]
 pub fn cleanup_after_exit() -> Result<CleanupOutcome> {
     let socket = ipc::socket_path();
-    if let Some(parent) = socket.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    prepare_ipc_directory(&socket)?;
     let Some(_lock) = DaemonLock::try_acquire(&socket)? else {
         return Ok(CleanupOutcome::DaemonRunning);
     };
@@ -1124,14 +1122,87 @@ pub fn cleanup_after_exit() -> Result<CleanupOutcome> {
     Ok(CleanupOutcome::Cleaned)
 }
 
+/// Make sure the IPC socket's directory exists and, for the system daemon's
+/// own runtime directory, that local users can reach the socket inside it.
+///
+/// The socket is opened to every local user (0666) and each request is
+/// authorized by peer credentials (see `set_socket_permissions`), so the
+/// directory holding it only needs to be traversable. `create_dir_all`
+/// inherits the process umask, though: a systemd unit hardened with
+/// `UMask=0077` leaves `/var/run/rayfish` at 0700 and locks every
+/// unprivileged `ray` CLI (and the configured operator) out of a socket that
+/// is meant to be reachable. The mode is set explicitly, as the socket's 0666
+/// already is; only the system daemon's own runtime directory is touched.
+#[cfg(unix)]
+fn prepare_ipc_directory(socket: &Path) -> Result<()> {
+    let Some(parent) = socket.parent() else {
+        return Ok(());
+    };
+    std::fs::create_dir_all(parent)?;
+    #[cfg(target_os = "linux")]
+    {
+        // Rootless instances stay private (0700), and /var/run itself (the
+        // macOS parent) is never ours to change.
+        let default = ipc::socket_path();
+        if !crate::instance::is_rootless() && default.parent() == Some(parent) {
+            open_ipc_dir_to_local_users(parent);
+        }
+    }
+    Ok(())
+}
+
+/// Set the system daemon's IPC directory to 0755: the mode it gets from a
+/// default umask, and the mode its 0666 socket needs to be reachable.
+#[cfg(target_os = "linux")]
+fn open_ipc_dir_to_local_users(parent: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Err(error) = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755)) {
+        tracing::warn!(dir = %parent.display(), %error, "could not open IPC socket directory to local users");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod ipc_dir_tests {
+    use super::*;
+
+    /// A unit hardened with `UMask=0077` leaves the runtime directory 0700 on
+    /// the first start; the next start must open it so unprivileged `ray`
+    /// clients can reach the 0666 socket inside.
+    #[test]
+    fn ipc_socket_directory_is_traversable_after_a_hardened_umask() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("rayfish");
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        open_ipc_dir_to_local_users(&dir);
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
+
+    /// Only the system daemon's own runtime directory is opened; any other
+    /// parent (tests, a custom socket path, `/var/run` itself) keeps its mode.
+    #[test]
+    fn other_ipc_directories_keep_their_mode() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("private");
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        prepare_ipc_directory(&dir.join("rayfish.sock")).unwrap();
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+}
+
 #[cfg(unix)]
 async fn bind_ipc_socket(path: &Path) -> Result<IpcSocket> {
     use std::io::ErrorKind;
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    prepare_ipc_directory(path)?;
     let lock =
         DaemonLock::try_acquire(path)?.context("another rayfish daemon is already running")?;
     if let Ok(metadata) = std::fs::symlink_metadata(path) {
