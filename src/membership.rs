@@ -345,11 +345,7 @@ impl MemberList {
     /// (excluding short identity prefixes). Returns `None` on ambiguous
     /// hostnames or no match.
     pub fn resolve_peer_exact(&self, selector: &str) -> Option<EndpointId> {
-        match self.hostname_match(selector) {
-            Ok(Some(identity)) => Some(identity),
-            Ok(None) => self.resolve_peer_literal(selector),
-            Err(Ambiguous) => None,
-        }
+        self.resolve_grant_peer(selector, None)
     }
 
     /// Resolve the peer selector of an authorization rule: what
@@ -402,19 +398,6 @@ impl MemberList {
         match prefix_matches.as_slice() {
             [identity] => Some(*identity),
             _ => None,
-        }
-    }
-
-    /// Resolve a user-facing peer selector within this roster. Hostnames are
-    /// matched exactly; addresses and identities use the literal rules above;
-    /// short identity prefixes must identify exactly one member.
-    pub fn resolve_peer_selector(&self, selector: &str) -> Option<EndpointId> {
-        match self.hostname_match(selector) {
-            Ok(Some(identity)) => Some(identity),
-            Ok(None) => self
-                .resolve_peer_literal(selector)
-                .or_else(|| self.resolve_peer_prefix(selector)),
-            Err(Ambiguous) => None,
         }
     }
 
@@ -730,14 +713,6 @@ pub fn validate_reusable_key<'a>(
     Some(key)
 }
 
-impl GroupBlob {
-    /// Convenience wrapper over [`validate_reusable_key`] for a decoded blob.
-    #[cfg(test)]
-    pub fn validate_reusable(&self, secret: &[u8], now: u64) -> Option<&ReusableKey> {
-        validate_reusable_key(&self.reusable_keys, secret, now)
-    }
-}
-
 /// Produces a deterministic msgpack encoding of a group blob. Every collection
 /// in it is ordered by key, so equal contents always encode to equal bytes.
 /// Identities order by their raw bytes, which is also their lowercase-hex
@@ -1026,8 +1001,8 @@ mod tests {
         .unwrap();
         assert_eq!(
             canonical_group_bytes(&GroupBlob {
-                members: members.clone(),
-                approved: approved.clone(),
+                members,
+                approved,
                 name: Some("lab".into()),
                 ..Default::default()
             }),
@@ -1061,7 +1036,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_peer_selector_by_hostname_and_short_identity() {
+    fn resolve_peer_by_hostname_and_short_identity() {
         let alice = test_id(11);
         let bob = test_id(22);
         let mut list = MemberList::new();
@@ -1072,86 +1047,54 @@ mod tests {
             });
         }
 
-        assert_eq!(list.resolve_peer_selector("alice"), Some(alice));
-        assert_eq!(
-            list.resolve_peer_selector(&alice.fmt_short().to_string()),
-            Some(alice)
-        );
-        assert_eq!(list.resolve_peer_selector("missing"), None);
-        assert_eq!(list.resolve_peer_selector(""), None);
+        let short = alice.fmt_short().to_string();
+        assert_eq!(list.resolve_peer_exact("alice"), Some(alice));
+        assert_eq!(list.resolve_peer_exact(&short), None);
+        assert_eq!(list.resolve_peer_prefix(&short), Some(alice));
+        for selector in ["missing", ""] {
+            assert_eq!(list.resolve_peer_exact(selector), None);
+            assert_eq!(list.resolve_peer_prefix(selector), None);
+        }
     }
 
     #[test]
     fn test_canonical_bytes_deterministic() {
-        let members = make_member_list(&[1, 2, 3]);
-        let approved = ApprovedList::new();
-        let a = canonical_group_bytes(&GroupBlob {
-            members: members.clone(),
-            approved: approved.clone(),
-            suggested_firewall: ray_proto::SuggestedFirewall::default(),
+        let blob = GroupBlob {
+            members: make_member_list(&[1, 2, 3]),
             ..Default::default()
-        });
-        let b = canonical_group_bytes(&GroupBlob {
-            members: members.clone(),
-            approved: approved.clone(),
-            suggested_firewall: ray_proto::SuggestedFirewall::default(),
-            ..Default::default()
-        });
-        assert_eq!(a, b);
+        };
+        assert_eq!(canonical_group_bytes(&blob), canonical_group_bytes(&blob));
     }
 
     #[test]
     fn test_canonical_bytes_order_independent() {
-        let m1 = make_member_list(&[1, 2, 3]);
-        let m2 = make_member_list(&[3, 1, 2]);
-        let approved = ApprovedList::new();
-        assert_eq!(
+        let bytes = |seeds: &[u8]| {
             canonical_group_bytes(&GroupBlob {
-                members: m1.clone(),
-                approved: approved.clone(),
-                suggested_firewall: ray_proto::SuggestedFirewall::default(),
+                members: make_member_list(seeds),
                 ..Default::default()
-            }),
-            canonical_group_bytes(&GroupBlob {
-                members: m2.clone(),
-                approved: approved.clone(),
-                suggested_firewall: ray_proto::SuggestedFirewall::default(),
-                ..Default::default()
-            }),
-        );
+            })
+        };
+        assert_eq!(bytes(&[1, 2, 3]), bytes(&[3, 1, 2]));
     }
 
     #[test]
     fn test_group_blob_hash_changes_on_mutation() {
-        let members = make_member_list(&[1, 2]);
-        let approved = ApprovedList::new();
-        let h1 = group_blob_hash(&GroupBlob {
-            members: members.clone(),
-            approved: approved.clone(),
-            suggested_firewall: ray_proto::SuggestedFirewall::default(),
-            ..Default::default()
-        });
-        let members2 = make_member_list(&[1, 2, 3]);
-        let h2 = group_blob_hash(&GroupBlob {
-            members: members2.clone(),
-            approved: approved.clone(),
-            suggested_firewall: ray_proto::SuggestedFirewall::default(),
-            ..Default::default()
-        });
-        assert_ne!(h1, h2);
+        let hash = |seeds: &[u8]| {
+            group_blob_hash(&GroupBlob {
+                members: make_member_list(seeds),
+                ..Default::default()
+            })
+        };
+        assert_ne!(hash(&[1, 2]), hash(&[1, 2, 3]));
     }
 
     #[test]
     fn test_group_blob_roundtrip() {
-        let members = make_member_list(&[1, 2]);
         let mut approved = ApprovedList::new();
-        let id3 = test_id(3);
-        approved.approve(ApprovedEntry::for_test(id3));
-
+        approved.approve(ApprovedEntry::for_test(test_id(3)));
         let bytes = canonical_group_bytes(&GroupBlob {
-            members: members.clone(),
-            approved: approved.clone(),
-            suggested_firewall: ray_proto::SuggestedFirewall::default(),
+            members: make_member_list(&[1, 2]),
+            approved,
             ..Default::default()
         });
         let data = decode_group_blob(&bytes).unwrap();
@@ -1161,32 +1104,19 @@ mod tests {
 
     #[test]
     fn test_verify_group_blob_ok() {
-        let members = make_member_list(&[1, 2]);
-        let approved = ApprovedList::new();
-        let bytes = canonical_group_bytes(&GroupBlob {
-            members: members.clone(),
-            approved: approved.clone(),
-            suggested_firewall: ray_proto::SuggestedFirewall::default(),
+        let blob = GroupBlob {
+            members: make_member_list(&[1, 2]),
             ..Default::default()
-        });
-        let hash = group_blob_hash(&GroupBlob {
-            members: members.clone(),
-            approved: approved.clone(),
-            suggested_firewall: ray_proto::SuggestedFirewall::default(),
-            ..Default::default()
-        });
-        let data = verify_group_blob(&bytes, &hash).unwrap();
+        };
+        let bytes = canonical_group_bytes(&blob);
+        let data = verify_group_blob(&bytes, &group_blob_hash(&blob)).unwrap();
         assert_eq!(data.members.len(), 2);
     }
 
     #[test]
     fn test_verify_group_blob_bad_hash() {
-        let members = make_member_list(&[1, 2]);
-        let approved = ApprovedList::new();
         let bytes = canonical_group_bytes(&GroupBlob {
-            members: members.clone(),
-            approved: approved.clone(),
-            suggested_firewall: ray_proto::SuggestedFirewall::default(),
+            members: make_member_list(&[1, 2]),
             ..Default::default()
         });
         let bad_hash = blake3::hash(b"wrong data");
@@ -1197,27 +1127,15 @@ mod tests {
 
     #[test]
     fn last_seen_survives_blob_roundtrip() {
-        let id = test_id(7);
-        let mut members = MemberList::new();
-        members.add(Member {
-            last_seen: Some(12345),
-            ..Member::for_test(id)
-        });
-        let approved = ApprovedList::new();
-        let sf = ray_proto::SuggestedFirewall::default();
-        let bytes = canonical_group_bytes(&GroupBlob {
-            members: members.clone(),
-            approved: approved.clone(),
-            suggested_firewall: sf.clone(),
+        let blob = GroupBlob {
+            members: MemberList::from(vec![Member {
+                last_seen: Some(12345),
+                ..Member::for_test(test_id(7))
+            }]),
             ..Default::default()
-        });
-        let hash = group_blob_hash(&GroupBlob {
-            members: members.clone(),
-            approved: approved.clone(),
-            suggested_firewall: sf.clone(),
-            ..Default::default()
-        });
-        let data = verify_group_blob(&bytes, &hash).unwrap();
+        };
+        let bytes = canonical_group_bytes(&blob);
+        let data = verify_group_blob(&bytes, &group_blob_hash(&blob)).unwrap();
         assert_eq!(data.members.iter().next().unwrap().last_seen, Some(12345));
     }
 
@@ -1226,68 +1144,37 @@ mod tests {
         // A member with no last_seen serializes it as nil, and a blob from a
         // build that predates the field is simply shorter; either way it must
         // decode to None with no mass eviction on upgrade.
-        let id = test_id(8);
-        let mut members = MemberList::new();
-        members.add(Member::for_test(id));
-        let approved = ApprovedList::new();
-        let sf = ray_proto::SuggestedFirewall::default();
-        let bytes = canonical_group_bytes(&GroupBlob {
-            members: members.clone(),
-            approved: approved.clone(),
-            suggested_firewall: sf.clone(),
+        let blob = GroupBlob {
+            members: make_member_list(&[8]),
             ..Default::default()
-        });
+        };
+        let bytes = canonical_group_bytes(&blob);
         assert!(!String::from_utf8_lossy(&bytes).contains("last_seen"));
-        let hash = group_blob_hash(&GroupBlob {
-            members: members.clone(),
-            approved: approved.clone(),
-            suggested_firewall: sf.clone(),
-            ..Default::default()
-        });
-        let data = verify_group_blob(&bytes, &hash).unwrap();
+        let data = verify_group_blob(&bytes, &group_blob_hash(&blob)).unwrap();
         assert_eq!(data.members.iter().next().unwrap().last_seen, None);
     }
 
     #[test]
     fn test_suggested_firewall_canonical_and_hashed() {
         use ray_proto::{HostSuggestions, SuggestedFirewall};
-        let members = make_member_list(&[1, 2]);
-        let approved = ApprovedList::new();
         let mut sf = SuggestedFirewall::new();
         let mut hs = HostSuggestions::default();
         hs.allows
             .insert("peer-a".to_string(), "9000,8123".to_string());
         sf.insert("subject".to_string(), hs);
+        let mut blob = GroupBlob {
+            members: make_member_list(&[1, 2]),
+            suggested_firewall: sf,
+            ..Default::default()
+        };
 
         // Deterministic: BTreeMap keys canonicalize regardless of insert order.
-        let a = canonical_group_bytes(&GroupBlob {
-            members: members.clone(),
-            approved: approved.clone(),
-            suggested_firewall: sf.clone(),
-            ..Default::default()
-        });
-        let b = canonical_group_bytes(&GroupBlob {
-            members: members.clone(),
-            approved: approved.clone(),
-            suggested_firewall: sf.clone(),
-            ..Default::default()
-        });
-        assert_eq!(a, b);
+        assert_eq!(canonical_group_bytes(&blob), canonical_group_bytes(&blob));
 
         // Suggestions are part of the signed content, so they change the hash.
-        let h_empty = group_blob_hash(&GroupBlob {
-            members: members.clone(),
-            approved: approved.clone(),
-            suggested_firewall: SuggestedFirewall::new(),
-            ..Default::default()
-        });
-        let h_sf = group_blob_hash(&GroupBlob {
-            members: members.clone(),
-            approved: approved.clone(),
-            suggested_firewall: sf.clone(),
-            ..Default::default()
-        });
-        assert_ne!(h_empty, h_sf);
+        let h_sf = group_blob_hash(&blob);
+        blob.suggested_firewall = SuggestedFirewall::new();
+        assert_ne!(group_blob_hash(&blob), h_sf);
     }
 
     /// A deny-only suggestion must survive the blob round trip as a *deny*.
@@ -1302,7 +1189,6 @@ mod tests {
     #[test]
     fn a_deny_only_suggestion_does_not_decode_as_an_allow() {
         use ray_proto::{HostSuggestions, SuggestedFirewall};
-        let members = make_member_list(&[1, 2]);
         let mut hs = HostSuggestions::default();
         hs.denies.insert("eve".to_string(), "tcp:22".to_string());
         assert!(
@@ -1313,8 +1199,8 @@ mod tests {
         sf.insert("*".to_string(), hs.clone());
 
         let bytes = canonical_group_bytes(&GroupBlob {
-            members: members.clone(),
-            suggested_firewall: sf.clone(),
+            members: make_member_list(&[1, 2]),
+            suggested_firewall: sf,
             ..Default::default()
         });
         let blob = decode_group_blob(&bytes).expect("blob decodes");
@@ -1460,11 +1346,8 @@ mod tests {
         }
         let compact = canonical_group_bytes(&GroupBlob {
             members: MemberList::from(members),
-            approved: ApprovedList::new(),
-            suggested_firewall: SuggestedFirewall::new(),
             name: Some("net".into()),
-            reusable_keys: BTreeMap::new(),
-            nullifiers: BTreeSet::new(),
+            ..Default::default()
         });
         let named = rmp_serde::to_vec_named(&ReleasedBlob {
             members: released,
@@ -1671,125 +1554,65 @@ mod tests {
     // -- reusable keys --------------------------------------------------------
 
     fn reusable_key_for(secret: &[u8], expires: u64, revoked: bool) -> (String, ReusableKey) {
-        let hash = blake3::hash(secret).to_hex().to_string();
-        let id = hash[..8].to_string();
-        (
-            hash,
-            ReusableKey {
-                id,
-                created: 0,
-                expires,
-                revoked,
-            },
-        )
+        let (hash, key) = ReusableKey::from_secret(secret, 0, expires);
+        (hash, ReusableKey { revoked, ..key })
     }
 
     #[test]
     fn reusable_key_blob_roundtrips() {
-        let members = make_member_list(&[1, 2]);
-        let approved = ApprovedList::new();
         let secret = [7u8; 16];
-        let (hash, key) = reusable_key_for(&secret, 9_999_999_999, false);
-        let mut keys = BTreeMap::new();
-        keys.insert(hash, key);
-
         let bytes = canonical_group_bytes(&GroupBlob {
-            members: members.clone(),
-            approved: approved.clone(),
-            suggested_firewall: SuggestedFirewall::default(),
-            name: None,
-            reusable_keys: keys.clone(),
-            nullifiers: BTreeSet::new(),
+            members: make_member_list(&[1, 2]),
+            reusable_keys: [reusable_key_for(&secret, 9_999_999_999, false)].into(),
+            ..Default::default()
         });
         let blob = decode_group_blob(&bytes).unwrap();
         assert_eq!(blob.reusable_keys.len(), 1);
         // The decoded blob validates the secret it was built with.
-        assert!(blob.validate_reusable(&secret, 1000).is_some());
+        assert!(validate_reusable_key(&blob.reusable_keys, &secret, 1000).is_some());
     }
 
     #[test]
     fn reusable_key_changes_hash_when_added_or_revoked() {
-        let members = make_member_list(&[1]);
-        let approved = ApprovedList::new();
-        let empty = BTreeMap::new();
-        let h0 = group_blob_hash(&GroupBlob {
-            members: members.clone(),
-            approved: approved.clone(),
-            suggested_firewall: SuggestedFirewall::default(),
-            name: None,
-            reusable_keys: empty.clone(),
-            nullifiers: BTreeSet::new(),
-        });
+        let mut blob = GroupBlob {
+            members: make_member_list(&[1]),
+            ..Default::default()
+        };
+        let h0 = group_blob_hash(&blob);
 
-        let secret = [3u8; 16];
-        let (hash, key) = reusable_key_for(&secret, 9_999_999_999, false);
-        let mut keys = BTreeMap::new();
-        keys.insert(hash.clone(), key);
-        let h1 = group_blob_hash(&GroupBlob {
-            members: members.clone(),
-            approved: approved.clone(),
-            suggested_firewall: SuggestedFirewall::default(),
-            name: None,
-            reusable_keys: keys.clone(),
-            nullifiers: BTreeSet::new(),
-        });
+        let (hash, key) = reusable_key_for(&[3u8; 16], 9_999_999_999, false);
+        blob.reusable_keys.insert(hash.clone(), key);
+        let h1 = group_blob_hash(&blob);
         assert_ne!(h0, h1, "adding a reusable key must change the signed hash");
 
-        // Revoking is a content change → the hash must change again so peers reconverge.
-        keys.get_mut(&hash).unwrap().revoked = true;
-        let h2 = group_blob_hash(&GroupBlob {
-            members: members.clone(),
-            approved: approved.clone(),
-            suggested_firewall: SuggestedFirewall::default(),
-            name: None,
-            reusable_keys: keys.clone(),
-            nullifiers: BTreeSet::new(),
-        });
+        // Revoking is a content change, so the hash must change again for peers
+        // to reconverge.
+        blob.reusable_keys.get_mut(&hash).unwrap().revoked = true;
         assert_ne!(
-            h1, h2,
+            h1,
+            group_blob_hash(&blob),
             "revoking a reusable key must change the signed hash"
         );
     }
 
     #[test]
     fn nullifier_changes_hash_and_is_backcompat() {
-        let members = make_member_list(&[1]);
-        let approved = ApprovedList::new();
-        let sf = SuggestedFirewall::default();
-        let keys = BTreeMap::new();
-
-        let h0 = group_blob_hash(&GroupBlob {
-            members: members.clone(),
-            approved: approved.clone(),
-            suggested_firewall: sf.clone(),
-            name: None,
-            reusable_keys: keys.clone(),
-            nullifiers: BTreeSet::new(),
-        });
-        let mut nullifiers = BTreeSet::new();
-        nullifiers.insert(test_id(7));
-        let h1 = group_blob_hash(&GroupBlob {
-            members: members.clone(),
-            approved: approved.clone(),
-            suggested_firewall: sf.clone(),
-            name: None,
-            reusable_keys: keys.clone(),
-            nullifiers: nullifiers.clone(),
-        });
-        assert_ne!(h0, h1, "adding a nullifier must change the signed hash");
-
+        let mut blob = GroupBlob {
+            members: make_member_list(&[1]),
+            ..Default::default()
+        };
+        let h0 = group_blob_hash(&blob);
         // A blob encoded without the field decodes with an empty nullifier set
         // (serde default), so pre-nullifier blobs stay valid.
-        let bytes = canonical_group_bytes(&GroupBlob {
-            members: members.clone(),
-            approved: approved.clone(),
-            suggested_firewall: sf.clone(),
-            name: None,
-            reusable_keys: keys.clone(),
-            nullifiers: BTreeSet::new(),
-        });
-        let blob = decode_group_blob(&bytes).unwrap();
-        assert!(blob.nullifiers.is_empty());
+        let bytes = canonical_group_bytes(&blob);
+        assert!(decode_group_blob(&bytes).unwrap().nullifiers.is_empty());
+
+        blob.nullifiers.insert(test_id(7));
+        assert_ne!(
+            h0,
+            group_blob_hash(&blob),
+            "adding a nullifier must change the signed hash"
+        );
     }
 
     #[test]
@@ -1851,27 +1674,18 @@ mod tests {
     #[test]
     fn validate_reusable_accepts_live_rejects_expired_revoked_unknown() {
         let secret = [9u8; 16];
-        let mk = |expires, revoked| {
-            let (hash, key) = reusable_key_for(&secret, expires, revoked);
-            let mut keys = BTreeMap::new();
-            keys.insert(hash, key);
-            GroupBlob {
-                members: MemberList::new(),
-                approved: ApprovedList::new(),
-                suggested_firewall: SuggestedFirewall::default(),
-                name: None,
-                reusable_keys: keys,
-                nullifiers: BTreeSet::new(),
-            }
+        let is_valid = |expires, revoked, presented: &[u8], now| {
+            let keys = [reusable_key_for(&secret, expires, revoked)].into();
+            validate_reusable_key(&keys, presented, now).is_some()
         };
         // Live key: present, not revoked, now < expires.
-        assert!(mk(100, false).validate_reusable(&secret, 50).is_some());
+        assert!(is_valid(100, false, &secret, 50));
         // Expired: now >= expires.
-        assert!(mk(100, false).validate_reusable(&secret, 100).is_none());
+        assert!(!is_valid(100, false, &secret, 100));
         // Revoked.
-        assert!(mk(100, true).validate_reusable(&secret, 50).is_none());
+        assert!(!is_valid(100, true, &secret, 50));
         // Unknown secret.
-        assert!(mk(100, false).validate_reusable(&[0u8; 16], 50).is_none());
+        assert!(!is_valid(100, false, &[0u8; 16], 50));
     }
 
     // -- validate_member / validate_approved ---------------------------------
