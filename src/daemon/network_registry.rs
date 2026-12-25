@@ -1852,7 +1852,7 @@ impl NetworkRegistry {
 
     /// Resolve `"self"` or a short / prefix endpoint id against every network's
     /// roster to a full endpoint id. As with
-    /// [`MemberList::resolve_peer_selector`], a prefix must name exactly one
+    /// [`MemberList::resolve_peer_prefix`], a prefix must name exactly one
     /// peer: an empty or ambiguous one resolves to nothing rather than to
     /// whichever peer the scan meets first.
     pub(crate) fn resolve_short_id_any_network(&self, short: &str) -> Option<EndpointId> {
