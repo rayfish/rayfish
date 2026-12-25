@@ -22,10 +22,9 @@ use iroh::{EndpointId, SecretKey};
 use ray_proto::ipc::{MachineHostname, UnixTimestampSecs};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::control::DeviceCert;
 use crate::endpoint_hints::{self, EndpointHint};
 use crate::management::EnrollmentReceipt;
-use crate::membership::GroupMode;
+use crate::membership::{DeviceCert, GroupMode};
 
 /// Per-network transport preference. Defined in `ray-proto` (shared with GUI
 /// frontends); re-exported here so existing `crate::config::TransportMode` paths work.
@@ -69,16 +68,20 @@ const NETWORKS_SUBDIR: &str = "networks";
 /// fields or resurrect a deleted network.
 static NETWORK_CONFIG_LOCK: RwLock<()> = RwLock::new(());
 
-fn read_lock() -> RwLockReadGuard<'static, ()> {
-    NETWORK_CONFIG_LOCK
+/// Both locks check the update tripwire first: taken inside an update callback
+/// they would deadlock.
+fn read_lock() -> Result<RwLockReadGuard<'static, ()>> {
+    ensure_not_in_network_update()?;
+    Ok(NETWORK_CONFIG_LOCK
         .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(|poisoned| poisoned.into_inner()))
 }
 
-fn write_lock() -> RwLockWriteGuard<'static, ()> {
-    NETWORK_CONFIG_LOCK
+fn write_lock() -> Result<RwLockWriteGuard<'static, ()>> {
+    ensure_not_in_network_update()?;
+    Ok(NETWORK_CONFIG_LOCK
         .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(|poisoned| poisoned.into_inner()))
 }
 
 thread_local! {
@@ -256,13 +259,12 @@ fn migrate_legacy(dir: &Path) -> Result<()> {
 /// Returns a default config if nothing is stored yet. Runs the legacy migration
 /// on first call after an upgrade.
 pub fn load() -> Result<AppConfig> {
-    ensure_not_in_network_update()?;
     let dir = config_dir()?;
     {
-        let _guard = write_lock();
+        let _guard = write_lock()?;
         migrate_legacy(&dir)?;
     }
-    let _guard = read_lock();
+    let _guard = read_lock()?;
     load_in(&dir)
 }
 
@@ -277,14 +279,9 @@ pub struct InboundSettings {
 /// connect dial, strangers included, so it skips the network files and the
 /// legacy migration [`load`] performs.
 pub fn load_inbound() -> Result<InboundSettings> {
-    ensure_not_in_network_update()?;
-    let path = config_dir()?.join(SETTINGS_FILE);
-    let _guard = read_lock();
-    if !path.exists() {
-        return Ok(InboundSettings::default());
-    }
-    let contents = std::fs::read_to_string(&path).context("reading settings.toml")?;
-    let settings: AppConfig = toml::from_str(&contents).context("parsing settings.toml")?;
+    let dir = config_dir()?;
+    let _guard = read_lock()?;
+    let settings = load_settings_in(&dir)?;
     Ok(InboundSettings {
         inbound: settings.inbound,
         blocked: settings.blocked,
@@ -295,20 +292,22 @@ pub fn load_inbound() -> Result<InboundSettings> {
 /// daemon is down). Creates nothing and runs no migration; a config tree that
 /// isn't there, or isn't readable by this user, reads as an empty config.
 pub fn load_for_read() -> Result<AppConfig> {
-    ensure_not_in_network_update()?;
-    let _guard = read_lock();
+    let _guard = read_lock()?;
     load_in(&config_dir_for_read()?)
 }
 
+/// `settings.toml` holds every global; a missing file is a fresh install.
+fn load_settings_in(dir: &Path) -> Result<AppConfig> {
+    let path = dir.join(SETTINGS_FILE);
+    if !path.exists() {
+        return Ok(AppConfig::default());
+    }
+    let contents = std::fs::read_to_string(&path).context("reading settings.toml")?;
+    toml::from_str(&contents).context("parsing settings.toml")
+}
+
 fn load_in(dir: &Path) -> Result<AppConfig> {
-    let settings_path = dir.join(SETTINGS_FILE);
-    // `settings.toml` holds every global; a missing file is a fresh install.
-    let mut config: AppConfig = if settings_path.exists() {
-        let s = std::fs::read_to_string(&settings_path).context("reading settings.toml")?;
-        toml::from_str(&s).context("parsing settings.toml")?
-    } else {
-        AppConfig::default()
-    };
+    let mut config = load_settings_in(dir)?;
 
     let mut networks = Vec::new();
     let ndir = dir.join(NETWORKS_SUBDIR);
@@ -353,8 +352,7 @@ fn update_settings_in(
     dir: &Path,
     update: impl FnOnce(&mut AppConfig) -> Result<()>,
 ) -> Result<AppConfig> {
-    ensure_not_in_network_update()?;
-    let _guard = write_lock();
+    let _guard = write_lock()?;
     let mut config = load_in(dir)?;
     let before = settings_toml(&config)?;
     let update_scope = NetworkUpdateScope::enter()?;
@@ -532,9 +530,8 @@ pub fn list_network_groups() -> Result<Vec<NetworkGroup>> {
 /// duplicates.
 pub fn create_network_group(raw_name: &str) -> Result<NetworkGroup> {
     let name = validate_group_name(raw_name)?;
-    ensure_not_in_network_update()?;
     let dir = config_dir()?;
-    let _guard = write_lock();
+    let _guard = write_lock()?;
     let mut cfg = load_in(&dir)?;
     if let Some(existing) = cfg
         .network_groups
@@ -565,9 +562,8 @@ pub fn rename_network_group(raw_old: &str, raw_new: &str) -> Result<NetworkGroup
     let old_name = raw_old.trim();
     anyhow::ensure!(!old_name.is_empty(), "group name cannot be empty");
     let new_name = validate_group_name(raw_new)?;
-    ensure_not_in_network_update()?;
     let dir = config_dir()?;
-    let _guard = write_lock();
+    let _guard = write_lock()?;
     let mut cfg = load_in(&dir)?;
     let existing_idx = cfg
         .network_groups
@@ -629,9 +625,8 @@ pub fn rename_network_group(raw_old: &str, raw_new: &str) -> Result<NetworkGroup
 pub fn delete_network_group(raw_name: &str) -> Result<usize> {
     let name = raw_name.trim();
     anyhow::ensure!(!name.is_empty(), "group name cannot be empty");
-    ensure_not_in_network_update()?;
     let dir = config_dir()?;
-    let _guard = write_lock();
+    let _guard = write_lock()?;
     let mut cfg = load_in(&dir)?;
     let before = cfg.network_groups.len();
     cfg.network_groups
@@ -661,9 +656,8 @@ pub fn delete_network_group(raw_name: &str) -> Result<usize> {
 /// Assign a saved network to a local group (auto-creating the group if needed),
 /// or clear its group when `raw_group` is `None` or empty.
 pub fn assign_network_group(network: &str, raw_group: Option<&str>) -> Result<Option<String>> {
-    ensure_not_in_network_update()?;
     let dir = config_dir()?;
-    let _guard = write_lock();
+    let _guard = write_lock()?;
     let mut cfg = load_in(&dir)?;
     let Some(net_idx) = cfg.networks.iter().position(|n| n.name == network) else {
         anyhow::bail!("network '{network}' not found");
@@ -700,10 +694,17 @@ pub fn assign_network_group(network: &str, raw_group: Option<&str>) -> Result<Op
 /// Persist a single network to `networks/<name>.toml`. Direct full-record
 /// writes share the same transaction boundary as updates and deletes.
 pub fn save_network(net: &NetworkConfig) -> Result<()> {
-    ensure_not_in_network_update()?;
     let dir = config_dir()?;
-    let _guard = write_lock();
+    let _guard = write_lock()?;
     save_network_unlocked(&dir, net)
+}
+
+/// `None` when the file or directory `result` is about does not exist.
+pub(crate) fn if_exists<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match result {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        result => result.map(Some),
+    }
 }
 
 /// Where the config directory `dir` keeps one network's config.
@@ -728,9 +729,8 @@ fn save_network_unlocked(dir: &Path, net: &NetworkConfig) -> Result<()> {
 
 /// Load a single network's config, if present.
 pub fn load_network(name: &str) -> Result<Option<NetworkConfig>> {
-    ensure_not_in_network_update()?;
     let dir = config_dir()?;
-    let _guard = read_lock();
+    let _guard = read_lock()?;
     load_network_unlocked(&dir, name)
 }
 
@@ -764,8 +764,7 @@ fn update_network_in(
     name: &str,
     update: impl FnOnce(&mut NetworkConfig) -> Result<()>,
 ) -> Result<Option<NetworkConfig>> {
-    ensure_not_in_network_update()?;
-    let _guard = write_lock();
+    let _guard = write_lock()?;
     let Some(mut net) = load_network_unlocked(dir, name)? else {
         return Ok(None);
     };
@@ -824,8 +823,7 @@ fn update_network_or_insert_in(
     initial: NetworkConfig,
     update: impl FnOnce(&mut NetworkConfig) -> Result<()>,
 ) -> Result<NetworkConfig> {
-    ensure_not_in_network_update()?;
-    let _guard = write_lock();
+    let _guard = write_lock()?;
     let existing = load_network_unlocked(dir, name)?;
     let inserting = existing.is_none();
     let mut net = existing.unwrap_or(initial);
@@ -838,9 +836,8 @@ fn update_network_or_insert_in(
 
 /// Delete a single network's config file. Returns true if it existed.
 pub fn delete_network(name: &str) -> Result<bool> {
-    ensure_not_in_network_update()?;
     let dir = config_dir()?;
-    let _guard = write_lock();
+    let _guard = write_lock()?;
     delete_network_unlocked(&dir, name)
 }
 
@@ -860,11 +857,9 @@ pub fn sync_deletions() -> Result<()> {
 fn delete_network_unlocked(dir: &Path, name: &str) -> Result<bool> {
     validate_net_name(name)?;
     let path = network_path(dir, name);
-    match std::fs::remove_file(&path) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
-    }
+    let removed = if_exists(std::fs::remove_file(&path))
+        .with_context(|| format!("removing {}", path.display()))?;
+    Ok(removed.is_some())
 }
 
 /// A `ray rename` in progress, saved before the network's file moves. See
@@ -901,9 +896,8 @@ pub fn rename_network(from: &str, to: &str) -> Result<Option<NetworkConfig>> {
 }
 
 fn rename_network_in(dir: &Path, from: &str, to: &str) -> Result<Option<NetworkConfig>> {
-    ensure_not_in_network_update()?;
     validate_net_name(to)?;
-    let _guard = write_lock();
+    let _guard = write_lock()?;
     if let Some(pending) = load_rename_intent(dir)? {
         anyhow::bail!(
             "renaming network {:?} to {:?} has not finished; restart the daemon to finish it",
@@ -932,18 +926,17 @@ fn rename_network_in(dir: &Path, from: &str, to: &str) -> Result<Option<NetworkC
 
 /// The rename that has not finished, if one is saved.
 pub fn rename_intent() -> Result<Option<RenameIntent>> {
-    ensure_not_in_network_update()?;
     let dir = config_dir()?;
-    let _guard = read_lock();
+    let _guard = read_lock()?;
     load_rename_intent(&dir)
 }
 
 fn load_rename_intent(dir: &Path) -> Result<Option<RenameIntent>> {
     let path = dir.join(RENAME_INTENT_FILE);
-    let s = match std::fs::read_to_string(&path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    let Some(s) = if_exists(std::fs::read_to_string(&path))
+        .with_context(|| format!("reading {}", path.display()))?
+    else {
+        return Ok(None);
     };
     Ok(Some(
         toml::from_str(&s).with_context(|| format!("parsing {}", path.display()))?,
@@ -960,8 +953,7 @@ pub fn finish_rename(intent: &RenameIntent) -> Result<Option<NetworkConfig>> {
 }
 
 fn finish_rename_in(dir: &Path, intent: &RenameIntent) -> Result<Option<NetworkConfig>> {
-    ensure_not_in_network_update()?;
-    let _guard = write_lock();
+    let _guard = write_lock()?;
     finish_rename_unlocked(dir, intent)
 }
 
@@ -1011,14 +1003,14 @@ pub fn clear_rename_intent() -> Result<()> {
 }
 
 fn clear_rename_intent_in(dir: &Path) -> Result<()> {
-    ensure_not_in_network_update()?;
-    let _guard = write_lock();
+    let _guard = write_lock()?;
     let path = dir.join(RENAME_INTENT_FILE);
-    match std::fs::remove_file(&path) {
-        Ok(()) => sync_dir(dir),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
+    let removed = if_exists(std::fs::remove_file(&path))
+        .with_context(|| format!("removing {}", path.display()))?;
+    if removed.is_some() {
+        sync_dir(dir)?;
     }
+    Ok(())
 }
 
 /// Process-wide lock serializing tests that mutate `RAYFISH_CONFIG_DIR` (or any

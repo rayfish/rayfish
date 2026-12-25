@@ -1,6 +1,6 @@
 //! Retain signed deletion proofs after removing network membership and keys.
 
-use std::{fs, io::ErrorKind, path::Path};
+use std::{fs, path::Path};
 
 use anyhow::{Result, ensure};
 use iroh::{EndpointId, SecretKey};
@@ -15,10 +15,9 @@ pub(crate) fn load(network: EndpointId) -> Result<Option<SignedPacket>> {
 }
 
 pub(super) fn load_in(dir: &Path, network: EndpointId) -> Result<Option<SignedPacket>> {
-    let bytes = match fs::read(dir.join(DIRECTORY).join(format!("{network}.pkarr"))) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
+    let path = dir.join(DIRECTORY).join(format!("{network}.pkarr"));
+    let Some(bytes) = super::if_exists(fs::read(path))? else {
+        return Ok(None);
     };
     let packet = dht::verify_network_record(&bytes, network)?;
     ensure!(
@@ -30,9 +29,7 @@ pub(super) fn load_in(dir: &Path, network: EndpointId) -> Result<Option<SignedPa
 
 pub(crate) fn save(packet: &SignedPacket, key: Option<&SecretKey>) -> Result<()> {
     let dir = super::config_dir()?;
-    let _guard = super::NETWORK_CONFIG_LOCK
-        .write()
-        .unwrap_or_else(|e| e.into_inner());
+    let _guard = super::write_lock()?;
     save_in(&dir, packet, key)
 }
 
@@ -67,10 +64,8 @@ pub(crate) fn all() -> Result<Vec<SignedPacket>> {
 /// skipped with a warning: it must not stop the others from being republished.
 fn all_in(dir: &Path) -> Result<Vec<SignedPacket>> {
     let dir = dir.join(DIRECTORY);
-    let entries = match fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
+    let Some(entries) = super::if_exists(fs::read_dir(&dir))? else {
+        return Ok(Vec::new());
     };
     let mut packets = Vec::new();
     for entry in entries {

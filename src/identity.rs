@@ -8,9 +8,8 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use iroh::SecretKey;
 
-use crate::control::DeviceCert;
-
-use crate::config::config_dir;
+use crate::config::{config_dir, if_exists};
+use crate::membership::DeviceCert;
 
 fn key_path() -> Result<PathBuf> {
     Ok(config_dir()?.join("secret_key"))
@@ -72,21 +71,16 @@ pub fn store_device_cert(cert: &DeviceCert) -> Result<()> {
 /// The caller makes the deletion durable (`config::sync_deletions`).
 pub fn delete_device_cert() -> Result<()> {
     let path = device_cert_path()?;
-    match std::fs::remove_file(&path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e).context("delete device cert"),
-    }
+    if_exists(std::fs::remove_file(&path)).context("delete device cert")?;
+    Ok(())
 }
 
 pub fn load_device_cert() -> Result<Option<DeviceCert>> {
     let path = device_cert_path()?;
     // Read without an `exists()` check first: unpairing can delete the file
     // between the check and the read.
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).context("read device cert"),
+    let Some(bytes) = if_exists(std::fs::read(&path)).context("read device cert")? else {
+        return Ok(None);
     };
     let cert: DeviceCert = rmp_serde::from_slice(&bytes).context("decode device cert")?;
     if !cert.verify() {
@@ -98,15 +92,11 @@ pub fn load_device_cert() -> Result<Option<DeviceCert>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::CONFIG_ENV_LOCK;
+    use crate::config::TestConfigDir;
 
     #[test]
     fn load_existing_is_none_until_something_writes_one() {
-        let _env_lock = CONFIG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let tmp = tempfile::tempdir().unwrap();
-        unsafe {
-            std::env::set_var("RAYFISH_CONFIG_DIR", tmp.path());
-        }
+        let _dir = TestConfigDir::new();
 
         // The point of the function: asking must not be what creates it.
         assert!(load_existing().unwrap().is_none());
@@ -119,11 +109,7 @@ mod tests {
 
     #[test]
     fn store_secret_key_replaces_what_was_there() {
-        let _env_lock = CONFIG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let tmp = tempfile::tempdir().unwrap();
-        unsafe {
-            std::env::set_var("RAYFISH_CONFIG_DIR", tmp.path());
-        }
+        let _dir = TestConfigDir::new();
 
         let first = load_or_create().unwrap();
         let replacement = SecretKey::generate();
@@ -136,15 +122,7 @@ mod tests {
 
     #[test]
     fn device_cert_store_then_load() {
-        // Serialize against other tests that mutate `RAYFISH_CONFIG_DIR` (see
-        // `daemon::headless_tests`), since lib tests share one process and run
-        // on parallel threads.
-        let _env_lock = CONFIG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-
-        let tmp = tempfile::tempdir().unwrap();
-        unsafe {
-            std::env::set_var("RAYFISH_CONFIG_DIR", tmp.path());
-        }
+        let _dir = TestConfigDir::new();
 
         let user = SecretKey::generate();
         let device = SecretKey::generate().public();
