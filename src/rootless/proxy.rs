@@ -57,12 +57,8 @@ impl Password {
     }
 
     pub(super) fn matches(&self, candidate: &[u8]) -> bool {
-        // Always compare the complete fixed-size token, even for a wrong length.
-        let mut difference = self.0.len() ^ candidate.len();
-        for (index, byte) in self.0.iter().enumerate() {
-            difference |= usize::from(*byte ^ candidate.get(index).copied().unwrap_or(0));
-        }
-        difference == 0
+        // `blake3::Hash` equality takes the same time wherever the two differ.
+        blake3::hash(&self.0) == blake3::hash(candidate)
     }
 }
 

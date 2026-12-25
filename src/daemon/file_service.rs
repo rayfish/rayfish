@@ -11,7 +11,6 @@
 use super::transfers;
 use super::*;
 use iroh_blobs::api::blobs::BlobStatus;
-use std::hint::black_box;
 use std::path::{Component, PathBuf};
 
 use dashmap::mapref::entry::Entry;
@@ -621,20 +620,6 @@ fn authorized_network_sync(
         && cert.device_key == remote
         && cert.user_identity == primary
         && !revoked.contains(&remote)
-}
-
-/// Whether two pairing secrets match, in time independent of *where* they differ.
-///
-/// Hand-rolled rather than a `subtle` dependency for one call site. The
-/// accumulate-then-compare shape is what keeps it branch-free: every byte is read
-/// on every call, and `black_box` stops the optimizer from noticing it could stop
-/// once `diff` is nonzero.
-fn ct_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    for i in 0..32 {
-        diff |= a[i] ^ b[i];
-    }
-    black_box(diff) == 0
 }
 
 /// How long a primary waits, after sending a device its certificate, for the
@@ -2020,11 +2005,12 @@ impl FileService {
                         // else gates this ALPN.
                         //
                         // Leaving the secret in place on a mismatch is what makes
-                        // the comparison's timing matter, so it is constant-time.
-                        // A wrong guess no longer ends the session, so guesses are
-                        // now unlimited for as long as the window is open, and an
-                        // early-exiting `==` over 32 bytes would answer how much
-                        // of the prefix was right.
+                        // the comparison's timing matter, so it is constant-time,
+                        // as `blake3::Hash` equality is. A wrong guess no longer
+                        // ends the session, so guesses are now unlimited for as
+                        // long as the window is open, and an early-exiting `==`
+                        // over 32 bytes would answer how much of the prefix was
+                        // right.
                         let check = {
                             let mut held = self.pairing_secret.lock().unwrap();
                             match held.as_ref() {
@@ -2034,7 +2020,7 @@ impl FileService {
                                     held.take();
                                     PairCheck::NoSession
                                 }
-                                Some(s) if ct_eq(&s.secret, &secret) => {
+                                Some(s) if blake3::Hash::from(s.secret) == secret => {
                                     held.take();
                                     PairCheck::Accepted
                                 }
@@ -3600,24 +3586,5 @@ mod tests {
         assert_eq!(std::fs::metadata(&saved).unwrap().uid(), uid);
         assert_eq!(std::fs::metadata(&downloads).unwrap().uid(), uid);
         assert!(service.pending_files.lock().unwrap().is_empty());
-    }
-}
-
-#[cfg(test)]
-mod pairing_secret_tests {
-    use super::ct_eq;
-
-    /// The comparison has to be exact wherever the difference falls, since the
-    /// whole point of the constant-time form is that it does not stop early.
-    #[test]
-    fn ct_eq_matches_equality() {
-        let a = [7u8; 32];
-        assert!(ct_eq(&a, &a));
-        for pos in [0usize, 15, 31] {
-            let mut b = a;
-            b[pos] ^= 1;
-            assert!(!ct_eq(&a, &b), "must differ at byte {pos}");
-        }
-        assert!(!ct_eq(&a, &[0u8; 32]));
     }
 }
