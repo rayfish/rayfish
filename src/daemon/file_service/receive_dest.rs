@@ -24,8 +24,9 @@ use std::collections::VecDeque;
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::{MetadataExt, fchown};
 use std::path::{Component, Path, PathBuf, absolute};
 
 use super::Recipient;
@@ -36,7 +37,7 @@ use super::dest_name::{
 /// A received file being written under a temporary name in its directory.
 /// Dropping it before [`Staged::commit`] removes the temporary file.
 pub(super) struct Staged {
-    dir: OwnedFd,
+    dir: File,
     temp: OsString,
     /// The name the file should end up under, before any collision suffix.
     wanted: String,
@@ -156,7 +157,7 @@ pub(super) fn check(dir: &Path, _file_name: &str, recipient: &Recipient) -> io::
 
 /// The deepest directory of a path that exists, opened.
 struct Existing {
-    dir: OwnedFd,
+    dir: File,
     /// How many of the path's components it covers.
     existing: usize,
     /// Whether it was reached without following a link.
@@ -184,7 +185,7 @@ fn find_existing(path: &Path, trust: DirTrust) -> io::Result<Existing> {
 }
 
 /// Open `path` as a directory, creating its missing trailing components.
-fn open_dir(path: &Path, recipient: &Recipient) -> io::Result<OwnedFd> {
+fn open_dir(path: &Path, recipient: &Recipient) -> io::Result<File> {
     // A relative path means the daemon's working directory, as it always has;
     // the walk below needs the absolute form to find an existing ancestor.
     let path = &absolute(path)?;
@@ -208,7 +209,7 @@ fn open_dir(path: &Path, recipient: &Recipient) -> io::Result<OwnedFd> {
 
 /// The deepest existing prefix of `path`, opened through any links in it,
 /// and how many components it has.
-fn deepest_existing(path: &Path) -> io::Result<(OwnedFd, usize)> {
+fn deepest_existing(path: &Path) -> io::Result<(File, usize)> {
     let components: Vec<Component<'_>> = path.components().collect();
     let mut existing = components.len();
     loop {
@@ -226,7 +227,7 @@ fn deepest_existing(path: &Path) -> io::Result<(OwnedFd, usize)> {
 /// Like [`deepest_existing`], but one component at a time from the root,
 /// each opened relative to the last without following a link. `None` when a
 /// component is a link.
-fn walk_without_links(path: &Path) -> io::Result<Option<(OwnedFd, usize)>> {
+fn walk_without_links(path: &Path) -> io::Result<Option<(File, usize)>> {
     let components: Vec<Component<'_>> = path.components().collect();
     let root = root_len(path);
     let prefix: PathBuf = components[..root].iter().collect();
@@ -276,20 +277,20 @@ pub(crate) fn configured_dir_owner(path: &Path) -> Option<(u32, u32)> {
         match open_dir_at(base, &name, true) {
             Ok(next) => dir = next,
             Err(_) => {
-                let holder = fstat(&dir).ok()?;
-                let private = holder.st_mode & 0o022 == 0;
-                let root_only = holder.st_uid == 0 && private;
+                let holder = dir.metadata().ok()?;
+                let private = holder.mode() & 0o022 == 0;
+                let root_only = holder.uid() == 0 && private;
                 links += 1;
                 if links > MAX_LINKS {
                     return None;
                 }
                 if !root_only {
                     // Others may add links to a directory they can write to.
-                    let other = aimed_by.is_some_and(|uid| uid != holder.st_uid);
+                    let other = aimed_by.is_some_and(|uid| uid != holder.uid());
                     if !private || other {
                         return None;
                     }
-                    aimed_by = Some(holder.st_uid);
+                    aimed_by = Some(holder.uid());
                 }
                 // Fails for anything that is not a link.
                 let target = read_link_at(&dir, &name).ok()?;
@@ -299,25 +300,14 @@ pub(crate) fn configured_dir_owner(path: &Path) -> Option<(u32, u32)> {
             }
         }
     }
-    let st = fstat(&dir).ok()?;
+    let owner = dir.metadata().ok()?;
     aimed_by
-        .is_none_or(|uid| uid == st.st_uid)
-        .then_some((st.st_uid, st.st_gid))
-}
-
-fn fstat(fd: &OwnedFd) -> io::Result<libc::stat> {
-    // SAFETY: an all-zero `stat` is a valid value for the out-parameter.
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `fd` is an open descriptor and `st` is a valid, writable `stat`
-    // that lives for the call.
-    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(st)
+        .is_none_or(|uid| uid == owner.uid())
+        .then_some((owner.uid(), owner.gid()))
 }
 
 /// The target of the symbolic link `name` in `dir`.
-fn read_link_at(dir: &OwnedFd, name: &OsStr) -> io::Result<PathBuf> {
+fn read_link_at(dir: &File, name: &OsStr) -> io::Result<PathBuf> {
     let c = c_name(name)?;
     let mut target = vec![0u8; libc::PATH_MAX as usize];
     // SAFETY: `dir` is open, `c` is NUL-terminated and `target` is writable
@@ -336,13 +326,13 @@ fn read_link_at(dir: &OwnedFd, name: &OsStr) -> io::Result<PathBuf> {
 }
 
 /// Whether `name` in `dir` is a symbolic link.
-fn is_link_at(dir: &OwnedFd, name: &OsStr) -> io::Result<bool> {
+fn is_link_at(dir: &File, name: &OsStr) -> io::Result<bool> {
     let c = c_name(name)?;
     Ok(lstat_at(dir, &c)?.st_mode & libc::S_IFMT == libc::S_IFLNK)
 }
 
 /// `mkdirat` one component, handing it to `owner` when this call created it.
-fn make_dir_at(parent: &OwnedFd, name: &OsStr, owner: Option<(u32, u32)>) -> io::Result<()> {
+fn make_dir_at(parent: &File, name: &OsStr, owner: Option<(u32, u32)>) -> io::Result<()> {
     let c = c_name(name)?;
     // SAFETY: `parent` is an open directory descriptor for the duration of the
     // call and `c` is a valid NUL-terminated string.
@@ -363,7 +353,7 @@ fn make_dir_at(parent: &OwnedFd, name: &OsStr, owner: Option<(u32, u32)>) -> io:
 /// Give the directory just made at `name` to `owner`. The user may have put
 /// another entry at the name since, so the change goes through a descriptor
 /// that only a directory, not a link to one, can give.
-fn hand_over(parent: &OwnedFd, name: &OsStr, (uid, gid): (u32, u32)) {
+fn hand_over(parent: &File, name: &OsStr, (uid, gid): (u32, u32)) {
     let dir = match open_dir_at(Some(parent), name, true) {
         Ok(dir) => dir,
         Err(e) => {
@@ -371,9 +361,8 @@ fn hand_over(parent: &OwnedFd, name: &OsStr, (uid, gid): (u32, u32)) {
             return;
         }
     };
-    // SAFETY: `dir` is an open descriptor for the duration of the call.
-    if unsafe { libc::fchown(dir.as_raw_fd(), uid, gid) } != 0 {
-        tracing::debug!("chown {name:?}: {}", io::Error::last_os_error());
+    if let Err(e) = fchown(&dir, Some(uid), Some(gid)) {
+        tracing::debug!("chown {name:?}: {e}");
     }
 }
 
@@ -381,7 +370,7 @@ fn hand_over(parent: &OwnedFd, name: &OsStr, (uid, gid): (u32, u32)) {
 /// symlink as the last component; the caller-named path itself may contain
 /// links (a `~/Downloads` pointing at another disk), since what is checked is
 /// the directory the descriptor ends up on.
-fn open_dir_at(parent: Option<&OwnedFd>, name: &OsStr, no_follow: bool) -> io::Result<OwnedFd> {
+fn open_dir_at(parent: Option<&File>, name: &OsStr, no_follow: bool) -> io::Result<File> {
     let c = c_name(name)?;
     let mut flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
     if no_follow {
@@ -395,12 +384,12 @@ fn open_dir_at(parent: Option<&OwnedFd>, name: &OsStr, no_follow: bool) -> io::R
         return Err(io::Error::last_os_error());
     }
     // SAFETY: `openat` just returned this descriptor and nothing else owns it.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    Ok(unsafe { File::from_raw_fd(fd) })
 }
 
 /// Refuse a directory `trust` does not allow. `link_free` is whether the
 /// path to it was walked without following a link.
-fn check_dir(dir: &OwnedFd, trust: DirTrust, link_free: bool, path: &Path) -> io::Result<()> {
+fn check_dir(dir: &File, trust: DirTrust, link_free: bool, path: &Path) -> io::Result<()> {
     let uid = match trust {
         DirTrust::Any => return Ok(()),
         DirTrust::Configured(_) if link_free => return Ok(()),
@@ -415,8 +404,8 @@ fn check_dir(dir: &OwnedFd, trust: DirTrust, link_free: bool, path: &Path) -> io
             ));
         }
     };
-    let st = fstat(dir).map_err(|e| with_path(e, path))?;
-    if st.st_uid != uid {
+    let owner = dir.metadata().map_err(|e| with_path(e, path))?.uid();
+    if owner != uid {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
@@ -432,7 +421,7 @@ fn check_dir(dir: &OwnedFd, trust: DirTrust, link_free: bool, path: &Path) -> io
 /// following a link, then hand it to `owner`. A leftover from an earlier
 /// receive of the same offer is removed first ([`remove_leftover`]).
 fn create_temp(
-    dir: &OwnedFd,
+    dir: &File,
     name: &TempName,
     owner: Option<(u32, u32)>,
 ) -> io::Result<(OsString, File)> {
@@ -456,11 +445,10 @@ fn create_temp(
         }
         result => result?,
     };
-    if let Some((uid, gid)) = owner {
-        // SAFETY: `file` holds an open descriptor for the call.
-        if unsafe { libc::fchown(file.as_raw_fd(), uid, gid) } != 0 {
-            tracing::debug!("chown {name:?}: {}", io::Error::last_os_error());
-        }
+    if let Some((uid, gid)) = owner
+        && let Err(e) = fchown(&file, Some(uid), Some(gid))
+    {
+        tracing::debug!("chown {name:?}: {e}");
     }
     Ok((OsString::from(name.as_str()), file))
 }
@@ -469,7 +457,7 @@ fn create_temp(
 /// regular file owned by the recipient, or by the daemon when handing it over
 /// failed. Anything else there the daemon did not make, and it is left alone.
 /// The unlink removes the entry itself, never what a link points at.
-fn remove_leftover(dir: &OwnedFd, name: &CStr, owner: Option<(u32, u32)>) -> io::Result<()> {
+fn remove_leftover(dir: &File, name: &CStr, owner: Option<(u32, u32)>) -> io::Result<()> {
     let st = lstat_at(dir, name)?;
     // SAFETY: geteuid cannot fail and touches no memory.
     let daemon = unsafe { libc::geteuid() };
@@ -493,7 +481,7 @@ fn remove_leftover(dir: &OwnedFd, name: &CStr, owner: Option<(u32, u32)>) -> io:
 /// plain rename after checking the name is free: the only race left is with
 /// something created in the same directory at that moment, and a rename moves
 /// the entry itself, so even then nothing is written through a link.
-fn rename_no_replace(dir: &OwnedFd, from: &CStr, to: &CStr) -> io::Result<()> {
+fn rename_no_replace(dir: &File, from: &CStr, to: &CStr) -> io::Result<()> {
     match exclusive_rename(dir, from, to) {
         Err(e) if unsupported(&e) => {}
         result => return result,
@@ -508,7 +496,7 @@ fn rename_no_replace(dir: &OwnedFd, from: &CStr, to: &CStr) -> io::Result<()> {
 
 /// Hard-link `from` as `to`, which fails on an existing entry, then unlink
 /// `from`.
-fn link_no_replace(dir: &OwnedFd, from: &CStr, to: &CStr) -> io::Result<()> {
+fn link_no_replace(dir: &File, from: &CStr, to: &CStr) -> io::Result<()> {
     // SAFETY: `dir` is an open directory descriptor for the call and both
     // names are valid NUL-terminated strings.
     let linked = unsafe {
@@ -530,7 +518,7 @@ fn link_no_replace(dir: &OwnedFd, from: &CStr, to: &CStr) -> io::Result<()> {
 }
 
 /// A plain rename once `to` is known to be free.
-fn checked_rename(dir: &OwnedFd, from: &CStr, to: &CStr) -> io::Result<()> {
+fn checked_rename(dir: &File, from: &CStr, to: &CStr) -> io::Result<()> {
     if exists_at(dir, to)? {
         return Err(io::Error::from(io::ErrorKind::AlreadyExists));
     }
@@ -547,7 +535,7 @@ fn checked_rename(dir: &OwnedFd, from: &CStr, to: &CStr) -> io::Result<()> {
 /// libc wraps it. Not on Android, whose app sandbox filters system calls and
 /// on older releases kills the process for one it does not know.
 #[cfg(target_os = "linux")]
-fn exclusive_rename(dir: &OwnedFd, from: &CStr, to: &CStr) -> io::Result<()> {
+fn exclusive_rename(dir: &File, from: &CStr, to: &CStr) -> io::Result<()> {
     // SAFETY: `dir` is an open directory descriptor for the call, both names
     // are valid NUL-terminated strings, and `renameat2` takes exactly these
     // five arguments.
@@ -568,7 +556,7 @@ fn exclusive_rename(dir: &OwnedFd, from: &CStr, to: &CStr) -> io::Result<()> {
 }
 
 #[cfg(target_vendor = "apple")]
-fn exclusive_rename(dir: &OwnedFd, from: &CStr, to: &CStr) -> io::Result<()> {
+fn exclusive_rename(dir: &File, from: &CStr, to: &CStr) -> io::Result<()> {
     // SAFETY: `dir` is an open directory descriptor for the call and both
     // names are valid NUL-terminated strings.
     let rc = unsafe {
@@ -587,7 +575,7 @@ fn exclusive_rename(dir: &OwnedFd, from: &CStr, to: &CStr) -> io::Result<()> {
 }
 
 #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
-fn exclusive_rename(_dir: &OwnedFd, _from: &CStr, _to: &CStr) -> io::Result<()> {
+fn exclusive_rename(_dir: &File, _from: &CStr, _to: &CStr) -> io::Result<()> {
     Err(io::Error::from_raw_os_error(libc::ENOSYS))
 }
 
@@ -600,7 +588,7 @@ fn unsupported(e: &io::Error) -> bool {
 }
 
 /// Whether anything, a dangling link included, is at `name` in `dir`.
-fn exists_at(dir: &OwnedFd, name: &CStr) -> io::Result<bool> {
+fn exists_at(dir: &File, name: &CStr) -> io::Result<bool> {
     match lstat_at(dir, name) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -609,7 +597,7 @@ fn exists_at(dir: &OwnedFd, name: &CStr) -> io::Result<bool> {
 }
 
 /// `fstatat` of `name` in `dir`, not following a link there.
-fn lstat_at(dir: &OwnedFd, name: &CStr) -> io::Result<libc::stat> {
+fn lstat_at(dir: &File, name: &CStr) -> io::Result<libc::stat> {
     // SAFETY: an all-zero `stat` is a valid value for the out-parameter.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `dir` is an open directory descriptor, `name` a valid
@@ -629,17 +617,18 @@ fn lstat_at(dir: &OwnedFd, name: &CStr) -> io::Result<libc::stat> {
 }
 
 /// Make a rename in `dir` durable. The file's bytes were synced before the
-/// rename; this is the directory entry that names them. Logged rather than
+/// rename; this is the directory entry that names them. Not `File::sync_all`,
+/// which is the slower `F_FULLFSYNC` on macOS. Logged rather than
 /// returned: the file already has its name, and some filesystems (FUSE,
 /// Android's shared storage) refuse `fsync` on a directory outright.
-fn sync_dir(dir: &OwnedFd) {
+fn sync_dir(dir: &File) {
     // SAFETY: `dir` is an open directory descriptor for the call.
     if unsafe { libc::fsync(dir.as_raw_fd()) } != 0 {
         tracing::debug!("sync directory: {}", io::Error::last_os_error());
     }
 }
 
-fn unlink_at(dir: &OwnedFd, name: &CStr) -> io::Result<()> {
+fn unlink_at(dir: &File, name: &CStr) -> io::Result<()> {
     // SAFETY: `dir` is an open directory descriptor for the call and `name`
     // is a valid NUL-terminated string.
     if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
@@ -661,7 +650,6 @@ fn with_path(e: io::Error, path: &Path) -> io::Error {
 mod tests {
     use super::*;
     use std::io::Write;
-    use std::os::unix::fs::MetadataExt;
 
     fn temp() -> TempName {
         TempName::for_offer(
