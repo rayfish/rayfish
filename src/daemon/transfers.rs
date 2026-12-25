@@ -28,13 +28,14 @@
 //! offer is still outstanding and has to stay cancelable here.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use iroh::EndpointId;
 use iroh_blobs::Hash;
+pub use ray_proto::ipc::{TransferFileInfo as TransferInfo, TransferFileState as TransferState};
 
 /// How long a finished transfer stays listable, so a poller can observe the
 /// terminal state before it disappears.
@@ -46,31 +47,6 @@ const MAX_FINISHED: usize = 256;
 
 /// Longest failure reason kept, in bytes.
 const MAX_REASON_BYTES: usize = 512;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TransferState {
-    /// Outgoing: the offer is delivered, the peer has not started pulling yet.
-    Offered,
-    /// Bytes are moving.
-    Transferring,
-    /// The recipient has every byte, fetched or already cached.
-    Done,
-    /// The transfer failed or was aborted.
-    Failed,
-}
-
-#[derive(Debug, Clone)]
-pub struct TransferInfo {
-    pub id: u64,
-    pub outgoing: bool,
-    pub peer: String,
-    pub filename: String,
-    pub size: u64,
-    pub transferred: u64,
-    pub state: TransferState,
-    pub destination: Option<PathBuf>,
-    pub error: Option<String>,
-}
 
 struct Entry {
     info: TransferInfo,

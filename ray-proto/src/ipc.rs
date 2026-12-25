@@ -1402,7 +1402,7 @@ pub struct PendingFileInfo {
     pub own_device: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransferFileInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -1424,11 +1424,15 @@ pub struct ConnectionErrorInfo {
     pub message: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TransferFileState {
+    /// Outgoing: the offer is delivered, the peer has not started pulling yet.
     Offered,
+    /// Bytes are moving.
     Transferring,
+    /// The recipient has every byte, fetched or already cached.
     Done,
+    /// The transfer failed or was aborted.
     Failed,
 }
 

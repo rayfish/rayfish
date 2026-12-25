@@ -1808,10 +1808,10 @@ impl FileService {
                 own_device: self.is_own_device_sender(f.from),
             })
             .collect();
-        let listed = self.transfers.list();
+        let transfers = self.transfers.list();
         // A delivered send is listed with the transfers while its transfer is
         // live. After that only this list shows it, until the peer confirms.
-        let live: HashSet<u64> = listed
+        let live: HashSet<u64> = transfers
             .iter()
             .filter(|t| {
                 matches!(
@@ -1820,25 +1820,6 @@ impl FileService {
                 )
             })
             .map(|t| t.id)
-            .collect();
-        let transfers = listed
-            .into_iter()
-            .map(|t| ipc::TransferFileInfo {
-                id: t.id,
-                outgoing: t.outgoing,
-                peer: t.peer,
-                filename: t.filename,
-                size: t.size,
-                transferred: t.transferred,
-                state: match t.state {
-                    transfers::TransferState::Offered => ipc::TransferFileState::Offered,
-                    transfers::TransferState::Transferring => ipc::TransferFileState::Transferring,
-                    transfers::TransferState::Done => ipc::TransferFileState::Done,
-                    transfers::TransferState::Failed => ipc::TransferFileState::Failed,
-                },
-                destination: t.destination,
-                error: t.error,
-            })
             .collect();
         let outbox = self
             .outbox
