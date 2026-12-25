@@ -113,6 +113,15 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Run a firewall command and put the rules it answers with in `firewall`.
+    func changeFirewall(_ command: Command, success: String, in firewall: Binding<FirewallStateInfo?>) {
+        Task {
+            if let updated = await perform(command, success: success)?.firewall {
+                firewall.wrappedValue = updated
+            }
+        }
+    }
+
     /// Every published change redraws the tabs; the 2 s poll mostly repeats itself.
     private func apply(_ next: Snapshot) {
         if next != snapshot { snapshot = next }

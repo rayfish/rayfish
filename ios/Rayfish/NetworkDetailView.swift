@@ -177,24 +177,18 @@ struct NetworkDetailView: View {
             }
             HStack(spacing: 12) {
                 LinkButton("Accept all", color: Rf.emerald) {
-                    Task {
-                        if let updated = await model.perform(
-                            .acceptFirewallSuggestions(network: network.name),
-                            success: "Accepted rules for \(network.name)"
-                        )?.firewall {
-                            firewall = updated
-                        }
-                    }
+                    model.changeFirewall(
+                        .acceptFirewallSuggestions(network: network.name),
+                        success: "Accepted rules for \(network.name)",
+                        in: $firewall
+                    )
                 }
                 LinkButton("Dismiss") {
-                    Task {
-                        if let updated = await model.perform(
-                            .denyFirewallSuggestions(network: network.name),
-                            success: "Dismissed rules for \(network.name)"
-                        )?.firewall {
-                            firewall = updated
-                        }
-                    }
+                    model.changeFirewall(
+                        .denyFirewallSuggestions(network: network.name),
+                        success: "Dismissed rules for \(network.name)",
+                        in: $firewall
+                    )
                 }
             }
             .padding(.top, 8)
@@ -220,14 +214,7 @@ struct NetworkDetailView: View {
                         networks: model.snapshot.networks,
                         scopedNetwork: network.name,
                         onRemove: {
-                            Task {
-                                if let updated = await model.perform(
-                                    .removeFirewallRule(index: item.index),
-                                    success: "Rule removed"
-                                )?.firewall {
-                                    self.firewall = updated
-                                }
-                            }
+                            model.changeFirewall(.removeFirewallRule(index: item.index), success: "Rule removed", in: $firewall)
                         }
                     )
                 }
@@ -241,14 +228,11 @@ struct NetworkDetailView: View {
             Toggle(isOn: Binding(
                 get: { autoAccept },
                 set: { enabled in
-                    Task {
-                        if let updated = await model.perform(
-                            .setNetworkFirewallAutoAccept(network: network.name, enabled: enabled),
-                            success: enabled ? "Auto-accept enabled" : "Auto-accept disabled"
-                        )?.firewall {
-                            self.firewall = updated
-                        }
-                    }
+                    model.changeFirewall(
+                        .setNetworkFirewallAutoAccept(network: network.name, enabled: enabled),
+                        success: enabled ? "Auto-accept enabled" : "Auto-accept disabled",
+                        in: $firewall
+                    )
                 }
             )) {
                 VStack(alignment: .leading, spacing: 2) {

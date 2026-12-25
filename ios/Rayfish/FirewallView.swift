@@ -141,17 +141,13 @@ struct FirewallView: View {
             Task { await reload() }
         }
         .alert("Allow inbound traffic by default?", isPresented: $confirmAllowInbound) {
-            Button("Allow inbound", role: .destructive) {
-                Task { await applyDefaultInbound("allow") }
-            }
+            Button("Allow inbound", role: .destructive) { applyDefaultInbound("allow") }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Allowing inbound traffic by default exposes listening ports on this device to mesh peers unless blocked by a rule.")
         }
         .alert("Deny outbound traffic by default?", isPresented: $confirmDenyOutbound) {
-            Button("Deny outbound", role: .destructive) {
-                Task { await applyDefaultOutbound("deny") }
-            }
+            Button("Deny outbound", role: .destructive) { applyDefaultOutbound("deny") }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Denying outbound traffic by default blocks connections started from this device to mesh peers unless allowed by a rule.")
@@ -175,11 +171,7 @@ struct FirewallView: View {
                 }
                 Spacer(minLength: 8)
                 LinkButton("Resume", color: Rf.amber) {
-                    Task {
-                        if let updated = await model.perform(.setFirewallEnabled(true), success: "Firewall resumed")?.firewall {
-                            firewall = updated
-                        }
-                    }
+                    model.changeFirewall(.setFirewallEnabled(true), success: "Firewall resumed", in: $firewall)
                 }
             }
         }
@@ -195,14 +187,11 @@ struct FirewallView: View {
             Toggle(isOn: Binding(
                 get: { !firewall.disabled },
                 set: { enabled in
-                    Task {
-                        if let updated = await model.perform(
-                            .setFirewallEnabled(enabled),
-                            success: enabled ? "Firewall enabled" : "Firewall paused"
-                        )?.firewall {
-                            self.firewall = updated
-                        }
-                    }
+                    model.changeFirewall(
+                        .setFirewallEnabled(enabled),
+                        success: enabled ? "Firewall enabled" : "Firewall paused",
+                        in: $firewall
+                    )
                 }
             )) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -223,7 +212,7 @@ struct FirewallView: View {
                     if firewall.defaultInbound == "deny" {
                         confirmAllowInbound = true
                     } else {
-                        Task { await applyDefaultInbound("deny") }
+                        applyDefaultInbound("deny")
                     }
                 }
                 .font(Rf.mono(14))
@@ -240,7 +229,7 @@ struct FirewallView: View {
                     if firewall.defaultOutbound == "allow" {
                         confirmDenyOutbound = true
                     } else {
-                        Task { await applyDefaultOutbound("allow") }
+                        applyDefaultOutbound("allow")
                     }
                 }
                 .font(Rf.mono(14))
@@ -250,14 +239,11 @@ struct FirewallView: View {
             Toggle(isOn: Binding(
                 get: { firewall.reject },
                 set: { reject in
-                    Task {
-                        if let updated = await model.perform(
-                            .setFirewallReject(reject),
-                            success: reject ? "Rejecting blocked traffic" : "Dropping blocked traffic silently"
-                        )?.firewall {
-                            self.firewall = updated
-                        }
-                    }
+                    model.changeFirewall(
+                        .setFirewallReject(reject),
+                        success: reject ? "Rejecting blocked traffic" : "Dropping blocked traffic silently",
+                        in: $firewall
+                    )
                 }
             )) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -288,14 +274,7 @@ struct FirewallView: View {
                         networks: networks,
                         scopedNetwork: nil,
                         onRemove: {
-                            Task {
-                                if let updated = await model.perform(
-                                    .removeFirewallRule(index: item.index),
-                                    success: "Rule removed"
-                                )?.firewall {
-                                    self.firewall = updated
-                                }
-                            }
+                            model.changeFirewall(.removeFirewallRule(index: item.index), success: "Rule removed", in: $firewall)
                         }
                     )
                 }
@@ -358,16 +337,12 @@ struct FirewallView: View {
         firewall = try? await model.tunnel.send(.firewall).firewall
     }
 
-    private func applyDefaultInbound(_ action: String) async {
-        if let updated = await model.perform(.setDefaultInbound(action), success: "Inbound default: \(action)")?.firewall {
-            firewall = updated
-        }
+    private func applyDefaultInbound(_ action: String) {
+        model.changeFirewall(.setDefaultInbound(action), success: "Inbound default: \(action)", in: $firewall)
     }
 
-    private func applyDefaultOutbound(_ action: String) async {
-        if let updated = await model.perform(.setDefaultOutbound(action), success: "Outbound default: \(action)")?.firewall {
-            firewall = updated
-        }
+    private func applyDefaultOutbound(_ action: String) {
+        model.changeFirewall(.setDefaultOutbound(action), success: "Outbound default: \(action)", in: $firewall)
     }
 }
 
