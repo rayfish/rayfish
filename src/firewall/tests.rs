@@ -1788,7 +1788,8 @@ fn replace_network_rules_swaps_network_set_keeps_local() {
         origin: RuleOrigin::Network("prod".to_string()),
         ..rule(In, Deny, Protocol::Any, None, PeerFilter::Any)
     };
-    let updated = fw.replace_network_rules("prod", vec![fresh.clone()], |_| {});
+    fw.replace_network_rules("prod", vec![fresh.clone()], |_| {});
+    let updated = fw.get_config();
 
     // Local + other-network rules preserved; prod set fully replaced.
     assert!(updated.rules.iter().any(|r| r.origin == RuleOrigin::Local));
@@ -1834,7 +1835,7 @@ fn renaming_a_network_moves_its_rules_to_the_new_name() {
         ..FirewallConfig::default()
     });
 
-    let renamed = fw.rename_network("home", "lab", |_| {}).unwrap();
+    assert!(fw.rename_network("home", "lab", |_| {}));
     let expected = vec![
         rule(Some("lab"), RuleOrigin::Local),
         rule(Some("lab"), suggested("lab")),
@@ -1842,9 +1843,8 @@ fn renaming_a_network_moves_its_rules_to_the_new_name() {
         rule(Some("work"), suggested("work")),
         rule(None, RuleOrigin::Local),
     ];
-    assert_eq!(renamed.rules, expected);
     assert_eq!(fw.get_config().rules, expected);
-    assert!(fw.rename_network("home", "office", |_| {}).is_none());
+    assert!(!fw.rename_network("home", "office", |_| {}));
 }
 
 /// Concurrent edits each keep their change. They used to clone the same
@@ -1919,7 +1919,8 @@ fn ssh_passthrough_toggles_a_single_managed_rule() {
 
     // Changing ports replaces the old managed rule without touching local rules.
     fw.set_ssh_passthrough(true, 22, |_| {});
-    let cfg = fw.set_ssh_passthrough(true, 2222, |_| {});
+    fw.set_ssh_passthrough(true, 2222, |_| {});
+    let cfg = fw.get_config();
     let ssh_rules: Vec<_> = cfg
         .rules
         .iter()
@@ -1939,7 +1940,8 @@ fn ssh_passthrough_toggles_a_single_managed_rule() {
     assert!(cfg.rules.contains(&local_22));
 
     // Disabling removes the managed rule but keeps the Local one.
-    let cfg = fw.set_ssh_passthrough(false, 2222, |_| {});
+    fw.set_ssh_passthrough(false, 2222, |_| {});
+    let cfg = fw.get_config();
     assert!(!cfg.rules.iter().any(|r| r.origin == RuleOrigin::Ssh));
     assert!(cfg.rules.contains(&local_22));
 }

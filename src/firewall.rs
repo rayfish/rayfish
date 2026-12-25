@@ -1126,36 +1126,26 @@ impl SharedFirewall {
         net: &str,
         new_rules: Vec<FirewallRule>,
         persist: impl FnOnce(&FirewallConfig),
-    ) -> FirewallConfig {
+    ) {
         self.edit(
-            |config| {
-                config.replace_network_rules(net, new_rules);
-                config.clone()
-            },
+            |config| config.replace_network_rules(net, new_rules),
             persist,
-        )
+        );
     }
 
     /// [`FirewallConfig::rename_network`] on the live rules, saved by `persist`.
-    /// Returns the updated config, or `None` (and persists nothing) when no rule
-    /// names the network.
+    /// Returns false, and persists nothing, when no rule names the network.
     pub fn rename_network(
         &self,
         from: &str,
         to: &str,
         persist: impl FnOnce(&FirewallConfig),
-    ) -> Option<FirewallConfig> {
+    ) -> bool {
         self.try_edit(
-            |config| {
-                if config.rename_network(from, to) {
-                    Ok(config.clone())
-                } else {
-                    Err(())
-                }
-            },
+            |config| config.rename_network(from, to).then_some(()).ok_or(()),
             persist,
         )
-        .ok()
+        .is_ok()
     }
 
     /// Install or remove the auto-seeded SSH passthrough rule
@@ -1168,7 +1158,7 @@ impl SharedFirewall {
         enabled: bool,
         port: u16,
         persist: impl FnOnce(&FirewallConfig),
-    ) -> FirewallConfig {
+    ) {
         self.edit(
             |config| {
                 config
@@ -1178,10 +1168,9 @@ impl SharedFirewall {
                     // Front-insert so it wins over a stale deny, matching `firewall add`.
                     config.rules.insert(0, ssh_passthrough_rule(port));
                 }
-                config.clone()
             },
             persist,
-        )
+        );
     }
 }
 
