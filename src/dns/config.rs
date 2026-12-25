@@ -22,7 +22,7 @@ mod resolv_file;
 #[cfg(windows)]
 mod windows;
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
 #[cfg(target_os = "macos")]
@@ -40,66 +40,59 @@ pub use linux_backend::{
     Recapture, emergency_restore_resolv_conf, emergency_withdraw_resolvconf, run_resolv_reassert,
 };
 #[cfg(target_os = "macos")]
-pub use macos::{DnsKeyState, dns_key_state, live_system_upstreams, remove_dns_config};
+pub use macos::{DnsKeyState, dns_key_state, remove_dns_config};
 
 #[cfg(target_os = "macos")]
 use crate::DNS_DOMAIN;
 
+/// Find this platform's DNS backend and apply it.
+///
 /// `mesh_v6` is this node's mesh IPv6: macOS publishes it as the address of the
 /// service its resolver belongs to, which is what gets that resolver asked for
 /// AAAA records at all (see `macos::write_service_config`). The other backends
-/// have no use for it.
+/// have no use for it, and illumos has none for `tun_name` either.
+// The allows are for those platforms, and for one with no backend at all.
+#[allow(unreachable_code, unused_variables)]
 pub async fn detect_and_configure(
     tun_name: &str,
-    mesh_v6: std::net::Ipv6Addr,
+    mesh_v6: Ipv6Addr,
 ) -> Result<Box<dyn DnsConfigurator>> {
-    // Only desktop backends consume `tun_name`; other targets fall through to
-    // the unsupported-platform bail.
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "linux",
-        target_os = "windows",
-        target_os = "freebsd"
-    )))]
-    let _ = tun_name;
-    #[cfg(not(target_os = "macos"))]
-    let _ = mesh_v6;
-
-    #[cfg(target_os = "macos")]
-    {
-        let configurator = macos::MacosDynamicStoreDns::new(tun_name.to_string(), mesh_v6);
-        configurator.apply().await?;
-        return Ok(Box::new(configurator));
-    }
-
-    #[cfg(target_os = "linux")]
-    return linux_backend::detect_and_configure(tun_name).await;
-
-    #[cfg(windows)]
-    {
-        let configurator = windows::WindowsDns::new(tun_name).await?;
-        configurator.apply().await?;
-        return Ok(Box::new(configurator));
-    }
-
-    #[cfg(target_os = "freebsd")]
-    {
-        let configurator = freebsd::FreeBsdLocalUnbound::new(tun_name);
-        configurator.apply().await?;
-        return Ok(Box::new(configurator));
-    }
-
-    #[cfg(target_os = "illumos")]
-    {
-        let configurator = illumos::IllumosResolvConf::new().await;
-        configurator.apply().await?;
-        return Ok(Box::new(configurator));
-    }
-
-    #[allow(unreachable_code)]
-    {
+    let configurator: Box<dyn DnsConfigurator> = {
+        #[cfg(target_os = "macos")]
+        {
+            Box::new(macos::MacosDynamicStoreDns::new(
+                live_system_upstreams(),
+                tun_name.to_string(),
+                mesh_v6,
+            ))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux_backend::detect(tun_name).await
+        }
+        #[cfg(windows)]
+        {
+            Box::new(windows::WindowsDns::new(tun_name).await?)
+        }
+        #[cfg(target_os = "freebsd")]
+        {
+            Box::new(freebsd::FreeBsdLocalUnbound::new(tun_name))
+        }
+        #[cfg(target_os = "illumos")]
+        {
+            Box::new(illumos::IllumosResolvConf::new().await)
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "linux",
+            windows,
+            target_os = "freebsd",
+            target_os = "illumos"
+        )))]
         anyhow::bail!("DNS configuration not supported on this platform");
-    }
+    };
+    configurator.apply().await?;
+    Ok(configurator)
 }
 
 pub fn restore_stale_backups() {
@@ -162,8 +155,8 @@ pub async fn clear_search_domains(tun_name: &str) {
 }
 
 /// Hand the search domains to the OS DNS manager that already holds `.ray`
-/// (resolved on Linux, SCDynamicStore on macOS). The default for every
-/// split-DNS backend, and a no-op on a host with no manager at all.
+/// (resolved on Linux, SCDynamicStore on macOS), for a caller that holds no
+/// backend. A no-op on a host with no manager at all.
 pub(crate) async fn set_manager_search_domains(
     rayfish_domains: &[SearchDomain],
     tun_name: &str,
@@ -185,6 +178,26 @@ pub(crate) async fn set_manager_search_domains(
         let _ = (rayfish_domains, tun_name);
         Ok(())
     }
+}
+
+/// The system's default resolvers *right now*, read from `scutil --dns`, as
+/// opposed to the set captured when the backend was detected.
+///
+/// [`DnsConfigurator::captured_upstreams`] is a snapshot taken once, before we
+/// install our own configuration, and it stays frozen for the life of the
+/// backend. That is wrong the moment the host's DNS moves under it: joining
+/// another network, or another VPN connecting or disconnecting, replaces the
+/// resolvers the snapshot names, and the forwarder keeps sending every non-`.ray`
+/// name to addresses that have stopped answering. Connecting a VPN and then
+/// restarting is the worst version, because the snapshot then holds *that VPN's*
+/// resolvers and they become black holes the moment it disconnects.
+///
+/// See [`crate::daemon::dns_service::DnsService::run_upstream_refresh`], which
+/// polls this and re-points the forwarder at whatever currently answers.
+#[cfg(target_os = "macos")]
+pub fn live_system_upstreams() -> Vec<IpAddr> {
+    let out = crate::child::stdout_of("scutil", &["--dns"]).unwrap_or_default();
+    parse_scutil_dns_upstreams(&out)
 }
 
 /// The nameservers of `resolver #1` (macOS's primary resolver) in
@@ -255,7 +268,7 @@ pub(crate) fn system_nameservers() -> Option<Vec<IpAddr>> {
         &std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default(),
     ));
     #[cfg(target_os = "macos")]
-    let found = Some(macos::live_system_upstreams());
+    let found = Some(live_system_upstreams());
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let found: Option<Vec<IpAddr>> = None;
 

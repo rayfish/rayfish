@@ -141,14 +141,14 @@ pub trait DnsConfigurator: Send + Sync {
     }
     /// Install the OS search domains for the currently joined networks.
     ///
-    /// The default is the split-DNS path: hand them to the manager that already
-    /// holds `.ray`, out of band from the file. The two backends that own a
-    /// file of their own write the domains into it instead and override this,
-    /// because nothing else would: `set_manager_search_domains` only speaks
-    /// resolved, so on a host that fell past it the domains went nowhere and a
-    /// bare `box` did not resolve.
-    async fn set_search_domains(&self, domains: &[SearchDomain], tun_name: &str) -> Result<()> {
-        super::set_manager_search_domains(domains, tun_name).await
+    /// A split-DNS backend hands them to the manager that already holds `.ray`,
+    /// out of band from any file. A backend that owns a file of its own writes the
+    /// domains into it, because nothing else would: on a host that fell past
+    /// resolved there is no manager to hand them to, and without them a bare `box`
+    /// does not resolve.
+    /// Default: nothing is installed. Every OS backend overrides it.
+    async fn set_search_domains(&self, _domains: &[SearchDomain], _tun_name: &str) -> Result<()> {
+        Ok(())
     }
     /// The live search-domain list this configurator renders into
     /// `/etc/resolv.conf` (direct mode only), shared with the re-assert loop so

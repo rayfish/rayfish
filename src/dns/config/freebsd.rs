@@ -43,11 +43,10 @@ mod system {
     use tokio::io::AsyncWriteExt;
     use tokio::process::Command;
 
-    use super::{
-        RAYFISH_MARKER, SearchDomain, local_resolver_in_use, render_resolvconf,
-        resolvconf_updates_unbound,
+    use crate::dns::config::backend::{DnsConfigurator, SearchDomain};
+    use crate::dns::config::freebsd::{
+        RAYFISH_MARKER, local_resolver_in_use, render_resolvconf, resolvconf_updates_unbound,
     };
-    use crate::dns::config::backend::DnsConfigurator;
 
     const SERVICE: &str = "/usr/sbin/service";
     const SYSRC: &str = "/usr/sbin/sysrc";

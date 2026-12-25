@@ -11,8 +11,8 @@ use crate::DNS_DOMAIN;
 // ---------------------------------------------------------------------------
 
 pub(super) struct WindowsDns {
-    pub(super) interface_alias: String,
-    pub(super) upstreams: Vec<Ipv4Addr>,
+    interface_alias: String,
+    upstreams: Vec<Ipv4Addr>,
 }
 
 impl WindowsDns {
@@ -59,23 +59,27 @@ impl DnsConfigurator for WindowsDns {
         "windows-powershell-dns"
     }
 
+    async fn set_search_domains(&self, domains: &[SearchDomain], tun_name: &str) -> Result<()> {
+        set_search_domains_windows(domains, tun_name).await
+    }
+
     fn captured_upstreams(&self) -> Vec<IpAddr> {
         self.upstreams.iter().copied().map(IpAddr::V4).collect()
     }
 }
 
-pub(super) fn ps_quote(value: &str) -> String {
+fn ps_quote(value: &str) -> String {
     value.replace('\'', "''")
 }
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
-pub(super) struct WindowsNrptRuleSnapshot {
-    pub(super) name: String,
-    pub(super) display_name: String,
-    pub(super) namespace: Vec<String>,
+struct WindowsNrptRuleSnapshot {
+    name: String,
+    display_name: String,
+    namespace: Vec<String>,
     #[serde(deserialize_with = "deserialize_name_servers")]
-    pub(super) name_servers: Vec<String>,
-    pub(super) comment: Option<String>,
+    name_servers: Vec<String>,
+    comment: Option<String>,
 }
 
 /// `Get-DnsClientNrptRule` hands `NameServers` back as `IPAddress` objects, not
@@ -86,9 +90,7 @@ pub(super) struct WindowsNrptRuleSnapshot {
 /// that will not parse only parses while no rule exists, which is exactly the
 /// first apply on a clean machine, so the daemon looks fine and then fails every
 /// reconcile after it, leaving stale rules and suffixes behind on leave and stop.
-pub(super) fn deserialize_name_servers<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Vec<String>, D::Error>
+fn deserialize_name_servers<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -114,19 +116,18 @@ where
 }
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
-pub(super) struct WindowsDnsSnapshot {
-    pub(super) nrpt_rules: Vec<WindowsNrptRuleSnapshot>,
-    pub(super) suffix_search_list: Vec<String>,
-    pub(super) managed_suffixes: Option<Vec<String>>,
+struct WindowsDnsSnapshot {
+    nrpt_rules: Vec<WindowsNrptRuleSnapshot>,
+    suffix_search_list: Vec<String>,
+    managed_suffixes: Option<Vec<String>>,
 }
 
-pub(super) static WINDOWS_DNS_TRANSACTION: tokio::sync::Mutex<()> =
-    tokio::sync::Mutex::const_new(());
+static WINDOWS_DNS_TRANSACTION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-pub(super) static WINDOWS_DNS_TXN_SEQUENCE: std::sync::atomic::AtomicU64 =
+static WINDOWS_DNS_TXN_SEQUENCE: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
 
-pub(super) fn ps_array(values: &[String]) -> String {
+fn ps_array(values: &[String]) -> String {
     format!(
         "@({})",
         values
@@ -142,19 +143,16 @@ pub(super) fn ps_array(values: &[String]) -> String {
 /// The `ForEach-Object { "$_" }` over `NameServers` is load-bearing: those are
 /// `IPAddress` objects, and without it `ConvertTo-Json` writes the object rather
 /// than `200::53`. See `deserialize_name_servers`, which tolerates both.
-pub(super) fn windows_dns_snapshot_script() -> &'static str {
+fn windows_dns_snapshot_script() -> &'static str {
     "$ErrorActionPreference='Stop'; $statePath='HKLM:\\SOFTWARE\\Rayfish'; $marker=$null; if (Test-Path $statePath) { $marker=Get-ItemProperty -Path $statePath -Name ManagedDnsSuffixes -ErrorAction SilentlyContinue }; [pscustomobject]@{ nrpt_rules=@(Get-DnsClientNrptRule | Where-Object { $_.DisplayName -like 'rayfish:*' } | ForEach-Object { [pscustomobject]@{ name=$_.Name; display_name=$_.DisplayName; namespace=@($_.Namespace); name_servers=@($_.NameServers | ForEach-Object { \"$_\" }); comment=$_.Comment } }); suffix_search_list=@((Get-DnsClientGlobalSetting).SuffixSearchList); managed_suffixes=if ($null -eq $marker) { $null } else { @($marker.ManagedDnsSuffixes) } } | ConvertTo-Json -Compress -Depth 5"
 }
 
-pub(super) fn next_windows_dns_transaction_id() -> String {
+fn next_windows_dns_transaction_id() -> String {
     let sequence = WINDOWS_DNS_TXN_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     format!("rayfish-txn-{}-{sequence}", std::process::id())
 }
 
-pub(super) fn next_managed_suffixes(
-    snapshot: &WindowsDnsSnapshot,
-    desired: &[String],
-) -> Vec<String> {
+fn next_managed_suffixes(snapshot: &WindowsDnsSnapshot, desired: &[String]) -> Vec<String> {
     let prior = snapshot.managed_suffixes.as_deref().unwrap_or_default();
     desired
         .iter()
@@ -167,10 +165,7 @@ pub(super) fn next_managed_suffixes(
 /// domains and bare network names, which only [`crate::config::DnsMode::On`]
 /// hands in. Like Linux's `~ray`, routing `.ray` does not depend on there being
 /// search domains, or `partial` mode would get no rule at all.
-pub(super) fn windows_nrpt_domains(
-    rayfish_domains: &[String],
-    network_names: &[String],
-) -> Vec<String> {
+fn windows_nrpt_domains(rayfish_domains: &[String], network_names: &[String]) -> Vec<String> {
     let mut domains = vec![DNS_DOMAIN.to_string()];
     for name in rayfish_domains.iter().chain(network_names) {
         if !domains.contains(name) {
@@ -180,10 +175,7 @@ pub(super) fn windows_nrpt_domains(
     domains
 }
 
-pub(super) fn expected_suffixes_after(
-    snapshot: &WindowsDnsSnapshot,
-    desired: &[String],
-) -> Vec<String> {
+fn expected_suffixes_after(snapshot: &WindowsDnsSnapshot, desired: &[String]) -> Vec<String> {
     let prior_managed = snapshot.managed_suffixes.as_deref().unwrap_or_default();
     let mut expected = snapshot
         .suffix_search_list
@@ -199,7 +191,7 @@ pub(super) fn expected_suffixes_after(
     expected
 }
 
-pub(super) fn touched_rule_displays(
+fn touched_rule_displays(
     snapshot: &WindowsDnsSnapshot,
     desired: &[String],
 ) -> std::collections::BTreeSet<String> {
@@ -235,7 +227,7 @@ pub(super) fn touched_rule_displays(
     touched
 }
 
-pub(super) fn windows_dns_reconcile_script(
+fn windows_dns_reconcile_script(
     nrpt_domains: &[String],
     suffix_domains: &[String],
     managed_suffixes: &[String],
@@ -253,7 +245,7 @@ pub(super) fn windows_dns_reconcile_script(
     )
 }
 
-pub(super) fn windows_dns_rollback_script(
+fn windows_dns_rollback_script(
     snapshot: &WindowsDnsSnapshot,
     touched_displays: &std::collections::BTreeSet<String>,
     expected_suffixes: &[String],
@@ -306,7 +298,7 @@ pub(super) fn windows_dns_rollback_script(
     )
 }
 
-pub(super) async fn rollback_on_error(
+async fn rollback_on_error(
     mutation: Result<()>,
     rollback: impl std::future::Future<Output = Result<()>>,
 ) -> Result<()> {
@@ -321,18 +313,18 @@ pub(super) async fn rollback_on_error(
     }
 }
 
-pub(super) async fn powershell_text(script: &str) -> Result<String> {
+async fn powershell_text(script: &str) -> Result<String> {
     crate::windows_process::WindowsProcessRunner::default()
         .powershell(script, "run DNS PowerShell")
         .await
 }
 
-pub(super) async fn powershell_status(script: &str) -> Result<()> {
+async fn powershell_status(script: &str) -> Result<()> {
     powershell_text(&format!("$ErrorActionPreference='Stop'; {script}")).await?;
     Ok(())
 }
 
-pub(super) async fn powershell_host_dns_servers(exclude_alias: &str) -> Result<Vec<Ipv4Addr>> {
+async fn powershell_host_dns_servers(exclude_alias: &str) -> Result<Vec<Ipv4Addr>> {
     let text = powershell_text(&format!(
         "@(Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object {{ $_.InterfaceAlias -ne '{}' }} | Select-Object -ExpandProperty ServerAddresses) | ConvertTo-Json -Compress",
         ps_quote(exclude_alias)
@@ -342,7 +334,7 @@ pub(super) async fn powershell_host_dns_servers(exclude_alias: &str) -> Result<V
     Ok(parse_dns_server_values(value))
 }
 
-pub(super) fn parse_dns_server_values(value: serde_json::Value) -> Vec<Ipv4Addr> {
+fn parse_dns_server_values(value: serde_json::Value) -> Vec<Ipv4Addr> {
     let values = match value {
         serde_json::Value::Array(items) => items,
         serde_json::Value::String(item) => vec![serde_json::Value::String(item)],
@@ -354,14 +346,14 @@ pub(super) fn parse_dns_server_values(value: serde_json::Value) -> Vec<Ipv4Addr>
         .collect()
 }
 
-pub(super) fn reset_wintun_dns_script(interface_alias: &str) -> String {
+fn reset_wintun_dns_script(interface_alias: &str) -> String {
     format!(
         "Set-DnsClientServerAddress -InterfaceAlias '{}' -ResetServerAddresses",
         ps_quote(interface_alias)
     )
 }
 
-pub(super) async fn reset_wintun_dns(interface_alias: &str) -> Result<()> {
+async fn reset_wintun_dns(interface_alias: &str) -> Result<()> {
     powershell_status(&reset_wintun_dns_script(interface_alias)).await
 }
 

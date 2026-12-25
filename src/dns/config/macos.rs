@@ -333,25 +333,6 @@ fn write_service_config(tun_name: &str, mesh_v6: Ipv6Addr) -> Result<()> {
     Ok(())
 }
 
-/// The system's default resolvers *right now*, read from `scutil --dns`, as
-/// opposed to the set captured when the backend was detected.
-///
-/// [`DnsConfigurator::captured_upstreams`] is a snapshot taken once, before we
-/// install our own configuration, and it stays frozen for the life of the
-/// backend. That is wrong the moment the host's DNS moves under it: joining
-/// another network, or another VPN connecting or disconnecting, replaces the
-/// resolvers the snapshot names, and the forwarder keeps sending every non-`.ray`
-/// name to addresses that have stopped answering. Connecting a VPN and then
-/// restarting is the worst version, because the snapshot then holds *that VPN's*
-/// resolvers and they become black holes the moment it disconnects.
-///
-/// See [`crate::daemon::dns_service::DnsService::run_upstream_refresh`], which
-/// polls this and re-points the forwarder at whatever currently answers.
-pub fn live_system_upstreams() -> Vec<IpAddr> {
-    let out = crate::child::stdout_of("scutil", &["--dns"]).unwrap_or_default();
-    super::parse_scutil_dns_upstreams(&out)
-}
-
 pub struct MacosDynamicStoreDns {
     /// Read once, before we install our own config, so we never capture
     /// ourselves. A full-tunnel catch-all forwards non-`.ray` queries to them.
@@ -364,9 +345,9 @@ pub struct MacosDynamicStoreDns {
 }
 
 impl MacosDynamicStoreDns {
-    pub fn new(tun_name: String, mesh_v6: Ipv6Addr) -> Self {
+    pub fn new(captured: Vec<IpAddr>, tun_name: String, mesh_v6: Ipv6Addr) -> Self {
         Self {
-            captured: live_system_upstreams(),
+            captured,
             tun_name,
             mesh_v6,
         }
@@ -403,5 +384,9 @@ impl DnsConfigurator for MacosDynamicStoreDns {
 
     fn name(&self) -> &'static str {
         "macos-scdynamicstore"
+    }
+
+    async fn set_search_domains(&self, domains: &[SearchDomain], tun_name: &str) -> Result<()> {
+        write_dns_config(domains, tun_name)
     }
 }

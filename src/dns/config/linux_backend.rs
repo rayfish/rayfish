@@ -16,45 +16,42 @@ use super::resolv_file::{
 };
 use crate::DNS_DOMAIN;
 
-/// Pick the backend this host's resolution path goes through, and apply it.
-pub(super) async fn detect_and_configure(tun_name: &str) -> Result<Box<dyn DnsConfigurator>> {
-    // Every backend below hands `.ray` to a DNS manager, which only helps if
-    // the C library actually asks that manager. When resolved is running but
-    // out of the resolution path, all three resolved-backed paths (D-Bus,
-    // resolvectl, and the resolvconf shim that redirects into resolved) apply
-    // cleanly and resolve nothing: `resolvectl query x.ray` answers while
-    // `getent hosts x.ray` fails. Skip them so we fall through to writing
-    // resolv.conf ourselves, which is what the host is really reading.
+/// Pick the backend this host's resolution path goes through.
+///
+/// Every backend but the last hands `.ray` to a DNS manager, which only helps if
+/// the C library actually asks that manager. When resolved is running but out of
+/// the resolution path, all three resolved-backed paths (D-Bus, resolvectl, and
+/// the resolvconf shim that redirects into resolved) apply cleanly and resolve
+/// nothing: `resolvectl query x.ray` answers while `getent hosts x.ray` fails.
+/// Skip them so we fall through to writing resolv.conf ourselves, which is what
+/// the host is really reading.
+///
+/// NetworkManager is deliberately not a rung: it sets nameservers through
+/// `IP4Config.Nameservers`, a `u32` array that cannot carry the IPv6 address the
+/// mesh resolver answers on. The ladder falls through to resolvconf or a direct
+/// `resolv.conf`, both of which take either family.
+pub(super) async fn detect(tun_name: &str) -> Box<dyn DnsConfigurator> {
     let resolved_in_path = resolved_is_in_resolution_path().await;
-    if !resolved_in_path {
+    if resolved_in_path {
+        if let Some(c) = try_systemd_resolved_dbus(tun_name).await {
+            return Box::new(c);
+        }
+        if let Some(c) = try_systemd_resolved_cli(tun_name) {
+            return Box::new(c);
+        }
+    } else {
         tracing::info!(
             "systemd-resolved is not in this host's resolution path \
              (/etc/resolv.conf does not point at its stub, or it is not running); \
              configuring /etc/resolv.conf directly instead"
         );
     }
-
-    if resolved_in_path && let Some(c) = try_systemd_resolved_dbus(tun_name).await {
-        c.apply().await?;
-        return Ok(Box::new(c) as Box<dyn DnsConfigurator>);
-    }
-    // NetworkManager is deliberately not a rung: it sets nameservers through
-    // `IP4Config.Nameservers`, a `u32` array that cannot carry the IPv6
-    // address the mesh resolver answers on. The ladder falls through to
-    // resolvconf or a direct `resolv.conf`, both of which take either family.
-    if resolved_in_path && let Some(c) = try_systemd_resolved_cli(tun_name) {
-        c.apply().await?;
-        return Ok(Box::new(c) as Box<dyn DnsConfigurator>);
-    }
     if (resolved_in_path || !resolvconf_is_resolved_shim())
         && let Some(c) = try_resolvconf()
     {
-        c.apply().await?;
-        return Ok(Box::new(c) as Box<dyn DnsConfigurator>);
+        return Box::new(c);
     }
-    let c = DirectResolvConf::new().await;
-    c.apply().await?;
-    Ok(Box::new(c) as Box<dyn DnsConfigurator>)
+    Box::new(DirectResolvConf::new().await)
 }
 
 /// Put back what a previous crash left behind: the host's `/etc/resolv.conf`, and
@@ -341,7 +338,7 @@ fn get_ifindex(tun_name: &str) -> Option<u32> {
 
 /// The stub listeners systemd-resolved binds. A `nameserver` line naming either
 /// one means glibc queries reach resolved.
-pub(super) const RESOLVED_STUB_IPS: [Ipv4Addr; 2] =
+const RESOLVED_STUB_IPS: [Ipv4Addr; 2] =
     [Ipv4Addr::new(127, 0, 0, 53), Ipv4Addr::new(127, 0, 0, 54)];
 
 /// Whether name lookups on this host actually reach systemd-resolved.
@@ -363,7 +360,7 @@ pub(super) const RESOLVED_STUB_IPS: [Ipv4Addr; 2] =
 /// And it has to be running: a stub address with no resolved behind it is a
 /// leftover, and choosing resolved there fails every apply (the resolvconf shim
 /// included) instead of falling through to writing the file.
-pub(super) async fn resolved_is_in_resolution_path() -> bool {
+async fn resolved_is_in_resolution_path() -> bool {
     let path = Path::new("/etc/resolv.conf");
     let resolv = tokio::fs::read_to_string(path).await.unwrap_or_default();
     let link = tokio::fs::read_link(path).await.ok();
@@ -372,11 +369,11 @@ pub(super) async fn resolved_is_in_resolution_path() -> bool {
 
 /// The pure half of [`resolved_is_in_resolution_path`]: `link` is the target of
 /// `/etc/resolv.conf` when it is a symlink.
-pub(super) fn resolv_conf_owned_by_resolved(contents: &str, link: Option<&Path>) -> bool {
+fn resolv_conf_owned_by_resolved(contents: &str, link: Option<&Path>) -> bool {
     resolv_conf_points_at_resolved(contents) || link.is_some_and(links_to_resolved_stub)
 }
 
-pub(super) fn resolv_conf_points_at_resolved(contents: &str) -> bool {
+fn resolv_conf_points_at_resolved(contents: &str) -> bool {
     parse_resolv_nameservers(contents)
         .iter()
         .any(|ip| RESOLVED_STUB_IPS.contains(ip))
@@ -408,18 +405,18 @@ async fn resolved_reachable() -> bool {
 /// Whether the `resolvconf` binary is systemd's compatibility symlink to
 /// `resolvectl`. If it is, the resolvconf backend is just another door into
 /// resolved and inherits its "not in the resolution path" problem.
-pub(super) fn resolvconf_is_resolved_shim() -> bool {
+fn resolvconf_is_resolved_shim() -> bool {
     ["/sbin/resolvconf", "/usr/sbin/resolvconf"]
         .iter()
         .filter_map(|p| std::fs::canonicalize(p).ok())
         .any(|p| p.file_name().is_some_and(|n| n == "resolvectl"))
 }
 
-pub(super) struct SystemdResolvedDBus {
+struct SystemdResolvedDBus {
     ifindex: i32,
 }
 
-pub(super) async fn try_systemd_resolved_dbus(tun_name: &str) -> Option<SystemdResolvedDBus> {
+async fn try_systemd_resolved_dbus(tun_name: &str) -> Option<SystemdResolvedDBus> {
     let ifindex = get_ifindex(tun_name)? as i32;
     resolved_reachable()
         .await
@@ -467,17 +464,21 @@ impl DnsConfigurator for SystemdResolvedDBus {
     fn name(&self) -> &'static str {
         "systemd-resolved-dbus"
     }
+
+    async fn set_search_domains(&self, domains: &[SearchDomain], tun_name: &str) -> Result<()> {
+        set_search_domains_linux(domains, tun_name).await
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Linux: systemd-resolved via resolvectl CLI (fallback)
 // ---------------------------------------------------------------------------
 
-pub(super) struct SystemdResolvedCli {
+struct SystemdResolvedCli {
     tun_iface: String,
 }
 
-pub(super) fn try_systemd_resolved_cli(tun_name: &str) -> Option<SystemdResolvedCli> {
+fn try_systemd_resolved_cli(tun_name: &str) -> Option<SystemdResolvedCli> {
     use std::process::Command;
     let output = Command::new("resolvectl").arg("status").output().ok()?;
     if !output.status.success() {
@@ -529,6 +530,10 @@ impl DnsConfigurator for SystemdResolvedCli {
     fn name(&self) -> &'static str {
         "systemd-resolved-cli"
     }
+
+    async fn set_search_domains(&self, domains: &[SearchDomain], tun_name: &str) -> Result<()> {
+        set_search_domains_linux(domains, tun_name).await
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -537,7 +542,7 @@ impl DnsConfigurator for SystemdResolvedCli {
 
 #[derive(strum::IntoStaticStr)]
 #[strum(serialize_all = "lowercase")]
-pub(super) enum ResolvconfVariant {
+enum ResolvconfVariant {
     Debian,
     Openresolv,
 }
@@ -567,13 +572,13 @@ impl ResolvconfVariant {
 /// The places a real `resolvconf` is installed.
 const RESOLVCONF_PATHS: [&str; 2] = ["/sbin/resolvconf", "/usr/sbin/resolvconf"];
 
-pub(super) struct Resolvconf {
+struct Resolvconf {
     variant: ResolvconfVariant,
     /// The domains our stanza carries, so a join/leave can re-register it.
     search: SearchDomains,
 }
 
-pub(super) fn try_resolvconf() -> Option<Resolvconf> {
+fn try_resolvconf() -> Option<Resolvconf> {
     use std::process::Command;
     if !RESOLVCONF_PATHS.iter().any(|p| Path::new(p).exists()) {
         return None;
@@ -696,8 +701,9 @@ impl DnsConfigurator for Resolvconf {
 // Linux fallback: direct /etc/resolv.conf
 // ---------------------------------------------------------------------------
 
-pub(super) const BACKUP_SUFFIX: &str = ".before-rayfish";
-pub(super) async fn reassert_resolv_conf(
+const BACKUP_SUFFIX: &str = ".before-rayfish";
+
+async fn reassert_resolv_conf(
     search: &ArcSwap<Vec<SearchDomain>>,
     fallbacks: &[IpAddr],
     merged_with: Option<Ipv4Addr>,
@@ -905,7 +911,7 @@ async fn network_moved(captured: &[IpAddr]) -> bool {
 
 /// Make `ray down` restore the servers in `source`. A backup that is a symlink
 /// already follows the host and stays as it is.
-pub(super) fn backup_network_servers(source: &Path, backup: &Path) -> std::io::Result<()> {
+fn backup_network_servers(source: &Path, backup: &Path) -> std::io::Result<()> {
     if std::fs::symlink_metadata(backup).is_ok_and(|meta| meta.file_type().is_symlink()) {
         return Ok(());
     }
@@ -943,7 +949,7 @@ pub enum Recapture {
 /// resolves both meshes); this is what stops the race itself. One write a
 /// minute converges just as surely, and the cost of being slow here is that
 /// `.ray` resolves through the stub a minute late.
-pub(super) const MERGE_COOLDOWN: Duration = Duration::from_secs(60);
+const MERGE_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// How often the re-assert pass runs regardless of inotify.
 ///
@@ -954,11 +960,11 @@ pub(super) const MERGE_COOLDOWN: Duration = Duration::from_secs(60);
 /// share the file with, so losing it means `SharedResolverGone` never fires and
 /// the daemon keeps declining off-mesh names while pointing the stub at an
 /// address that stopped answering.
-pub(super) const REASSERT_TICK: Duration = Duration::from_secs(30);
+const REASSERT_TICK: Duration = Duration::from_secs(30);
 
 /// One re-assert pass, reporting only the outcomes the loop acts on. Errors are
 /// logged and treated as "keep watching" (the next tick retries).
-pub(super) async fn pass(
+async fn pass(
     search: &ArcSwap<Vec<SearchDomain>>,
     fallbacks: &[IpAddr],
     merged_with: Option<Ipv4Addr>,
@@ -988,12 +994,12 @@ pub(super) async fn pass(
 // backstop for non-NM writers (dhclient).
 // ---------------------------------------------------------------------------
 
-pub(super) const NM_CONF_DIR: &str = "/etc/NetworkManager/conf.d";
-pub(super) const NM_DROPIN: &str = "/etc/NetworkManager/conf.d/rayfish-dns.conf";
+const NM_CONF_DIR: &str = "/etc/NetworkManager/conf.d";
+const NM_DROPIN: &str = "/etc/NetworkManager/conf.d/rayfish-dns.conf";
 
 /// True iff NetworkManager appears installed (its conf.d dir exists). Best-effort
 /// gate so we only quiet NM on hosts that actually run it.
-pub(super) fn nm_present() -> bool {
+fn nm_present() -> bool {
     Path::new(NM_CONF_DIR).is_dir()
 }
 
@@ -1003,7 +1009,7 @@ pub(super) fn nm_present() -> bool {
 /// this is NM's configuration, not a service we manage, and the D-Bus call works
 /// the same under every init. `nmcli` is the fallback for an NM too old to have
 /// the method (it arrived in 1.22).
-pub(super) async fn nm_reload() {
+async fn nm_reload() {
     use tokio::process::Command;
 
     if let Ok(conn) = Connection::system().await
@@ -1033,7 +1039,7 @@ pub(super) async fn nm_reload() {
 /// Install the `dns=none` drop-in and reload NM (no-op if NM isn't present, or
 /// the drop-in already exists). Best-effort: logs and returns on any error so a
 /// failure here never blocks bringing the VPN up.
-pub(super) async fn nm_quiet_install() {
+async fn nm_quiet_install() {
     if !nm_present() {
         return;
     }
@@ -1072,7 +1078,7 @@ pub(crate) async fn nm_quiet_remove() {
     nm_reload().await;
 }
 
-pub(super) fn backup_path(original: &Path) -> PathBuf {
+fn backup_path(original: &Path) -> PathBuf {
     let mut s = original.as_os_str().to_owned();
     s.push(BACKUP_SUFFIX);
     PathBuf::from(s)
@@ -1092,7 +1098,7 @@ pub(super) fn backup_path(original: &Path) -> PathBuf {
 /// Kept from the *first* apply onwards, including across a merge: the file it
 /// captures is the host as it was before us, and a merge revert never uses it
 /// anyway (it subtracts our lines in place, see [`restore_file`]).
-pub(super) async fn backup_file(path: &Path) -> Result<()> {
+async fn backup_file(path: &Path) -> Result<()> {
     let backup = backup_path(path);
     if exists_no_follow(&backup) {
         return Ok(());
@@ -1109,7 +1115,7 @@ pub(super) async fn backup_file(path: &Path) -> Result<()> {
     backup_resolv_file(path, &backup).with_context(|| format!("backing up {}", path.display()))
 }
 
-pub(super) async fn restore_file(path: &Path) -> Result<()> {
+async fn restore_file(path: &Path) -> Result<()> {
     let backup = backup_path(path);
     // Another VPN's resolver is in this file, so our write was additive and our
     // undo has to be subtractive. Restoring the backup here would put a snapshot
@@ -1271,7 +1277,7 @@ pub fn emergency_withdraw_resolvconf() {
 /// hook, or a synchronous one such as the startup sweep. Only the `nmcli`
 /// path, since the D-Bus client here is async, and bounded so a hung NM cannot
 /// stall the abort.
-pub(super) fn nm_reload_blocking() {
+fn nm_reload_blocking() {
     use std::process::{Command, Stdio};
 
     const TIMEOUT: Duration = Duration::from_secs(5);
@@ -1286,7 +1292,7 @@ pub(super) fn nm_reload_blocking() {
     }
 }
 
-pub(super) struct DirectResolvConf {
+struct DirectResolvConf {
     /// Swapped rather than owned so [`Self::apply`] can narrow it: quieting
     /// NetworkManager can kill a server that answered at capture time, and both
     /// the file we render and the forwarder we seed read this afterwards.
@@ -1335,7 +1341,7 @@ impl DirectResolvConf {
     /// can name a server that no longer answers from this host. Forwarding to a
     /// dead entry takes the machine's DNS down completely (#111), so an upstream
     /// has to prove it is alive before we bet the box on it.
-    pub(super) async fn new() -> Self {
+    async fn new() -> Self {
         let contents = tokio::fs::read_to_string("/etc/resolv.conf")
             .await
             .unwrap_or_default();
@@ -1382,7 +1388,7 @@ impl DirectResolvConf {
 /// Deliberately never cleared: an operator who changes NetworkManager's DNS mode
 /// in response to the message restarts the daemon, and the ladder re-runs from the
 /// top when they do.
-pub(super) static NM_TAKEOVER_UNSAFE: AtomicBool = AtomicBool::new(false);
+static NM_TAKEOVER_UNSAFE: AtomicBool = AtomicBool::new(false);
 
 /// Consecutive [`NmQuietOutcome::Abort`] verdicts. Two before [`NM_TAKEOVER_UNSAFE`]
 /// is set, mirroring the two strikes `run_resolv_reassert` gives the resolver it
@@ -1392,7 +1398,7 @@ pub(super) static NM_TAKEOVER_UNSAFE: AtomicBool = AtomicBool::new(false);
 /// NetworkManager reload, and both halves of that pair are network measurements
 /// that can be wrong once. A permanent decision deserves better evidence than a
 /// single pair, and the only thing a second look costs is one retry cycle.
-pub(super) static NM_ABORTS: AtomicU32 = AtomicU32::new(0);
+static NM_ABORTS: AtomicU32 = AtomicU32::new(0);
 
 #[async_trait]
 impl DnsConfigurator for DirectResolvConf {
