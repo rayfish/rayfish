@@ -127,10 +127,10 @@ fn update_template(template: &mut serde_json::Value, blob: &str, public_key: &st
 }
 
 fn update_field(fields: &mut Vec<serde_json::Value>, label: &str, value: &str, field_type: &str) {
-    if let Some(field) = fields.iter_mut().find(|field| {
-        field.get("id").and_then(serde_json::Value::as_str) == Some(label)
-            || field.get("label").and_then(serde_json::Value::as_str) == Some(label)
-    }) {
+    if let Some(field) = fields
+        .iter_mut()
+        .find(|field| field["id"] == label || field["label"] == label)
+    {
         field["value"] = serde_json::Value::String(value.to_string());
         return;
     }
@@ -164,16 +164,13 @@ pub fn read(vault: Option<&str>, title: &str) -> Result<String> {
     let json: serde_json::Value =
         serde_json::from_slice(&out.stdout).context("failed to parse `op` output")?;
     let value = match &json {
-        serde_json::Value::Array(arr) => arr
-            .iter()
-            .find(|field| field.get("label").and_then(serde_json::Value::as_str) == Some(FIELD))
-            .or_else(|| {
-                arr.iter().find(|field| {
-                    field.get("label").and_then(serde_json::Value::as_str) == Some(LEGACY_FIELD)
-                })
-            })
-            .and_then(|field| field.get("value").and_then(serde_json::Value::as_str)),
-        other => other.get("value").and_then(|v| v.as_str()),
+        serde_json::Value::Array(arr) => {
+            let labelled = |label| arr.iter().find(|field| field["label"] == label);
+            labelled(FIELD)
+                .or_else(|| labelled(LEGACY_FIELD))
+                .and_then(|field| field["value"].as_str())
+        }
+        other => other["value"].as_str(),
     };
     let blob = value
         .context("1Password item has no `backup` field")?
