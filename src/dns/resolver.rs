@@ -684,18 +684,27 @@ fn rcode_reply(query: &[u8], rcode: u8) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use simple_dns::{CLASS, Name, Packet, PacketFlag, QCLASS, QTYPE, Question};
+    use crate::dns::tests::query;
+    use crate::firewall::{PacketInfo, parse_packet_info};
 
-    fn build_a_query(name: &str) -> Vec<u8> {
-        let mut pkt = Packet::new_query(1);
-        pkt.set_flags(PacketFlag::RECURSION_DESIRED);
-        pkt.questions.push(Question::new(
-            Name::new_unchecked(name),
-            QTYPE::TYPE(simple_dns::TYPE::A),
-            QCLASS::CLASS(CLASS::IN),
-            false,
-        ));
-        pkt.build_bytes_vec().expect("build query")
+    /// The IPv6/UDP packet that carries `dns_query` from an app on port 50000 to
+    /// the resolver.
+    fn tun_query(dns_query: &[u8]) -> (bytes::Bytes, PacketInfo) {
+        // The reply builder swaps the two ends, so name them the other way round.
+        let reversed = PacketInfo {
+            src_ip: crate::dns::MAGIC_DNS_V6.into(),
+            dst_ip: "200::9".parse().unwrap(),
+            protocol: 17,
+            src_port: 53,
+            dst_port: 50000,
+            tcp_flags: 0,
+            icmp_type: 0,
+            icmp_id: 0,
+            transport_offset: 40,
+        };
+        let packet = crate::dns::packet::build_udp_reply(&reversed, dns_query).unwrap();
+        let info = parse_packet_info(&packet).unwrap();
+        (packet, info)
     }
 
     /// Off-mesh names are declined, not forwarded, so the stub asks the next
@@ -712,7 +721,7 @@ mod tests {
         r.set_defer_off_mesh(true);
 
         let resp = r
-            .resolve(&build_a_query("example.com"))
+            .resolve(&query("example.com", TYPE::A))
             .await
             .expect("a reply, not silence: a dropped query costs the stub its timeout");
         assert_eq!(
@@ -727,7 +736,7 @@ mod tests {
 
         // A `.ray` name nobody holds is still ours to fail authoritatively.
         let resp = r
-            .resolve(&build_a_query("nobody.homelab.ray"))
+            .resolve(&query("nobody.homelab.ray", TYPE::A))
             .await
             .expect("local NXDOMAIN");
         assert_eq!(
@@ -745,7 +754,7 @@ mod tests {
         r.set_upstream_addrs([up]);
         for i in 0..100 {
             assert!(
-                r.resolve(&build_a_query("example.com")).await.is_some(),
+                r.resolve(&query("example.com", TYPE::A)).await.is_some(),
                 "lookup {i}"
             );
         }
@@ -784,7 +793,7 @@ mod tests {
             })
         };
 
-        let query = build_a_query("bounced.example.com");
+        let query = query("bounced.example.com", TYPE::A);
         r.resolve(&query).await;
         assert_eq!(hops.load(Ordering::Relaxed), 32);
         // The loop's count unwinds with it, so the next lookup starts clean.
@@ -798,7 +807,7 @@ mod tests {
     fn loop_guard_counts_one_question_alone() {
         let r = Resolver::new(HostnameTable::default(), ReverseLookupTable::default());
         let enter = |name: &str| {
-            r.enter_loop_guard(parse_question(&build_a_query(name)).expect("question"))
+            r.enter_loop_guard(parse_question(&query(name, TYPE::A)).expect("question"))
         };
         let held: Vec<_> = (0..LOOP_DEPTH_LIMIT)
             .map(|_| enter("Mixed.Example.Com").expect("under the limit"))
@@ -823,18 +832,6 @@ mod tests {
         })
     }
 
-    fn build_aaaa_query(name: &str) -> Vec<u8> {
-        let mut pkt = Packet::new_query(1);
-        pkt.set_flags(PacketFlag::RECURSION_DESIRED);
-        pkt.questions.push(Question::new(
-            Name::new_unchecked(name),
-            QTYPE::TYPE(simple_dns::TYPE::AAAA),
-            QCLASS::CLASS(CLASS::IN),
-            false,
-        ));
-        pkt.build_bytes_vec().expect("build query")
-    }
-
     fn response_has_aaaa(bytes: &[u8], ip: std::net::Ipv6Addr) -> bool {
         let pkt = Packet::parse(bytes).expect("parse response");
         pkt.answers.iter().any(|rr| {
@@ -848,7 +845,6 @@ mod tests {
 
     #[tokio::test]
     async fn handle_tun_query_injects_reply_for_ray_name() {
-        use std::net::IpAddr;
         let table = crate::dns::new_hostname_table();
         let reverse = crate::dns::new_reverse_table();
         crate::dns::update_hostname(
@@ -861,35 +857,9 @@ mod tests {
         .await;
         let r = Resolver::new(table, reverse);
 
-        // Build a full IPv6/UDP query packet to MAGIC_IP:53 (use build_udp_reply
-        // in reverse: synthesize a query with src=app, dst=magic).
-        let dns_query = build_aaaa_query("laptop.homelab.ray");
-        let app = crate::firewall::PacketInfo {
-            src_ip: IpAddr::V6("200::5".parse().unwrap()),
-            dst_ip: IpAddr::V6(crate::dns::MAGIC_DNS_V6),
-            protocol: 17,
-            src_port: 50000,
-            dst_port: 53,
-            tcp_flags: 0,
-            icmp_type: 0,
-            icmp_id: 0,
-            transport_offset: 40,
-        };
-        let query_pkt = crate::dns::packet::build_udp_reply(
-            &crate::firewall::PacketInfo {
-                // reuse builder: swap so the produced packet is app->magic
-                src_ip: app.dst_ip,
-                dst_ip: app.src_ip,
-                src_port: app.dst_port,
-                dst_port: app.src_port,
-                ..app
-            },
-            &dns_query,
-        )
-        .unwrap();
-
+        let dns_query = query("laptop.homelab.ray", TYPE::AAAA);
+        let (query_pkt, info) = tun_query(&dns_query);
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-        let info = crate::firewall::parse_packet_info(&query_pkt).unwrap();
         r.handle_tun_query(&query_pkt, &info, &tx).await;
 
         let reply = rx.try_recv().expect("a reply was injected");
@@ -937,7 +907,7 @@ mod tests {
         .await;
         let r = Resolver::new(table, reverse);
         // No upstreams set; a .ray name must still resolve locally.
-        let query = build_aaaa_query("laptop.homelab.ray");
+        let query = query("laptop.homelab.ray", TYPE::AAAA);
         let resp = r.resolve(&query).await.expect("local answer");
         assert!(response_has_aaaa(&resp, "200::7".parse().unwrap()));
     }
@@ -958,13 +928,13 @@ mod tests {
 
         let peer_ip: std::net::Ipv6Addr = "200::7".parse().unwrap();
         let resp = r
-            .resolve(&build_aaaa_query("box.dev"))
+            .resolve(&query("box.dev", TYPE::AAAA))
             .await
             .expect("forwarded, not claimed");
         assert!(!response_has_aaaa(&resp, peer_ip));
         for name in ["box.ray", "box.dev.ray"] {
             let resp = r
-                .resolve(&build_aaaa_query(name))
+                .resolve(&query(name, TYPE::AAAA))
                 .await
                 .expect("local answer");
             assert!(
@@ -985,7 +955,7 @@ mod tests {
         r.set_short_names(true);
         let peer_ip: std::net::Ipv6Addr = "200::7".parse().unwrap();
         let resp = r
-            .resolve(&build_aaaa_query("box.dev"))
+            .resolve(&query("box.dev", TYPE::AAAA))
             .await
             .expect("claimed under On");
         assert!(response_has_aaaa(&resp, peer_ip));
@@ -1053,15 +1023,15 @@ mod tests {
         for code in [RCODE::NoError, RCODE::ServerFailure] {
             r.set_upstream_addrs([public_upstream("com", code, "google.com", public).await]);
 
-            let resp = r.resolve(&build_aaaa_query("google.com")).await.unwrap();
+            let resp = r.resolve(&query("google.com", TYPE::AAAA)).await.unwrap();
             assert!(!response_has_aaaa(&resp, peer(1)), "public name taken over");
-            let resp = r.resolve(&build_a_query("google.com")).await.unwrap();
+            let resp = r.resolve(&query("google.com", TYPE::A)).await.unwrap();
             assert!(response_has_a(&resp, public));
 
             // A name the public DNS does not hold still finds the peer, and so
             // does a network whose name is no public suffix.
             for (name, n) in [("nas.com", 2), ("box.homelab", 3)] {
-                let resp = r.resolve(&build_aaaa_query(name)).await.unwrap();
+                let resp = r.resolve(&query(name, TYPE::AAAA)).await.unwrap();
                 assert!(response_has_aaaa(&resp, peer(n)), "{name}");
             }
         }
@@ -1081,7 +1051,7 @@ mod tests {
         r.set_upstream_addrs([closed.local_addr().unwrap()]);
         drop(closed);
 
-        let resp = r.resolve(&build_aaaa_query("nas.home")).await.unwrap();
+        let resp = r.resolve(&query("nas.home", TYPE::AAAA)).await.unwrap();
         assert!(response_has_aaaa(&resp, peer));
     }
 
@@ -1117,7 +1087,7 @@ mod tests {
         r.set_short_names(true);
 
         let resp = r
-            .resolve(&build_a_query("zed.dev"))
+            .resolve(&query("zed.dev", TYPE::A))
             .await
             .expect("forwarded answer");
         assert!(
@@ -1130,7 +1100,7 @@ mod tests {
         let peer_ip: std::net::Ipv6Addr = "200::7".parse().unwrap();
         for name in ["box.dev", "box.dev.ray", "box.ray"] {
             let resp = r
-                .resolve(&build_aaaa_query(name))
+                .resolve(&query(name, TYPE::AAAA))
                 .await
                 .expect("local answer");
             assert!(
@@ -1155,7 +1125,7 @@ mod tests {
         r.set_upstream_addrs([up]);
 
         let resp = r
-            .resolve(&build_a_query("nobody.ray"))
+            .resolve(&query("nobody.ray", TYPE::A))
             .await
             .expect("local NXDOMAIN");
         assert!(
@@ -1200,8 +1170,6 @@ mod tests {
     /// this the host loses all DNS the moment Magic DNS takes over resolv.conf.
     #[tokio::test]
     async fn non_ray_name_is_forwarded_and_reply_injected() {
-        use std::net::IpAddr;
-
         let upstream_answer = Ipv4Addr::new(93, 184, 216, 34);
         let up = fake_upstream(upstream_answer).await;
 
@@ -1211,32 +1179,9 @@ mod tests {
         );
         r.set_upstream_addrs([up]);
 
-        let dns_query = build_a_query("example.com");
-        let app = crate::firewall::PacketInfo {
-            src_ip: IpAddr::V6("200::9".parse().unwrap()),
-            dst_ip: IpAddr::V6(crate::dns::MAGIC_DNS_V6),
-            protocol: 17,
-            src_port: 50000,
-            dst_port: 53,
-            tcp_flags: 0,
-            icmp_type: 0,
-            icmp_id: 0,
-            transport_offset: 40,
-        };
-        let query_pkt = crate::dns::packet::build_udp_reply(
-            &crate::firewall::PacketInfo {
-                src_ip: app.dst_ip,
-                dst_ip: app.src_ip,
-                src_port: app.dst_port,
-                dst_port: app.src_port,
-                ..app
-            },
-            &dns_query,
-        )
-        .unwrap();
-
+        let dns_query = query("example.com", TYPE::A);
+        let (query_pkt, info) = tun_query(&dns_query);
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-        let info = crate::firewall::parse_packet_info(&query_pkt).unwrap();
         r.handle_tun_query(&query_pkt, &info, &tx).await;
 
         let reply = rx.try_recv().expect("forwarded answer injected into TUN");
@@ -1282,40 +1227,15 @@ mod tests {
     /// looks hung; SERVFAIL fails it immediately.
     #[tokio::test]
     async fn servfail_returned_when_no_upstream_answers() {
-        use std::net::IpAddr;
-
         let r = Resolver::new(
             crate::dns::new_hostname_table(),
             crate::dns::new_reverse_table(),
         );
         r.set_upstream_addrs([dead_upstream().await]);
 
-        let dns_query = build_a_query("example.com");
-        let app = crate::firewall::PacketInfo {
-            src_ip: IpAddr::V6("200::9".parse().unwrap()),
-            dst_ip: IpAddr::V6(crate::dns::MAGIC_DNS_V6),
-            protocol: 17,
-            src_port: 50000,
-            dst_port: 53,
-            tcp_flags: 0,
-            icmp_type: 0,
-            icmp_id: 0,
-            transport_offset: 40,
-        };
-        let query_pkt = crate::dns::packet::build_udp_reply(
-            &crate::firewall::PacketInfo {
-                src_ip: app.dst_ip,
-                dst_ip: app.src_ip,
-                src_port: app.dst_port,
-                dst_port: app.src_port,
-                ..app
-            },
-            &dns_query,
-        )
-        .unwrap();
-
+        let dns_query = query("example.com", TYPE::A);
+        let (query_pkt, info) = tun_query(&dns_query);
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-        let info = crate::firewall::parse_packet_info(&query_pkt).unwrap();
         r.handle_tun_query(&query_pkt, &info, &tx).await;
 
         let reply = rx
@@ -1371,8 +1291,6 @@ mod tests {
 
     #[tokio::test]
     async fn oversize_forwarded_reply_is_truncated_not_dropped() {
-        use std::net::IpAddr;
-
         let (up, mut seen) = bulky_upstream(100).await;
         let r = Resolver::new(
             crate::dns::new_hostname_table(),
@@ -1380,7 +1298,7 @@ mod tests {
         );
         r.set_upstream_addrs([up]);
 
-        let plain = build_a_query("example.com");
+        let plain = query("example.com", TYPE::A);
         let mut query = Packet::parse(&plain).unwrap();
         *query.opt_mut() = Some(simple_dns::rdata::OPT {
             opt_codes: Vec::new(),
@@ -1388,31 +1306,8 @@ mod tests {
             version: 0,
         });
         let dns_query = query.build_bytes_vec().unwrap();
-        let app = crate::firewall::PacketInfo {
-            src_ip: IpAddr::V6("200::9".parse().unwrap()),
-            dst_ip: IpAddr::V6(crate::dns::MAGIC_DNS_V6),
-            protocol: 17,
-            src_port: 50000,
-            dst_port: 53,
-            tcp_flags: 0,
-            icmp_type: 0,
-            icmp_id: 0,
-            transport_offset: 40,
-        };
-        let query_pkt = crate::dns::packet::build_udp_reply(
-            &crate::firewall::PacketInfo {
-                src_ip: app.dst_ip,
-                dst_ip: app.src_ip,
-                src_port: app.dst_port,
-                dst_port: app.src_port,
-                ..app
-            },
-            &dns_query,
-        )
-        .unwrap();
-
+        let (query_pkt, info) = tun_query(&dns_query);
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-        let info = crate::firewall::parse_packet_info(&query_pkt).unwrap();
         r.handle_tun_query(&query_pkt, &info, &tx).await;
 
         let asked = seen.recv().await.expect("upstream saw the query");

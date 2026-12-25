@@ -491,6 +491,20 @@ fn make_nodata(query: &Packet) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use simple_dns::{QCLASS, Question, TYPE};
+
+    /// A recursive query with one question.
+    pub(super) fn query(name: &str, qtype: TYPE) -> Vec<u8> {
+        let mut pkt = Packet::new_query(1);
+        pkt.set_flags(PacketFlag::RECURSION_DESIRED);
+        pkt.questions.push(Question::new(
+            Name::new_unchecked(name),
+            QTYPE::TYPE(qtype),
+            QCLASS::CLASS(CLASS::IN),
+            false,
+        ));
+        pkt.build_bytes_vec().expect("build query")
+    }
 
     /// Two networks may hold the same hostname. The answer must not follow the
     /// iteration order of a map.
@@ -674,35 +688,22 @@ mod tests {
 
     #[tokio::test]
     async fn partial_mode_only_answers_ray_names() {
-        use simple_dns::{CLASS as C, PacketFlag, QCLASS, Question};
-
         let table = new_hostname_table();
         let reverse = new_reverse_table();
         update_hostname(&table, &reverse, "example-net", "example-host", v6(5)).await;
-        let query = |name: &str| {
-            let mut pkt = Packet::new_query(1);
-            pkt.set_flags(PacketFlag::RECURSION_DESIRED);
-            pkt.questions.push(Question::new(
-                Name::new_unchecked(name).into_owned(),
-                QTYPE::TYPE(simple_dns::TYPE::AAAA),
-                QCLASS::CLASS(C::IN),
-                false,
-            ));
-            pkt.build_bytes_vec().expect("build query")
-        };
-
         for name in ["example-host", "example-host.example-net"] {
             assert!(
-                handle_query_with_short_names(&query(name), &table, &reverse, false)
+                handle_query_with_short_names(&query(name, TYPE::AAAA), &table, &reverse, false)
                     .await
                     .is_none(),
                 "{name} must go to the normal DNS path"
             );
         }
         for name in ["example-host.ray", "example-host.example-net.ray"] {
-            let bytes = handle_query_with_short_names(&query(name), &table, &reverse, false)
-                .await
-                .expect("the .ray name belongs to the roster");
+            let bytes =
+                handle_query_with_short_names(&query(name, TYPE::AAAA), &table, &reverse, false)
+                    .await
+                    .expect("the .ray name belongs to the roster");
             let answer = Packet::parse(&bytes).expect("parse answer");
             assert_eq!(answer.rcode(), RCODE::NoError);
             assert_eq!(answer.answers.len(), 1);
@@ -714,25 +715,10 @@ mod tests {
     /// IPv6, and NODATA (not NXDOMAIN) is what keeps it that way.
     #[tokio::test]
     async fn ipv6_only_withholds_a_but_still_answers_aaaa() {
-        use simple_dns::{CLASS as C, PacketFlag, QCLASS, Question};
-
         let table = new_hostname_table();
         let reverse = new_reverse_table();
         update_hostname(&table, &reverse, "dev", "box", v6(5)).await;
 
-        let query = |name: &str, qtype: QTYPE| {
-            let mut pkt = Packet::new_query(1);
-            pkt.set_flags(PacketFlag::RECURSION_DESIRED);
-            pkt.questions.push(Question::new(
-                Name::new_unchecked(name).into_owned(),
-                qtype,
-                QCLASS::CLASS(C::IN),
-                false,
-            ));
-            pkt.build_bytes_vec().expect("build query")
-        };
-        let a = QTYPE::TYPE(simple_dns::TYPE::A);
-        let aaaa = QTYPE::TYPE(simple_dns::TYPE::AAAA);
         let ask = async |name: &str, qtype| {
             handle_query(&query(name, qtype), &table, &reverse)
                 .await
@@ -742,14 +728,14 @@ mod tests {
         // A: answered, but with nothing in it. NOERROR keeps the stub resolver
         // going to the AAAA instead of failing the name outright.
         for name in ["box.dev.ray", "box.dev"] {
-            let bytes = ask(name, a).await;
+            let bytes = ask(name, TYPE::A).await;
             let resp = Packet::parse(&bytes).expect("parse response");
             assert_eq!(resp.rcode(), RCODE::NoError, "{name} should be NODATA");
             assert!(resp.answers.is_empty(), "{name} must not carry an A record");
         }
 
         // AAAA still resolves: this is the address that actually carries traffic.
-        let bytes = ask("box.dev.ray", aaaa).await;
+        let bytes = ask("box.dev.ray", TYPE::AAAA).await;
         let resp = Packet::parse(&bytes).expect("parse response");
         assert_eq!(resp.answers.len(), 1);
         assert!(
@@ -760,10 +746,7 @@ mod tests {
         // decline rather than claiming an authoritative NXDOMAIN for its nodes.
         assert!(
             handle_query(
-                &query(
-                    "9.0.64.100.in-addr.arpa",
-                    QTYPE::TYPE(simple_dns::TYPE::PTR)
-                ),
+                &query("9.0.64.100.in-addr.arpa", TYPE::PTR),
                 &table,
                 &reverse,
             )
@@ -775,7 +758,7 @@ mod tests {
             handle_query(
                 &query(
                     "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.2.0.ip6.arpa",
-                    QTYPE::TYPE(simple_dns::TYPE::PTR)
+                    TYPE::PTR
                 ),
                 &table,
                 &reverse,
@@ -789,38 +772,20 @@ mod tests {
     /// held in the table with no IPv4, so we withhold its A record too.
     #[tokio::test]
     async fn peer_without_ipv4_gets_no_a_record() {
-        use simple_dns::{CLASS as C, PacketFlag, QCLASS, Question};
-
         let table = new_hostname_table();
         let reverse = new_reverse_table();
         update_hostname(&table, &reverse, "dev", "box", v6(9)).await;
 
-        let query = |qtype: QTYPE| {
-            let mut pkt = Packet::new_query(1);
-            pkt.set_flags(PacketFlag::RECURSION_DESIRED);
-            pkt.questions.push(Question::new(
-                Name::new_unchecked("box.dev.ray").into_owned(),
-                qtype,
-                QCLASS::CLASS(C::IN),
-                false,
-            ));
-            pkt.build_bytes_vec().expect("build query")
-        };
-
-        let bytes = handle_query(&query(QTYPE::TYPE(simple_dns::TYPE::A)), &table, &reverse)
+        let bytes = handle_query(&query("box.dev.ray", TYPE::A), &table, &reverse)
             .await
             .expect("the roster holds the name");
         let resp = Packet::parse(&bytes).expect("parse response");
         assert_eq!(resp.rcode(), RCODE::NoError);
         assert!(resp.answers.is_empty());
 
-        let bytes = handle_query(
-            &query(QTYPE::TYPE(simple_dns::TYPE::AAAA)),
-            &table,
-            &reverse,
-        )
-        .await
-        .expect("the roster holds the name");
+        let bytes = handle_query(&query("box.dev.ray", TYPE::AAAA), &table, &reverse)
+            .await
+            .expect("the roster holds the name");
         let resp = Packet::parse(&bytes).expect("parse response");
         assert_eq!(resp.answers.len(), 1);
     }
@@ -829,24 +794,10 @@ mod tests {
     /// roster does not hold, which is what lets the caller fall back upstream.
     #[tokio::test]
     async fn declines_what_the_roster_does_not_hold() {
-        use simple_dns::{CLASS as C, PacketFlag, QCLASS, Question};
-
         let table = new_hostname_table();
         let reverse = new_reverse_table();
         update_hostname(&table, &reverse, "dev", "box", v6(5)).await;
 
-        let query = |name: &str, qtype: QTYPE| {
-            let mut pkt = Packet::new_query(1);
-            pkt.set_flags(PacketFlag::RECURSION_DESIRED);
-            pkt.questions.push(Question::new(
-                Name::new_unchecked(name).into_owned(),
-                qtype,
-                QCLASS::CLASS(C::IN),
-                false,
-            ));
-            pkt.build_bytes_vec().expect("build query")
-        };
-        let a = QTYPE::TYPE(simple_dns::TYPE::A);
         let declined = |name: &'static str, qtype| {
             let (table, reverse) = (Arc::clone(&table), Arc::clone(&reverse));
             async move {
@@ -858,35 +809,23 @@ mod tests {
 
         // A public name that collides with the network name, the case this
         // exists for: `box` is a peer, `zed` is not.
-        assert!(declined("zed.dev", a).await);
-        assert!(!declined("box.dev", a).await);
+        assert!(declined("zed.dev", TYPE::A).await);
+        assert!(!declined("box.dev", TYPE::A).await);
         // MX for a peer name outside `.ray` stays a public question.
-        assert!(declined("box.dev", QTYPE::TYPE(simple_dns::TYPE::MX)).await);
+        assert!(declined("box.dev", TYPE::MX).await);
         // An unknown `.ray` name is ours to fail, never upstream's to answer.
-        assert!(!declined("nobody.dev.ray", a).await);
+        assert!(!declined("nobody.dev.ray", TYPE::A).await);
         // PTRs outside our ranges do go upstream.
-        assert!(
-            declined(
-                "34.216.184.93.in-addr.arpa",
-                QTYPE::TYPE(simple_dns::TYPE::PTR)
-            )
-            .await
-        );
+        assert!(declined("34.216.184.93.in-addr.arpa", TYPE::PTR).await);
         // A PTR inside `100.64.0.0/10` also goes upstream: that range is not ours
         // any more, and answering an authoritative NXDOMAIN would break reverse
         // lookups for the nodes of whatever VPN owns it here.
-        assert!(
-            declined(
-                "9.0.64.100.in-addr.arpa",
-                QTYPE::TYPE(simple_dns::TYPE::PTR)
-            )
-            .await
-        );
+        assert!(declined("9.0.64.100.in-addr.arpa", TYPE::PTR).await);
         // ...but a PTR inside `200::/7` is ours to answer, hit or miss.
         assert!(
             !declined(
                 "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.2.0.ip6.arpa",
-                QTYPE::TYPE(simple_dns::TYPE::PTR)
+                TYPE::PTR
             )
             .await
         );
@@ -899,22 +838,10 @@ mod tests {
     /// cache for a day, long after the peer is back.
     #[tokio::test]
     async fn unknown_ray_name_nxdomains_with_our_short_soa() {
-        use simple_dns::{CLASS as C, PacketFlag, QCLASS, Question};
-
         let table = new_hostname_table();
         let reverse = new_reverse_table();
 
-        let mut pkt = Packet::new_query(1);
-        pkt.set_flags(PacketFlag::RECURSION_DESIRED);
-        pkt.questions.push(Question::new(
-            Name::new_unchecked("srv.devbox.ray").into_owned(),
-            QTYPE::TYPE(simple_dns::TYPE::A),
-            QCLASS::CLASS(C::IN),
-            false,
-        ));
-        let query = pkt.build_bytes_vec().expect("build query");
-
-        let resp = handle_query(&query, &table, &reverse)
+        let resp = handle_query(&query("srv.devbox.ray", TYPE::A), &table, &reverse)
             .await
             .expect("an empty roster still answers inside our own zone");
         let resp = Packet::parse(&resp).expect("parse NXDOMAIN");
