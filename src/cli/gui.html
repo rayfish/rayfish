@@ -1052,20 +1052,10 @@
         const netRuleCount = rules.filter(r => r.network === n.name).length;
         const pendingFw = n.pending_suggestions || 0;
         const peerHtml = visiblePeers.map(p => {
-          const kind = peerKind(p);
-          const conn = p.connection;
           const domain = p.hostname ? `${p.hostname}.${n.name}.ray` : "";
-          const connText = conn ? kind : "idle";
           const rulePeer = p.hostname || p.ipv6 || "";
-          return `<div class="peer-row" ${domain ? `data-copy="${esc(domain)}" title="Click to copy ${esc(domain)}"` : ""}>
-            <span class="dot ${kind}"></span>
-            <span class="host">${esc(p.hostname || "?")}${p.is_own_device ? `<span class="tag">YOU</span>` : ""}</span>
-            <span class="ip">${esc(p.ipv6 || "")}</span>
-            <span class="spacer"></span>
-            ${!p.is_own_device && rulePeer ? `<button type="button" class="small subtle peer-rule-btn" data-open-rule-dlg="${esc(n.name)}" data-rule-peer="${esc(rulePeer)}" title="Add firewall rule for ${esc(rulePeer)}">+ Rule</button>` : ""}
-            <span class="conn ${kind}">${esc(connText)}</span>
-            ${conn && conn.rtt_ms != null ? `<span class="conn">${Math.round(conn.rtt_ms)} ms</span>` : ""}
-          </div>`;
+          const ruleBtn = !p.is_own_device && rulePeer ? `<button type="button" class="small subtle peer-rule-btn" data-open-rule-dlg="${esc(n.name)}" data-rule-peer="${esc(rulePeer)}" title="Add firewall rule for ${esc(rulePeer)}">+ Rule</button>` : "";
+          return renderPeer({...p, domain}, "Click to copy", ruleBtn);
         }).join("");
         const myDomain = `${n.my_hostname || "?"}.${n.name}.ray`;
         const hasGroups = groups.length > 0;
@@ -1200,14 +1190,15 @@
       return [...peers.values()].sort((a, b) => String(a.hostname).localeCompare(String(b.hostname)));
     }
 
-    function renderPeer(peer) {
+    function renderPeer(peer, copyHint = "Copy", button = "") {
       const kind = peerKind(peer);
       const conn = peer.connection;
-      return `<div class="peer-row" ${peer.domain ? `data-copy="${esc(peer.domain)}" title="Copy ${esc(peer.domain)}"` : ""}>
+      return `<div class="peer-row" ${peer.domain ? `data-copy="${esc(peer.domain)}" title="${copyHint} ${esc(peer.domain)}"` : ""}>
         <span class="dot ${kind}"></span>
         <span class="host">${esc(peer.hostname || "?")}${peer.is_own_device ? `<span class="tag">YOU</span>` : ""}</span>
         <span class="ip">${esc(peer.ipv6 || "")}</span>
         <span class="spacer"></span>
+        ${button}
         <span class="conn ${kind}">${esc(conn ? kind : "idle")}</span>
         ${conn && conn.rtt_ms != null ? `<span class="conn">${Math.round(conn.rtt_ms)} ms</span>` : ""}
       </div>`;
@@ -1260,7 +1251,7 @@
         ? `<div class="card"><div class="empty"><div class="big">No devices to show.</div><div>Devices appear here once this machine joins a network.</div></div></div>`
         : (!shownPeers.length
           ? `<div class="card"><div class="empty"><div class="big">No matching peers.</div><div>Clear the search or active filter to see all devices.</div></div></div>`
-          : `<div class="card">${shownPeers.map(renderPeer).join("")}</div>`);
+          : `<div class="card">${shownPeers.map(p => renderPeer(p)).join("")}</div>`);
     }
 
     function settingToggle(enabled, args, label, disabled) {
