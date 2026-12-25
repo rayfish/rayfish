@@ -235,11 +235,7 @@ struct NetworkDetailView: View {
                     )
                 }
             )) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Auto-accept suggested rules").font(Rf.text()).foregroundStyle(Rf.body)
-                    Text("Apply rules published by \(network.name)'s coordinator automatically")
-                        .font(Rf.text(12)).foregroundStyle(Rf.faint)
-                }
+                SettingLabel("Auto-accept suggested rules", "Apply rules published by \(network.name)'s coordinator automatically", detailSize: 12)
             }
             .tint(Rf.rose500)
             .padding(.top, 10)

@@ -110,18 +110,12 @@ struct YouView: View {
         SectionCard {
             SectionLabel("Settings")
             Toggle(isOn: $autoAccept) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Accept files from my devices").font(Rf.text()).foregroundStyle(Rf.body)
-                    Text("Saves them without asking").font(Rf.text(13)).foregroundStyle(Rf.faint)
-                }
+                SettingLabel("Accept files from my devices", "Saves them without asking")
             }
             .padding(.vertical, 6)
             .onChange(of: autoAccept) { _, on in Preferences.autoAcceptOwnDevices = on }
             Toggle(isOn: $crashReporting) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Crash reporting").font(Rf.text()).foregroundStyle(Rf.body)
-                    Text(crashReporting ? "on · diagnostics" : "off").font(Rf.text(13)).foregroundStyle(Rf.faint)
-                }
+                SettingLabel("Crash reporting", crashReporting ? "on · diagnostics" : "off")
             }
             .padding(.vertical, 6)
             .onChange(of: crashReporting) { _, on in
@@ -137,10 +131,7 @@ struct YouView: View {
                 .padding(.top, 8)
             }
             VStack(alignment: .leading, spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("QUIC engine").font(Rf.text()).foregroundStyle(Rf.body)
-                    Text("Changing it restarts the tunnel").font(Rf.text(13)).foregroundStyle(Rf.faint)
-                }
+                SettingLabel("QUIC engine", "Changing it restarts the tunnel")
                 Picker("QUIC engine", selection: Binding(
                     get: { snapshot.quicEngine },
                     set: { engine in

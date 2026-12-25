@@ -114,29 +114,8 @@ struct NetworksView: View {
                             let collapsed = query.isEmpty && collapsedGroups.contains(groupName)
                             SectionCard {
                                 HStack(spacing: 8) {
-                                    Button {
-                                        if collapsedGroups.contains(groupName) {
-                                            collapsedGroups.remove(groupName)
-                                        } else {
-                                            collapsedGroups.insert(groupName)
-                                        }
-                                    } label: {
-                                        HStack(spacing: 8) {
-                                            Image(systemName: collapsed ? "chevron.right" : "chevron.down")
-                                                .font(.system(size: 11, weight: .semibold))
-                                                .foregroundStyle(Rf.faint)
-                                                .frame(width: 12)
-                                            Image(systemName: "folder")
-                                                .font(.system(size: 13))
-                                                .foregroundStyle(Rf.rose400)
-                                            RowTitle(groupName)
-                                            Text("\(members.count)")
-                                                .font(Rf.mono(12))
-                                                .foregroundStyle(Rf.faint)
-                                        }
-                                        .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
+                                    collapseButton(groupName, title: RowTitle(groupName), count: members.count,
+                                                   icon: "folder", tint: Rf.rose400, collapsed: collapsed)
                                     Spacer()
                                     Menu {
                                         Button("Assign networks...") { assigningGroup = IOSGroupTarget(name: groupName) }
@@ -181,31 +160,9 @@ struct NetworksView: View {
                         let collapsed = query.isEmpty && collapsedGroups.contains("__ungrouped__")
                         SectionCard {
                             HStack(spacing: 8) {
-                                Button {
-                                    if collapsedGroups.contains("__ungrouped__") {
-                                        collapsedGroups.remove("__ungrouped__")
-                                    } else {
-                                        collapsedGroups.insert("__ungrouped__")
-                                    }
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        Image(systemName: collapsed ? "chevron.right" : "chevron.down")
-                                            .font(.system(size: 11, weight: .semibold))
-                                            .foregroundStyle(Rf.faint)
-                                            .frame(width: 12)
-                                        Image(systemName: "tray")
-                                            .font(.system(size: 13))
-                                            .foregroundStyle(Rf.faint)
-                                        Text("Ungrouped")
-                                            .font(Rf.semibold(14))
-                                            .foregroundStyle(Rf.muted)
-                                        Text("\(ungrouped.count)")
-                                            .font(Rf.mono(12))
-                                            .foregroundStyle(Rf.faint)
-                                    }
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
+                                collapseButton("__ungrouped__",
+                                               title: Text("Ungrouped").font(Rf.semibold(14)).foregroundStyle(Rf.muted),
+                                               count: ungrouped.count, icon: "tray", tint: Rf.faint, collapsed: collapsed)
                                 Spacer()
                             }
                             if !collapsed {
@@ -268,6 +225,33 @@ struct NetworksView: View {
         }
     }
 
+    private func collapseButton(_ key: String, title: some View, count: Int, icon: String, tint: Color,
+                                collapsed: Bool) -> some View {
+        Button {
+            if collapsedGroups.contains(key) {
+                collapsedGroups.remove(key)
+            } else {
+                collapsedGroups.insert(key)
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: collapsed ? "chevron.right" : "chevron.down")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Rf.faint)
+                    .frame(width: 12)
+                Image(systemName: icon)
+                    .font(.system(size: 13))
+                    .foregroundStyle(tint)
+                title
+                Text("\(count)")
+                    .font(Rf.mono(12))
+                    .foregroundStyle(Rf.faint)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
     @ViewBuilder
     private func networkLink(_ network: NetworkDetail, running: Bool) -> some View {
         NavigationLink(value: network.name) {
@@ -298,16 +282,7 @@ struct NetworkRow: View {
                 }
                 Spacer()
                 if network.pendingSuggestions > 0 {
-                    HStack(spacing: 4) {
-                        Dot(color: Rf.amber, size: 6)
-                        Text("\(network.pendingSuggestions) rule\(network.pendingSuggestions == 1 ? "" : "s")")
-                            .font(Rf.mono(11))
-                            .foregroundStyle(Rf.amber)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Rf.amber.opacity(0.12))
-                    .clipShape(Capsule())
+                    SuggestedPill("\(network.pendingSuggestions) rule\(network.pendingSuggestions == 1 ? "" : "s")")
                 }
                 Image(systemName: "chevron.right").font(.system(size: 13)).foregroundStyle(Rf.faint)
             }
@@ -392,6 +367,30 @@ struct AddNetworkSheet: View {
     }
 }
 
+/// One network in a group sheet, with where it sits now.
+private struct NetworkCheckRow: View {
+    let network: NetworkDetail
+    let tag: String
+    @Binding var selected: Set<String>
+
+    var body: some View {
+        let checked = selected.contains(network.name)
+        Button {
+            if checked { selected.remove(network.name) } else { selected.insert(network.name) }
+        } label: {
+            HStack {
+                Image(systemName: checked ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(checked ? Rf.rose400 : Rf.faint)
+                Text(network.name).font(Rf.semibold(14)).foregroundStyle(Rf.heading)
+                Spacer()
+                Text(tag).font(Rf.mono(11)).foregroundStyle(Rf.faint)
+            }
+            .padding(.vertical, 6)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 private struct IOSGroupEditSheet: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
@@ -420,21 +419,7 @@ private struct IOSGroupEditSheet: View {
                 if !isRename && !model.snapshot.networks.isEmpty {
                     SectionLabel("Assign networks (optional)").padding(.top, 8)
                     ForEach(model.snapshot.networks) { net in
-                        let checked = selected.contains(net.name)
-                        Button {
-                            if checked { selected.remove(net.name) } else { selected.insert(net.name) }
-                        } label: {
-                            HStack {
-                                Image(systemName: checked ? "checkmark.circle.fill" : "circle")
-                                    .foregroundStyle(checked ? Rf.rose400 : Rf.faint)
-                                Text(net.name).font(Rf.semibold(14)).foregroundStyle(Rf.heading)
-                                Spacer()
-                                Text(net.group.map { "in \($0)" } ?? "ungrouped")
-                                    .font(Rf.mono(11)).foregroundStyle(Rf.faint)
-                            }
-                            .padding(.vertical, 6)
-                        }
-                        .buttonStyle(.plain)
+                        NetworkCheckRow(network: net, tag: net.group.map { "in \($0)" } ?? "ungrouped", selected: $selected)
                     }
                 }
                 PillButton(isRename ? "Rename" : "Create group") {
@@ -472,26 +457,12 @@ private struct IOSGroupAssignSheet: View {
             VStack(alignment: .leading, spacing: 12) {
                 SectionLabel("Assign networks to \"\(groupName)\"")
                 ForEach(model.snapshot.networks) { net in
-                    let checked = selected.contains(net.name)
-                    Button {
-                        if checked { selected.remove(net.name) } else { selected.insert(net.name) }
-                    } label: {
-                        HStack {
-                            Image(systemName: checked ? "checkmark.circle.fill" : "circle")
-                                .foregroundStyle(checked ? Rf.rose400 : Rf.faint)
-                            Text(net.name).font(Rf.semibold(14)).foregroundStyle(Rf.heading)
-                            Spacer()
-                            let tag: String = {
-                                if let g = net.group {
-                                    return g.caseInsensitiveCompare(groupName) == .orderedSame ? "in this group" : "in \(g)"
-                                }
-                                return "ungrouped"
-                            }()
-                            Text(tag).font(Rf.mono(11)).foregroundStyle(Rf.faint)
-                        }
-                        .padding(.vertical, 6)
-                    }
-                    .buttonStyle(.plain)
+                    let inGroup = net.group?.caseInsensitiveCompare(groupName) == .orderedSame
+                    NetworkCheckRow(
+                        network: net,
+                        tag: inGroup ? "in this group" : net.group.map { "in \($0)" } ?? "ungrouped",
+                        selected: $selected
+                    )
                 }
                 PillButton("Save") {
                     dismiss()

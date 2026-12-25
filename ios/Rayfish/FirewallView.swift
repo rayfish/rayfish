@@ -194,19 +194,13 @@ struct FirewallView: View {
                     )
                 }
             )) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Enforce mesh firewall").font(Rf.text()).foregroundStyle(Rf.body)
-                    Text("Evaluate rules and defaults on mesh packets").font(Rf.text(13)).foregroundStyle(Rf.faint)
-                }
+                SettingLabel("Enforce mesh firewall", "Evaluate rules and defaults on mesh packets")
             }
             .tint(Rf.rose500)
             .padding(.vertical, 6)
 
             HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Inbound default").font(Rf.text()).foregroundStyle(Rf.body)
-                    Text("Incoming traffic when no rule matches").font(Rf.text(13)).foregroundStyle(Rf.faint)
-                }
+                SettingLabel("Inbound default", "Incoming traffic when no rule matches")
                 Spacer()
                 LinkButton("\(firewall.defaultInbound) ✎") {
                     if firewall.defaultInbound == "deny" {
@@ -220,10 +214,7 @@ struct FirewallView: View {
             .padding(.vertical, 6)
 
             HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Outbound default").font(Rf.text()).foregroundStyle(Rf.body)
-                    Text("Outgoing traffic when no rule matches").font(Rf.text(13)).foregroundStyle(Rf.faint)
-                }
+                SettingLabel("Outbound default", "Outgoing traffic when no rule matches")
                 Spacer()
                 LinkButton("\(firewall.defaultOutbound) ✎") {
                     if firewall.defaultOutbound == "allow" {
@@ -246,11 +237,7 @@ struct FirewallView: View {
                     )
                 }
             )) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Reject blocked traffic").font(Rf.text()).foregroundStyle(Rf.body)
-                    Text("Send TCP reset or ICMP unreachable instead of silent drop")
-                        .font(Rf.text(13)).foregroundStyle(Rf.faint)
-                }
+                SettingLabel("Reject blocked traffic", "Send TCP reset or ICMP unreachable instead of silent drop")
             }
             .tint(Rf.rose500)
             .padding(.top, 6)
@@ -309,16 +296,7 @@ struct FirewallView: View {
                             }
                             Spacer()
                             if pendingCount > 0 {
-                                HStack(spacing: 4) {
-                                    Dot(color: Rf.amber, size: 6)
-                                    Text("\(pendingCount) suggested")
-                                        .font(Rf.mono(11))
-                                        .foregroundStyle(Rf.amber)
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(Rf.amber.opacity(0.12))
-                                .clipShape(Capsule())
+                                SuggestedPill("\(pendingCount) suggested")
                             }
                             Image(systemName: "chevron.right")
                                 .font(.system(size: 13))

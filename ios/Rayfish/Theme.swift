@@ -264,6 +264,44 @@ struct ToggleCard: View {
     }
 }
 
+/// The two lines beside a switch or another setting.
+struct SettingLabel: View {
+    var title: LocalizedStringKey
+    var detail: LocalizedStringKey
+    var detailSize: CGFloat
+
+    init(_ title: LocalizedStringKey, _ detail: LocalizedStringKey, detailSize: CGFloat = 13) {
+        self.title = title
+        self.detail = detail
+        self.detailSize = detailSize
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(Rf.text()).foregroundStyle(Rf.body)
+            Text(detail).font(Rf.text(detailSize)).foregroundStyle(Rf.faint)
+        }
+    }
+}
+
+/// Counts firewall rules a coordinator suggested.
+struct SuggestedPill: View {
+    var text: LocalizedStringKey
+
+    init(_ text: LocalizedStringKey) { self.text = text }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Dot(color: Rf.amber, size: 6)
+            Text(text).font(Rf.mono(11)).foregroundStyle(Rf.amber)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(Rf.amber.opacity(0.12))
+        .clipShape(Capsule())
+    }
+}
+
 struct Dot: View {
     var color: Color
     var size: CGFloat = 8
