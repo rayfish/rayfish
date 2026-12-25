@@ -21,6 +21,22 @@ impl Drop for AdminGrantClaim {
     }
 }
 
+/// One admin grant waiting to be handed to `identity`.
+struct QueuedGrant {
+    network: String,
+    identity: EndpointId,
+    net_pubkey: EndpointId,
+    net_secret_key: SecretKey,
+}
+
+/// Note that `identity` holds the network key, and clear its queued grant.
+fn record_admin(net: &mut config::NetworkConfig, identity: EndpointId) {
+    if !net.admins.contains(&identity) {
+        net.admins.push(identity);
+    }
+    net.pending_admins.retain(|id| *id != identity);
+}
+
 fn format_peer_label(name: Option<&str>, identity: EndpointId) -> String {
     match name {
         Some(name) => format!("{name} ({})", identity.fmt_short()),
@@ -70,6 +86,14 @@ impl NetworkRegistry {
                 in_flight: Arc::clone(&self.admin_grant_in_flight),
                 key,
             })
+    }
+
+    fn live_conn_on(&self, network: &str, identity: EndpointId) -> Option<Connection> {
+        self.peers
+            .peers_for_network_with_conn(network)
+            .into_iter()
+            .find(|(id, _, _)| *id == identity)
+            .map(|(_, _, conn)| conn)
     }
 
     fn refresh_pending_admin_peer(&self, identity: EndpointId) {
@@ -258,15 +282,10 @@ impl NetworkRegistry {
 
         let label = self.peer_label_in_network(network, identity);
 
-        let is_roster_coordinator = self.networks.get(network).is_some_and(|h| {
-            h.state
-                .read()
-                .unwrap()
-                .group
-                .members
-                .get(&identity)
-                .is_some_and(|m| m.is_coordinator)
-        });
+        let is_roster_coordinator = self
+            .networks
+            .get(network)
+            .is_some_and(|h| sender_is_coordinator(&h.state, identity));
 
         let mut already_admin = false;
         let mut already_queued = false;
@@ -302,14 +321,7 @@ impl NetworkRegistry {
         // If a live mesh connection to this peer on `network` already exists,
         // deliver now; otherwise wake the background worker to dial/wait for
         // reconnection and return immediately.
-        let live_conn = self
-            .peers
-            .peers_for_network_with_conn(network)
-            .into_iter()
-            .find(|(id, _, _)| *id == identity)
-            .map(|(_, _, c)| c);
-
-        if let Some(conn) = live_conn {
+        if let Some(conn) = self.live_conn_on(network, identity) {
             let Some(_claim) = self.claim_admin_grant(network, identity) else {
                 return IpcMessage::Ok {
                     message: format!(
@@ -438,10 +450,7 @@ impl NetworkRegistry {
         // Record the grant locally (coordinator's record; not verifiable) and
         // clear any queued entry for this peer.
         let saved = config::update_network(network, |net| {
-            if !net.admins.contains(&identity) {
-                net.admins.push(identity);
-            }
-            net.pending_admins.retain(|id| *id != identity);
+            record_admin(net, identity);
             Ok(())
         });
         match saved {
@@ -560,8 +569,7 @@ impl NetworkRegistry {
         }
 
         let mut left = false;
-        let mut ready: Vec<(String, EndpointId, EndpointId, SecretKey, Connection)> = Vec::new();
-        let mut to_dial: Vec<(String, EndpointId, EndpointId, SecretKey)> = Vec::new();
+        let mut grants: Vec<(QueuedGrant, Option<Connection>)> = Vec::new();
 
         for (network, pending_ids) in work {
             let (net_pubkey, net_secret_key, roster) = match self.networks.get(&network) {
@@ -607,108 +615,63 @@ impl NetworkRegistry {
                         "peer is already a coordinator; clearing queued admin grant"
                     );
                     let _ = config::update_network(&network, |net| {
-                        if !net.admins.contains(&identity) {
-                            net.admins.push(identity);
-                        }
-                        net.pending_admins.retain(|id| *id != identity);
+                        record_admin(net, identity);
                         Ok(())
                     });
                     self.refresh_pending_admin_peer(identity);
                     continue;
                 }
 
-                if let Some(conn) = live_conns.get(&identity) {
-                    ready.push((
-                        network.clone(),
-                        identity,
-                        net_pubkey,
-                        net_secret_key.clone(),
-                        conn.clone(),
-                    ));
-                } else {
-                    to_dial.push((
-                        network.clone(),
-                        identity,
-                        net_pubkey,
-                        net_secret_key.clone(),
-                    ));
-                }
+                let grant = QueuedGrant {
+                    network: network.clone(),
+                    identity,
+                    net_pubkey,
+                    net_secret_key: net_secret_key.clone(),
+                };
+                grants.push((grant, live_conns.get(&identity).cloned()));
             }
         }
 
-        // First deliver to every peer that already has a live connection.
-        for (network, identity, net_pubkey, net_secret_key, conn) in ready {
-            if !self
-                .deliver_queued_admin_grant(&network, identity, net_pubkey, &net_secret_key, &conn)
-                .await
-            {
-                left = true;
-            }
-        }
-
-        // Then attempt one dial for each disconnected peer with a queued grant.
-        // Race each dial against `admin_grant_nudge` so a peer that dials in
-        // (calling `register_peer_conn`) is not stuck waiting out a dial timeout.
-        for (network, identity, net_pubkey, net_secret_key) in to_dial {
-            if self.shutdown_token.is_cancelled() {
+        // First deliver to every peer that already has a live connection. Then
+        // attempt one dial for each disconnected peer with a queued grant.
+        grants.sort_by_key(|(_, live)| live.is_none());
+        for (grant, live) in grants {
+            if live.is_none() && self.shutdown_token.is_cancelled() {
                 return true;
             }
-            let existing = self
-                .peers
-                .peers_for_network_with_conn(&network)
-                .into_iter()
-                .find(|(id, _, _)| *id == identity)
-                .map(|(_, _, c)| c);
-            let conn = if let Some(conn) = existing {
-                conn
-            } else {
+            let mut conn = live.or_else(|| self.live_conn_on(&grant.network, grant.identity));
+            if conn.is_none() {
                 let targets = [DialTarget {
-                    network: network.clone(),
-                    network_key: net_pubkey,
+                    network: grant.network.clone(),
+                    network_key: grant.net_pubkey,
                 }];
+                // Race each dial against `admin_grant_nudge` so a peer that dials in
+                // (calling `register_peer_conn`) is not stuck waiting out a dial timeout.
                 let nudged = tokio::select! {
                     _ = self.shutdown_token.cancelled() => return true,
                     _ = self.admin_grant_nudge.notified() => true,
-                    _ = self.dial_peer_once(identity, &targets) => false,
+                    _ = self.dial_peer_once(grant.identity, &targets) => false,
                 };
-                let live = self
-                    .peers
-                    .peers_for_network_with_conn(&network)
-                    .into_iter()
-                    .find(|(id, _, _)| *id == identity)
-                    .map(|(_, _, c)| c);
-                match live {
-                    Some(conn) => conn,
-                    None => {
-                        if nudged {
-                            // Preserve the wakeup so the outer loop re-runs
-                            // immediately for whichever peer just connected.
-                            self.admin_grant_nudge.notify_one();
-                        }
-                        left = true;
-                        continue;
-                    }
+                conn = self.live_conn_on(&grant.network, grant.identity);
+                if conn.is_none() && nudged {
+                    // Preserve the wakeup so the outer loop re-runs
+                    // immediately for whichever peer just connected.
+                    self.admin_grant_nudge.notify_one();
                 }
-            };
-            if !self
-                .deliver_queued_admin_grant(&network, identity, net_pubkey, &net_secret_key, &conn)
-                .await
-            {
-                left = true;
             }
+            let delivered = match conn {
+                Some(conn) => self.deliver_queued_admin_grant(&grant, &conn).await,
+                None => false,
+            };
+            left |= !delivered;
         }
 
         left
     }
 
-    async fn deliver_queued_admin_grant(
-        &self,
-        network: &str,
-        identity: EndpointId,
-        net_pubkey: EndpointId,
-        net_secret_key: &SecretKey,
-        conn: &Connection,
-    ) -> bool {
+    async fn deliver_queued_admin_grant(&self, grant: &QueuedGrant, conn: &Connection) -> bool {
+        let network = grant.network.as_str();
+        let identity = grant.identity;
         let Some(_claim) = self.claim_admin_grant(network, identity) else {
             return false;
         };
@@ -730,7 +693,9 @@ impl NetworkRegistry {
             return true;
         }
 
-        if let Err(error) = send_admin_grant(conn, net_pubkey, net_secret_key.to_bytes()).await {
+        if let Err(error) =
+            send_admin_grant(conn, grant.net_pubkey, grant.net_secret_key.to_bytes()).await
+        {
             tracing::debug!(
                 network = %network,
                 peer = %identity.fmt_short(),
