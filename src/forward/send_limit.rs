@@ -112,7 +112,7 @@ pub(crate) struct SendLimit {
     state: Mutex<State>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct State {
     /// Bytes admitted since the start. Bytes that have left the buffer, sent
     /// or dropped by noq, are this minus what it holds now.
@@ -253,18 +253,8 @@ impl SendLimit {
             epoch: Instant::now(),
             capacity,
             state: Mutex::new(State {
-                admitted: 0,
-                marks: VecDeque::new(),
-                busy: None,
-                path_read_us: None,
                 interval_us: micros(MIN_INTERVAL),
-                window: Window::default(),
-                first_above_us: None,
-                offered: 0,
-                load: Load::default(),
-                dropping: false,
-                drop_next_us: 0,
-                count: 0,
+                ..State::default()
             }),
         }
     }
