@@ -1326,7 +1326,6 @@ checksum = "38e9fbc53afcec54441422f1c596cd054655b32e70e1cbac956651b7b175a404"
 dependencies = [
  "pathdiff",
  "serde_core",
- "toml 1.2.3+spec-1.1.0",
  "winnow 1.0.5",
  "yaml-rust2",
 ]
@@ -6273,7 +6272,6 @@ dependencies = [
  "rustls-platform-verifier",
  "thiserror 2.0.21",
  "tokio",
- "tokio-util",
  "tracing",
  "tracing-oslog",
  "tracing-subscriber",

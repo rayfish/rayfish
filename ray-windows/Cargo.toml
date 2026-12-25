@@ -40,3 +40,8 @@ tokio = { version = "1", features = ["test-util"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 winit = { version = "0.30.13", default-features = false }
+
+# `wgpu` is not used in code: it selects the backends (dx12, vulkan, metal) that
+# eframe leaves off with `default-features = false`.
+[package.metadata.cargo-machete]
+ignored = ["wgpu"]
