@@ -24,7 +24,6 @@ use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::net::{UnixListener, UnixStream};
 #[cfg(any(unix, windows))]
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-#[cfg(windows)]
 use tokio_util::codec::Framed;
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::HANDLE;
@@ -34,6 +33,7 @@ use iroh_blobs::provider::events::{
 };
 
 use super::super::*;
+use super::diagnostics::Hangup;
 #[cfg(unix)]
 use crate::listener::AcceptBackoff;
 #[cfg(windows)]
@@ -1655,6 +1655,29 @@ struct IpcSlots {
     log_streams: Arc<Semaphore>,
 }
 
+/// Trade a connection's client slot for a log stream slot: a follow stream can
+/// run for days, so it must not hold a client slot. `None` means the client was
+/// told why its stream was refused, with `denied` or because all slots are taken.
+#[cfg(any(unix, windows))]
+async fn claim_log_stream<S: Hangup>(
+    framed: &mut Framed<S, ipc::MsgpackCodec<IpcMessage>>,
+    slots: IpcSlots,
+    denied: Option<IpcMessage>,
+) -> Option<OwnedSemaphorePermit> {
+    drop(slots.client);
+    let refusal = match denied {
+        Some(denied) => denied,
+        None => match slots.log_streams.try_acquire_owned() {
+            Ok(slot) => return Some(slot),
+            Err(_) => ipc_err(format!(
+                "too many log streams open (at most {MAX_LOG_STREAMS}); close one and retry"
+            )),
+        },
+    };
+    let _ = tokio::time::timeout(IPC_IO_TIMEOUT, ipc::send(framed, refusal)).await;
+    None
+}
+
 #[cfg(unix)]
 async fn handle_ipc_client(
     stream: UnixStream,
@@ -1703,22 +1726,9 @@ async fn handle_ipc_client(
     // open read tier, alongside `Status` and `Report`.
     if let IpcMessage::Logs { since, follow } = &req {
         let (since, follow) = (*since, *follow);
-        // A follow stream can run for days; it must not hold a client slot.
-        let IpcSlots {
-            client,
-            log_streams,
-        } = slots;
-        drop(client);
         let mut framed = ipc::framed(stream);
-        if let Some(denied) = host.check_authorized(&req, peer_cred.as_ref()) {
-            let _ = tokio::time::timeout(IPC_IO_TIMEOUT, ipc::send(&mut framed, denied)).await;
-            return Ok(());
-        }
-        let Ok(_stream_slot) = log_streams.try_acquire_owned() else {
-            let busy = ipc_err(format!(
-                "too many log streams open (at most {MAX_LOG_STREAMS}); close one and retry"
-            ));
-            let _ = tokio::time::timeout(IPC_IO_TIMEOUT, ipc::send(&mut framed, busy)).await;
+        let denied = host.check_authorized(&req, peer_cred.as_ref());
+        let Some(_stream_slot) = claim_log_stream(&mut framed, slots, denied).await else {
             return Ok(());
         };
         #[cfg(target_os = "macos")]
@@ -2023,21 +2033,8 @@ async fn handle_ipc_client(
     // path uses.
     if let IpcMessage::Logs { since, follow } = &req {
         let (since, follow) = (*since, *follow);
-        // A follow stream can run for days; it must not hold a client slot.
-        let IpcSlots {
-            client,
-            log_streams,
-        } = slots;
-        drop(client);
-        if let Some(denied) = Daemon::check_authorized(&req, peer.as_ref()) {
-            let _ = tokio::time::timeout(IPC_IO_TIMEOUT, ipc::send(&mut framed, denied)).await;
-            return Ok(());
-        }
-        let Ok(_stream_slot) = log_streams.try_acquire_owned() else {
-            let busy = ipc_err(format!(
-                "too many log streams open (at most {MAX_LOG_STREAMS}); close one and retry"
-            ));
-            let _ = tokio::time::timeout(IPC_IO_TIMEOUT, ipc::send(&mut framed, busy)).await;
+        let denied = Daemon::check_authorized(&req, peer.as_ref());
+        let Some(_stream_slot) = claim_log_stream(&mut framed, slots, denied).await else {
             return Ok(());
         };
         return super::diagnostics::stream_logs(
