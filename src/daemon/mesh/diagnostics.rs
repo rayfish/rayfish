@@ -1102,6 +1102,10 @@ const DAY_LEN: usize = 10;
 /// head of every line: `2026-08-15T22:36:00.123456Z`.
 const TS_LEN: usize = 27;
 
+/// The layout of that timestamp: `0` stands for any digit, and every other byte
+/// for itself.
+const TS_SHAPE: &[u8; TS_LEN] = b"0000-00-00T00:00:00.000000Z";
+
 /// How often `--follow` looks for appended bytes. Polling the file the daemon
 /// writes itself needs no new plumbing, shows exactly what `ray report` would
 /// bundle, and picks the daily rotation up for free by re-resolving "today"
@@ -1369,23 +1373,11 @@ fn keep_line(line: &[u8], cutoff: &str, prev: bool) -> bool {
 /// question `--since` asks.
 fn line_timestamp(line: &[u8]) -> Option<&str> {
     let head = std::str::from_utf8(line.get(..TS_LEN)?).ok()?;
-    let b = head.as_bytes();
-    let shaped = b[4] == b'-'
-        && b[7] == b'-'
-        && b[10] == b'T'
-        && b[13] == b':'
-        && b[16] == b':'
-        && b[19] == b'.'
-        && b[26] == b'Z';
-    let digits = |r: std::ops::Range<usize>| b[r].iter().all(u8::is_ascii_digit);
-    let filled = digits(0..4)
-        && digits(5..7)
-        && digits(8..10)
-        && digits(11..13)
-        && digits(14..16)
-        && digits(17..19)
-        && digits(20..26);
-    (shaped && filled).then_some(head)
+    let shaped = head.bytes().zip(TS_SHAPE).all(|(byte, shape)| match shape {
+        b'0' => byte.is_ascii_digit(),
+        separator => byte == *separator,
+    });
+    shaped.then_some(head)
 }
 
 /// `t` in the appender's timestamp format.
