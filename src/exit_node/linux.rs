@@ -1454,10 +1454,7 @@ fn route_is_uplink(out: &str, destination: IpAddr) -> bool {
 /// `ip <args>` stdout, or `None` when it could not be run or failed. The read-only
 /// counterpart to [`run_ip`], which reports the failure instead.
 pub(super) fn ip_output(args: &[&str]) -> Option<String> {
-    let out = Command::new("ip").args(args).output().ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    stdout_of("ip", args)
 }
 
 /// nft script fragment that removes `table`, whether or not it exists: `delete

@@ -47,6 +47,9 @@ use iroh::endpoint::{ConfigureSocket, SocketTarget};
 use smol_str::SmolStr;
 use socket2::{Domain, SockRef};
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+use crate::child::stdout_of;
+
 mod dns;
 pub mod ipv4;
 mod policy;
@@ -594,22 +597,16 @@ impl ExitServer {
 /// keeps what it knew.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 fn host_interfaces() -> Option<HostInterfaces> {
-    let read = |program: &str, args: &[&str]| {
-        let out = Command::new(program).args(args).output().ok()?;
-        out.status
-            .success()
-            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
-    };
     #[cfg(target_os = "linux")]
     {
-        let mut host = parse_host_interfaces(&read("ip", &["-o", "addr", "show"])?);
-        let routes = read("ip", &["-6", "route", "show", "table", "main"])?;
+        let mut host = parse_host_interfaces(&stdout_of("ip", &["-o", "addr", "show"])?);
+        let routes = stdout_of("ip", &["-6", "route", "show", "table", "main"])?;
         add_on_link_routes(&mut host, &routes);
         Some(host)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        Some(parse_host_interfaces(&read("ifconfig", &["-a"])?))
+        Some(parse_host_interfaces(&stdout_of("ifconfig", &["-a"])?))
     }
 }
 

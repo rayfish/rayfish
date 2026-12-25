@@ -347,13 +347,7 @@ fn write_service_config(tun_name: &str, mesh_v6: Ipv6Addr) -> Result<()> {
 /// See [`crate::daemon::dns_service::DnsService::run_upstream_refresh`], which
 /// polls this and re-points the forwarder at whatever currently answers.
 pub fn live_system_upstreams() -> Vec<IpAddr> {
-    let out = std::process::Command::new("scutil")
-        .arg("--dns")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
+    let out = crate::child::stdout_of("scutil", &["--dns"]).unwrap_or_default();
     super::parse_scutil_dns_upstreams(&out)
 }
 

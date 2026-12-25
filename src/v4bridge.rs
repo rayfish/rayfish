@@ -532,19 +532,8 @@ fn wildcard_v4_only_ports(mesh: Ipv6Addr, ours: &BTreeSet<u16>) -> Option<BTreeS
 
 #[cfg(target_os = "macos")]
 fn wildcard_v4_only_ports(mesh: Ipv6Addr, ours: &BTreeSet<u16>) -> Option<BTreeSet<u16>> {
-    use std::process::Command;
-    let out = Command::new("netstat")
-        .args(["-an", "-p", "tcp"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(parse_netstat(
-        &String::from_utf8_lossy(&out.stdout),
-        mesh,
-        ours,
-    ))
+    let out = crate::child::stdout_of("netstat", &["-an", "-p", "tcp"])?;
+    Some(parse_netstat(&out, mesh, ours))
 }
 
 /// Every other host, Android included: its `/proc/net/tcp` shows only the

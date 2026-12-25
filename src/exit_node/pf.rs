@@ -281,14 +281,7 @@ pub(super) struct PhysicalDefaultRoute {
 /// once the tunnel is active and would mistake the TUN for the physical uplink.
 pub(super) fn physical_default_route(family: &str) -> Option<PhysicalDefaultRoute> {
     let family = if family == "-inet6" { "inet6" } else { "inet" };
-    let output = Command::new("netstat")
-        .args(["-rn", "-f", family])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let table = String::from_utf8_lossy(&output.stdout);
+    let table = stdout_of("netstat", &["-rn", "-f", family])?;
     let index = table.lines().find_map(|line| {
         let fields: Vec<_> = line.split_whitespace().collect();
         (fields.first() == Some(&"Destination"))
@@ -333,13 +326,10 @@ pub(crate) fn pfctl(args: &[&str]) -> Result<String> {
 /// The sysctl's current value, or `""` if it can't be read (then it is not
 /// restored on teardown).
 pub(super) fn read_sysctl(name: &str) -> String {
-    Command::new("sysctl")
-        .args(["-n", name])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    stdout_of("sysctl", &["-n", name])
         .unwrap_or_default()
+        .trim()
+        .to_string()
 }
 
 pub(super) fn write_sysctl(name: &str, value: &str) -> Result<()> {

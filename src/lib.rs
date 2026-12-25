@@ -76,7 +76,9 @@ pub const DEFAULT_LOG_FILTER: &str = concat!("info,rayfish=debug,", quiet_hot_pa
 
 pub mod apply;
 pub mod audit;
-#[cfg(any(target_os = "linux", all(feature = "desktop", unix)))]
+// Only Linux calls all of it.
+#[cfg(any(unix, test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod child;
 pub mod config;
 pub mod control;

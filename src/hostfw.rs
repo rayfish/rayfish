@@ -20,9 +20,6 @@
 //! unreadable is [`Verdict::Unknown`], which stays quiet: a wrong warning
 //! pointing at the firewall wastes more time than no warning at all.
 
-#[cfg(any(target_os = "linux", test))]
-use std::process::Command;
-
 #[cfg(target_os = "linux")]
 pub(crate) mod tailscale;
 
@@ -263,11 +260,7 @@ pub(crate) fn detect_manager(run: &mut impl FnMut(&[&str]) -> Option<String>) ->
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn run(argv: &[&str]) -> Option<String> {
-    let out = Command::new(argv[0]).args(&argv[1..]).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    crate::child::stdout_of(argv[0], &argv[1..])
 }
 
 /// `Some(true)` if this iptables ruleset drops inbound TCP to `port` on `tun`,
