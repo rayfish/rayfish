@@ -332,12 +332,16 @@ fn in_flight_note(entry: &OutboxEntry) -> &'static str {
     }
 }
 
-fn outbox_path() -> Option<PathBuf> {
-    config::config_dir().ok().map(|d| d.join("outbox.json"))
+const OUTBOX_FILE: &str = "outbox.json";
+const DECISIONS_FILE: &str = "file-decisions.json";
+const PENDING_FILE: &str = "pending-files.json";
+
+fn state_path(file: &str) -> Option<PathBuf> {
+    config::config_dir().ok().map(|dir| dir.join(file))
 }
 
 fn load_outbox() -> Vec<OutboxEntry> {
-    let Some(path) = outbox_path() else {
+    let Some(path) = state_path(OUTBOX_FILE) else {
         return Vec::new();
     };
     match std::fs::read(&path) {
@@ -356,12 +360,6 @@ struct FileDecision {
     peer: EndpointId,
     offer_id: control::FileOfferId,
     delivered: bool,
-}
-
-fn decline_path() -> Option<PathBuf> {
-    config::config_dir()
-        .ok()
-        .map(|dir| dir.join("file-decisions.json"))
 }
 
 /// Read a JSON list saved by [`save_json_list`], capped at [`MAX_PENDING_FILES`].
@@ -397,7 +395,7 @@ fn save_json_list<T: Serialize>(path: Option<PathBuf>, entries: &[T]) -> Result<
 }
 
 fn load_declines() -> Vec<FileDecision> {
-    load_json_list(decline_path(), "read file declines")
+    load_json_list(state_path(DECISIONS_FILE), "read file declines")
 }
 
 /// An outbound send waiting for its peer. Persisted (JSON, in the config dir)
@@ -467,14 +465,8 @@ struct AcceptedReceive {
     saved_as: Option<String>,
 }
 
-fn pending_files_path() -> Option<PathBuf> {
-    config::config_dir()
-        .ok()
-        .map(|dir| dir.join("pending-files.json"))
-}
-
 fn load_pending_files() -> Vec<PendingFile> {
-    load_json_list(pending_files_path(), "load pending files")
+    load_json_list(state_path(PENDING_FILE), "load pending files")
 }
 
 /// Save that accepted receive `offer_id` is about to be renamed to `name`,
@@ -506,7 +498,7 @@ fn note_saving_as(
 /// needs to find again.
 fn save_pending_files(pending: &[PendingFile], active: &[PendingFile]) -> Result<(), String> {
     let durable: Vec<_> = pending.iter().chain(active).cloned().collect();
-    save_json_list(pending_files_path(), &durable)
+    save_json_list(state_path(PENDING_FILE), &durable)
 }
 
 /// An open pairing session: the secret the ticket carries, and when it opened.
@@ -1734,7 +1726,7 @@ impl FileService {
 
     fn persist_outbox(&self) -> Result<(), String> {
         let entries = self.outbox.lock().unwrap();
-        save_json_list(outbox_path(), &entries)
+        save_json_list(state_path(OUTBOX_FILE), &entries)
     }
 
     /// List pending file offers awaiting `ray files accept`, tagging each with
@@ -1848,7 +1840,7 @@ impl FileService {
 
     fn save_declines(&self) -> Result<(), String> {
         let entries = self.declines.lock().unwrap();
-        save_json_list(decline_path(), &entries)
+        save_json_list(state_path(DECISIONS_FILE), &entries)
     }
 
     /// Sweep the queued file offers, accepting any that now qualify. Called
@@ -2651,7 +2643,7 @@ mod tests {
             .await
             .unwrap();
         service.queue_incoming_offer(file.from, file);
-        std::fs::create_dir(decline_path().unwrap()).unwrap();
+        std::fs::create_dir(state_path(DECISIONS_FILE).unwrap()).unwrap();
         let response = service
             .accept_file(
                 1,
