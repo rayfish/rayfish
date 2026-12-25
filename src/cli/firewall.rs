@@ -1185,36 +1185,19 @@ async fn deliver_invitations(deliveries: &[PlannedDelivery]) -> bool {
     .await;
     let mut failed = false;
     for (delivery, reply) in deliveries.iter().zip(replies) {
-        match reply {
+        let failure = match reply {
             Ok(ipc::IpcMessage::Ok { message }) => {
-                println!("  {}: {message}", delivery.network)
+                println!("  {}: {message}", delivery.network);
+                continue;
             }
             Ok(ipc::IpcMessage::Error { message }) => {
-                failed = true;
-                eprintln!(
-                    "{}  {}: {}: {message}",
-                    style::red("  !"),
-                    delivery.network,
-                    delivery.recipient.fmt_short()
-                );
+                format!("{}: {message}", delivery.recipient.fmt_short())
             }
-            Ok(other) => {
-                failed = true;
-                eprintln!(
-                    "{}  {}: unexpected invitation response: {other:?}",
-                    style::red("  !"),
-                    delivery.network
-                );
-            }
-            Err(error) => {
-                failed = true;
-                eprintln!(
-                    "{}  {}: invitation request failed: {error}",
-                    style::red("  !"),
-                    delivery.network
-                );
-            }
-        }
+            Ok(other) => format!("unexpected invitation response: {other:?}"),
+            Err(error) => format!("invitation request failed: {error}"),
+        };
+        failed = true;
+        warn_line(format_args!("{}: {failure}", delivery.network));
     }
     failed
 }
@@ -1240,12 +1223,18 @@ fn warn_line(message: impl std::fmt::Display) {
     eprintln!("{}  {message}", style::red("  !"));
 }
 
-/// The hostnames joined to `network`, as validated machine hostnames.
+/// The hostnames joined to `network` (this node's and every peer's), as
+/// validated machine hostnames.
 fn current_hostnames(
     networks: &[ipc::NetworkStatus],
     network: &str,
 ) -> Result<HashSet<ipc::MachineHostname>> {
-    Ok(joined_hostnames(networks, network)
+    let Some(net) = networks.iter().find(|n| n.name == network) else {
+        return Ok(HashSet::new());
+    };
+    let peers = net.peers.iter().filter_map(|p| p.hostname.as_ref());
+    let hosts: BTreeSet<&String> = net.my_hostname.iter().chain(peers).collect();
+    Ok(hosts
         .into_iter()
         .map(|hostname| hostname.parse())
         .collect::<std::result::Result<_, _>>()?)
@@ -1327,13 +1316,6 @@ fn managed_machine_for_hostname<'a>(
         .find(|machine| machine.hostname == *hostname)
 }
 
-fn managed_machine_has_network(machine: &ipc::ManagedMachineInfo, network: &str) -> bool {
-    machine
-        .networks
-        .iter()
-        .any(|active| active.as_ref() == network)
-}
-
 fn membership_diff_for_apply(
     firewall: &apply::DeployNetwork,
     current: &HashSet<ipc::MachineHostname>,
@@ -1361,7 +1343,7 @@ fn membership_diff_for_apply(
             })
             .unwrap_or(machine.hostname.as_ref())
             .parse::<ipc::MachineHostname>()?;
-        let active = managed_machine_has_network(machine, network);
+        let active = machine.networks.iter().any(|n| n.as_ref() == network);
         if desired.contains(&hostname) && !active && !diff.joins.contains(&hostname) {
             diff.joins.push(hostname);
         } else if !desired.contains(&hostname) && active && !diff.leaves.contains(&hostname) {
@@ -1379,23 +1361,6 @@ async fn ipc_managed_machines_for_apply() -> Result<Vec<ipc::ManagedMachineInfo>
         ipc::IpcMessage::Error { message } => anyhow::bail!(message),
         other => anyhow::bail!("unexpected managed-machines response: {other:?}"),
     }
-}
-
-/// Joined hostnames on `network` (this node's hostname + every peer's hostname).
-pub(crate) fn joined_hostnames(networks: &[ipc::NetworkStatus], network: &str) -> Vec<String> {
-    let Some(net) = networks.iter().find(|n| n.name == network) else {
-        return Vec::new();
-    };
-    let mut hosts: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    if let Some(h) = &net.my_hostname {
-        hosts.insert(h.clone());
-    }
-    for p in &net.peers {
-        if let Some(h) = &p.hostname {
-            hosts.insert(h.clone());
-        }
-    }
-    hosts.into_iter().collect()
 }
 
 #[derive(Debug, serde::Serialize)]
