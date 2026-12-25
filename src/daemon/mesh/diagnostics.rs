@@ -958,10 +958,12 @@ impl Daemon {
         if self.registry.peers.ipv6_for_id(&id).is_some() {
             return true;
         }
-        let Some(ip) = self.member_ipv6(&id) else {
+        // The address comes from the identity, so the roster only has to confirm
+        // that the peer is a member somewhere.
+        if self.registry.network_shared_with(&id).is_none() {
             return false;
-        };
-        self.dial_ip(ip).await
+        }
+        self.dial_ip(derive_ipv6(&id)).await
     }
 
     /// Dial the peer at `ip` on demand; `dial_target` stamps reachability.
@@ -970,19 +972,6 @@ impl Daemon {
             Some(target) => self.registry.dial_target(&target).await,
             None => false,
         }
-    }
-
-    /// The peer's mesh IPv6, for peers with no live connection (where
-    /// `PeerTable::ipv6_for_id` has nothing). Derived from the identity, so the
-    /// roster only has to confirm the peer is a member somewhere.
-    fn member_ipv6(&self, id: &EndpointId) -> Option<Ipv6Addr> {
-        for entry in self.registry.networks.iter() {
-            let state = entry.value().state.read().unwrap();
-            if state.group.members.is_member(id) {
-                return Some(derive_ipv6(id));
-            }
-        }
-        None
     }
 
     /// Active liveness probe: send `count` `Ping` control messages over the
