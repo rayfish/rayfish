@@ -1630,10 +1630,7 @@ unreachable default metric 4294967295
 \tnexthop via 10.9.0.1 dev wg0 weight 2
 
 ";
-        let dests: Vec<String> = parse_table_routes(show)
-            .into_iter()
-            .map(|route| route.dest)
-            .collect();
+        let dests: Vec<&str> = parse_table_routes(show).collect();
         assert_eq!(dests, ["default", "100.64.0.0/10", "198.51.100.0/24"]);
     }
 

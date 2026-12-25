@@ -312,14 +312,7 @@ fn client_state_intact(ruleset: Option<&str>) -> bool {
 /// without: the mark bypass, the `main` lookup, and the catch-all.
 pub(super) fn client_rules_present(show: &str) -> bool {
     let mark = fwmark_selector();
-    let at = |pref: &str, want: &[&str]| {
-        show.lines().any(|line| {
-            line.split_once(':').is_some_and(|(p, rest)| {
-                let f: Vec<&str> = rest.split_whitespace().collect();
-                p.trim() == pref && f == want
-            })
-        })
-    };
+    let at = |pref, want: &[&str]| rules_at(show, pref).any(|f| f == want);
     at(
         PREF_BYPASS,
         &["from", "all", "fwmark", &mark, "lookup", "main"],
@@ -334,6 +327,20 @@ pub(super) fn client_rules_present(show: &str) -> bool {
             "0",
         ],
     ) && parse_catch_all(show)
+}
+
+/// The rules at one preference in `ip rule show` output, each split into fields.
+fn rules_at<'a>(show: &'a str, pref: &'a str) -> impl Iterator<Item = Vec<&'a str>> {
+    show.lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter(move |(p, _)| p.trim() == pref)
+        .map(|(_, rule)| rule.split_whitespace().collect())
+}
+
+/// The field that follows `key` in one line of `ip` output.
+fn value_after<'a>(fields: &[&'a str], key: &str) -> Option<&'a str> {
+    let at = fields.iter().position(|f| *f == key)?;
+    fields.get(at + 1).copied()
 }
 
 /// Whether `ruleset` (`nft -j list ruleset` output) has our `inet` table.
@@ -476,14 +483,8 @@ pub(super) fn is_bypass_source(addr: IpAddr) -> bool {
 /// because which addresses exist is exactly what a DHCP lease or a new interface
 /// changes between one `exit-node use` and the next.
 pub(super) fn bypass_source_addrs(family: &str) -> Vec<IpAddr> {
-    let out = match Command::new("ip")
-        .args([family, "-o", "addr", "show", "scope", "global"])
-        .output()
-    {
-        Ok(out) if out.status.success() => out.stdout,
-        _ => return Vec::new(),
-    };
-    String::from_utf8_lossy(&out)
+    ip_output(&[family, "-o", "addr", "show", "scope", "global"])
+        .unwrap_or_default()
         .lines()
         .filter_map(|line| line.split_whitespace().nth(3))
         .filter_map(|cidr| cidr.split('/').next()?.parse::<IpAddr>().ok())
@@ -639,14 +640,9 @@ pub(super) fn parse_routed_prefixes(show: &str, tun_name: &str) -> Vec<String> {
         .filter_map(|line| {
             let fields: Vec<&str> = line.split_whitespace().collect();
             let dest = *fields.first()?;
-            let after = |key: &str| {
-                fields
-                    .iter()
-                    .position(|f| *f == key)
-                    .and_then(|i| fields.get(i + 1))
-                    .copied()
-            };
-            if after("dev") == Some(tun_name) || after("table") == Some(EXIT_TABLE) {
+            if value_after(&fields, "dev") == Some(tun_name)
+                || value_after(&fields, "table") == Some(EXIT_TABLE)
+            {
                 return None;
             }
             // `default`, and typed routes (`local`, `broadcast`, `unreachable`)
@@ -946,11 +942,7 @@ pub(super) enum RuleSweep {
 /// Whether our catch-all rule is already installed for one family, read back from
 /// `ip rule show` the same way the other rule readbacks work.
 pub(super) fn catch_all_installed(family: &str) -> bool {
-    let out = match Command::new("ip").args([family, "rule", "show"]).output() {
-        Ok(out) if out.status.success() => out.stdout,
-        _ => return false,
-    };
-    parse_catch_all(&String::from_utf8_lossy(&out))
+    ip_output(&[family, "rule", "show"]).is_some_and(|show| parse_catch_all(&show))
 }
 
 /// Whether `ip rule show` output contains our catch-all: at [`PREF_TUNNEL`], no
@@ -964,46 +956,19 @@ pub(super) fn catch_all_installed(family: &str) -> bool {
 /// this wrong is not cosmetic: a false negative here used to fail the whole
 /// install, which the caller answers by tearing the tunnel down.
 pub(super) fn parse_catch_all(show: &str) -> bool {
-    show.lines().any(|line| {
-        let Some((pref, rest)) = line.split_once(':') else {
-            return false;
-        };
-        if pref.trim() != PREF_TUNNEL {
-            return false;
-        }
-        // Same readback convention as `parse_source_rules`: iproute2 prints the
-        // `from all` selector even though the rule was added without one.
-        let f: Vec<&str> = rest.split_whitespace().collect();
-        matches!(f.as_slice(), ["from", "all", "lookup", _])
-    })
-}
-
-/// The source addresses of the [`PREF_SRC`] rules currently installed for one
-/// family, read back from `ip rule show`. Matches only our own shape
-/// (`<pref>: from <addr> lookup main`) so a foreign rule sharing the pref is left
-/// alone. See [`parse_source_rules`] for the parsing.
-pub(super) fn installed_source_rules(family: &str) -> Vec<String> {
-    let out = match Command::new("ip").args([family, "rule", "show"]).output() {
-        Ok(out) if out.status.success() => out.stdout,
-        _ => return Vec::new(),
-    };
-    parse_source_rules(&String::from_utf8_lossy(&out))
+    // Same readback convention as `parse_source_rules`: iproute2 prints the
+    // `from all` selector even though the rule was added without one.
+    rules_at(show, PREF_TUNNEL).any(|f| matches!(f.as_slice(), ["from", "all", "lookup", _]))
 }
 
 /// Pull the addresses out of `ip rule show` output for rules that are ours: at
-/// [`PREF_SRC`], `from <addr>`, looking up `main`.
+/// [`PREF_SRC`], `from <addr>`, looking up `main`. Matches only that shape, so a
+/// foreign rule sharing the pref is left alone.
 pub(super) fn parse_source_rules(show: &str) -> Vec<String> {
-    show.lines()
-        .filter_map(|line| {
-            let (pref, rest) = line.split_once(':')?;
-            if pref.trim() != PREF_SRC {
-                return None;
-            }
-            let f: Vec<&str> = rest.split_whitespace().collect();
-            match f.as_slice() {
-                ["from", addr, "lookup", "main"] => Some((*addr).to_string()),
-                _ => None,
-            }
+    rules_at(show, PREF_SRC)
+        .filter_map(|f| match f.as_slice() {
+            ["from", addr, "lookup", "main"] => Some((*addr).to_string()),
+            _ => None,
         })
         .collect()
 }
@@ -1030,33 +995,19 @@ pub(super) fn foreign_rule_args<'a>(family: &'a str, verb: &'a str) -> [&'a str;
     ]
 }
 
-/// The destinations of any per-prefix [`PREF_FOREIGN`] rules still installed: the
-/// shape this branch used to add, before one `suppress_prefixlength` rule replaced
-/// the lot.
+/// The destinations of any per-prefix [`PREF_FOREIGN`] rules in `ip rule show`
+/// output: the shape this branch used to add, before one `suppress_prefixlength`
+/// rule replaced the lot.
 ///
 /// Kept only as a cleanup path. Matching is deliberately loose on the table (a
 /// name or our id, since `ip rule show` prints whichever `/etc/iproute2/rt_tables`
 /// says) and strict on the shape, so it reclaims our own leftovers without
 /// touching a foreign rule that happens to sit at the same preference.
-pub(super) fn strays_at_our_pref(family: &str) -> Vec<String> {
-    match ip_output(&[family, "rule", "show"]) {
-        Some(out) => parse_strays(&out),
-        None => Vec::new(),
-    }
-}
-
-/// The text half of [`strays_at_our_pref`], split out to be testable.
 pub(super) fn parse_strays(show: &str) -> Vec<String> {
-    show.lines()
-        .filter_map(|line| {
-            let (pref, rest) = line.split_once(':')?;
-            if pref.trim() != PREF_FOREIGN {
-                return None;
-            }
-            match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
-                ["from", "all", "to", dest, "lookup", _] => Some((*dest).to_string()),
-                _ => None,
-            }
+    rules_at(show, PREF_FOREIGN)
+        .filter_map(|f| match f.as_slice() {
+            ["from", "all", "to", dest, "lookup", _] => Some((*dest).to_string()),
+            _ => None,
         })
         .collect()
 }
@@ -1072,7 +1023,8 @@ pub(super) fn remove_client_rules(family: &str, sweep: RuleSweep) {
     // re-deriving the address list: a lease change between install and teardown
     // would otherwise strand a rule pointing at an address we no longer hold. Only
     // rules matching our exact shape at our pref are touched.
-    let mut dels: Vec<Vec<String>> = installed_source_rules(family)
+    let show = ip_output(&[family, "rule", "show"]).unwrap_or_default();
+    let mut dels: Vec<Vec<String>> = parse_source_rules(&show)
         .into_iter()
         .map(|addr| {
             argv(&[
@@ -1096,9 +1048,9 @@ pub(super) fn remove_client_rules(family: &str, sweep: RuleSweep) {
     // single-rule form was meant to make impossible.
     //
     // By pref alone, which the comment above warns against for every other rule,
-    // and safe only here: `remove_stray_rules` deletes only rules that look like
+    // and safe only here: `parse_strays` matches only rules that look like
     // the shape we used to install, so a foreign rule parked at 98 is left alone.
-    for stray in strays_at_our_pref(family) {
+    for stray in parse_strays(&show) {
         dels.push(argv(&[
             "rule",
             "del",
@@ -1247,6 +1199,20 @@ pub(super) struct MirroredRoute {
     pub(super) spec: Vec<String>,
 }
 
+/// The `ip` arguments that copy one foreign route into [`EXIT_TABLE`].
+///
+/// Split out to be testable, because the ordering is load-bearing and invisible
+/// in the parser that feeds it: `table` must come **before** the spec. iproute2
+/// parses everything after the first `nexthop` as a nexthop list to end of line,
+/// so a trailing `table` is rejected ("nexthop or end of line is expected instead
+/// of table") and every multipath mirror fails. The position is valid for the
+/// single-path form too, so there is one order rather than two.
+pub(super) fn mirror_args(family: &str, route: &MirroredRoute) -> Vec<String> {
+    let mut args = argv(&[family, "route", "replace", &route.dest, "table", EXIT_TABLE]);
+    args.extend(route.spec.iter().cloned());
+    args
+}
+
 /// Copy into the tunnel table every prefix another VPN serves out of a routing
 /// table of its own, so that VPN keeps working while our full tunnel is up.
 ///
@@ -1280,40 +1246,22 @@ pub(super) struct MirroredRoute {
 ///
 /// Best-effort throughout: this is an accommodation for someone else's routing, and
 /// failing to read or write one route must not fail the install.
-/// The `ip` arguments that copy one foreign route into [`EXIT_TABLE`].
-///
-/// Split out to be testable, because the ordering is load-bearing and invisible
-/// in the parser that feeds it: `table` must come **before** the spec. iproute2
-/// parses everything after the first `nexthop` as a nexthop list to end of line,
-/// so a trailing `table` is rejected ("nexthop or end of line is expected instead
-/// of table") and every multipath mirror fails. The position is valid for the
-/// single-path form too, so there is one order rather than two.
-pub(super) fn mirror_args(family: &str, route: &MirroredRoute) -> Vec<String> {
-    let mut args: Vec<String> = ["route", "replace"].iter().map(|s| s.to_string()).collect();
-    args.insert(0, family.to_string());
-    args.push(route.dest.clone());
-    args.extend(["table".to_string(), EXIT_TABLE.to_string()]);
-    args.extend(route.spec.iter().cloned());
-    args
-}
-
 pub(super) fn mirror_foreign_routes(family: &str, show: &str, tun_name: &str) -> usize {
     let wanted = parse_foreign_routes(show, tun_name);
     // Drop copies whose source route is gone. Read from our own table, where the
     // only other entry is the default we install below and never mirror.
     if let Some(out) = ip_output(&[family, "route", "show", "table", EXIT_TABLE]) {
         for stale in parse_table_routes(&out)
-            .into_iter()
-            .filter(|r| r.dest != "default" && !wanted.iter().any(|w| w.dest == r.dest))
+            .filter(|dest| *dest != "default" && !wanted.iter().any(|w| w.dest == *dest))
         {
-            let _ = run_ip(&[family, "route", "del", &stale.dest, "table", EXIT_TABLE]);
+            let _ = run_ip(&[family, "route", "del", stale, "table", EXIT_TABLE]);
         }
     }
-    let mut installed = Vec::new();
+    let mut installed = 0;
     for route in &wanted {
         let args = mirror_args(family, route);
         match run_ip(&args.iter().map(String::as_str).collect::<Vec<_>>()) {
-            Ok(()) => installed.push(route.dest.clone()),
+            Ok(()) => installed += 1,
             Err(e) => tracing::warn!(
                 dest = %route.dest,
                 error = %e,
@@ -1322,10 +1270,10 @@ pub(super) fn mirror_foreign_routes(family: &str, show: &str, tun_name: &str) ->
             ),
         }
     }
-    if !installed.is_empty() {
+    if installed > 0 {
         tracing::debug!(
             family,
-            mirrored = installed.len(),
+            mirrored = installed,
             "mirrored another VPN's routes into the tunnel table"
         );
     }
@@ -1333,7 +1281,7 @@ pub(super) fn mirror_foreign_routes(family: &str, show: &str, tun_name: &str) ->
     // it to find. Which ones no longer matters: the rule reads the table rather
     // than naming destinations, so a route that failed to install simply is not
     // matched, instead of being pointed at a table where nothing answers.
-    installed.len()
+    installed
 }
 
 /// The routes in `ip <family> route show table all` that belong to somebody else's
@@ -1398,28 +1346,21 @@ pub(super) fn parse_foreign_routes(show: &str, tun_name: &str) -> Vec<MirroredRo
             {
                 return None;
             }
-            let value_after = |key: &str| {
-                fields
-                    .iter()
-                    .position(|f| *f == key)
-                    .and_then(|i| fields.get(i + 1))
-                    .copied()
-            };
-            let table = value_after("table")?;
+            let table = value_after(&fields, "table")?;
             if matches!(table, "main" | "local" | "default") || table == EXIT_TABLE {
                 return None;
             }
             let mut spec: Vec<String> = Vec::new();
-            match value_after("dev") {
+            match value_after(&fields, "dev") {
                 Some(dev) => {
                     if dev == tun_name {
                         return None;
                     }
-                    if let Some(via) = value_after("via") {
+                    if let Some(via) = value_after(&fields, "via") {
                         spec.extend(["via".to_string(), via.to_string()]);
                     }
                     spec.extend(["dev".to_string(), dev.to_string()]);
-                    if let Some(metric) = value_after("metric") {
+                    if let Some(metric) = value_after(&fields, "metric") {
                         spec.extend(["metric".to_string(), metric.to_string()]);
                     }
                 }
@@ -1432,13 +1373,7 @@ pub(super) fn parse_foreign_routes(show: &str, tun_name: &str) -> Vec<MirroredRo
                         if f.first() != Some(&"nexthop") {
                             continue;
                         }
-                        let at = |key: &str| {
-                            f.iter()
-                                .position(|x| *x == key)
-                                .and_then(|i| f.get(i + 1))
-                                .copied()
-                        };
-                        let dev = at("dev")?;
+                        let dev = value_after(&f, "dev")?;
                         // Our own TUN among the nexthops makes the copy partly a
                         // copy of the route we are installing: leave the whole
                         // thing alone rather than mirror half of it.
@@ -1446,11 +1381,11 @@ pub(super) fn parse_foreign_routes(show: &str, tun_name: &str) -> Vec<MirroredRo
                             return None;
                         }
                         spec.push("nexthop".to_string());
-                        if let Some(via) = at("via") {
+                        if let Some(via) = value_after(&f, "via") {
                             spec.extend(["via".to_string(), via.to_string()]);
                         }
                         spec.extend(["dev".to_string(), dev.to_string()]);
-                        if let Some(weight) = at("weight") {
+                        if let Some(weight) = value_after(&f, "weight") {
                             spec.extend(["weight".to_string(), weight.to_string()]);
                         }
                     }
@@ -1468,8 +1403,7 @@ pub(super) fn parse_foreign_routes(show: &str, tun_name: &str) -> Vec<MirroredRo
 }
 
 /// The destinations currently in one table, for the stale-copy sweep in
-/// [`mirror_foreign_routes`]. Only `dest` is used; `spec` comes along because the
-/// two parses share a shape.
+/// [`mirror_foreign_routes`].
 ///
 /// Indented lines are skipped for the same reason [`parse_foreign_routes`] groups
 /// them: a multipath route prints its nexthops as continuation lines, and reading
@@ -1477,21 +1411,12 @@ pub(super) fn parse_foreign_routes(show: &str, tun_name: &str) -> Vec<MirroredRo
 /// wanted set and so is "swept" with a `route del nexthop` that fails on every
 /// re-apply. Our own table holds mirrors of exactly the routes that parse feeds
 /// it, multipath included, so this is the same input read twice.
-pub(super) fn parse_table_routes(show: &str) -> Vec<MirroredRoute> {
+pub(super) fn parse_table_routes(show: &str) -> impl Iterator<Item = &str> {
     show.lines()
         .filter(|line| !line.starts_with([' ', '\t']))
-        .filter_map(|line| {
-            let dest = line.split_whitespace().next()?;
-            // Our `unreachable default` fallback leads with its type.
-            if dest == "unreachable" {
-                return None;
-            }
-            Some(MirroredRoute {
-                dest: dest.to_string(),
-                spec: Vec::new(),
-            })
-        })
-        .collect()
+        .filter_map(|line| line.split_whitespace().next())
+        // Our `unreachable default` fallback leads with its type.
+        .filter(|dest| *dest != "unreachable")
 }
 
 pub(super) fn has_v4_uplink() -> bool {
