@@ -284,28 +284,22 @@ fn allow_from(
         );
     }
     if !failed.is_empty() {
+        // A front-end we recognise gets the fix in its own terms, so the
+        // operator's next reload does not discard it.
         report.manual_fix = Some(match hostfw::detect_manager(run) {
-            Some(manager @ (Manager::Ufw | Manager::Firewalld)) => manager_fix(manager, tun),
-            None => failed.join(" && "),
-            Some(Manager::Iptables | Manager::Nftables) => failed.join(" && "),
+            Some(Manager::Ufw) => {
+                format!("ufw route allow in on {tun} && ufw route allow out on {tun}")
+            }
+            Some(Manager::Firewalld) => format!(
+                "firewall-cmd --permanent --zone=trusted --add-interface={tun} && \
+                 firewall-cmd --permanent --new-policy rayfish-exit && \
+                 firewall-cmd --permanent --policy rayfish-exit --add-ingress-zone=trusted \
+                 --add-egress-zone=ANY --set-target=ACCEPT && firewall-cmd --reload"
+            ),
+            Some(Manager::Iptables | Manager::Nftables) | None => failed.join(" && "),
         });
     }
     report
-}
-
-/// The fix to print for a firewall front-end we recognise, in its own terms, so
-/// the operator's next reload does not discard it.
-fn manager_fix(manager: Manager, tun: &str) -> String {
-    match manager {
-        Manager::Ufw => format!("ufw route allow in on {tun} && ufw route allow out on {tun}"),
-        Manager::Firewalld => format!(
-            "firewall-cmd --permanent --zone=trusted --add-interface={tun} && \
-             firewall-cmd --permanent --new-policy rayfish-exit && \
-             firewall-cmd --permanent --policy rayfish-exit --add-ingress-zone=trusted \
-             --add-egress-zone=ANY --set-target=ACCEPT && firewall-cmd --reload"
-        ),
-        Manager::Iptables | Manager::Nftables => unreachable!("handled by the caller"),
-    }
 }
 
 fn remove_with(run: &mut impl FnMut(&[&str]) -> Option<String>) {
@@ -421,19 +415,16 @@ fn nft_items(json: &str) -> Vec<serde_json::Value> {
         .unwrap_or_default()
 }
 
-/// Whether this is a JSON ruleset at all. An `nft` built without JSON support
+/// Whether `nft -j list ruleset` output has the table `family` `name`, or
+/// `None` when it is no JSON ruleset at all. An `nft` built without JSON support
 /// (OpenWrt's) prints nothing useful for `-j`, which says nothing about which
 /// tables exist.
-pub(super) fn nft_json_readable(json: &str) -> bool {
-    serde_json::from_str::<Ruleset>(json).is_ok()
-}
-
-/// Whether `nft -j list ruleset` output has the table `family` `name`.
-pub(super) fn nft_has_table(json: &str, family: &str, name: &str) -> bool {
-    nft_items(json).iter().any(|item| {
+pub(super) fn nft_has_table(json: &str, family: &str, name: &str) -> Option<bool> {
+    let ruleset: Ruleset = serde_json::from_str(json).ok()?;
+    Some(ruleset.nftables.iter().any(|item| {
         item.get("table")
             .is_some_and(|t| str_field(t, "family") == family && str_field(t, "name") == name)
-    })
+    }))
 }
 
 fn str_field<'a>(obj: &'a serde_json::Value, key: &str) -> &'a str {
@@ -839,8 +830,9 @@ mod tests {
 
     #[test]
     fn tables_are_found_in_the_ruleset() {
-        assert!(nft_has_table(FIREWALLD_JSON, "inet", "firewalld"));
-        assert!(!nft_has_table(FIREWALLD_JSON, "ip6", "firewalld"));
-        assert!(!nft_has_table("not json", "inet", "firewalld"));
+        let has = |json, family| nft_has_table(json, family, "firewalld");
+        assert_eq!(has(FIREWALLD_JSON, "inet"), Some(true));
+        assert_eq!(has(FIREWALLD_JSON, "ip6"), Some(false));
+        assert_eq!(has("not json", "inet"), None);
     }
 }

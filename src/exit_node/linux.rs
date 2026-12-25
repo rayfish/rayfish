@@ -351,10 +351,9 @@ pub(super) fn nft_table_exists_with(
     table: &str,
     listed: impl FnOnce() -> bool,
 ) -> bool {
-    match ruleset.filter(|json| forward_fw::nft_json_readable(json)) {
-        Some(json) => forward_fw::nft_has_table(json, "inet", table),
-        None => listed(),
-    }
+    ruleset
+        .and_then(|json| forward_fw::nft_has_table(json, "inet", table))
+        .unwrap_or_else(listed)
 }
 
 /// The largest TCP MSS that fits the 1280-byte TUN: its MTU less the IPv6 and
