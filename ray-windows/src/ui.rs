@@ -3068,6 +3068,12 @@ fn accounts_label(users: &[String]) -> String {
 mod tests {
     use super::*;
 
+    macro_rules! assert_sends {
+        ($actions:expr, $($pattern:tt)+) => {
+            assert!($actions.iter().any(|action| matches!(action, $($pattern)+)))
+        };
+    }
+
     #[test]
     fn an_unnamed_peer_copies_its_address() {
         let ip = "200::7".parse().unwrap();
@@ -3104,18 +3110,13 @@ mod tests {
         assert!(shows(&labels, "Example service connection failed."));
         assert!(!shows(&labels, "No networks yet."));
         let actions = click(&mut app, &ctx, "Retry");
-        assert!(
-            actions
-                .iter()
-                .any(|action| matches!(action, Action::Refresh))
-        );
+        assert_sends!(actions, Action::Refresh);
     }
 
     #[test]
     fn last_known_network_stays_visible_during_a_failed_refresh_and_recovers() {
         let ctx = Context::default();
-        let mut app = Dashboard::new(&ctx).unwrap();
-        app.snapshot = Some(Box::new(crate::preview::fixture(true)));
+        let mut app = populated(&ctx);
         app.status_error = Some("Example service connection failed.".into());
         render(&mut app, &ctx);
         let labels = render(&mut app, &ctx);
@@ -3172,11 +3173,7 @@ mod tests {
         app.begin_join("workstation".into());
         app.busy = true;
         let actions = click(&mut app, &ctx, "Disconnect");
-        assert!(
-            actions
-                .iter()
-                .any(|action| matches!(action, Action::Toggle))
-        );
+        assert_sends!(actions, Action::Toggle);
     }
 
     #[test]
@@ -3216,8 +3213,7 @@ mod tests {
     #[test]
     fn firewall_tab_runs_typed_rules_and_both_default_policy_confirmations() {
         let ctx = Context::default();
-        let mut app = Dashboard::new(&ctx).unwrap();
-        app.snapshot = Some(Box::new(crate::preview::fixture(true)));
+        let mut app = populated(&ctx);
         assert!(click(&mut app, &ctx, "Firewall").is_empty());
         assert_eq!(app.page, Page::Firewall);
         let labels = render(&mut app, &ctx);
@@ -3241,49 +3237,51 @@ mod tests {
         ] {
             assert!(click(&mut app, &ctx, button).is_empty());
             let actions = click(&mut app, &ctx, "Confirm");
-            assert!(actions.iter().any(|action| matches!(action,
-                Action::Run(IpcMessage::ConfigSet { key: NodeKey::Firewall(actual), value: actual_value, replace: false })
-                    if *actual == key && actual_value == value
-            )));
+            assert_sends!(
+                actions,
+                Action::Run(IpcMessage::ConfigSet {
+                    key: NodeKey::Firewall(actual),
+                    value: actual_value,
+                    replace: false,
+                }) if *actual == key && actual_value == value
+            );
         }
         assert!(click(&mut app, &ctx, "Remove").is_empty());
-        assert!(
-            click(&mut app, &ctx, "Confirm")
-                .iter()
-                .any(|action| matches!(
-                    action,
-                    Action::Run(IpcMessage::FirewallRemove { index: 1 })
-                ))
+        assert_sends!(
+            click(&mut app, &ctx, "Confirm"),
+            Action::Run(IpcMessage::FirewallRemove { index: 1 })
         );
         assert!(click(&mut app, &ctx, "Add rule").is_empty());
-        assert!(click(&mut app, &ctx, "Add rule").iter().any(|action| matches!(action,
-            Action::Run(IpcMessage::FirewallAdd { port: Some(port), peer: None, network: None, .. }) if port == "443"
-        )));
+        assert_sends!(
+            click(&mut app, &ctx, "Add rule"),
+            Action::Run(IpcMessage::FirewallAdd {
+                port: Some(port),
+                peer: None,
+                network: None,
+                ..
+            }) if port == "443"
+        );
     }
 
     #[test]
     fn network_card_opens_scoped_firewall_and_switches_to_general_rules() {
         let ctx = Context::default();
-        let mut app = Dashboard::new(&ctx).unwrap();
-        app.snapshot = Some(Box::new(crate::preview::fixture(true)));
+        let mut app = populated(&ctx);
         assert!(click(&mut app, &ctx, "Firewall rules").is_empty());
         assert_eq!(app.page, Page::Firewall);
         assert_eq!(app.firewall_scope, FirewallScope::Network("example".into()));
         let labels = render(&mut app, &ctx);
         assert!(shows(&labels, "Rules for example"));
         assert!(click(&mut app, &ctx, "Remove").is_empty());
-        assert!(
-            click(&mut app, &ctx, "Confirm")
-                .iter()
-                .any(|action| matches!(
-                    action,
-                    Action::Run(IpcMessage::FirewallRemove { index: 0 })
-                ))
+        assert_sends!(
+            click(&mut app, &ctx, "Confirm"),
+            Action::Run(IpcMessage::FirewallRemove { index: 0 })
         );
         assert!(click(&mut app, &ctx, "Add rule").is_empty());
-        assert!(click(&mut app, &ctx, "Add rule").iter().any(|action| matches!(action,
+        assert_sends!(
+            click(&mut app, &ctx, "Add rule"),
             Action::Run(IpcMessage::FirewallAdd { network: Some(net), .. }) if net == "example"
-        )));
+        );
         app.dialog = None;
         assert!(click(&mut app, &ctx, "View general rules").is_empty());
         assert_eq!(app.firewall_scope, FirewallScope::General);
@@ -3292,8 +3290,7 @@ mod tests {
     #[test]
     fn stale_firewall_cannot_mutate_even_from_an_already_open_dialog() {
         let ctx = Context::default();
-        let mut app = Dashboard::new(&ctx).unwrap();
-        app.snapshot = Some(Box::new(crate::preview::fixture(true)));
+        let mut app = populated(&ctx);
         app.page = Page::Firewall;
         assert!(click(&mut app, &ctx, "Remove").is_empty());
         app.status_error = Some("Example status connection failed.".into());
@@ -3310,18 +3307,13 @@ mod tests {
         app.snapshot.as_mut().unwrap().firewall = Err("Example firewall read failed.".into());
         assert!(click(&mut app, &ctx, "Add rule").is_empty());
         assert!(app.dialog.is_none());
-        assert!(
-            click(&mut app, &ctx, "Retry firewall")
-                .iter()
-                .any(|action| matches!(action, Action::Refresh))
-        );
+        assert_sends!(click(&mut app, &ctx, "Retry firewall"), Action::Refresh);
     }
 
     #[test]
     fn changed_rules_cannot_delete_a_different_rule_from_an_open_confirmation() {
         let ctx = Context::default();
-        let mut app = Dashboard::new(&ctx).unwrap();
-        app.snapshot = Some(Box::new(crate::preview::fixture(true)));
+        let mut app = populated(&ctx);
         app.page = Page::Firewall;
         assert!(click(&mut app, &ctx, "Remove").is_empty());
         app.snapshot
@@ -3343,15 +3335,14 @@ mod tests {
     #[test]
     fn an_open_suggestion_confirmation_requires_current_firewall_status() {
         let ctx = Context::default();
-        let mut app = Dashboard::new(&ctx).unwrap();
-        let mut snapshot = crate::preview::fixture(true);
+        let mut app = populated(&ctx);
+        let snapshot = app.snapshot.as_mut().unwrap();
         snapshot.pending.push(PendingItem {
             description: "Example suggested rule.".into(),
             kind: PendingKind::Firewall {
                 network: "example".into(),
             },
         });
-        app.snapshot = Some(Box::new(snapshot));
         app.page = Page::Firewall;
         assert!(click(&mut app, &ctx, "Accept").is_empty());
         app.status_error = Some("Example service read failed.".into());
@@ -3360,21 +3351,16 @@ mod tests {
         app.snapshot.as_mut().unwrap().firewall = Err("Example firewall read failed.".into());
         assert!(click(&mut app, &ctx, "Confirm").is_empty());
         app.snapshot.as_mut().unwrap().firewall = crate::preview::fixture(true).firewall;
-        assert!(
-            click(&mut app, &ctx, "Confirm")
-                .iter()
-                .any(|action| matches!(
-                    action,
-                    Action::Run(IpcMessage::FirewallAccept { network }) if network == "example"
-                ))
+        assert_sends!(
+            click(&mut app, &ctx, "Confirm"),
+            Action::Run(IpcMessage::FirewallAccept { network }) if network == "example"
         );
     }
 
     #[test]
     fn settings_exposes_mesh_ssh_and_keeps_firewall_rules_on_their_own_page() {
         let ctx = Context::default();
-        let mut app = Dashboard::new(&ctx).unwrap();
-        app.snapshot = Some(Box::new(crate::preview::fixture(true)));
+        let mut app = populated(&ctx);
         app.page = Page::Settings;
         render(&mut app, &ctx);
         let _paint = ctx.run(
@@ -3408,8 +3394,7 @@ mod tests {
     }
 
     fn ssh_app(ctx: &Context) -> Dashboard {
-        let mut app = Dashboard::new(ctx).unwrap();
-        app.snapshot = Some(Box::new(crate::preview::fixture(true)));
+        let mut app = populated(ctx);
         app.focus_ssh_settings();
         render(&mut app, ctx);
         render(&mut app, ctx);
@@ -3429,13 +3414,12 @@ mod tests {
         assert!(click(&mut app, &ctx, "Choose peer").is_empty());
         assert!(click(&mut app, &ctx, "All peers on this network").is_empty());
         let actions = click(&mut app, &ctx, "Save access");
-        assert!(
-            actions
-                .iter()
-                .any(|action| matches!(action, Action::ShowResult {
-            kind: OutputKind::SshAccess,
-            request: IpcMessage::FirewallSshAllow { network, peer, users, allow: true },
-        } if network == "example" && peer == "*" && users == &["local-user"]))
+        assert_sends!(
+            actions,
+            Action::ShowResult {
+                kind: OutputKind::SshAccess,
+                request: IpcMessage::FirewallSshAllow { network, peer, users, allow: true },
+            } if network == "example" && peer == "*" && users == &["local-user"]
         );
         app.command_finished(
             Ok("Saved. Other matching rules can still grant access.".into()),
@@ -3471,10 +3455,13 @@ mod tests {
         } if network == "example" && peer == "*" && users == &["another-local-user"]));
         app.command_finished(Ok("Saved.".into()), Some(OutputKind::SshAccess));
         assert!(click(&mut app, &ctx, "Remove").is_empty());
-        assert!(click(&mut app, &ctx, "Remove access").iter().any(|action| matches!(action,
-            Action::ShowResult { request: IpcMessage::FirewallSshAllow { network, peer, allow: false, .. }, .. }
-                if network == "example" && peer == "*"
-        )));
+        assert_sends!(
+            click(&mut app, &ctx, "Remove access"),
+            Action::ShowResult {
+                request: IpcMessage::FirewallSshAllow { network, peer, allow: false, .. },
+                ..
+            } if network == "example" && peer == "*"
+        );
     }
 
     #[test]
@@ -3533,11 +3520,7 @@ mod tests {
                 .iter()
                 .any(|(text, _)| text.contains("No peers have SSH access"))
         );
-        assert!(
-            click(&mut app, &ctx, "Retry SSH access")
-                .iter()
-                .any(|action| matches!(action, Action::Refresh))
-        );
+        assert_sends!(click(&mut app, &ctx, "Retry SSH access"), Action::Refresh);
     }
 
     #[test]
@@ -3561,13 +3544,12 @@ mod tests {
     #[test]
     fn firewall_columns_keep_long_scopes_compact_at_the_minimum_window_width() {
         let ctx = Context::default();
-        let mut app = Dashboard::new(&ctx).unwrap();
-        let mut snapshot = crate::preview::fixture(true);
+        let mut app = populated(&ctx);
+        let snapshot = app.snapshot.as_mut().unwrap();
         for rule in &mut snapshot.firewall.as_mut().unwrap().rules {
             rule.peer = "example-peer-".repeat(8);
             rule.network = "example-network-".repeat(4);
         }
-        app.snapshot = Some(Box::new(snapshot));
         app.page = Page::Firewall;
         render_at(&mut app, &ctx, Vec2::new(820.0, 680.0));
         let labels = render_at(&mut app, &ctx, Vec2::new(820.0, 680.0));
@@ -3587,8 +3569,7 @@ mod tests {
     #[test]
     fn firewall_form_actions_fit_the_minimum_window_height() {
         let ctx = Context::default();
-        let mut app = Dashboard::new(&ctx).unwrap();
-        app.snapshot = Some(Box::new(crate::preview::fixture(true)));
+        let mut app = populated(&ctx);
         app.page = Page::Firewall;
         for error in [
             None,
@@ -3610,6 +3591,13 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A dashboard with one network and six peers.
+    fn populated(ctx: &Context) -> Dashboard {
+        let mut app = Dashboard::new(ctx).unwrap();
+        app.snapshot = Some(Box::new(crate::preview::fixture(true)));
+        app
     }
 
     fn shows(labels: &[(String, egui::Pos2)], text: &str) -> bool {
@@ -3674,8 +3662,7 @@ mod tests {
     #[test]
     fn six_peers_fit_in_the_default_window_with_compact_rows() {
         let ctx = Context::default();
-        let mut app = Dashboard::new(&ctx).unwrap();
-        app.snapshot = Some(Box::new(crate::preview::fixture(true)));
+        let mut app = populated(&ctx);
         render(&mut app, &ctx);
         let labels = render(&mut app, &ctx);
         let peers: Vec<_> = labels
@@ -3698,8 +3685,8 @@ mod tests {
     #[test]
     fn restoring_network_keeps_its_card_and_saved_peers() {
         let ctx = Context::default();
-        let mut app = Dashboard::new(&ctx).unwrap();
-        let mut snapshot = crate::preview::fixture(true);
+        let mut app = populated(&ctx);
+        let snapshot = app.snapshot.as_mut().unwrap();
         let network = snapshot.status.networks.remove(0);
         snapshot
             .status
@@ -3709,7 +3696,6 @@ mod tests {
                 reason: None,
                 saved: Some(network),
             });
-        app.snapshot = Some(Box::new(snapshot));
         render(&mut app, &ctx);
         let labels = render(&mut app, &ctx);
         assert!(shows(&labels, "example"), "saved network card is missing");
@@ -3721,8 +3707,7 @@ mod tests {
     #[test]
     fn pages_and_forms_render_without_the_windows_desktop_or_daemon() {
         let ctx = Context::default();
-        let mut app = Dashboard::new(&ctx).unwrap();
-        app.snapshot = Some(Box::new(crate::preview::fixture(true)));
+        let mut app = populated(&ctx);
         for page in Page::ALL {
             app.page = page;
             let output = ctx.run(
@@ -3757,8 +3742,8 @@ mod tests {
     #[test]
     fn scoped_network_firewall_removal_preserves_global_rule_indices() {
         let ctx = Context::default();
-        let mut app = Dashboard::new(&ctx).unwrap();
-        let mut snapshot = crate::preview::fixture(true);
+        let mut app = populated(&ctx);
+        let snapshot = app.snapshot.as_mut().unwrap();
         let fw = snapshot.firewall.as_mut().unwrap();
         fw.rules = vec![
             FirewallRuleView {
@@ -3789,7 +3774,6 @@ mod tests {
                 suggested_by: Some("ssh".into()),
             },
         ];
-        app.snapshot = Some(Box::new(snapshot));
         app.page = Page::Firewall;
         app.firewall_scope = FirewallScope::Network("example".into());
         let labels = render(&mut app, &ctx);
@@ -3802,19 +3786,17 @@ mod tests {
         );
         assert!(click(&mut app, &ctx, "Remove").is_empty());
         let actions = click(&mut app, &ctx, "Confirm");
-        assert!(
-            actions.iter().any(|action| matches!(
-                action,
-                Action::Run(IpcMessage::FirewallRemove { index: 1 })
-            ))
+        assert_sends!(
+            actions,
+            Action::Run(IpcMessage::FirewallRemove { index: 1 })
         );
     }
 
     #[test]
     fn firewall_posture_controls_presets_and_network_suggestions_emit_typed_requests() {
         let ctx = Context::default();
-        let mut app = Dashboard::new(&ctx).unwrap();
-        let mut snapshot = crate::preview::fixture(true);
+        let mut app = populated(&ctx);
+        let snapshot = app.snapshot.as_mut().unwrap();
         snapshot.status.networks[0].pending_suggestions = 1;
         snapshot.firewall.as_mut().unwrap().pending_rules.insert(
             "example".into(),
@@ -3828,28 +3810,27 @@ mod tests {
                 suggested_by: Some("example".into()),
             }],
         );
-        app.snapshot = Some(Box::new(snapshot));
         app.page = Page::Firewall;
         let labels = render(&mut app, &ctx);
         assert!(shows(&labels, "Enforcing"));
         let pause_actions = click(&mut app, &ctx, "Pause firewall");
-        assert!(pause_actions.iter().any(|action| matches!(
-            action,
+        assert_sends!(
+            pause_actions,
             Action::Run(IpcMessage::ConfigSet {
                 key: NodeKey::Firewall(FirewallKey::Enabled),
                 value,
                 replace: false,
             }) if value == "off"
-        )));
+        );
         let reject_actions = click(&mut app, &ctx, "Reject blocked traffic");
-        assert!(reject_actions.iter().any(|action| matches!(
-            action,
+        assert_sends!(
+            reject_actions,
             Action::Run(IpcMessage::ConfigSet {
                 key: NodeKey::Firewall(FirewallKey::Reject),
                 value,
                 replace: false,
             }) if value == "on"
-        )));
+        );
         app.snapshot
             .as_mut()
             .unwrap()
@@ -3865,14 +3846,14 @@ mod tests {
                 .any(|(text, _)| text.contains("Firewall is paused."))
         );
         let resume_actions = click(&mut app, &ctx, "Resume firewall");
-        assert!(resume_actions.iter().any(|action| matches!(
-            action,
+        assert_sends!(
+            resume_actions,
             Action::Run(IpcMessage::ConfigSet {
                 key: NodeKey::Firewall(FirewallKey::Enabled),
                 value,
                 replace: false,
             }) if value == "on"
-        )));
+        );
 
         assert!(click(&mut app, &ctx, "Add rule").is_empty());
         assert!(click(&mut app, &ctx, "Block peer").is_empty());
@@ -3880,8 +3861,8 @@ mod tests {
         assert!(shows(&labels, "Not used when protocol is Any."));
         assert!(click(&mut app, &ctx, "Allow SSH").is_empty());
         let add_actions = click(&mut app, &ctx, "Add rule");
-        assert!(add_actions.iter().any(|action| matches!(
-            action,
+        assert_sends!(
+            add_actions,
             Action::Run(IpcMessage::FirewallAdd {
                 direction: ray_proto::Direction::In,
                 action: FirewallAction::Allow,
@@ -3889,45 +3870,44 @@ mod tests {
                 port: Some(port),
                 ..
             }) if port == "22"
-        )));
+        );
         app.dialog = None;
 
         app.firewall_scope = FirewallScope::Network("example".into());
         let labels = render(&mut app, &ctx);
         assert!(shows(&labels, "Suggested rules for example"));
         let accept_actions = click(&mut app, &ctx, "Accept suggestions");
-        assert!(accept_actions.iter().any(|action| matches!(
-            action,
+        assert_sends!(
+            accept_actions,
             Action::Run(IpcMessage::FirewallAccept { network }) if network == "example"
-        )));
+        );
         let dismiss_actions = click(&mut app, &ctx, "Dismiss suggestions");
-        assert!(dismiss_actions.iter().any(|action| matches!(
-            action,
+        assert_sends!(
+            dismiss_actions,
             Action::Run(IpcMessage::FirewallDeny { network }) if network == "example"
-        )));
+        );
         let auto_actions = click(&mut app, &ctx, "Auto-accept suggestions");
-        assert!(auto_actions.iter().any(|action| matches!(
-            action,
+        assert_sends!(
+            auto_actions,
             Action::Run(IpcMessage::NetConfigSet {
                 network,
                 key: NetworkKey::AutoAcceptFirewall,
                 value,
             }) if network == "example" && value == "on"
-        )));
+        );
     }
 
     #[test]
     fn large_mesh_networks_and_devices_support_filtering_collapsing_and_quick_peer_rules() {
         let ctx = Context::default();
-        let mut app = Dashboard::new(&ctx).unwrap();
-        let mut snapshot = crate::preview::fixture(true);
+        let mut app = populated(&ctx);
+        let snapshot = app.snapshot.as_mut().unwrap();
         let mut second = snapshot.status.networks[0].clone();
         second.name = "second-example".into();
         for (idx, peer) in second.peers.iter_mut().enumerate() {
             peer.hostname = Some(format!("second-host-{}", idx + 1));
         }
         snapshot.status.networks.push(second);
-        app.snapshot = Some(Box::new(snapshot));
 
         let labels = render(&mut app, &ctx);
         assert!(shows(&labels, "Collapse all"));
@@ -3952,14 +3932,14 @@ mod tests {
 
         assert!(click(&mut app, &ctx, "+ Rule").is_empty());
         let add_actions = click(&mut app, &ctx, "Add rule");
-        assert!(add_actions.iter().any(|action| matches!(
-            action,
+        assert_sends!(
+            add_actions,
             Action::Run(IpcMessage::FirewallAdd {
                 peer: Some(peer),
                 network: Some(network),
                 ..
             }) if peer == "second-host-2" && network == "second-example"
-        )));
+        );
         app.dialog = None;
         app.network_filter.clear();
 
@@ -3976,8 +3956,8 @@ mod tests {
     #[test]
     fn grouped_networks_render_collapse_and_filter_with_their_groups() {
         let ctx = Context::default();
-        let mut app = Dashboard::new(&ctx).unwrap();
-        let mut snapshot = crate::preview::fixture(true);
+        let mut app = populated(&ctx);
+        let snapshot = app.snapshot.as_mut().unwrap();
         let mut second = snapshot.status.networks[0].clone();
         second.name = "second-example".into();
         for (idx, peer) in second.peers.iter_mut().enumerate() {
@@ -3991,7 +3971,6 @@ mod tests {
                 created_at: Default::default(),
             })
             .into();
-        app.snapshot = Some(Box::new(snapshot));
         // Tall enough for every group, because egui does not paint clipped text.
         let labels = |app: &mut Dashboard, filter: &str| {
             app.network_filter = filter.into();

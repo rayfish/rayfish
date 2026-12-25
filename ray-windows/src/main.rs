@@ -25,42 +25,39 @@ fn main() {
     if let Some(index) = args.iter().position(|arg| arg == "--preview-screenshot")
         && let Some(path) = args.get(index + 1)
     {
-        let page = if args.iter().any(|arg| {
-            matches!(
-                arg.as_str(),
-                "--settings" | "--ssh-settings" | "--ssh-editor"
-            )
-        }) {
+        let has = |flag| args.iter().any(|arg| arg == flag);
+        let page = if has("--settings") || has("--ssh-settings") || has("--ssh-editor") {
             ui::Page::Settings
-        } else if args.iter().any(|arg| arg == "--firewall") {
+        } else if has("--firewall") {
             ui::Page::Firewall
-        } else if args.iter().any(|arg| arg == "--devices") {
+        } else if has("--devices") {
             ui::Page::Devices
         } else {
             ui::Page::Networks
         };
+        let state = if has("--loading") {
+            preview::PreviewState::Loading
+        } else if has("--unavailable") {
+            preview::PreviewState::Unavailable
+        } else if has("--stale") {
+            preview::PreviewState::Stale
+        } else if has("--joining") {
+            preview::PreviewState::Joining
+        } else if has("--reconnecting") {
+            preview::PreviewState::Reconnecting
+        } else if has("--ssh-editor") {
+            preview::PreviewState::SshEditor
+        } else if has("--ssh-settings") {
+            preview::PreviewState::SshSettings
+        } else {
+            preview::PreviewState::Normal
+        };
         if let Err(error) = preview::run(
             PathBuf::from(path),
-            args.iter().any(|arg| arg == "--populated"),
+            has("--populated"),
             page,
-            if args.iter().any(|arg| arg == "--loading") {
-                preview::PreviewState::Loading
-            } else if args.iter().any(|arg| arg == "--unavailable") {
-                preview::PreviewState::Unavailable
-            } else if args.iter().any(|arg| arg == "--stale") {
-                preview::PreviewState::Stale
-            } else if args.iter().any(|arg| arg == "--joining") {
-                preview::PreviewState::Joining
-            } else if args.iter().any(|arg| arg == "--reconnecting") {
-                preview::PreviewState::Reconnecting
-            } else if args.iter().any(|arg| arg == "--ssh-editor") {
-                preview::PreviewState::SshEditor
-            } else if args.iter().any(|arg| arg == "--ssh-settings") {
-                preview::PreviewState::SshSettings
-            } else {
-                preview::PreviewState::Normal
-            },
-            args.iter().any(|arg| arg == "--minimum"),
+            state,
+            has("--minimum"),
         ) {
             eprintln!("{error:#}");
             std::process::exit(1);
