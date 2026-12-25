@@ -359,7 +359,11 @@ impl MeshConnection {
         });
         let mut lanes_pending = lanes.pending();
 
-        loop {
+        // Every inline step below is bounded, so one stalled stream cannot
+        // stop this loop from accepting streams, closing an idle link, or
+        // seeing shutdown. An abandoned step drops its streams.
+        let token = self.token.clone();
+        let reason = loop {
             // On-demand idle teardown. Armed only when we run on-demand *and* the
             // peer advertised idle-close support (recorded from its NetworkHandles):
             // a peer on a build that predates the idle close code is held open, never
@@ -437,27 +441,14 @@ impl MeshConnection {
                     // our IDLE_CODE. Report `Idle` explicitly so the supervisor removes
                     // the peer and does not reconnect, matching the remote (which does
                     // see IDLE_CODE). The link re-forms lazily on the next packet.
-                    let reason = forward::CloseReason::Idle;
-                    self.wind_down(&reader, lanes, &mut registered_rx, registered, reason)
-                        .await;
-                    return;
+                    break forward::CloseReason::Idle;
                 }
                 r = self.conn.accept_bi() => r,
             };
             let (send, mut recv) = match accepted {
                 Ok(pair) => pair,
-                // Connection closed. Tear down the reader and report the drop.
-                Err(e) => {
-                    let reason = close_reason(&e);
-                    self.wind_down(&reader, lanes, &mut registered_rx, registered, reason)
-                        .await;
-                    return;
-                }
+                Err(e) => break close_reason(&e),
             };
-            // Every inline step below is bounded, so one stalled stream cannot
-            // stop this loop from accepting streams, closing an idle link, or
-            // seeing shutdown. An abandoned step drops its streams.
-            let token = self.token.clone();
             let read = bounded(&token, FRAME_READ_TIMEOUT, control::recv_frame(&mut recv)).await;
             let frame = match read {
                 Some(Ok(control::FrameRead::Frame(f))) => *f,
@@ -488,10 +479,7 @@ impl MeshConnection {
                         .close(VarInt::from_u32(forward::ABUSE_CODE), b"control flood");
                     // A flood close is not a graceful leave, so the supervisor
                     // treats it as a transient drop and reconnects.
-                    let reason = forward::CloseReason::Transient;
-                    self.wind_down(&reader, lanes, &mut registered_rx, registered, reason)
-                        .await;
-                    return;
+                    break forward::CloseReason::Transient;
                 }
             }
             // Connection-level messages (not scoped to a network).
@@ -627,6 +615,15 @@ impl MeshConnection {
                     "network lane stayed full; dropping control frame"
                 );
             }
+        };
+
+        // Stop the data reader, wait for the queued frames to run, and report the
+        // drop if the peer was registered on this connection. A frame that
+        // registers the peer just before the connection drops counts.
+        reader.abort();
+        lanes.finish().await;
+        if registered_rx.try_recv().is_ok() || registered {
+            self.report_disconnect(reason).await;
         }
     }
 
@@ -682,24 +679,6 @@ impl MeshConnection {
             "control message from a newer build; nacking"
         );
         let _ = open_and_send(&self.conn, None, &ControlMsg::NotSupported { msg_kind }).await;
-    }
-
-    /// Stop the data reader, wait for the queued frames to run, and report the
-    /// drop with `reason` if the peer was registered on this connection. A
-    /// frame that registers the peer just before the connection drops counts.
-    async fn wind_down<R>(
-        &self,
-        reader: &JoinHandle<()>,
-        lanes: SerialLanes<EndpointId, LaneFrame, R>,
-        registered_rx: &mut mpsc::UnboundedReceiver<()>,
-        registered: bool,
-        reason: forward::CloseReason,
-    ) {
-        reader.abort();
-        lanes.finish().await;
-        if registered_rx.try_recv().is_ok() || registered {
-            self.report_disconnect(reason).await;
-        }
     }
 
     /// Report this connection's drop to the daemon-wide supervisor. The peer's
