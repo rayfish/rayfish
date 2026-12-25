@@ -683,24 +683,6 @@ pub(super) fn merge_prefixes(prefixes: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-/// Whether `outer/outer_len` contains `inner/inner_len`. Different families
-/// never contain each other.
-fn prefix_contains(outer: IpAddr, outer_len: u8, inner: IpAddr, inner_len: u8) -> bool {
-    // Left-align both families in a u128, so one mask works for either.
-    let bits = |addr: IpAddr| match addr {
-        IpAddr::V4(v4) => (u128::from(u32::from(v4)) << 96, 32),
-        IpAddr::V6(v6) => (u128::from(v6), 128),
-    };
-    let ((outer, width), (inner, inner_width)) = (bits(outer), bits(inner));
-    if width != inner_width || outer_len > inner_len || outer_len > width {
-        return false;
-    }
-    let mask = u128::MAX
-        .checked_shl(128 - u32::from(outer_len))
-        .unwrap_or(0);
-    outer & mask == inner & mask
-}
-
 /// Install the client full-tunnel: route all non-mesh traffic through the TUN, and
 /// keep two classes of traffic out of it.
 ///

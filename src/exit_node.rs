@@ -22,7 +22,9 @@
 
 use crate::membership::ExitFamilies;
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd", test))]
+use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv6Addr};
 #[cfg(target_os = "macos")]
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -341,7 +343,7 @@ pub struct ExitServer {
     /// gateway it can use from one that would take its traffic and have nowhere
     /// to send it.
     v6_uplink: Arc<AtomicBool>,
-    /// The IPv6 prefixes this host is directly attached to, refused as transit
+    /// The prefixes this host is directly attached to, refused as transit
     /// destinations for the same reason `self_addrs` is: they are reachable from
     /// the gateway but are not "the internet", so forwarding into them turns an
     /// exit offer into a way onto the gateway's LAN.
@@ -351,40 +353,33 @@ pub struct ExitServer {
     /// home or office LAN is normally a *global* /64 delegated by the ISP, which
     /// `is_transitable` cannot tell from any other global address. So the answer
     /// has to be read from the host rather than derived, which is what this is.
-    on_link: Arc<ArcSwap<Vec<Ipv6Prefix>>>,
-    on_link_v4: Arc<ArcSwap<Vec<Ipv4Prefix>>>,
+    /// IPv4 networks are listed too, for a LAN on public addresses.
+    on_link: Arc<ArcSwap<Vec<Prefix>>>,
 }
 
-/// An IPv4 network directly attached to the gateway.
+/// A network the gateway is directly attached to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Ipv4Prefix {
-    addr: Ipv4Addr,
-    len: u32,
-}
-
-impl Ipv4Prefix {
-    fn contains(&self, ip: Ipv4Addr) -> bool {
-        let mask = u32::MAX << (32 - self.len);
-        u32::from(ip) & mask == u32::from(self.addr) & mask
-    }
-}
-
-/// An IPv6 prefix the gateway is directly attached to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Ipv6Prefix {
-    addr: Ipv6Addr,
+pub struct Prefix {
+    addr: IpAddr,
     len: u8,
 }
 
-impl Ipv6Prefix {
-    /// Whether `ip` falls inside this prefix.
-    fn contains(&self, ip: Ipv6Addr) -> bool {
-        if self.len == 0 || self.len > 128 {
-            return false;
-        }
-        let shift = 128 - u32::from(self.len);
-        (u128::from(self.addr) >> shift) == (u128::from(ip) >> shift)
+/// Whether `outer/outer_len` contains `inner/inner_len`. Different families
+/// never contain each other.
+fn prefix_contains(outer: IpAddr, outer_len: u8, inner: IpAddr, inner_len: u8) -> bool {
+    // Left-align both families in a u128, so one mask works for either.
+    let bits = |addr: IpAddr| match addr {
+        IpAddr::V4(v4) => (u128::from(u32::from(v4)) << 96, 32),
+        IpAddr::V6(v6) => (u128::from(v6), 128),
+    };
+    let ((outer, width), (inner, inner_width)) = (bits(outer), bits(inner));
+    if width != inner_width || outer_len > inner_len || outer_len > width {
+        return false;
     }
+    let mask = u128::MAX
+        .checked_shl(128 - u32::from(outer_len))
+        .unwrap_or(0);
+    outer & mask == inner & mask
 }
 
 /// Who may route out through us on one network.
@@ -425,19 +420,16 @@ impl ExitServer {
     /// Whether `dst` is on a network this gateway is directly attached to (so
     /// transit to it must be refused; see `on_link`).
     pub fn is_on_link(&self, dst: IpAddr) -> bool {
-        match dst {
-            IpAddr::V4(v4) => self
-                .on_link_v4
-                .load()
-                .iter()
-                .any(|prefix| prefix.contains(v4)),
-            IpAddr::V6(v6) => self.on_link.load().iter().any(|prefix| prefix.contains(v6)),
-        }
+        let host_len = if dst.is_ipv4() { 32 } else { 128 };
+        self.on_link
+            .load()
+            .iter()
+            .any(|prefix| prefix_contains(prefix.addr, prefix.len, dst, host_len))
     }
 
-    /// Replace the set of directly-attached IPv6 prefixes. Refreshed alongside
+    /// Replace the set of directly-attached prefixes. Refreshed alongside
     /// [`set_self_addrs`](Self::set_self_addrs).
-    pub fn set_on_link(&self, prefixes: Vec<Ipv6Prefix>) {
+    pub fn set_on_link(&self, prefixes: Vec<Prefix>) {
         self.on_link.store(Arc::new(prefixes));
     }
 
@@ -542,9 +534,6 @@ impl ExitServer {
         if **self.on_link.load() != host.on_link {
             self.set_on_link(host.on_link);
         }
-        if **self.on_link_v4.load() != host.on_link_v4 {
-            self.on_link_v4.store(Arc::new(host.on_link_v4));
-        }
     }
 
     /// Reconcile the kernel forwarding/NAT with the current offer state: install it
@@ -643,16 +632,17 @@ fn add_on_link_routes(interfaces: &mut HostInterfaces, routes: &str) {
     }
 }
 
-/// Keep `addr/len` if it is global unicast, wide enough to be a network rather
-/// than a host, and narrow enough not to swallow the internet. See
-/// [`parse_host_interfaces`].
+/// Keep an IPv6 `addr/len` if it is global unicast, wide enough to be a network
+/// rather than a host, and narrow enough not to swallow the internet. Any IPv4
+/// one but `/0` is kept. See [`parse_host_interfaces`].
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd", test))]
-fn add_on_link(interfaces: &mut HostInterfaces, addr: Ipv6Addr, len: u8) {
-    if !(32..128).contains(&len) || (addr.segments()[0] & 0xe000) != 0x2000 {
-        return;
-    }
-    let prefix = Ipv6Prefix { addr, len };
-    if !interfaces.on_link.contains(&prefix) {
+fn add_on_link(interfaces: &mut HostInterfaces, addr: IpAddr, len: u8) {
+    let keep = match addr {
+        IpAddr::V4(_) => (1..=32).contains(&len),
+        IpAddr::V6(v6) => (32..128).contains(&len) && (v6.segments()[0] & 0xe000) == 0x2000,
+    };
+    let prefix = Prefix { addr, len };
+    if keep && !interfaces.on_link.contains(&prefix) {
         interfaces.on_link.push(prefix);
     }
 }
@@ -663,18 +653,17 @@ fn add_on_link(interfaces: &mut HostInterfaces, addr: Ipv6Addr, len: u8) {
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd", test))]
 pub struct HostInterfaces {
     pub addrs: HashSet<IpAddr>,
-    pub on_link: Vec<Ipv6Prefix>,
-    pub on_link_v4: Vec<Ipv4Prefix>,
+    pub on_link: Vec<Prefix>,
 }
 
-/// Read interface addresses and directly-attached IPv6 prefixes from Linux's
+/// Read interface addresses and directly-attached prefixes from Linux's
 /// `ip -o addr` or BSD's `ifconfig -a` output in one pass.
 ///
-/// Only global unicast (`2000::/3`) is kept, and only `32 <= len < 128`. Everything
-/// narrower than /128 is already covered by `self_addrs`, and everything the other
-/// bounds exclude is either refused by [`is_transitable`] anyway (link-local, ULA,
-/// loopback, the overlay) or is not a prefix a host is plausibly attached to. The
-/// lower bound matters most: a misparse that yielded a short prefix would refuse
+/// For IPv6, only global unicast (`2000::/3`) is kept, and only `32 <= len < 128`.
+/// Everything narrower than /128 is already covered by `self_addrs`, and
+/// everything the other bounds exclude is either refused by [`is_transitable`]
+/// anyway (link-local, ULA, loopback, the overlay) or is not a prefix a host is
+/// plausibly attached to. The lower bound matters most: a misparse that yielded a short prefix would refuse
 /// transit to most of the internet and break the exit node outright, so the
 /// failure mode of this parser is bounded on the side that keeps traffic flowing.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd", test))]
@@ -688,49 +677,34 @@ pub(crate) fn parse_host_interfaces(out: &str) -> HostInterfaces {
         let Some(raw) = toks.get(i + 1) else { break };
 
         let addr = raw.split(['/', '%']).next().unwrap_or(raw);
-        if let Ok(addr) = addr.parse::<IpAddr>() {
-            interfaces.addrs.insert(addr);
-        }
-        if *tok == "inet" {
-            if let Ok(addr) = addr.parse::<Ipv4Addr>() {
-                let len = raw
-                    .split_once('/')
-                    .and_then(|(_, len)| len.parse::<u32>().ok())
-                    .or_else(|| {
-                        let mask = toks.get(i + 2..i + 4)?;
-                        if mask[0] != "netmask" {
-                            return None;
-                        }
-                        let bits = if let Some(hex) = mask[1].strip_prefix("0x") {
-                            u32::from_str_radix(hex, 16).ok()?
-                        } else {
-                            u32::from(mask[1].parse::<Ipv4Addr>().ok()?)
-                        };
-                        (bits.leading_ones() + bits.trailing_zeros() == 32)
-                            .then_some(bits.leading_ones())
-                    });
-                if let Some(len) = len.filter(|len| (1..=32).contains(len)) {
-                    interfaces.on_link_v4.push(Ipv4Prefix { addr, len });
-                }
-            }
-            continue;
-        }
-
-        let addr_part = raw.split('%').next().unwrap_or(raw);
-        let (addr_str, inline_len) = match addr_part.split_once('/') {
-            Some((a, l)) => (a, l.parse::<u8>().ok()),
-            None => (addr_part, None),
-        };
-        let Ok(addr) = addr_str.parse::<Ipv6Addr>() else {
+        let Ok(addr) = addr.parse::<IpAddr>() else {
             continue;
         };
-        let len = inline_len.or_else(|| {
-            (toks.get(i + 2) == Some(&"prefixlen")).then(|| toks.get(i + 3)?.parse().ok())?
-        });
-        let Some(len) = len else { continue };
-        add_on_link(&mut interfaces, addr, len);
+        interfaces.addrs.insert(addr);
+        let len = match raw.split_once('/') {
+            Some((_, len)) => len.parse().ok(),
+            None => match toks.get(i + 2..i + 4) {
+                Some(["prefixlen", len]) => len.parse().ok(),
+                Some(["netmask", mask]) => netmask_len(mask),
+                _ => None,
+            },
+        };
+        if let Some(len) = len {
+            add_on_link(&mut interfaces, addr, len);
+        }
     }
     interfaces
+}
+
+/// The prefix length of an IPv4 netmask, as `0xffffff00` or `255.255.255.0`.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd", test))]
+fn netmask_len(mask: &str) -> Option<u8> {
+    let bits = match mask.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+        None => u32::from(mask.parse::<Ipv4Addr>().ok()?),
+    };
+    let ones = bits.leading_ones();
+    (ones + bits.trailing_zeros() == 32).then(|| u8::try_from(ones).ok())?
 }
 
 /// Inspect the physical default, excluding our own full-tunnel routes.
@@ -1361,7 +1335,7 @@ mod tests {
                      3: tun0    inet6 200::5/7 scope global \\       valid_lft forever\n";
         assert_eq!(
             parse_host_interfaces(linux).on_link,
-            vec![Ipv6Prefix {
+            vec![Prefix {
                 addr: "2001:db8:1:2::5".parse().unwrap(),
                 len: 64
             }],
@@ -1377,11 +1351,35 @@ mod tests {
                    \tinet6 ::1 prefixlen 128\n";
         assert_eq!(
             parse_host_interfaces(bsd).on_link,
-            vec![Ipv6Prefix {
+            vec![Prefix {
                 addr: "2001:db8:99::7".parse().unwrap(),
                 len: 64
             }]
         );
+    }
+
+    /// IPv4 networks come with a prefix length on Linux and a netmask on BSD.
+    #[test]
+    fn on_link_ipv4_networks_are_read_from_a_length_or_a_netmask() {
+        let on_link = |out: &str| parse_host_interfaces(out).on_link;
+        let lan = vec![Prefix {
+            addr: "203.0.113.5".parse().unwrap(),
+            len: 24,
+        }];
+        assert_eq!(on_link("2: eth0    inet 203.0.113.5/24 brd x"), lan);
+        assert_eq!(
+            on_link("inet 203.0.113.5 netmask 0xffffff00 broadcast"),
+            lan
+        );
+        assert_eq!(on_link("inet 203.0.113.5 netmask 255.255.255.0"), lan);
+        for bad in ["/0", "/33", " netmask 0x0", " netmask 255.0.255.0", ""] {
+            assert!(on_link(&format!("inet 203.0.113.5{bad} x")).is_empty());
+        }
+
+        let server = ExitServer::new();
+        server.set_on_link(lan);
+        assert!(server.is_on_link("203.0.113.200".parse().unwrap()));
+        assert!(!server.is_on_link("203.0.114.1".parse().unwrap()));
     }
 
     /// DHCPv6 gives a /128 address, and the LAN prefix is only a route.
@@ -1402,7 +1400,7 @@ mod tests {
         );
         assert_eq!(
             host.on_link,
-            vec![Ipv6Prefix {
+            vec![Prefix {
                 addr: "2001:db8:1:2::".parse().unwrap(),
                 len: 64
             }]
