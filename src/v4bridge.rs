@@ -262,12 +262,7 @@ impl V4Bridge {
                 }
             };
             let token = parent.child_token();
-            spawn_port(
-                port,
-                listener,
-                Upstream::HostAddress(Arc::clone(&self.state.host)),
-                token.clone(),
-            );
+            spawn_port(port, listener, Arc::clone(&self.state.host), token.clone());
             ports.insert(port, PortState::Bound(token));
             info!(
                 port,
@@ -329,39 +324,10 @@ impl HostV4 {
         self.0.store(bits, Ordering::Relaxed);
     }
 
+    /// After a failed dial: the address may have changed since the last scan.
     async fn refresh(&self) {
         if let Ok(addr) = tokio::task::spawn_blocking(|| pick_host_v4(host_v4_addrs())).await {
             self.set(addr);
-        }
-    }
-}
-
-/// Which IPv4 address a bridged connection dials.
-#[derive(Clone)]
-enum Upstream {
-    /// One of the host's own non-loopback addresses. See the module docs.
-    HostAddress(Arc<HostV4>),
-    /// A fixed address. Tests only: there it is loopback, the one address a
-    /// test host is sure to have.
-    #[cfg(test)]
-    Fixed(Ipv4Addr),
-}
-
-impl Upstream {
-    fn resolve(&self) -> Option<Ipv4Addr> {
-        match self {
-            Self::HostAddress(host) => host.get(),
-            #[cfg(test)]
-            Self::Fixed(addr) => Some(*addr),
-        }
-    }
-
-    /// After a failed dial: the address may have changed since the last scan.
-    async fn refresh(&self) {
-        match self {
-            Self::HostAddress(host) => host.refresh().await,
-            #[cfg(test)]
-            Self::Fixed(_) => {}
         }
     }
 }
@@ -442,14 +408,14 @@ fn host_v4_addrs() -> Vec<Ipv4Addr> {
 const MAX_CONNECTIONS_PER_PORT: usize = 256;
 
 /// Accept on one bridged port until the token is cancelled.
-fn spawn_port(port: u16, listener: TcpListener, upstream: Upstream, token: CancellationToken) {
-    spawn_port_with_limit(port, listener, upstream, token, MAX_CONNECTIONS_PER_PORT);
+fn spawn_port(port: u16, listener: TcpListener, host: Arc<HostV4>, token: CancellationToken) {
+    spawn_port_with_limit(port, listener, host, token, MAX_CONNECTIONS_PER_PORT);
 }
 
 fn spawn_port_with_limit(
     port: u16,
     listener: TcpListener,
-    upstream: Upstream,
+    host: Arc<HostV4>,
     token: CancellationToken,
     limit: usize,
 ) {
@@ -481,12 +447,12 @@ fn spawn_port_with_limit(
                 }
             };
             let token = token.child_token();
-            let upstream = upstream.clone();
+            let host = Arc::clone(&host);
             tokio::spawn(async move {
                 let _permit = permit;
                 tokio::select! {
                     _ = token.cancelled() => {},
-                    _ = bridge_conn(inbound, from, port, upstream) => {},
+                    _ = bridge_conn(inbound, from, port, host) => {},
                 }
             });
         }
@@ -495,27 +461,27 @@ fn spawn_port_with_limit(
 }
 
 /// Join one accepted mesh connection to the local IPv4 service.
-async fn bridge_conn(mut inbound: TcpStream, from: SocketAddr, port: u16, upstream: Upstream) {
+async fn bridge_conn(mut inbound: TcpStream, from: SocketAddr, port: u16, host: Arc<HostV4>) {
     // The extra hop must not add a stall of its own: a small write held by
     // Nagle here waits on the far end's delayed ACK exactly as it does on a
     // direct connection, and this connection is one of two carrying the same
     // bytes.
     let _ = inbound.set_nodelay(true);
-    let Some(host) = upstream.resolve() else {
+    let Some(addr) = host.get() else {
         debug!(port, %from, "v4 bridge: this host has no IPv4 address but loopback to dial");
         return;
     };
-    let target = SocketAddr::from((host, port));
+    let target = SocketAddr::from((addr, port));
     let mut stream = match timeout(CONNECT_TIMEOUT, TcpStream::connect(target)).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             debug!(port, %from, error = %e, "v4 bridge: local service refused the connection");
-            upstream.refresh().await;
+            host.refresh().await;
             return;
         }
         Err(_) => {
             debug!(port, %from, "v4 bridge: local service did not answer in time");
-            upstream.refresh().await;
+            host.refresh().await;
             return;
         }
     };
@@ -721,6 +687,14 @@ mod tests {
         BTreeSet::new()
     }
 
+    /// The one address a test host is sure to have. The bridge itself never
+    /// picks it.
+    fn loopback() -> Arc<HostV4> {
+        let host = HostV4::default();
+        host.set(Some(Ipv4Addr::LOCALHOST));
+        Arc::new(host)
+    }
+
     /// The 32 hex characters `/proc/net/tcp6` prints for `addr`.
     fn proc_v6(addr: Ipv6Addr) -> String {
         let octets = addr.octets();
@@ -916,12 +890,7 @@ tcp6       0      0  {MESH}.4000            *.*                    LISTEN
             bind_listener(IpAddr::V6(Ipv6Addr::LOCALHOST), port).expect("bind the bridge listener");
         let bridged = listener.local_addr().expect("bridge address");
         let token = CancellationToken::new();
-        spawn_port(
-            port,
-            listener,
-            Upstream::Fixed(Ipv4Addr::LOCALHOST),
-            token.clone(),
-        );
+        spawn_port(port, listener, loopback(), token.clone());
 
         let mut client = TcpStream::connect(bridged)
             .await
@@ -1002,12 +971,7 @@ tcp6       0      0  {MESH}.4000            *.*                    LISTEN
             bind_listener(IpAddr::V6(Ipv6Addr::LOCALHOST), port).expect("bind the bridge listener");
         let bridged = listener.local_addr().expect("bridge address");
         let token = CancellationToken::new();
-        spawn_port(
-            port,
-            listener,
-            Upstream::Fixed(Ipv4Addr::LOCALHOST),
-            token.clone(),
-        );
+        spawn_port(port, listener, loopback(), token.clone());
 
         let mut client = TcpStream::connect(bridged)
             .await
@@ -1042,13 +1006,7 @@ tcp6       0      0  {MESH}.4000            *.*                    LISTEN
             bind_listener(IpAddr::V6(Ipv6Addr::LOCALHOST), port).expect("bind the IPv6 bridge");
         let address = listener.local_addr().expect("bridge address");
         let token = CancellationToken::new();
-        spawn_port_with_limit(
-            port,
-            listener,
-            Upstream::Fixed(Ipv4Addr::LOCALHOST),
-            token.clone(),
-            1,
-        );
+        spawn_port_with_limit(port, listener, loopback(), token.clone(), 1);
 
         let mut first = TcpStream::connect(address).await.expect("first client");
         first.write_all(b"one!").await.expect("send on the first");
@@ -1095,12 +1053,7 @@ tcp6       0      0  {MESH}.4000            *.*                    LISTEN
             bind_listener(IpAddr::V6(Ipv6Addr::LOCALHOST), port).expect("bind the IPv6 bridge");
         let address = listener.local_addr().expect("bridge address");
         let token = CancellationToken::new();
-        spawn_port(
-            port,
-            listener,
-            Upstream::Fixed(Ipv4Addr::LOCALHOST),
-            token.clone(),
-        );
+        spawn_port(port, listener, loopback(), token.clone());
         let mut client = TcpStream::connect(address)
             .await
             .expect("connect to the bridge");
@@ -1164,10 +1117,6 @@ tcp6       0      0  {MESH}.4000            *.*                    LISTEN
         let lan = Ipv4Addr::new(192, 168, 1, 10);
         state.host.set(Some(lan));
         assert_eq!(state.host_v4(), Some(lan));
-        assert_eq!(
-            Upstream::HostAddress(Arc::clone(&state.host)).resolve(),
-            Some(lan)
-        );
         state.host.set(None);
         assert_eq!(state.host_v4(), None);
     }
