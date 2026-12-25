@@ -48,7 +48,7 @@ impl Daemon {
     }
 
     pub async fn send_file(&self, path: &str, peer: &str) -> OpResult<Done> {
-        self.files.send_file(path, peer).await
+        self.files.send_file_named(path, None, peer).await
     }
 
     pub fn list_files(&self) -> FileQueues {

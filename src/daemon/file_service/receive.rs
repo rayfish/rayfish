@@ -44,7 +44,7 @@ use iroh::endpoint::{ReadError, WriteError};
 use iroh_blobs::api::proto::Bitfield;
 use iroh_blobs::get::GetError;
 use iroh_blobs::get::fsm::{AtBlobHeaderNextError, ConnectedNextError, DecodeError};
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::oneshot;
 
 /// Receives fetching at once. Auto-accept can start a whole queue together;
 /// the rest wait their turn while showing as in progress.
@@ -151,14 +151,6 @@ enum FetchError {
     Interrupted { reason: String, progressed: bool },
     /// Retrying cannot help.
     Fatal(String),
-}
-
-/// The in-flight receives, keyed by transfer id, so `cancel-transfer` can
-/// stop one. Each token is a child of the daemon's shutdown token.
-pub(super) type ActiveReceives = Arc<Mutex<HashMap<u64, CancellationToken>>>;
-
-pub(super) fn receive_slots() -> Semaphore {
-    Semaphore::new(MAX_CONCURRENT_RECEIVES)
 }
 
 impl FileService {
@@ -356,7 +348,7 @@ impl FileService {
                 return op_err(format!("{error}; retry with `ray files accept {id}`"));
             }
         };
-        let recorded = self.record_completed_offer(&file);
+        let recorded = self.record_decision(&file, true);
         self.forget_active(offer.offer_id);
         // The file is where the user wanted it, so the store's copy is now pure
         // duplication: every accepted file used to be kept twice, forever.

@@ -17,6 +17,7 @@ use dashmap::mapref::entry::Entry;
 use futures::StreamExt;
 use iroh_blobs::api::remote::GetProgressItem;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 #[cfg(unix)]
 use tokio_util::io::ReaderStream;
 
@@ -257,18 +258,6 @@ impl FileService {
     fn reclaim_blob(&self, tag: String) {
         reclaim_blob(self.transport.blob_store.clone(), tag);
     }
-
-    /// Point a persistent tag at a freshly imported blob so GC leaves it alone,
-    /// and release the import's temp tag now that something durable holds it.
-    async fn tag_blob(&self, tag: String, temp: iroh_blobs::api::TempTag) -> Result<(), String> {
-        let haf = temp.hash_and_format();
-        self.transport
-            .blob_store
-            .tags()
-            .set(tag, haf)
-            .await
-            .map_err(|e| format!("blob store error: {e}"))
-    }
 }
 
 fn reclaim_blob(store: FsStore, tag: String) {
@@ -327,6 +316,10 @@ fn make_room(queue: &mut Vec<PendingFile>, store: &FsStore) {
             blob_tags::recv(&evicted.blob_hash, evicted.id),
         );
     }
+}
+
+fn blob_store_error(error: impl std::fmt::Display) -> OpError {
+    OpError::msg(format!("blob store error: {error}"))
 }
 
 /// What a cancel adds to its reply when an attempt to offer the file is
@@ -727,16 +720,18 @@ pub(crate) struct FileService {
     /// Outbound sends awaiting delivery (peer offline, or the offer dial
     /// failed). Flushed on every peer-connected event and by a slow sweep.
     /// Ids come from `file_id_counter`, shared with inbound pending offers.
-    outbox: Arc<Mutex<Vec<OutboxEntry>>>,
+    outbox: Mutex<Vec<OutboxEntry>>,
     /// Peers with a flush in flight, so a burst of connect events (or the
     /// sweep racing a connect) can't deliver the same offer twice, plus each
     /// one's rerun mark so a collapsed trigger is not lost.
     flushing: Arc<FlushMarks>,
     declines: Mutex<Vec<FileDecision>>,
-    /// Accepted receives still running, so they can be canceled.
-    receives: receive::ActiveReceives,
+    /// Accepted receives still running, keyed by transfer id, so
+    /// `cancel-transfer` can stop one. Each token is a child of the daemon's
+    /// shutdown token.
+    receives: Mutex<HashMap<u64, CancellationToken>>,
     /// Bounds how many receives fetch at once.
-    receive_slots: tokio::sync::Semaphore,
+    receive_slots: Semaphore,
     /// Timing for retrying an interrupted receive.
     resume: receive::ResumePolicy,
 }
@@ -771,10 +766,7 @@ impl FileService {
                     .iter()
                     .any(|entry| entry.peer == file.from && entry.offer_id == file.offer_id)
             })
-            .collect();
-        // An older daemon saved strings of any length.
-        let pending: Vec<_> = pending
-            .into_iter()
+            // An older daemon saved strings of any length.
             .map(|mut file| {
                 file.fit_strings();
                 file
@@ -794,11 +786,11 @@ impl FileService {
             registry,
             device_user_map,
             transfers,
-            outbox: Arc::new(Mutex::new(queued)),
+            outbox: Mutex::new(queued),
             flushing: Arc::new(DashMap::new()),
             declines: Mutex::new(declines),
-            receives: Arc::default(),
-            receive_slots: receive::receive_slots(),
+            receives: Mutex::default(),
+            receive_slots: Semaphore::new(receive::MAX_CONCURRENT_RECEIVES),
             resume: receive::ResumePolicy::default(),
         }
     }
@@ -1018,10 +1010,10 @@ impl FileService {
         // Peek the offer's sender without consuming the queue entry.
         let from = {
             let pending = self.pending_files.lock().unwrap();
-            match pending.iter().find(|f| f.id == id) {
-                Some(f) => f.from,
-                None => return,
-            }
+            pending.iter().find(|f| f.id == id).map(|f| f.from)
+        };
+        let Some(from) = from else {
+            return;
         };
 
         if !self.should_auto_accept_file(from) {
@@ -1031,15 +1023,12 @@ impl FileService {
         // Placement must be explicitly resolvable (download-dir / download-user /
         // operator). With none configured we do not write as root: leave the
         // offer queued for manual `ray files accept`.
-        let (dir, cred) = match resolve_download_target() {
-            Some((dir, cred)) => (dir, cred),
-            None => {
-                tracing::warn!(
-                    from = %from.fmt_short(),
-                    "auto-accept: no download target configured (set `ray files download-dir` or `download-user`); leaving offer queued"
-                );
-                return;
-            }
+        let Some((dir, cred)) = resolve_download_target() else {
+            tracing::warn!(
+                from = %from.fmt_short(),
+                "auto-accept: no download target configured (set `ray files download-dir` or `download-user`); leaving offer queued"
+            );
+            return;
         };
         let output = Some(dir.to_string_lossy().into_owned());
         // Root set both the directory and its user (`check_authorized`), so the
@@ -1084,9 +1073,7 @@ impl FileService {
     ) -> OpResult<Done> {
         let recipient = Recipient {
             owner: peer_cred,
-            caller_chose_dir: true,
-            #[cfg(windows)]
-            caller: WindowsCaller::Unknown,
+            ..Recipient::caller(None)
         };
         let policy = self.resume.for_blocking_call();
         self.wait_for_receive(id, output, recipient, policy).await
@@ -1103,9 +1090,7 @@ impl FileService {
     ) -> OpResult<Done> {
         let recipient = Recipient {
             owner: peer_cred,
-            caller_chose_dir: true,
-            #[cfg(windows)]
-            caller: WindowsCaller::Unknown,
+            ..Recipient::caller(None)
         };
         // Dropping the outcome leaves the receive running; it logs the result.
         drop(
@@ -1187,10 +1172,6 @@ impl FileService {
     /// The read happens daemon-side, so this only works for paths the daemon
     /// itself can see; IPC clients use `send_file_fd`. Kept for in-process
     /// callers (ray-mobile), where daemon and app share one privilege domain.
-    pub(crate) async fn send_file(self: &Arc<Self>, path: &str, peer: &str) -> OpResult<Done> {
-        self.send_file_named(path, None, peer).await
-    }
-
     pub(crate) async fn send_file_named(
         self: &Arc<Self>,
         path: &str,
@@ -1215,30 +1196,26 @@ impl FileService {
             })
             .unwrap_or_else(|| "file".to_string());
 
-        let peer_id = match self.registry.resolve_peer_flexible(peer).await {
-            Some(id) => id,
-            None => return op_err(format!("unknown peer '{peer}'")),
+        let Some(peer_id) = self.registry.resolve_peer_flexible(peer).await else {
+            return op_err(format!("unknown peer '{peer}'"));
         };
         // `add_path` streams the file into the blob store a chunk at a time (and
         // reflinks instead of copying where the filesystem supports it). Reading
         // the whole file into a `Vec` first, as this used to, meant peak memory of
         // one full file per concurrent send, which is what killed the Android app
         // on large videos.
-        let temp = match self
+        let temp = self
             .transport
             .blob_store
             .blobs()
             .add_path(file_path)
             .temp_tag()
             .await
-        {
-            Ok(t) => t,
-            Err(e) => return op_err(format!("blob store error: {e}")),
-        };
+            .map_err(blob_store_error)?;
         self.queue_offer(peer_id, peer, filename, temp).await
     }
 
-    /// `send_file` for a descriptor received over IPC (`SendFileFd`): the
+    /// [`Self::send_file_named`] for a descriptor received over IPC (`SendFileFd`): the
     /// client opened the file with its own privileges, the daemon never
     /// resolves a path. This is what lets `ray send` reach TCC-protected
     /// folders on macOS and files the daemon can't read but the caller can.
@@ -1264,15 +1241,14 @@ impl FileService {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "file".to_string());
 
-        let peer_id = match self.registry.resolve_peer_flexible(peer).await {
-            Some(id) => id,
-            None => return op_err(format!("unknown peer '{peer}'")),
+        let Some(peer_id) = self.registry.resolve_peer_flexible(peer).await else {
+            return op_err(format!("unknown peer '{peer}'"));
         };
         // There is no path to hand `add_path` here, only the caller's fd, so feed
         // the store a chunk stream off the descriptor. Same reason as the path
         // case: `read_to_end` into a `Vec` put the whole file in RAM.
         let chunks = ReaderStream::new(tokio::fs::File::from_std(file));
-        let temp = match self
+        let temp = self
             .transport
             .blob_store
             .blobs()
@@ -1280,10 +1256,7 @@ impl FileService {
             .await
             .temp_tag()
             .await
-        {
-            Ok(t) => t,
-            Err(e) => return op_err(format!("blob store error: {e}")),
-        };
+            .map_err(blob_store_error)?;
         self.queue_offer(peer_id, peer, filename, temp).await
     }
 
@@ -1295,7 +1268,7 @@ impl FileService {
     ///
     /// `temp` is the import's temp tag. It keeps the blob alive only as long as
     /// it is held, so its durable per-offer tag has to be in place
-    /// before it drops at the end of this function. The sender's copy is
+    /// before it drops. The sender's copy is
     /// reclaimed when the peer finishes pulling it (see `note_send_completed`),
     /// not here: the offer can sit undelivered for days, and the bytes have to
     /// outlive that wait.
@@ -1312,9 +1285,15 @@ impl FileService {
         let hash = temp.hash();
         let offer_id = control::FileOfferId::new();
         let blob_tag = blob_tags::send_offer(&hash, &peer_id, offer_id);
-        if let Err(e) = self.tag_blob(blob_tag.clone(), temp).await {
-            return op_err(e);
-        }
+        // Point a persistent tag at the imported blob so GC leaves it alone, and
+        // release the import's temp tag now that something durable holds it.
+        self.transport
+            .blob_store
+            .tags()
+            .set(&blob_tag, temp.hash_and_format())
+            .await
+            .map_err(blob_store_error)?;
+        drop(temp);
         // The size of what was imported: the file may have changed since the
         // caller opened it, and the receiver refuses any other size.
         let size = match self.transport.blob_store.blobs().status(hash).await {
@@ -1834,10 +1813,6 @@ impl FileService {
             file.filename,
             peer.fmt_short()
         )))
-    }
-
-    fn record_completed_offer(&self, file: &PendingFile) -> Result<(), String> {
-        self.record_decision(file, true)
     }
 
     /// Queue the decision on `file` for its sender and save it. A full queue
@@ -2508,7 +2483,7 @@ mod tests {
         let endpoint = file_endpoint(iroh::address_lookup::memory::MemoryLookup::new()).await;
         let service = file_service(endpoint.clone(), &tmp.path().join("receiver")).await;
         let file = pending(1);
-        service.record_completed_offer(&file).unwrap();
+        service.record_decision(&file, true).unwrap();
         let restarted = file_service(endpoint, &tmp.path().join("restarted")).await;
         let outcome = restarted.queue_incoming_offer(file.from, file).unwrap();
         assert!(matches!(outcome.reply, control::FileReply::Completed));
