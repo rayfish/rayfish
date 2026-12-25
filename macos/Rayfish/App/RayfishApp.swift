@@ -916,14 +916,8 @@ private struct NetworksView: View {
                 VStack(spacing: 0) {
                     ForEach(Array(invitations.enumerated()), id: \.element.id) { index, invitation in
                         if index > 0 { Rectangle().fill(RayfishTheme.line).frame(height: 1) }
-                        HStack {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("You are invited to join \(invitation.network)").foregroundColor(RayfishTheme.ink)
-                                Text("From \(invitation.coordinator)")
-                                    .font(RayfishTheme.mono(11)).foregroundColor(RayfishTheme.faint)
-                                    .lineLimit(1).truncationMode(.middle)
-                            }
-                            Spacer()
+                        attentionRow("You are invited to join \(invitation.network)",
+                                     Text("From \(invitation.coordinator)").lineLimit(1).truncationMode(.middle)) {
                             let joining = joiningInvitations.contains(invitation.id)
                             Button("Decline and block", role: .destructive) { Task { await controller.declineInvitation(id: invitation.id) } }
                                 .buttonStyle(RayfishButtonStyle(kind: .danger, size: .compact))
@@ -944,27 +938,19 @@ private struct NetworksView: View {
                                 .disabled(controller.isLoading)
                             }
                         }
-                        .padding(14)
                     }
 
                     ForEach(Array(requests.enumerated()), id: \.element.id) { index, request in
                         if index > 0 || !invitations.isEmpty {
                             Rectangle().fill(RayfishTheme.line).frame(height: 1)
                         }
-                        HStack {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("\(request.hostname ?? request.id) wants to join \(request.network)")
-                                    .foregroundColor(RayfishTheme.ink)
-                                Text("Waiting \(request.waitingSecs)s")
-                                    .font(RayfishTheme.mono(11)).foregroundColor(RayfishTheme.faint)
-                            }
-                            Spacer()
+                        attentionRow("\(request.hostname ?? request.id) wants to join \(request.network)",
+                                     Text("Waiting \(request.waitingSecs)s")) {
                             Button("Deny", role: .destructive) { Task { await controller.deny(request: request) } }
                                 .buttonStyle(RayfishButtonStyle(kind: .danger, size: .compact))
                             Button("Approve") { Task { await controller.accept(request: request) } }
                                 .buttonStyle(RayfishButtonStyle(kind: .primary, size: .compact))
                         }
-                        .padding(14)
                     }
 
                     ForEach(Array(firewallNetworks.enumerated()), id: \.element.id) { index, net in
@@ -972,25 +958,31 @@ private struct NetworksView: View {
                             Rectangle().fill(RayfishTheme.line).frame(height: 1)
                         }
                         let count = max(net.pendingSuggestions, FirewallModel.pendingRules(forNetwork: net.name, in: controller.firewall).count)
-                        HStack {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("Suggested firewall rules for \(net.name)")
-                                    .foregroundColor(RayfishTheme.ink)
-                                Text("\(count) rule\(count == 1 ? "" : "s") waiting for review before ports open to peers")
-                                    .font(RayfishTheme.mono(11)).foregroundColor(RayfishTheme.faint)
-                            }
-                            Spacer()
+                        attentionRow("Suggested firewall rules for \(net.name)",
+                                     Text("\(count) rule\(count == 1 ? "" : "s") waiting for review before ports open to peers")) {
                             Button("Review in Firewall") {
                                 controller.openFirewall(for: net.name)
                             }
                             .buttonStyle(RayfishButtonStyle(kind: .primary, size: .compact))
                         }
-                        .padding(14)
                     }
                 }
                 .rayfishCard()
             }
         }
+    }
+
+    private func attentionRow(_ title: LocalizedStringKey, _ detail: some View,
+                              @ViewBuilder buttons: () -> some View) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).foregroundColor(RayfishTheme.ink)
+                detail.font(RayfishTheme.mono(11)).foregroundColor(RayfishTheme.faint)
+            }
+            Spacer()
+            buttons()
+        }
+        .padding(14)
     }
 
     private var toolbar: some View {
