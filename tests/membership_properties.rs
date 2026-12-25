@@ -7,9 +7,12 @@
 //! that roster happened to be assembled. Those are properties over whole input
 //! spaces, not over examples, which is what this file covers.
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
+use common::id_from_seed;
 use proptest::prelude::*;
 use rayfish::hostname::{admission_hostname, is_valid_hostname, resolve_collision};
 use rayfish::membership::{
@@ -18,14 +21,6 @@ use rayfish::membership::{
 };
 
 use iroh::EndpointId;
-
-/// Distinct identities from a seed. Derived from a secret key so they are real
-/// curve points, which `EndpointId` requires.
-fn id_from_seed(seed: u32) -> EndpointId {
-    let mut key_bytes = [0u8; 32];
-    key_bytes[..4].copy_from_slice(&seed.to_le_bytes());
-    iroh::SecretKey::from(key_bytes).public()
-}
 
 fn member(identity: EndpointId) -> Member {
     Member {

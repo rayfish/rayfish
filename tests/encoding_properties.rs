@@ -7,6 +7,9 @@
 //! build. Never-panic properties cover the decoders, which run on strings a
 //! user pasted or bytes a peer sent, neither of which is trustworthy.
 
+mod common;
+
+use common::id_from_seed;
 use proptest::prelude::*;
 use rayfish::control::{
     ControlFrame, ControlMsg, decode_pairing_ticket, encode_msg, encode_pairing_ticket,
@@ -14,14 +17,6 @@ use rayfish::control::{
 use rayfish::firewall::{PortRange, Protocol, parse_port_list, parse_port_range, parse_spec_token};
 use rayfish::invite::{decode_invite_code, encode_invite_code};
 use rayfish::membership::decode_group_blob;
-
-use iroh::EndpointId;
-
-fn id_from_seed(seed: u32) -> EndpointId {
-    let mut key_bytes = [0u8; 32];
-    key_bytes[..4].copy_from_slice(&seed.to_le_bytes());
-    iroh::SecretKey::from(key_bytes).public()
-}
 
 // ---------------------------------------------------------------------------
 // Invite codes and pairing tickets

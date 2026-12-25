@@ -25,9 +25,7 @@ use rayfish::firewall::{
 use iroh::EndpointId;
 
 fn test_id(seed: u8) -> EndpointId {
-    let mut key_bytes = [0u8; 32];
-    key_bytes[0] = seed;
-    iroh::SecretKey::from(key_bytes).public()
+    common::id_from_seed(u32::from(seed))
 }
 
 // ---------------------------------------------------------------------------
