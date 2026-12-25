@@ -6,7 +6,7 @@ use crate::*;
 pub(crate) fn check_root() {
     #[cfg(unix)]
     {
-        if uzers::get_effective_uid() == 0 || has_cap_net_admin() {
+        if is_root() || has_cap_net_admin() {
             return;
         }
         eprintln!(

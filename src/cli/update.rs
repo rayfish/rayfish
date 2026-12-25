@@ -561,10 +561,7 @@ pub(crate) fn run_cmd_quiet(program: &str, args: &[&str]) {
 }
 
 pub(crate) fn cmd_uninstall_service() -> Result<()> {
-    anyhow::ensure!(
-        !rayfish::update::running_in_macos_app_bundle(),
-        "{MACOS_APP_SERVICE_HINT}"
-    );
+    ensure_service_managed()?;
     // Before any teardown: without root, the completion removal and the
     // service manager calls fail one by one and leave a half-removed install.
     require_root()?;
@@ -606,7 +603,7 @@ pub(crate) fn cmd_uninstall_service() -> Result<()> {
 
     #[cfg(target_os = "macos")]
     {
-        let path = Path::new("/Library/LaunchDaemons/com.rayfish.vpn.plist");
+        let path = Path::new(LAUNCHD_PLIST);
         if path.exists() {
             run_cmd("launchctl", &["unload", "-w", &path.to_string_lossy()]);
             std::fs::remove_file(path)?;

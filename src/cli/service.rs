@@ -20,6 +20,32 @@ pub(crate) const MACOS_APP_CONNECT_HINT: &str =
 /// Message shown when a standalone system-service command is invoked from the macOS app CLI.
 pub(crate) const MACOS_APP_SERVICE_HINT: &str = "The Rayfish macOS app manages the VPN directly instead of a system service. Open Rayfish to connect or disconnect.";
 
+/// The launchd job of the system service.
+#[cfg(target_os = "macos")]
+pub(crate) const LAUNCHD_PLIST: &str = "/Library/LaunchDaemons/com.rayfish.vpn.plist";
+
+/// Refuse a service command in the macOS app's CLI.
+pub(crate) fn ensure_service_managed() -> Result<()> {
+    anyhow::ensure!(
+        !rayfish::update::running_in_macos_app_bundle(),
+        "{MACOS_APP_SERVICE_HINT}"
+    );
+    Ok(())
+}
+
+/// Whether this process is root, or an elevated Administrator on Windows, which
+/// has no euid.
+pub(crate) fn is_root() -> bool {
+    #[cfg(unix)]
+    {
+        uzers::get_effective_uid() == 0
+    }
+    #[cfg(windows)]
+    {
+        rayfish::windows_identity::is_current_process_elevated_admin()
+    }
+}
+
 /// Standard `sudo` `secure_path` directories checked before trusting bare `ray`.
 const SUDO_SAFE_DIRS: &[&str] = &[
     "/usr/local/sbin",
@@ -191,10 +217,7 @@ pub(crate) fn strip_deleted_suffix(path: &str) -> &str {
 /// every `ray up`, keeping the exec path fresh if the binary moves.
 #[allow(unused_variables)]
 pub(crate) fn ensure_service_installed() -> Result<()> {
-    anyhow::ensure!(
-        !rayfish::update::running_in_macos_app_bundle(),
-        "{MACOS_APP_SERVICE_HINT}"
-    );
+    ensure_service_managed()?;
     let exe = std::env::current_exe()
         .context("failed to determine current executable path")?
         .to_string_lossy()
@@ -216,11 +239,10 @@ pub(crate) fn ensure_service_installed() -> Result<()> {
 
     #[cfg(target_os = "macos")]
     {
-        let path = Path::new("/Library/LaunchDaemons/com.rayfish.vpn.plist");
         let plist =
             include_str!("../../contrib/com.rayfish.vpn.plist").replace("/usr/local/bin/ray", &exe);
-        std::fs::write(path, plist)
-            .with_context(|| format!("failed to write {}", path.display()))?;
+        std::fs::write(LAUNCHD_PLIST, plist)
+            .with_context(|| format!("failed to write {LAUNCHD_PLIST}"))?;
         return Ok(());
     }
 
@@ -297,7 +319,7 @@ pub(crate) async fn cmd_up(
 
     // No daemon reachable, install and start the system service (needs root).
     #[cfg(unix)]
-    if unsafe { libc::geteuid() } != 0 {
+    if !is_root() {
         let cmd = sudo_ray("up");
         eprintln!(
             "rayfish service is not running. Start it with: {cmd}\n\
@@ -316,10 +338,7 @@ async fn finish_up(
     for setting in settings {
         ipc_mutate(crate::config_set(setting.key, setting.value)).await?;
     }
-    if !controllers.is_empty() {
-        ipc_enroll_controllers(&controllers).await?;
-    }
-    Ok(())
+    ipc_enroll_controllers(&controllers).await
 }
 
 /// Install/refresh the system service and (re)start it. Requires root.
@@ -330,10 +349,7 @@ async fn finish_up(
 /// VPN), we surface the tail of its log so the user knows what went wrong
 /// instead of seeing a cheerful "started" followed by a dead `ray status`.
 pub(crate) async fn install_and_start_service(hostname: Option<String>) -> Result<()> {
-    anyhow::ensure!(
-        !rayfish::update::running_in_macos_app_bundle(),
-        "{MACOS_APP_SERVICE_HINT}"
-    );
+    ensure_service_managed()?;
     // The Windows counterpart of the `geteuid() != 0` precheck in `cmd_up`, kept
     // here because every caller reaches the SCM through this function. Without
     // it the failure surfaces as a raw access-denied from `OpenSCManager`, which
@@ -371,11 +387,10 @@ pub(crate) async fn install_and_start_service(hostname: Option<String>) -> Resul
 
     #[cfg(target_os = "macos")]
     {
-        let path = "/Library/LaunchDaemons/com.rayfish.vpn.plist";
         // Tear down any previously loaded job (e.g. one pointing at a stale
         // binary path) before loading the freshly written plist.
-        run_cmd_quiet("launchctl", &["unload", path]);
-        run_cmd("launchctl", &["load", "-w", path]);
+        run_cmd_quiet("launchctl", &["unload", LAUNCHD_PLIST]);
+        run_cmd("launchctl", &["load", "-w", LAUNCHD_PLIST]);
     }
 
     #[cfg(windows)]
@@ -451,11 +466,9 @@ pub(crate) async fn grant_operator_to_invoking_user() {
     let Some(uid) = uid_for_user(&user) else {
         return;
     };
-    if let Ok(mut stream) = ipc::connect().await {
-        let _ = ipc::send(&mut stream, ipc::IpcMessage::SetOperator { uid }).await;
-        if let Ok(ipc::IpcMessage::Ok { .. }) = ipc::recv(&mut stream).await {
-            println!("granted operator access to '{user}' — run ray without sudo");
-        }
+    if let Ok(ipc::IpcMessage::Ok { .. }) = ipc_request(ipc::IpcMessage::SetOperator { uid }).await
+    {
+        println!("granted operator access to '{user}' — run ray without sudo");
     }
 }
 
@@ -472,7 +485,7 @@ pub(crate) fn require_root() -> Result<()> {
         return Ok(());
     }
     #[cfg(unix)]
-    if unsafe { libc::geteuid() } != 0 {
+    if !is_root() {
         let cmd = sudo_current_command();
         eprintln!(
             "this command manages the system service and needs root.\n\
@@ -528,10 +541,7 @@ impl Drop for WindowsOperatorClaim {
 /// immediately before starting the service, so it shares the service's config
 /// dir.
 pub(crate) async fn cmd_install(auto_update: bool) -> Result<()> {
-    anyhow::ensure!(
-        !rayfish::update::running_in_macos_app_bundle(),
-        "{MACOS_APP_SERVICE_HINT}"
-    );
+    ensure_service_managed()?;
     require_root()?;
     if auto_update {
         // A no-op when it is already on: the update skips the write.
@@ -552,7 +562,7 @@ pub(crate) fn service_unit_exists() -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        return Path::new("/Library/LaunchDaemons/com.rayfish.vpn.plist").exists();
+        return Path::new(LAUNCHD_PLIST).exists();
     }
     #[cfg(windows)]
     {
@@ -595,19 +605,23 @@ async fn wait_for_daemon_or_exit(failure: &str) {
     }
 }
 
+/// Check that this process may manage the service, and exit if there is none.
+/// `next` ends the message with what to do about that.
+fn require_installed_service(next: &str) -> Result<()> {
+    ensure_service_managed()?;
+    require_root()?;
+    if !service_unit_exists() {
+        eprintln!("rayfish service is not installed. {next}");
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 /// `ray restart`: restart the already-installed system service via the OS
 /// service manager (does not rewrite the unit file). Requires root. The daemon
 /// comes back up active.
 pub(crate) async fn cmd_restart() -> Result<()> {
-    anyhow::ensure!(
-        !rayfish::update::running_in_macos_app_bundle(),
-        "{MACOS_APP_SERVICE_HINT}"
-    );
-    require_root()?;
-    if !service_unit_exists() {
-        eprintln!("rayfish service is not installed. Run: {}", sudo_ray("up"));
-        std::process::exit(1);
-    }
+    require_installed_service(&format!("Run: {}", sudo_ray("up")))?;
     restart_service_and_wait().await
 }
 
@@ -619,24 +633,13 @@ pub(crate) async fn cmd_stop() -> Result<()> {
     if rayfish::instance::is_rootless() {
         return ipc_mutate(ipc::IpcMessage::Shutdown).await;
     }
-    anyhow::ensure!(
-        !rayfish::update::running_in_macos_app_bundle(),
-        "{MACOS_APP_SERVICE_HINT}"
-    );
-    require_root()?;
-    if !service_unit_exists() {
-        eprintln!("rayfish service is not installed. Nothing to stop.");
-        std::process::exit(1);
-    }
+    require_installed_service("Nothing to stop.")?;
 
     #[cfg(target_os = "linux")]
     InitSystem::require()?.stop()?;
 
     #[cfg(target_os = "macos")]
-    run_cmd(
-        "launchctl",
-        &["unload", "/Library/LaunchDaemons/com.rayfish.vpn.plist"],
-    );
+    run_cmd("launchctl", &["unload", LAUNCHD_PLIST]);
 
     #[cfg(windows)]
     rayfish::windows_service::stop()?;
@@ -653,24 +656,13 @@ pub(crate) async fn cmd_stop() -> Result<()> {
 /// the control and data planes on. Requires root.
 #[allow(unreachable_code)]
 pub(crate) async fn cmd_start() -> Result<()> {
-    anyhow::ensure!(
-        !rayfish::update::running_in_macos_app_bundle(),
-        "{MACOS_APP_SERVICE_HINT}"
-    );
-    require_root()?;
-    if !service_unit_exists() {
-        eprintln!("rayfish service is not installed. Run: {}", sudo_ray("up"));
-        std::process::exit(1);
-    }
+    require_installed_service(&format!("Run: {}", sudo_ray("up")))?;
 
     #[cfg(target_os = "linux")]
     InitSystem::require()?.start();
 
     #[cfg(target_os = "macos")]
-    run_cmd(
-        "launchctl",
-        &["load", "-w", "/Library/LaunchDaemons/com.rayfish.vpn.plist"],
-    );
+    run_cmd("launchctl", &["load", "-w", LAUNCHD_PLIST]);
 
     #[cfg(windows)]
     rayfish::windows_service::start()?;

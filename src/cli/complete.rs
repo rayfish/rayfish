@@ -864,24 +864,6 @@ fn user_path(shell: Shell) -> Option<PathBuf> {
     })
 }
 
-/// Whether this process may write the system-wide completion directories.
-///
-/// Only consulted where there are such directories, so the Windows arm is there
-/// to compile rather than to decide anything: [`HAS_SYSTEM_DIRS`] is false and
-/// short-circuits ahead of every call. It answers the same question `ray up`
-/// asks before touching the service, since an elevated Administrator is what
-/// corresponds to root on a platform with no euid.
-fn is_root() -> bool {
-    #[cfg(unix)]
-    {
-        unsafe { libc::geteuid() == 0 }
-    }
-    #[cfg(windows)]
-    {
-        rayfish::windows_identity::is_current_process_elevated_admin()
-    }
-}
-
 /// Write one stub, or leave the file alone when it already says this.
 ///
 /// Idempotent on purpose: every `sudo ray up` and every `ray update` comes
