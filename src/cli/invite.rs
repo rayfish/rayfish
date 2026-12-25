@@ -100,68 +100,55 @@ pub(crate) fn parse_duration_secs(s: &str) -> Result<u64> {
 }
 
 pub(crate) async fn ipc_invite(network: &str, action: Option<InviteAction>) -> Result<()> {
-    let show_qr = matches!(&action, Some(InviteAction::Create { qr: true, .. }));
-    let action = action.unwrap_or(InviteAction::Create {
+    let network = network.to_string();
+    match action.unwrap_or(InviteAction::Create {
         expires: None,
         hostname: None,
         reusable: false,
         qr: false,
-    });
-    let hostname_opt = match &action {
-        InviteAction::Create { hostname, .. } => hostname.clone(),
-        _ => None,
-    };
-    let reusable_requested = matches!(&action, InviteAction::Create { reusable: true, .. });
-    let req = match action {
+    }) {
         InviteAction::Create {
             expires,
             hostname,
             reusable,
-            qr: _,
+            qr,
         } => {
             // Reusable keys default to a longer 30d TTL; single-use to 7d.
-            let ttl = expires.unwrap_or_else(|| {
-                if reusable {
-                    "30d".to_string()
-                } else {
-                    "7d".to_string()
-                }
-            });
-            ipc::IpcMessage::InviteCreate {
-                network: network.to_string(),
-                expires_secs: parse_duration_secs(&ttl)?,
-                hostname,
+            let ttl = expires
+                .as_deref()
+                .unwrap_or(if reusable { "30d" } else { "7d" });
+            let request = ipc::IpcMessage::InviteCreate {
+                network,
+                expires_secs: parse_duration_secs(ttl)?,
+                hostname: hostname.clone(),
                 reusable,
+            };
+            match ipc_request(request).await? {
+                ipc::IpcMessage::InviteCreated {
+                    code,
+                    id,
+                    expires_secs,
+                } => printout(&InviteCreatedOutput {
+                    code: &code,
+                    id: &id,
+                    expires_secs,
+                    reusable,
+                    hostname: hostname.as_deref(),
+                    show_qr: qr,
+                }),
+                other => fail_reply("error", other),
             }
         }
-        InviteAction::List => ipc::IpcMessage::InviteList {
-            network: network.to_string(),
+        InviteAction::List => match ipc_request(ipc::IpcMessage::InviteList { network }).await? {
+            ipc::IpcMessage::InviteListResponse { invites } => {
+                printout(&InviteListOutput::from(invites.as_slice()))
+            }
+            other => fail_reply("error", other),
         },
-        InviteAction::Revoke { id } => ipc::IpcMessage::InviteRevoke {
-            network: network.to_string(),
-            id,
-        },
-    };
-    match ipc_request(req).await? {
-        ipc::IpcMessage::InviteCreated {
-            code,
-            id,
-            expires_secs,
-        } => printout(&InviteCreatedOutput {
-            code: &code,
-            id: &id,
-            expires_secs,
-            reusable: reusable_requested,
-            hostname: hostname_opt.as_deref(),
-            show_qr,
-        })?,
-        ipc::IpcMessage::InviteListResponse { invites } => {
-            printout(&InviteListOutput::from(invites.as_slice()))?
+        InviteAction::Revoke { id } => {
+            ipc_mutate(ipc::IpcMessage::InviteRevoke { network, id }).await
         }
-        ipc::IpcMessage::Ok { message } => print_message(&message)?,
-        other => fail_reply("error", other),
     }
-    Ok(())
 }
 
 /// A freshly minted invite, as JSON under `--json` or the styled block.
