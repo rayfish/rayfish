@@ -351,7 +351,7 @@ async fn finish_up(
 /// instead of seeing a cheerful "started" followed by a dead `ray status`.
 pub(crate) async fn install_and_start_service(hostname: Option<String>) -> Result<()> {
     ensure_service_managed()?;
-    // The Windows counterpart of the `geteuid() != 0` precheck in `cmd_up`, kept
+    // The Windows counterpart of the `is_root` precheck in `cmd_up`, kept
     // here because every caller reaches the SCM through this function. Without
     // it the failure surfaces as a raw access-denied from `OpenSCManager`, which
     // does not tell anyone what to do about it.

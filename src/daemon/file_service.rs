@@ -1147,8 +1147,9 @@ impl FileService {
 
     /// Add a file to the blob store and offer it to a peer over `FILES_ALPN`.
     /// The read happens daemon-side, so this only works for paths the daemon
-    /// itself can see; IPC clients use `send_file_fd`. Kept for in-process
-    /// callers (ray-mobile), where daemon and app share one privilege domain.
+    /// itself can see; other IPC sends use `send_file_fd`. It serves in-process
+    /// callers (ray-mobile), where daemon and app share one privilege domain, and
+    /// staged IPC sends. `requested_filename` overrides the name from the path.
     pub(crate) async fn send_file_named(
         self: &Arc<Self>,
         path: &str,
