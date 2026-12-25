@@ -51,18 +51,14 @@ pub fn peer_list_edit(peer: &str, remove: bool) -> Result<String> {
 
 pub fn apply_global(cfg: &mut AppConfig, key: GlobalKey, value: &str, replace: bool) -> Result<()> {
     let entries = super::parse_entries(value);
-    let reset = entries.is_empty() || entries == ["n0"];
+    let clear = replace || value.trim().is_empty();
+    let blank = entries.is_empty();
+    let reset = blank || entries == ["n0"];
     match key {
-        GlobalKey::FileAutoAcceptPeers => apply_peer_list(
-            &mut cfg.file_auto_accept_peers,
-            &entries,
-            replace || value.trim().is_empty(),
-        )?,
-        GlobalKey::Blocked => apply_peer_list(
-            &mut cfg.blocked,
-            &entries,
-            replace || value.trim().is_empty(),
-        )?,
+        GlobalKey::FileAutoAcceptPeers => {
+            apply_peer_list(&mut cfg.file_auto_accept_peers, &entries, clear)?
+        }
+        GlobalKey::Blocked => apply_peer_list(&mut cfg.blocked, &entries, clear)?,
         GlobalKey::Inbound => {
             cfg.inbound = parse_or_default(value, "inbound must be anyone, known, or none")?
         }
@@ -75,11 +71,7 @@ pub fn apply_global(cfg: &mut AppConfig, key: GlobalKey, value: &str, replace: b
         }
         GlobalKey::MeshOffload => cfg.mesh_offload = parse_bool(value, true)?,
         GlobalKey::QuicWindowMib => {
-            cfg.quic_window_mib = if value.trim().is_empty() {
-                Default::default()
-            } else {
-                value.trim().parse()?
-            };
+            cfg.quic_window_mib = optional(value, |v| Ok(v.parse()?))?.unwrap_or_default()
         }
         GlobalKey::TcpCongestion => {
             cfg.tcp_congestion =
@@ -92,14 +84,11 @@ pub fn apply_global(cfg: &mut AppConfig, key: GlobalKey, value: &str, replace: b
         // start/stop the live listener (see `Daemon::ssh_config_set`).
         GlobalKey::Ssh => cfg.ssh_enabled = parse_bool(value, false)?,
         GlobalKey::SshPort => {
-            let port = if value.trim().is_empty() {
-                super::default_ssh_port()
-            } else {
-                value
-                    .trim()
-                    .parse::<u16>()
-                    .map_err(|_| anyhow::anyhow!("ssh-port must be a TCP port from 1 to 65535"))?
-            };
+            let port = optional(value, |v| {
+                v.parse::<u16>()
+                    .map_err(|_| anyhow::anyhow!("ssh-port must be a TCP port from 1 to 65535"))
+            })?
+            .unwrap_or_else(super::default_ssh_port);
             anyhow::ensure!(port != 0, "ssh-port must be a TCP port from 1 to 65535");
             anyhow::ensure!(
                 port != crate::forward::SSH_LISTEN_PORT,
@@ -117,70 +106,58 @@ pub fn apply_global(cfg: &mut AppConfig, key: GlobalKey, value: &str, replace: b
         // relative download dir would resolve against the daemon's cwd, not the
         // user's.
         GlobalKey::DownloadDir => {
-            let v = value.trim();
-            cfg.download_dir = if v.is_empty() {
-                None
-            } else {
-                if !Path::new(v).is_absolute() {
-                    bail!("download-dir must be an absolute path: {v}");
-                }
-                Some(v.to_string())
-            };
+            cfg.download_dir = optional(value, |v| {
+                anyhow::ensure!(
+                    Path::new(v).is_absolute(),
+                    "download-dir must be an absolute path: {v}"
+                );
+                Ok(v.to_string())
+            })?
         }
         // A numeric uid only: the CLI resolves a username before sending, so the
         // daemon never has to consult the local passwd database.
         GlobalKey::DownloadUser => {
-            let v = value.trim();
-            cfg.download_user = if v.is_empty() {
-                None
-            } else {
-                Some(
-                    v.parse::<u32>()
-                        .with_context(|| format!("invalid uid: {v} (expected a numeric uid)"))?,
-                )
-            };
+            cfg.download_user = optional(value, |v| {
+                v.parse::<u32>()
+                    .with_context(|| format!("invalid uid: {v} (expected a numeric uid)"))
+            })?
         }
 
         GlobalKey::Relay => {
-            cfg.relay = server_override(entries, reset, replace, super::RELAY_PRESET_RAYFISH)?
+            cfg.relay = server_override(entries, reset, replace, |e| {
+                super::resolve_url_entry(e, super::RELAY_PRESET_RAYFISH)
+            })?
         }
         GlobalKey::DiscoveryDns => {
-            cfg.discovery_dns =
-                server_override(entries, reset, replace, super::DISCOVERY_PRESET_RAYFISH)?
+            cfg.discovery_dns = server_override(entries, reset, replace, |e| {
+                super::resolve_url_entry(e, super::DISCOVERY_PRESET_RAYFISH)
+            })?
         }
         GlobalKey::DnsUpstreams => {
-            if entries.is_empty() {
-                cfg.dns_upstreams = ServerOverride::default();
-            } else {
-                // Either family. IPv4 entries are merged with the system-captured
-                // upstreams; an IPv6 mesh address sends ordinary DNS to a resolver
-                // running on that peer.
-                for e in &entries {
-                    e.parse::<IpAddr>()
-                        .with_context(|| format!("invalid IP address: {e}"))?;
-                }
-                cfg.dns_upstreams = ServerOverride {
-                    servers: entries,
-                    replace,
-                };
-            }
+            // Either family. IPv4 entries are merged with the system-captured
+            // upstreams; an IPv6 mesh address sends ordinary DNS to a resolver
+            // running on that peer.
+            cfg.dns_upstreams = server_override(entries, blank, replace, |e| {
+                e.parse::<IpAddr>()
+                    .with_context(|| format!("invalid IP address: {e}"))
+            })?
         }
     }
     Ok(())
 }
 
-/// Build a `ServerOverride`, validating each entry against `preset`.
-fn server_override(
+/// Build a `ServerOverride`, checking each entry with `validate`.
+fn server_override<T>(
     entries: Vec<String>,
     reset: bool,
     replace: bool,
-    preset: &str,
+    validate: impl Fn(&str) -> Result<T>,
 ) -> Result<ServerOverride> {
     if reset {
         return Ok(ServerOverride::default());
     }
     for e in &entries {
-        super::resolve_url_entry(e, preset)?;
+        validate(e)?;
     }
     Ok(ServerOverride {
         servers: entries,
@@ -248,12 +225,19 @@ fn on_off(v: bool) -> String {
     (if v { "on" } else { "off" }).to_string()
 }
 
+/// Parse a trimmed value; blank means unset.
+fn optional<T>(value: &str, parse: impl FnOnce(&str) -> Result<T>) -> Result<Option<T>> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    parse(value).map(Some)
+}
+
 /// Parse a trimmed enum value; blank resets to the default.
 fn parse_or_default<T: std::str::FromStr + Default>(value: &str, msg: &'static str) -> Result<T> {
-    if value.trim().is_empty() {
-        return Ok(T::default());
-    }
-    value.trim().parse().map_err(|_| anyhow::anyhow!(msg))
+    let parsed = optional(value, |v| v.parse().map_err(|_| anyhow::anyhow!(msg)))?;
+    Ok(parsed.unwrap_or_default())
 }
 
 /// `firewall.toml` (`FirewallConfig`) is a separate store from `settings.toml`,
@@ -297,27 +281,18 @@ pub fn apply_network(cfg: &mut NetworkConfig, key: NetworkKey, value: &str) -> R
         NetworkKey::AutoAcceptFirewall => cfg.auto_accept_firewall = parse_bool(value, false)?,
         NetworkKey::AutoAcceptFiles => cfg.auto_accept_files = parse_bool(value, true)?,
         NetworkKey::EphemeralTtl => {
-            let v = value.trim();
-            cfg.ephemeral_ttl_secs = if v.is_empty() {
-                None
-            } else {
+            cfg.ephemeral_ttl_secs = optional(value, |v| {
                 let secs: u64 = v
                     .parse()
                     .with_context(|| format!("invalid ttl: {v} (expected seconds)"))?;
-                if secs < EPHEMERAL_TTL_FLOOR_SECS {
-                    bail!("ttl must be at least {EPHEMERAL_TTL_FLOOR_SECS} seconds (1 hour)");
-                }
-                Some(secs)
-            };
+                anyhow::ensure!(
+                    secs >= EPHEMERAL_TTL_FLOOR_SECS,
+                    "ttl must be at least {EPHEMERAL_TTL_FLOOR_SECS} seconds (1 hour)"
+                );
+                Ok(secs)
+            })?
         }
-        NetworkKey::Group => {
-            let v = value.trim();
-            cfg.group = if v.is_empty() {
-                None
-            } else {
-                Some(super::validate_group_name(v)?)
-            };
-        }
+        NetworkKey::Group => cfg.group = optional(value, super::validate_group_name)?,
     }
     Ok(())
 }
