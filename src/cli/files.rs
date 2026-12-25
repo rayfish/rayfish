@@ -213,17 +213,7 @@ async fn ipc_send_file(file: &str, peer: &str) -> Result<()> {
             .await?
         }
     };
-    match resp {
-        ipc::IpcMessage::Ok { message } => println!("{}", style::printable_lines(&message)),
-        // Returned, not exited: [`ipc_send_files`] calls this once per file and
-        // is written to keep going, so ending the process here would drop every
-        // file after the first rejected one. The caller prints this with the
-        // file's name and still exits non-zero at the end.
-        ipc::IpcMessage::Error { message } => anyhow::bail!(message),
-        // Returned, not exited, for the same reason as the arm above.
-        other => anyhow::bail!(unexpected_detail(&other)),
-    }
-    Ok(())
+    print_send_reply(resp)
 }
 
 #[cfg(windows)]
@@ -278,10 +268,18 @@ async fn ipc_send_file(file: &str, peer: &str) -> Result<()> {
         },
     )
     .await?;
-    match ipc::recv(&mut stream).await? {
+    print_send_reply(ipc::recv(&mut stream).await?)
+}
+
+/// Print the reply to one file's send. A refusal is returned, not exited:
+/// [`ipc_send_files`] sends one file at a time and is written to keep going, so
+/// ending the process here would drop every file after the first rejected one.
+/// The caller prints this with the file's name and still exits non-zero at the
+/// end.
+fn print_send_reply(reply: ipc::IpcMessage) -> Result<()> {
+    match reply {
         ipc::IpcMessage::Ok { message } => println!("{}", style::printable_lines(&message)),
-        // Returned, not exited, for the same reason as the Unix path.
-        ipc::IpcMessage::Error { message } => anyhow::bail!("{message}"),
+        ipc::IpcMessage::Error { message } => anyhow::bail!(message),
         other => anyhow::bail!(unexpected_detail(&other)),
     }
     Ok(())
@@ -384,101 +382,26 @@ impl DisplayOut for DownloadUserOutput {
     }
 }
 
-/// Send `msg` on `stream` and print the checked `Ok` reply.
-async fn ipc_checked(stream: &mut ipc::IpcFramed, msg: ipc::IpcMessage) -> Result<()> {
-    ipc::send(stream, msg).await?;
-    match ipc::recv(stream).await? {
+/// Print a daemon `Ok` reply as a checked line; anything else ends the command.
+fn print_checked_reply(reply: ipc::IpcMessage) -> Result<()> {
+    match reply {
         ipc::IpcMessage::Ok { message } => print_checked_message(&message),
         other => fail_reply("error", other),
     }
 }
 
 pub(crate) async fn ipc_files(action: Option<FilesAction>) -> Result<()> {
-    // These subcommands change (or read) global settings the daemon owns. They
-    // route through the daemon so the write lands in the config dir the daemon
-    // reads (see the config-writing commands note in main.rs / rayfish#94).
-    if let Some(FilesAction::AutoAccept {
-        action: Some(action),
-        ..
-    }) = &action
-    {
-        let key = GlobalKey::FileAutoAcceptPeers;
-        return match action {
-            crate::FilesAutoAcceptAction::Add { peer } => edit_peer_list(key, peer, false).await,
-            crate::FilesAutoAcceptAction::Remove { peer } => edit_peer_list(key, peer, true).await,
-            crate::FilesAutoAcceptAction::List => printout(&PeerListOutput {
-                peers: peer_list(key).await?,
-                empty: None,
-            }),
-        };
-    }
-    match &action {
-        Some(FilesAction::DownloadDir { path, clear }) => {
-            if *clear {
-                return crate::ipc_mutate(ipc::IpcMessage::ConfigUnset {
-                    key: NodeKey::Global(GlobalKey::DownloadDir),
-                })
-                .await;
-            } else if let Some(p) = path {
-                // The registry enforces this too, so it binds every writer and
-                // not just this arm. Kept here as well because the daemon's
-                // error surfaces through `print_error`, which prints a different
-                // prefix than the bail this command has always produced.
-                if !std::path::Path::new(p).is_absolute() {
-                    anyhow::bail!("download-dir must be an absolute path: {p}");
-                }
-                return crate::ipc_mutate(crate::config_set(
-                    NodeKey::Global(GlobalKey::DownloadDir),
-                    p.clone(),
-                ))
-                .await;
-            }
-            let dir = config_row(NodeKey::Global(GlobalKey::DownloadDir)).await?;
-            return printout(&DownloadDirOutput {
-                download_dir: (!dir.is_empty()).then_some(dir.as_str()),
-            });
-        }
-        Some(FilesAction::DownloadUser { user, clear }) => {
-            if *clear {
-                return crate::ipc_mutate(ipc::IpcMessage::ConfigUnset {
-                    key: NodeKey::Global(GlobalKey::DownloadUser),
-                })
-                .await;
-            } else if let Some(u) = user {
-                // Resolve the username here: the daemon's key takes a numeric uid
-                // only, so it never has to read the local passwd database.
-                let uid = crate::uid_for_user(u).ok_or_else(|| {
-                    anyhow::anyhow!("unknown user '{u}' (pass a valid username or uid)")
-                })?;
-                return crate::ipc_mutate(crate::config_set(
-                    NodeKey::Global(GlobalKey::DownloadUser),
-                    uid.to_string(),
-                ))
-                .await;
-            }
-            let uid = config_row(NodeKey::Global(GlobalKey::DownloadUser)).await?;
-            return printout(&DownloadUserOutput::parse(&uid)?);
-        }
-        _ => {}
-    }
-
-    let mut stream = connect_daemon().await?;
     match action {
-        None => {
-            ipc::send(&mut stream, ipc::IpcMessage::ListFiles).await?;
-            let resp = ipc::recv(&mut stream).await?;
-            match resp {
-                ipc::IpcMessage::FileList {
-                    files,
-                    outbox,
-                    transfers,
-                } => {
-                    printout(&FilesOutput::new(&files, &outbox, &transfers))?;
-                }
-                other => fail_reply("error", other),
-            }
-        }
+        None => match ipc_request(ipc::IpcMessage::ListFiles).await? {
+            ipc::IpcMessage::FileList {
+                files,
+                outbox,
+                transfers,
+            } => printout(&FilesOutput::new(&files, &outbox, &transfers)),
+            other => fail_reply("error", other),
+        },
         Some(FilesAction::Accept { id, output }) => {
+            let mut stream = connect_daemon().await?;
             // The daemon resolves a relative path against its own working
             // directory, not the caller's, so send it absolute.
             let output = output
@@ -496,42 +419,91 @@ pub(crate) async fn ipc_files(action: Option<FilesAction>) -> Result<()> {
             let spinner = progress::spinner("downloading…");
             let resp = ipc::recv(&mut stream).await?;
             spinner.finish_and_clear();
-            match resp {
-                ipc::IpcMessage::Ok { message } => print_checked_message(&message)?,
-                other => fail_reply("error", other),
-            }
+            print_checked_reply(resp)
         }
+        // No spinner, unlike `Accept`: nothing is fetched, the daemon just
+        // drops the entry and answers.
         Some(FilesAction::Reject { id }) => {
-            // No spinner, unlike `Accept`: nothing is fetched, the daemon just
-            // drops the entry and answers.
-            ipc_checked(&mut stream, ipc::IpcMessage::RejectFile { id }).await?
+            print_checked_reply(ipc_request(ipc::IpcMessage::RejectFile { id }).await?)
         }
         Some(FilesAction::Cancel { id }) => {
-            ipc_checked(&mut stream, ipc::IpcMessage::CancelSend { id }).await?
+            print_checked_reply(ipc_request(ipc::IpcMessage::CancelSend { id }).await?)
         }
         Some(FilesAction::CancelTransfer { id }) => {
-            ipc_checked(&mut stream, ipc::IpcMessage::CancelTransfer { id }).await?
+            print_checked_reply(ipc_request(ipc::IpcMessage::CancelTransfer { id }).await?)
+        }
+        // The settings below belong to the daemon. They route through it so the
+        // write lands in the config dir the daemon reads (see the
+        // config-writing commands note in main.rs / rayfish#94).
+        Some(FilesAction::AutoAccept {
+            action: Some(action),
+            ..
+        }) => {
+            let key = GlobalKey::FileAutoAcceptPeers;
+            match action {
+                crate::FilesAutoAcceptAction::Add { peer } => {
+                    edit_peer_list(key, &peer, false).await
+                }
+                crate::FilesAutoAcceptAction::Remove { peer } => {
+                    edit_peer_list(key, &peer, true).await
+                }
+                crate::FilesAutoAcceptAction::List => printout(&PeerListOutput {
+                    peers: peer_list(key).await?,
+                    empty: None,
+                }),
+            }
         }
         Some(FilesAction::AutoAccept { network, state, .. }) => {
+            // Before the arguments are checked, so that a stopped daemon is what
+            // gets reported.
+            let mut stream = connect_daemon().await?;
             let network = network.context("network is required")?;
             let state = state.context("state is required")?;
             parse_on_off(&state)?;
-            ipc_checked(
-                &mut stream,
-                ipc::IpcMessage::NetConfigSet {
-                    network,
-                    key: NetworkKey::AutoAcceptFiles,
-                    value: state,
-                },
-            )
-            .await?
+            let request = ipc::IpcMessage::NetConfigSet {
+                network,
+                key: NetworkKey::AutoAcceptFiles,
+                value: state,
+            };
+            ipc::send(&mut stream, request).await?;
+            print_checked_reply(ipc::recv(&mut stream).await?)
         }
-        // Config-only subcommands are handled above and return early.
-        Some(FilesAction::DownloadDir { .. }) | Some(FilesAction::DownloadUser { .. }) => {
-            unreachable!("download-dir/download-user handled before daemon connect")
+        Some(FilesAction::DownloadDir { path, clear }) => {
+            let key = NodeKey::Global(GlobalKey::DownloadDir);
+            if clear {
+                return crate::ipc_mutate(ipc::IpcMessage::ConfigUnset { key }).await;
+            }
+            if let Some(p) = path {
+                // The registry enforces this too, so it binds every writer and
+                // not just this arm. Kept here as well because the daemon's
+                // error surfaces through `print_error`, which prints a different
+                // prefix than the bail this command has always produced.
+                if !std::path::Path::new(&p).is_absolute() {
+                    anyhow::bail!("download-dir must be an absolute path: {p}");
+                }
+                return crate::ipc_mutate(crate::config_set(key, p)).await;
+            }
+            let dir = config_row(key).await?;
+            printout(&DownloadDirOutput {
+                download_dir: (!dir.is_empty()).then_some(dir.as_str()),
+            })
+        }
+        Some(FilesAction::DownloadUser { user, clear }) => {
+            let key = NodeKey::Global(GlobalKey::DownloadUser);
+            if clear {
+                return crate::ipc_mutate(ipc::IpcMessage::ConfigUnset { key }).await;
+            }
+            if let Some(u) = user {
+                // Resolve the username here: the daemon's key takes a numeric uid
+                // only, so it never has to read the local passwd database.
+                let uid = crate::uid_for_user(&u).ok_or_else(|| {
+                    anyhow::anyhow!("unknown user '{u}' (pass a valid username or uid)")
+                })?;
+                return crate::ipc_mutate(crate::config_set(key, uid.to_string())).await;
+            }
+            printout(&DownloadUserOutput::parse(&config_row(key).await?)?)
         }
     }
-    Ok(())
 }
 
 pub(crate) fn format_size(bytes: u64) -> String {
