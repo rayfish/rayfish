@@ -185,16 +185,11 @@ impl WindowsApp {
     }
 
     fn toggle(&mut self) -> Result<()> {
-        if let Some(snapshot) = &self.dashboard.snapshot {
-            if snapshot.status.active {
-                self.interrupt(Work::Disconnect)?;
-            } else {
-                self.submit(Work::Request(Box::new(IpcMessage::Up { hostname: None })))?;
-            }
+        if self.dashboard.active() {
+            self.interrupt(Work::Disconnect)
         } else {
-            self.submit(Work::Request(Box::new(IpcMessage::Up { hostname: None })))?;
+            self.submit(Work::Request(Box::new(IpcMessage::Up { hostname: None })))
         }
-        Ok(())
     }
 
     fn interrupt(&mut self, work: Work) -> Result<()> {
@@ -301,11 +296,7 @@ impl eframe::App for WindowsApp {
                 self.dashboard.error = Some(format!("{error:#}"));
             }
         }
-        let active = self
-            .dashboard
-            .snapshot
-            .as_ref()
-            .is_some_and(|snapshot| snapshot.status.active);
+        let active = self.dashboard.active();
         let state = if self.dashboard.status_error.is_some() {
             "Service unavailable"
         } else if self.dashboard.snapshot.is_none() {

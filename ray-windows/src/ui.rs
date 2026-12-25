@@ -304,6 +304,13 @@ impl Dashboard {
         self.dialog = Some(Dialog::Output);
     }
 
+    /// Whether the last received status has the VPN up.
+    pub fn active(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.status.active)
+    }
+
     fn awaiting_approval(&self) -> bool {
         self.snapshot.as_ref().is_some_and(|snapshot| {
             snapshot.status.active
@@ -456,10 +463,7 @@ impl Dashboard {
     }
 
     fn header(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        let active = self
-            .snapshot
-            .as_ref()
-            .is_some_and(|snapshot| snapshot.status.active);
+        let active = self.active();
         ui.horizontal(|ui| {
             ui.add(egui::Image::new(&self.logo).fit_to_exact_size(Vec2::splat(34.0)));
             let mut wordmark = egui::text::LayoutJob::default();
@@ -2110,7 +2114,14 @@ impl Dashboard {
                                     .size(13.0)
                                     .color(MUTED),
                             );
-                            network_checkboxes(ui, "group-create-nets", 180.0, &snap.status, None, selected_networks);
+                            network_checkboxes(
+                                ui,
+                                "group-create-nets",
+                                180.0,
+                                &snap.status,
+                                None,
+                                selected_networks,
+                            );
                         }
                         ui.add_space(10.0);
                         action_row(ui, |ui| {
@@ -2156,7 +2167,14 @@ impl Dashboard {
                         );
                         ui.add_space(6.0);
                         if let Some(snap) = snapshot {
-                            network_checkboxes(ui, "group-assign-nets", 240.0, &snap.status, Some(group), selected_networks);
+                            network_checkboxes(
+                                ui,
+                                "group-assign-nets",
+                                240.0,
+                                &snap.status,
+                                Some(group),
+                                selected_networks,
+                            );
                         }
                         ui.add_space(10.0);
                         action_row(ui, |ui| {
@@ -2293,7 +2311,10 @@ impl Dashboard {
             if setting(ui, "Mesh SSH", "Allow trusted Rayfish peers to sign in to this PC. Access is limited to the networks, peers, and local accounts below.", &mut enabled, ready) {
                 actions.push(Action::ShowResult {
                     kind: OutputKind::SshAccess,
-                    request: set_config(NodeKey::Global(GlobalKey::Ssh), if enabled { "on" } else { "off" }),
+                    request: set_config(
+                        NodeKey::Global(GlobalKey::Ssh),
+                        if enabled { "on" } else { "off" },
+                    ),
                 });
             }
             if self.notice_in_ssh {
