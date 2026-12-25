@@ -349,73 +349,31 @@ fun FirewallScreen(
     }
 
     if (confirmAllowInbound) {
-        AlertDialog(
-            onDismissRequest = { confirmAllowInbound = false },
-            containerColor = Rf.Sheet,
-            title = {
-                Text(
-                    stringResource(R.string.fw_confirm_inbound_allow_title),
-                    fontFamily = Chakra, fontWeight = FontWeight.Bold, color = Rf.Heading,
-                )
+        RayfishDialog(
+            title = stringResource(R.string.fw_confirm_inbound_allow_title),
+            confirmLabel = stringResource(R.string.action_continue),
+            onConfirm = {
+                confirmAllowInbound = false
+                setInboundDefault("allow")
             },
-            text = {
-                Text(
-                    stringResource(R.string.fw_confirm_inbound_allow_body),
-                    fontFamily = Chakra, fontSize = 14.sp, color = Rf.Body,
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmAllowInbound = false
-                    setInboundDefault("allow")
-                }) {
-                    Text(
-                        stringResource(R.string.action_continue),
-                        color = Rf.Rose400, fontFamily = Chakra, fontWeight = FontWeight.SemiBold,
-                    )
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmAllowInbound = false }) {
-                    Text(stringResource(R.string.action_cancel), color = Rf.Body, fontFamily = Chakra)
-                }
-            },
-        )
+            onDismiss = { confirmAllowInbound = false },
+        ) {
+            Text(stringResource(R.string.fw_confirm_inbound_allow_body), fontFamily = Chakra, fontSize = 14.sp, color = Rf.Body)
+        }
     }
 
     if (confirmDenyOutbound) {
-        AlertDialog(
-            onDismissRequest = { confirmDenyOutbound = false },
-            containerColor = Rf.Sheet,
-            title = {
-                Text(
-                    stringResource(R.string.fw_confirm_outbound_deny_title),
-                    fontFamily = Chakra, fontWeight = FontWeight.Bold, color = Rf.Heading,
-                )
+        RayfishDialog(
+            title = stringResource(R.string.fw_confirm_outbound_deny_title),
+            confirmLabel = stringResource(R.string.action_continue),
+            onConfirm = {
+                confirmDenyOutbound = false
+                setOutboundDefault("deny")
             },
-            text = {
-                Text(
-                    stringResource(R.string.fw_confirm_outbound_deny_body),
-                    fontFamily = Chakra, fontSize = 14.sp, color = Rf.Body,
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmDenyOutbound = false
-                    setOutboundDefault("deny")
-                }) {
-                    Text(
-                        stringResource(R.string.action_continue),
-                        color = Rf.Rose400, fontFamily = Chakra, fontWeight = FontWeight.SemiBold,
-                    )
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmDenyOutbound = false }) {
-                    Text(stringResource(R.string.action_cancel), color = Rf.Body, fontFamily = Chakra)
-                }
-            },
-        )
+            onDismiss = { confirmDenyOutbound = false },
+        ) {
+            Text(stringResource(R.string.fw_confirm_outbound_deny_body), fontFamily = Chakra, fontSize = 14.sp, color = Rf.Body)
+        }
     }
 
     if (showAddRule) {
@@ -591,115 +549,98 @@ fun AddFirewallRuleDialog(
     val peerLabel = peerChoices.firstOrNull { it.second == peerId }?.first ?: peerId ?: anyPeer
     val showPort = proto != "icmp" && proto != "any"
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = Rf.Sheet,
-        title = {
-            val titleRes = if (direction == "in" && action == "allow" && lockedNetwork != null) {
+    RayfishDialog(
+        title = stringResource(
+            if (direction == "in" && action == "allow" && lockedNetwork != null) {
                 R.string.allow_inbound
             } else {
                 R.string.fw_add_rule_title
+            },
+        ),
+        confirmLabel = stringResource(R.string.action_add_rule),
+        onConfirm = {
+            val peer = peerId
+            val netArg = (lockedNetwork ?: networkScope).ifBlank { null }
+            val portArg = if (showPort) port.ifBlank { null } else null
+            scope.launch {
+                try {
+                    withContext(Dispatchers.IO) {
+                        NodeHolder.get(context).firewallAdd(
+                            direction, action, proto, portArg, peer, netArg,
+                        )
+                    }
+                    onToast(context.getString(R.string.toast_rule_added))
+                    onAdded()
+                } catch (t: Throwable) {
+                    onToast(context.getString(R.string.error_add_failed, t.userMessage))
+                }
             }
-            Text(
-                stringResource(titleRes),
-                fontFamily = Chakra, fontWeight = FontWeight.Bold, color = Rf.Heading,
-            )
         },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(
-                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    PresetChip(stringResource(R.string.fw_preset_web)) {
-                        action = "allow"; proto = "tcp"; port = "80,443"
-                    }
-                    PresetChip(stringResource(R.string.fw_preset_ssh)) {
-                        direction = "in"; action = "allow"; proto = "tcp"; port = "22"
-                    }
-                    PresetChip(stringResource(R.string.fw_preset_all_tcp)) {
-                        action = "allow"; proto = "tcp"; port = ""
-                    }
-                    PresetChip(stringResource(R.string.fw_preset_block_peer)) {
-                        action = "deny"; proto = "any"; port = ""
-                    }
+        onDismiss = onDismiss,
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                PresetChip(stringResource(R.string.fw_preset_web)) {
+                    action = "allow"; proto = "tcp"; port = "80,443"
                 }
-                if (lockedNetwork == null && networks.isNotEmpty()) {
-                    RayfishDropdown(
-                        value = scopeLabel,
-                        options = scopeChoices.map { it.first },
-                        onValueChange = { label ->
-                            networkScope = scopeChoices.firstOrNull { it.first == label }?.second ?: ""
-                        },
-                        label = stringResource(R.string.fw_scope),
-                    )
+                PresetChip(stringResource(R.string.fw_preset_ssh)) {
+                    direction = "in"; action = "allow"; proto = "tcp"; port = "22"
                 }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    RayfishDropdown(
-                        value = direction,
-                        options = listOf("in", "out"),
-                        onValueChange = { direction = it },
-                        label = stringResource(R.string.fw_direction),
-                        modifier = Modifier.weight(1f),
-                    )
-                    RayfishDropdown(
-                        value = action,
-                        options = listOf("allow", "deny"),
-                        onValueChange = { action = it },
-                        label = stringResource(R.string.fw_action),
-                        modifier = Modifier.weight(1f),
-                    )
+                PresetChip(stringResource(R.string.fw_preset_all_tcp)) {
+                    action = "allow"; proto = "tcp"; port = ""
                 }
+                PresetChip(stringResource(R.string.fw_preset_block_peer)) {
+                    action = "deny"; proto = "any"; port = ""
+                }
+            }
+            if (lockedNetwork == null && networks.isNotEmpty()) {
                 RayfishDropdown(
-                    value = peerLabel,
-                    options = peerChoices.map { it.first },
+                    value = scopeLabel,
+                    options = scopeChoices.map { it.first },
                     onValueChange = { label ->
-                        peerId = peerChoices.firstOrNull { it.first == label }?.second
+                        networkScope = scopeChoices.firstOrNull { it.first == label }?.second ?: ""
                     },
-                    label = stringResource(R.string.fw_peer),
+                    label = stringResource(R.string.fw_scope),
+                )
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                RayfishDropdown(
+                    value = direction,
+                    options = listOf("in", "out"),
+                    onValueChange = { direction = it },
+                    label = stringResource(R.string.fw_direction),
+                    modifier = Modifier.weight(1f),
                 )
                 RayfishDropdown(
-                    value = proto,
-                    options = listOf("tcp", "udp", "icmp", "any"),
-                    onValueChange = { proto = it },
-                    label = stringResource(R.string.fw_protocol),
-                )
-                if (showPort) {
-                    RayfishTextField(port, { port = it.trim() }, stringResource(R.string.hint_port))
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = {
-                val peer = peerId
-                val netArg = (lockedNetwork ?: networkScope).ifBlank { null }
-                val portArg = if (showPort) port.ifBlank { null } else null
-                scope.launch {
-                    try {
-                        withContext(Dispatchers.IO) {
-                            NodeHolder.get(context).firewallAdd(
-                                direction, action, proto, portArg, peer, netArg,
-                            )
-                        }
-                        onToast(context.getString(R.string.toast_rule_added))
-                        onAdded()
-                    } catch (t: Throwable) {
-                        onToast(context.getString(R.string.error_add_failed, t.userMessage))
-                    }
-                }
-            }) {
-                Text(
-                    stringResource(R.string.action_add_rule),
-                    color = Rf.Rose400, fontFamily = Chakra, fontWeight = FontWeight.SemiBold,
+                    value = action,
+                    options = listOf("allow", "deny"),
+                    onValueChange = { action = it },
+                    label = stringResource(R.string.fw_action),
+                    modifier = Modifier.weight(1f),
                 )
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(stringResource(R.string.action_cancel), color = Rf.Body, fontFamily = Chakra)
+            RayfishDropdown(
+                value = peerLabel,
+                options = peerChoices.map { it.first },
+                onValueChange = { label ->
+                    peerId = peerChoices.firstOrNull { it.first == label }?.second
+                },
+                label = stringResource(R.string.fw_peer),
+            )
+            RayfishDropdown(
+                value = proto,
+                options = listOf("tcp", "udp", "icmp", "any"),
+                onValueChange = { proto = it },
+                label = stringResource(R.string.fw_protocol),
+            )
+            if (showPort) {
+                RayfishTextField(port, { port = it.trim() }, stringResource(R.string.hint_port))
             }
-        },
-    )
+        }
+    }
 }
 
 @Composable

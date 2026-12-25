@@ -10,7 +10,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
@@ -128,50 +127,40 @@ fun IdentityBackupCard(status: Status?, onToast: (String) -> Unit, onChanged: ()
     )
 
     if (askBackupPassword) {
-        AlertDialog(
-            onDismissRequest = { askBackupPassword = false },
-            containerColor = Rf.Sheet,
-            title = { Text(stringResource(R.string.backup_title), fontFamily = Chakra, fontWeight = FontWeight.Bold, color = Rf.Heading) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    RayfishTextField(backupPassword, { backupPassword = it }, stringResource(R.string.hint_password), password = true)
-                    RayfishTextField(backupConfirm, { backupConfirm = it }, stringResource(R.string.hint_confirm_password), password = true)
-                    Text(
-                        stringResource(R.string.backup_password_warning),
-                        fontFamily = PlexMono, fontSize = 12.sp, color = Rf.Faint,
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    enabled = backupPassword.isNotEmpty() && backupPassword == backupConfirm,
-                    onClick = {
-                        val password = backupPassword
-                        askBackupPassword = false
-                        backupPassword = ""
-                        backupConfirm = ""
-                        scope.launch {
-                            busy = true
-                            try {
-                                val backup = withContext(Dispatchers.IO) {
-                                    NodeHolder.get(context).backupIdentity(password)
-                                }
-                                pendingCode = backup.code
-                                saveBackup.launch("rayfish-identity-${shortId(backup.publicKey)}.txt")
-                            } catch (t: Throwable) {
-                                onToast(context.getString(R.string.error_backup_failed, t.userMessage))
-                            } finally {
-                                busy = false
-                            }
+        RayfishDialog(
+            title = stringResource(R.string.backup_title),
+            confirmLabel = stringResource(R.string.action_continue),
+            confirmEnabled = backupPassword.isNotEmpty() && backupPassword == backupConfirm,
+            onConfirm = {
+                val password = backupPassword
+                askBackupPassword = false
+                backupPassword = ""
+                backupConfirm = ""
+                scope.launch {
+                    busy = true
+                    try {
+                        val backup = withContext(Dispatchers.IO) {
+                            NodeHolder.get(context).backupIdentity(password)
                         }
-                    },
-                ) { Text(stringResource(R.string.action_continue), color = Rf.Rose400, fontFamily = Chakra, fontWeight = FontWeight.SemiBold) }
-            },
-            dismissButton = {
-                TextButton(onClick = { askBackupPassword = false }) {
-                    Text(stringResource(R.string.action_cancel), color = Rf.Body, fontFamily = Chakra)
+                        pendingCode = backup.code
+                        saveBackup.launch("rayfish-identity-${shortId(backup.publicKey)}.txt")
+                    } catch (t: Throwable) {
+                        onToast(context.getString(R.string.error_backup_failed, t.userMessage))
+                    } finally {
+                        busy = false
+                    }
                 }
             },
-        )
+            onDismiss = { askBackupPassword = false },
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                RayfishTextField(backupPassword, { backupPassword = it }, stringResource(R.string.hint_password), password = true)
+                RayfishTextField(backupConfirm, { backupConfirm = it }, stringResource(R.string.hint_confirm_password), password = true)
+                Text(
+                    stringResource(R.string.backup_password_warning),
+                    fontFamily = PlexMono, fontSize = 12.sp, color = Rf.Faint,
+                )
+            }
+        }
     }
 }

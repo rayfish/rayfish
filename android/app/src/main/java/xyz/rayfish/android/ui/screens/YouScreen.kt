@@ -232,56 +232,47 @@ fun YouScreen(
     }
 
     if (editing) {
-        AlertDialog(
-            onDismissRequest = { editing = false },
-            containerColor = Rf.Sheet,
-            title = { Text(stringResource(R.string.device_name), fontFamily = Chakra, fontWeight = FontWeight.Bold, color = Rf.Heading) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    RayfishTextField(hostnameInput, { hostnameInput = it }, stringResource(R.string.hint_hostname))
-                    Text(stringResource(R.string.device_name_applies), fontFamily = PlexMono, fontSize = 12.sp, color = Rf.Faint)
+        RayfishDialog(
+            title = stringResource(R.string.device_name),
+            confirmLabel = stringResource(R.string.action_save),
+            onConfirm = {
+                val h = hostnameInput.trim()
+                val nets = status?.networks.orEmpty()
+                scope.launch {
+                    try {
+                        withContext(Dispatchers.IO) {
+                            val node = NodeHolder.get(context)
+                            node.setDefaultHostname(h)
+                            nets.forEach { node.setHostname(it.name, h) }
+                        }
+                        deviceName = h
+                        onToast(context.getString(R.string.toast_device_name_set)); onChanged(); editing = false
+                    } catch (t: Throwable) { onToast(context.getString(R.string.error_invalid_name, t.userMessage)) }
                 }
             },
-            confirmButton = {
-                TextButton(onClick = {
-                    val h = hostnameInput.trim()
-                    val nets = status?.networks.orEmpty()
-                    scope.launch {
-                        try {
-                            withContext(Dispatchers.IO) {
-                                val node = NodeHolder.get(context)
-                                node.setDefaultHostname(h)
-                                nets.forEach { node.setHostname(it.name, h) }
-                            }
-                            deviceName = h
-                            onToast(context.getString(R.string.toast_device_name_set)); onChanged(); editing = false
-                        } catch (t: Throwable) { onToast(context.getString(R.string.error_invalid_name, t.userMessage)) }
-                    }
-                }) { Text(stringResource(R.string.action_save), color = Rf.Rose400, fontFamily = Chakra, fontWeight = FontWeight.SemiBold) }
-            },
-            dismissButton = { TextButton(onClick = { editing = false }) { Text(stringResource(R.string.action_cancel), color = Rf.Body, fontFamily = Chakra) } },
-        )
+            onDismiss = { editing = false },
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                RayfishTextField(hostnameInput, { hostnameInput = it }, stringResource(R.string.hint_hostname))
+                Text(stringResource(R.string.device_name_applies), fontFamily = PlexMono, fontSize = 12.sp, color = Rf.Faint)
+            }
+        }
     }
     if (confirmUnpair) {
-        AlertDialog(
-            onDismissRequest = { confirmUnpair = false },
-            containerColor = Rf.Sheet,
-            title = { Text(stringResource(R.string.unpair_title), fontFamily = Chakra, fontWeight = FontWeight.Bold, color = Rf.Heading) },
-            text = {
-                Text(stringResource(R.string.unpair_body),
-                    fontFamily = Chakra, fontSize = 14.sp, color = Rf.Body)
+        RayfishDialog(
+            title = stringResource(R.string.unpair_title),
+            confirmLabel = stringResource(R.string.action_unpair),
+            onConfirm = {
+                confirmUnpair = false
+                scope.ioCall(context, onToast, R.string.error_unpair_failed, call = { unpair() }) {
+                    paired = false
+                    onToast(context.getString(R.string.toast_unpaired)); onChanged()
+                }
             },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmUnpair = false
-                    scope.ioCall(context, onToast, R.string.error_unpair_failed, call = { unpair() }) {
-                        paired = false
-                        onToast(context.getString(R.string.toast_unpaired)); onChanged()
-                    }
-                }) { Text(stringResource(R.string.action_unpair), color = Rf.Rose400, fontFamily = Chakra, fontWeight = FontWeight.SemiBold) }
-            },
-            dismissButton = { TextButton(onClick = { confirmUnpair = false }) { Text(stringResource(R.string.action_cancel), color = Rf.Body, fontFamily = Chakra) } },
-        )
+            onDismiss = { confirmUnpair = false },
+        ) {
+            Text(stringResource(R.string.unpair_body), fontFamily = Chakra, fontSize = 14.sp, color = Rf.Body)
+        }
     }
     pairingTicket?.let { t -> QrCodeSheet(stringResource(R.string.qr_pairing_title), t, context) { pairingTicket = null } }
 }

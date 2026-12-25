@@ -9,7 +9,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -137,61 +136,41 @@ fun IdentityRestoreDialogs(
     }
 
     if (askPassword) {
-        AlertDialog(
-            onDismissRequest = { askPassword = false; finish() },
-            containerColor = Rf.Sheet,
-            title = { Text(stringResource(R.string.restore_title), fontFamily = Chakra, fontWeight = FontWeight.Bold, color = Rf.Heading) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    RayfishTextField(password, { password = it }, stringResource(R.string.hint_backup_password), password = true)
-                    Text(
-                        stringResource(R.string.restore_password_hint),
-                        fontFamily = PlexMono, fontSize = 12.sp, color = Rf.Faint,
-                    )
-                }
+        RayfishDialog(
+            title = stringResource(R.string.restore_title),
+            confirmLabel = stringResource(R.string.action_restore),
+            confirmEnabled = password.isNotEmpty(),
+            onConfirm = {
+                askPassword = false
+                code?.let { restore(it, password, false, onExists = { id -> identityToReplace = id }) }
             },
-            confirmButton = {
-                TextButton(
-                    enabled = password.isNotEmpty(),
-                    onClick = {
-                        askPassword = false
-                        val c = code ?: return@TextButton
-                        restore(c, password, false, onExists = { identityToReplace = it })
-                    },
-                ) { Text(stringResource(R.string.action_restore), color = Rf.Rose400, fontFamily = Chakra, fontWeight = FontWeight.SemiBold) }
-            },
-            dismissButton = {
-                TextButton(onClick = { askPassword = false; finish() }) {
-                    Text(stringResource(R.string.action_cancel), color = Rf.Body, fontFamily = Chakra)
-                }
-            },
-        )
+            onDismiss = { askPassword = false; finish() },
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                RayfishTextField(password, { password = it }, stringResource(R.string.hint_backup_password), password = true)
+                Text(
+                    stringResource(R.string.restore_password_hint),
+                    fontFamily = PlexMono, fontSize = 12.sp, color = Rf.Faint,
+                )
+            }
+        }
     }
 
     identityToReplace?.let { existing ->
-        AlertDialog(
-            onDismissRequest = { identityToReplace = null; finish() },
-            containerColor = Rf.Sheet,
-            title = { Text(stringResource(R.string.replace_identity_title), fontFamily = Chakra, fontWeight = FontWeight.Bold, color = Rf.Heading) },
-            text = {
-                Text(
-                    stringResource(R.string.replace_identity_body, shortId(existing)),
-                    fontFamily = Chakra, fontSize = 14.sp, color = Rf.Body,
-                )
+        RayfishDialog(
+            title = stringResource(R.string.replace_identity_title),
+            confirmLabel = stringResource(R.string.action_replace),
+            onConfirm = {
+                identityToReplace = null
+                code?.let { restore(it, password, true, onExists = {}) }
             },
-            confirmButton = {
-                TextButton(onClick = {
-                    identityToReplace = null
-                    val c = code ?: return@TextButton
-                    restore(c, password, true, onExists = {})
-                }) { Text(stringResource(R.string.action_replace), color = Rf.Rose400, fontFamily = Chakra, fontWeight = FontWeight.SemiBold) }
-            },
-            dismissButton = {
-                TextButton(onClick = { identityToReplace = null; finish() }) {
-                    Text(stringResource(R.string.action_cancel), color = Rf.Body, fontFamily = Chakra)
-                }
-            },
-        )
+            onDismiss = { identityToReplace = null; finish() },
+        ) {
+            Text(
+                stringResource(R.string.replace_identity_body, shortId(existing)),
+                fontFamily = Chakra, fontSize = 14.sp, color = Rf.Body,
+            )
+        }
     }
 }
 

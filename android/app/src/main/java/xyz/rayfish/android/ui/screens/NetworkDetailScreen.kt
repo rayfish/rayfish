@@ -240,42 +240,35 @@ fun NetworkDetailScreen(
     }
 
     if (confirmLeave) {
-        AlertDialog(
-            onDismissRequest = { confirmLeave = false },
-            containerColor = Rf.Sheet,
-            title = { Text(stringResource(R.string.leave_title, detail.name), fontFamily = Chakra, fontWeight = FontWeight.Bold, color = Rf.Heading) },
-            text = { Text(stringResource(R.string.leave_body),
-                fontFamily = Chakra, fontSize = 14.sp, color = Rf.Muted) },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmLeave = false
-                    scope.launch {
-                        try { withContext(Dispatchers.IO) { NodeHolder.get(context).leave(detail.name) }; onToast(context.getString(R.string.toast_left, detail.name)); onLeft() }
-                        catch (t: Throwable) { onToast(context.getString(R.string.error_leave_failed, t.userMessage)) }
-                    }
-                }) { Text(stringResource(R.string.action_leave), color = Rf.Rose400, fontFamily = Chakra, fontWeight = FontWeight.SemiBold) }
+        RayfishDialog(
+            title = stringResource(R.string.leave_title, detail.name),
+            confirmLabel = stringResource(R.string.action_leave),
+            onConfirm = {
+                confirmLeave = false
+                scope.launch {
+                    try { withContext(Dispatchers.IO) { NodeHolder.get(context).leave(detail.name) }; onToast(context.getString(R.string.toast_left, detail.name)); onLeft() }
+                    catch (t: Throwable) { onToast(context.getString(R.string.error_leave_failed, t.userMessage)) }
+                }
             },
-            dismissButton = { TextButton(onClick = { confirmLeave = false }) { Text(stringResource(R.string.action_cancel), color = Rf.Body, fontFamily = Chakra) } },
-        )
+            onDismiss = { confirmLeave = false },
+        ) {
+            Text(stringResource(R.string.leave_body), fontFamily = Chakra, fontSize = 14.sp, color = Rf.Muted)
+        }
     }
     if (editing) {
-        AlertDialog(
-            onDismissRequest = { editing = false },
-            containerColor = Rf.Sheet,
-            title = { Text(stringResource(R.string.hostname_on, detail.name), fontFamily = Chakra, fontWeight = FontWeight.Bold, color = Rf.Heading) },
-            text = { RayfishTextField(hostnameInput, { hostnameInput = it }, stringResource(R.string.hint_hostname)) },
-            confirmButton = {
-                TextButton(onClick = {
-                    val h = hostnameInput.trim()
-                    scope.ioCall(context, onToast, R.string.error_invalid_hostname, call = { setHostname(detail.name, h) }) {
-                        onToast(context.getString(R.string.toast_hostname_set))
-                        onChanged()
-                        editing = false
-                    }
-                }) { Text(stringResource(R.string.action_save), color = Rf.Rose400, fontFamily = Chakra, fontWeight = FontWeight.SemiBold) }
+        RayfishDialog(
+            title = stringResource(R.string.hostname_on, detail.name),
+            confirmLabel = stringResource(R.string.action_save),
+            onConfirm = {
+                val h = hostnameInput.trim()
+                scope.ioCall(context, onToast, R.string.error_invalid_hostname, call = { setHostname(detail.name, h) }) {
+                    onToast(context.getString(R.string.toast_hostname_set))
+                    onChanged()
+                    editing = false
+                }
             },
-            dismissButton = { TextButton(onClick = { editing = false }) { Text(stringResource(R.string.action_cancel), color = Rf.Body, fontFamily = Chakra) } },
-        )
+            onDismiss = { editing = false },
+        ) { RayfishTextField(hostnameInput, { hostnameInput = it }, stringResource(R.string.hint_hostname)) }
     }
     if (showAddRule) {
         AddFirewallRuleDialog(

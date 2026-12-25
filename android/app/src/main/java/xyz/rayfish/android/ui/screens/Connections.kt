@@ -10,7 +10,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -152,32 +151,28 @@ fun IdentityDialog(
     val scope = rememberCoroutineScope()
     var input by rememberSaveable { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
-    AlertDialog(
-        onDismissRequest = { if (!busy) onDismiss() },
-        containerColor = Rf.Sheet,
-        title = { Text(title, fontFamily = Chakra, fontWeight = FontWeight.Bold, color = Rf.Heading) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(body, fontFamily = Chakra, fontSize = 14.sp, color = Rf.Body)
-                RayfishTextField(input, { input = it }, stringResource(R.string.hint_identity))
+    RayfishDialog(
+        title = title,
+        confirmLabel = confirmLabel,
+        confirmEnabled = input.isNotBlank(),
+        busy = busy,
+        onConfirm = {
+            busy = true
+            val peer = input.trim()
+            scope.launch {
+                try {
+                    onToast(withContext(Dispatchers.IO) { submit(peer) })
+                    onDismiss()
+                } catch (t: CancellationException) { throw t }
+                catch (t: Exception) { onToast(context.getString(R.string.error_failed, t.userMessage)) }
+                finally { busy = false }
             }
         },
-        confirmButton = {
-            TextButton(enabled = !busy && input.isNotBlank(), onClick = {
-                busy = true
-                val peer = input.trim()
-                scope.launch {
-                    try {
-                        onToast(withContext(Dispatchers.IO) { submit(peer) })
-                        onDismiss()
-                    } catch (t: CancellationException) { throw t }
-                    catch (t: Exception) { onToast(context.getString(R.string.error_failed, t.userMessage)) }
-                    finally { busy = false }
-                }
-            }) { Text(confirmLabel, color = Rf.Rose400, fontFamily = Chakra, fontWeight = FontWeight.SemiBold) }
-        },
-        dismissButton = {
-            TextButton(enabled = !busy, onClick = onDismiss) { Text(stringResource(R.string.action_cancel), color = Rf.Body, fontFamily = Chakra) }
-        },
-    )
+        onDismiss = onDismiss,
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(body, fontFamily = Chakra, fontSize = 14.sp, color = Rf.Body)
+            RayfishTextField(input, { input = it }, stringResource(R.string.hint_identity))
+        }
+    }
 }

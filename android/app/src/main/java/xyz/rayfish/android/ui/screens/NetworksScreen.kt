@@ -435,37 +435,22 @@ fun NetworksScreen(
     }
     deletingGroup?.let { groupName ->
         val hasMembers = nets.any { sameGroupName(it.group, groupName) }
-        AlertDialog(
-            onDismissRequest = { deletingGroup = null },
-            containerColor = Rf.Sheet,
-            title = {
-                Text(
-                    stringResource(R.string.dialog_delete_group_title, groupName),
-                    fontFamily = Chakra, fontWeight = FontWeight.Bold, color = Rf.Heading,
-                )
+        RayfishDialog(
+            title = stringResource(R.string.dialog_delete_group_title, groupName),
+            confirmLabel = stringResource(R.string.action_delete),
+            onConfirm = {
+                deletingGroup = null
+                run({
+                    NodeHolder.get(context).deleteNetworkGroup(groupName)
+                }, { onToast(context.getString(R.string.toast_group_deleted, groupName)) }, R.string.error_failed)
             },
-            text = {
-                Text(
-                    stringResource(if (hasMembers) R.string.dialog_delete_group_unassign else R.string.dialog_delete_group_empty),
-                    fontFamily = Chakra, fontSize = 14.sp, color = Rf.Muted,
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    deletingGroup = null
-                    run({
-                        NodeHolder.get(context).deleteNetworkGroup(groupName)
-                    }, { onToast(context.getString(R.string.toast_group_deleted, groupName)) }, R.string.error_failed)
-                }) {
-                    Text(stringResource(R.string.action_delete), color = Rf.Rose400, fontFamily = Chakra, fontWeight = FontWeight.SemiBold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { deletingGroup = null }) {
-                    Text(stringResource(R.string.action_cancel), color = Rf.Body, fontFamily = Chakra)
-                }
-            },
-        )
+            onDismiss = { deletingGroup = null },
+        ) {
+            Text(
+                stringResource(if (hasMembers) R.string.dialog_delete_group_unassign else R.string.dialog_delete_group_empty),
+                fontFamily = Chakra, fontSize = 14.sp, color = Rf.Muted,
+            )
+        }
     }
     inviteCode?.let { code ->
         QrCodeSheet(title = stringResource(R.string.invite_sheet_title), code = code, context = context) { inviteCode = null }

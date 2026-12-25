@@ -201,6 +201,38 @@ fun RayfishDropdown(
     }
 }
 
+/**
+ * A dialog with a confirm and a Cancel button. Cancel and a tap outside both run
+ * [onDismiss]; while [busy], neither does anything and confirm is disabled too.
+ */
+@Composable
+fun RayfishDialog(
+    title: String,
+    confirmLabel: String,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+    confirmEnabled: Boolean = true,
+    busy: Boolean = false,
+    content: @Composable () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        containerColor = Rf.Sheet,
+        title = { Text(title, fontFamily = Chakra, fontWeight = FontWeight.Bold, color = Rf.Heading) },
+        text = content,
+        confirmButton = {
+            TextButton(enabled = confirmEnabled && !busy, onClick = onConfirm) {
+                Text(confirmLabel, color = Rf.Rose400, fontFamily = Chakra, fontWeight = FontWeight.SemiBold)
+            }
+        },
+        dismissButton = {
+            TextButton(enabled = !busy, onClick = onDismiss) {
+                Text(stringResource(xyz.rayfish.android.R.string.action_cancel), color = Rf.Body, fontFamily = Chakra)
+            }
+        },
+    )
+}
+
 @Composable
 fun ToggleCard(title: String, subtitle: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
     SectionCard {

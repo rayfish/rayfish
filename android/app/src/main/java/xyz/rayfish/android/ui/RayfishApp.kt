@@ -25,12 +25,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import xyz.rayfish.android.NodeHolder
 import xyz.rayfish.android.R
 import xyz.rayfish.android.RayfishLink
 import xyz.rayfish.android.RayfishVpnService
+import xyz.rayfish.android.ui.components.RayfishDialog
 import xyz.rayfish.android.ui.components.SectionCard
 import xyz.rayfish.android.ui.screens.*
 import xyz.rayfish.android.ui.theme.Chakra
@@ -150,35 +150,17 @@ fun RayfishApp(initialLinkUri: String?, alreadyHandled: (String) -> Boolean, mar
     }
     confirming?.let { link ->
         val pair = link.verb == RayfishLink.Verb.PAIR
-        AlertDialog(
-            onDismissRequest = { confirmingUri = null },
-            containerColor = Rf.Sheet,
-            title = {
-                Text(
-                    stringResource(if (pair) R.string.link_pair_title else R.string.link_join_title),
-                    fontFamily = Chakra, fontWeight = FontWeight.Bold, color = Rf.Heading,
-                )
-            },
-            text = {
-                Text(
-                    stringResource(if (pair) R.string.link_pair_body else R.string.link_join_body),
-                    fontFamily = Chakra, fontSize = 14.sp, color = Rf.Body,
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = { confirmingUri = null; runLink(link.uri) }) {
-                    Text(
-                        stringResource(if (pair) R.string.action_pair else R.string.action_join),
-                        color = Rf.Rose400, fontFamily = Chakra, fontWeight = FontWeight.SemiBold,
-                    )
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmingUri = null }) {
-                    Text(stringResource(R.string.action_cancel), color = Rf.Body, fontFamily = Chakra)
-                }
-            },
-        )
+        RayfishDialog(
+            title = stringResource(if (pair) R.string.link_pair_title else R.string.link_join_title),
+            confirmLabel = stringResource(if (pair) R.string.action_pair else R.string.action_join),
+            onConfirm = { confirmingUri = null; runLink(link.uri) },
+            onDismiss = { confirmingUri = null },
+        ) {
+            Text(
+                stringResource(if (pair) R.string.link_pair_body else R.string.link_join_body),
+                fontFamily = Chakra, fontSize = 14.sp, color = Rf.Body,
+            )
+        }
     }
     LaunchedEffect(initialLinkUri) {
         val uri = initialLinkUri
