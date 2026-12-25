@@ -440,23 +440,20 @@ impl InviteStore {
     /// `Redeemed`/`Revoked` or absent. Used by a co-coordinator that learns the
     /// invite was consumed by another coordinator in the same network.
     pub fn burn_by_hash(&mut self, secret_hash: &str) -> Result<bool> {
-        let mut changed = false;
-        for inv in self.invites.iter_mut() {
-            if inv.secret_hash == secret_hash {
-                if matches!(inv.status, InviteStatus::Pending) {
-                    inv.status = InviteStatus::Redeemed {
-                        by: EndpointId::from_bytes(&[0u8; 32]).expect("zero bytes are a valid key"),
-                        at: now_secs(),
-                    };
-                    changed = true;
-                }
-                break;
-            }
-        }
-        if changed {
-            self.save()?;
-        }
-        Ok(changed)
+        let Some(invite) = self
+            .invites
+            .iter_mut()
+            .find(|invite| invite.secret_hash == secret_hash)
+            .filter(|invite| invite.status == InviteStatus::Pending)
+        else {
+            return Ok(false);
+        };
+        invite.status = InviteStatus::Redeemed {
+            by: EndpointId::from_bytes(&[0u8; 32]).expect("zero bytes are a valid key"),
+            at: now_secs(),
+        };
+        self.save()?;
+        Ok(true)
     }
 
     /// Display view of all invites; lazily reports expired-but-pending as `expired`
