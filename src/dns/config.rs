@@ -473,10 +473,7 @@ pub async fn clear_search_domains(tun_name: &str) {
     // re-armed the whole host's resolver, pointed at a `200::53` that stops
     // answering the moment the TUN goes down.
     #[cfg(target_os = "macos")]
-    {
-        let _ = tun_name;
-        macos::remove_dns_config();
-    }
+    macos::remove_dns_config();
     // Linux clears the same way, for the same reason: the set path always
     // carries `~ray`, so an empty list sent through it re-registered `.ray` on
     // the link right after the backend's revert dropped it. Reverting the link
@@ -486,16 +483,11 @@ pub async fn clear_search_domains(tun_name: &str) {
     revert_resolved_link(tun_name).await;
     // Windows likewise: its set path always routes `.ray` too.
     #[cfg(windows)]
-    {
-        let _ = tun_name;
-        if let Err(e) = clear_search_domains_windows().await {
-            tracing::warn!(error = %e, "failed to clear search domains");
-        }
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-    if let Err(e) = set_manager_search_domains(&[], tun_name).await {
+    if let Err(e) = clear_search_domains_windows().await {
         tracing::warn!(error = %e, "failed to clear search domains");
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = tun_name;
 }
 
 /// Hand the search domains to the OS DNS manager that already holds `.ray`
@@ -507,7 +499,7 @@ pub(crate) async fn set_manager_search_domains(
 ) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
-        write_dns_config_macos(rayfish_domains, tun_name)
+        macos::write_dns_config(rayfish_domains, tun_name)
     }
     #[cfg(target_os = "linux")]
     {
@@ -547,25 +539,8 @@ mod macos;
 
 #[cfg(target_os = "macos")]
 use macos::MacosDynamicStoreDns;
-
-/// The system's default resolvers *right now*, as opposed to the set captured
-/// when the backend was detected.
-///
-/// [`DnsConfigurator::captured_upstreams`] is a snapshot taken once, before we
-/// install our own configuration, and it stays frozen for the life of the
-/// backend. That is wrong the moment the host's DNS moves under it: joining
-/// another network, or another VPN connecting or disconnecting, replaces the
-/// resolvers the snapshot names, and the forwarder keeps sending every non-`.ray`
-/// name to addresses that have stopped answering. Connecting a VPN and then
-/// restarting is the worst version, because the snapshot then holds *that VPN's*
-/// resolvers and they become black holes the moment it disconnects.
-///
-/// See [`crate::daemon::dns_service::DnsService::run_upstream_refresh`], which
-/// polls this and re-points the forwarder at whatever currently answers.
 #[cfg(target_os = "macos")]
-pub fn live_system_upstreams() -> Vec<IpAddr> {
-    macos::capture_system_upstreams()
-}
+pub use macos::{DnsKeyState, dns_key_state, live_system_upstreams, remove_dns_config};
 
 /// The nameservers of `resolver #1` (macOS's primary resolver) in
 /// `scutil --dns` output, IPv4 and IPv6 alike, minus our own magic addresses.
@@ -605,11 +580,6 @@ fn parse_scutil_dns_upstreams(out: &str) -> Vec<IpAddr> {
     ups
 }
 
-#[cfg(target_os = "macos")]
-fn write_dns_config_macos(search_domains: &[SearchDomain], tun_name: &str) -> Result<()> {
-    macos::write_dns_config(search_domains, tun_name)
-}
-
 /// How often the macOS re-assert pass reads its own key back.
 ///
 /// A plain delay, not a deadline like the Linux `REASSERT_TICK`: nothing else
@@ -618,31 +588,6 @@ fn write_dns_config_macos(search_domains: &[SearchDomain], tun_name: &str) -> Re
 /// round trip to configd, so it is cheap enough to ask often.
 #[cfg(target_os = "macos")]
 pub const SC_REASSERT_TICK: Duration = Duration::from_secs(5);
-
-#[cfg(target_os = "macos")]
-pub use macos::DnsKeyState;
-
-/// Who holds the macOS DNS configuration right now.
-///
-/// There is no SCDynamicStore equivalent of the inotify watch
-/// `run_resolv_reassert` uses: a notification would need its own store with a
-/// callback context and a thread running a `CFRunLoop`, and the store this
-/// backend holds is deliberately built without one. Asking on a timer gets the
-/// same repair for one `SCDynamicStoreCopyValue` every few seconds.
-#[cfg(target_os = "macos")]
-pub fn dns_key_state() -> DnsKeyState {
-    macos::dns_key_state()
-}
-
-/// Drop the macOS DNS keys, with or without a configurator to do it for us.
-///
-/// The re-assert loop uses this to undo a write that lost a race with `revert`:
-/// by then the configurator has been taken and its `revert` has already run, so
-/// there is nothing left holding the keys we just put back. Idempotent.
-#[cfg(target_os = "macos")]
-pub fn remove_dns_config() {
-    macos::remove_dns_config();
-}
 
 mod linux_backend;
 #[cfg(any(target_os = "linux", target_os = "illumos"))]

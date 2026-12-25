@@ -89,7 +89,13 @@ pub enum DnsKeyState {
 /// resolver answers on, so any other value is a dictionary we did not
 /// write. A key we cannot parse counts as foreign, because re-applying over
 /// something we do not understand is the fight, not the repair.
-pub(super) fn dns_key_state() -> DnsKeyState {
+///
+/// There is no SCDynamicStore equivalent of the inotify watch
+/// `run_resolv_reassert` uses: a notification would need its own store with a
+/// callback context and a thread running a `CFRunLoop`, and [`STORE`] is
+/// deliberately built without one. Asking on a timer gets the same repair for
+/// one `SCDynamicStoreCopyValue` every few seconds.
+pub fn dns_key_state() -> DnsKeyState {
     // No store means `apply` never ran, so there is nothing of ours to miss.
     let Some(store) = STORE.get() else {
         return DnsKeyState::Gone;
@@ -132,7 +138,12 @@ pub(super) fn dns_key_state() -> DnsKeyState {
     }
 }
 
-/// Drop every key this backend owns. Idempotent, and safe with no store.
+/// Drop every key this backend owns, with or without a configurator to do it
+/// for us. Idempotent, and safe with no store.
+///
+/// The re-assert loop uses this to undo a write that lost a race with `revert`:
+/// by then the configurator has been taken and its `revert` has already run, so
+/// there is nothing left holding the keys we just put back.
 pub fn remove_dns_config() {
     if let Some(store) = STORE.get() {
         let store = store.lock().unwrap();
@@ -321,10 +332,21 @@ fn write_service_config(tun_name: &str, mesh_v6: Ipv6Addr) -> Result<()> {
     Ok(())
 }
 
-/// Read the system's current default-resolver upstreams from `scutil --dns`,
-/// so a full-tunnel catch-all can forward non-`.ray` queries to them. Captured
-/// once, before we install our own config, so we never capture ourselves.
-pub(super) fn capture_system_upstreams() -> Vec<IpAddr> {
+/// The system's default resolvers *right now*, read from `scutil --dns`, as
+/// opposed to the set captured when the backend was detected.
+///
+/// [`DnsConfigurator::captured_upstreams`] is a snapshot taken once, before we
+/// install our own configuration, and it stays frozen for the life of the
+/// backend. That is wrong the moment the host's DNS moves under it: joining
+/// another network, or another VPN connecting or disconnecting, replaces the
+/// resolvers the snapshot names, and the forwarder keeps sending every non-`.ray`
+/// name to addresses that have stopped answering. Connecting a VPN and then
+/// restarting is the worst version, because the snapshot then holds *that VPN's*
+/// resolvers and they become black holes the moment it disconnects.
+///
+/// See [`crate::daemon::dns_service::DnsService::run_upstream_refresh`], which
+/// polls this and re-points the forwarder at whatever currently answers.
+pub fn live_system_upstreams() -> Vec<IpAddr> {
     let out = std::process::Command::new("scutil")
         .arg("--dns")
         .output()
@@ -336,6 +358,8 @@ pub(super) fn capture_system_upstreams() -> Vec<IpAddr> {
 }
 
 pub struct MacosDynamicStoreDns {
+    /// Read once, before we install our own config, so we never capture
+    /// ourselves. A full-tunnel catch-all forwards non-`.ray` queries to them.
     captured: Vec<IpAddr>,
     /// The utun the resolver is scoped to (see [`write_dns_config`]).
     tun_name: String,
@@ -347,7 +371,7 @@ pub struct MacosDynamicStoreDns {
 impl MacosDynamicStoreDns {
     pub fn new(tun_name: String, mesh_v6: Ipv6Addr) -> Self {
         Self {
-            captured: capture_system_upstreams(),
+            captured: live_system_upstreams(),
             tun_name,
             mesh_v6,
         }
