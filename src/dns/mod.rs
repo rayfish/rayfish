@@ -254,9 +254,7 @@ pub(crate) async fn handle_query_with_short_names(
         return handle_ptr_query(&packet, &name_lower, reverse).await;
     }
 
-    let suffix = format!(".{DNS_DOMAIN}");
-
-    if name_lower == DNS_DOMAIN || name_lower.ends_with(&suffix) {
+    let v6 = if in_zone(&name_lower) {
         // Inside `.ray`, the zone is ours.
         if is_soa {
             return Some(make_soa_response(&packet, &question.qname));
@@ -266,42 +264,38 @@ pub(crate) async fn handle_query_with_short_names(
         // come back NXDOMAIN carrying the root's SOA and its 86400 negative TTL.
         // Trading our own 60s SOA for that turns a roster still filling in at
         // startup into a name the OS caches as dead for a day.
-        let Some(v6) = resolve_name(&name_lower, &suffix, table).await else {
+        let Some(v6) = resolve_name(&name_lower, &format!(".{DNS_DOMAIN}"), table).await else {
             tracing::info!(name = %name_lower, "DNS query NXDOMAIN");
             return Some(make_nxdomain(&packet));
         };
-        if is_a {
-            // The overlay carries no IPv4, so there is never an A record to give.
-            // NODATA and not NXDOMAIN: the name exists, and NXDOMAIN here would
-            // fail the AAAA lookup alongside it.
-            tracing::debug!(name = %name_lower, "DNS A withheld (no mesh IPv4)");
-            return Some(make_nodata(&packet));
-        }
-        if is_aaaa {
-            tracing::info!(name = %name_lower, ip = %v6, "DNS resolved AAAA");
-            return Some(make_aaaa_response(&packet, &question.qname, v6));
-        }
-        // The peer exists but holds no record of this type. NODATA is the
-        // authoritative answer; no upstream knows better.
-        return Some(make_nodata(&packet));
-    }
-
-    // Outside `.ray`, `<host>.<network>` is also a perfectly good public name,
-    // so we take it only for A/AAAA and only when the peer is really there.
-    if !short_names || !(is_a || is_aaaa) {
-        return None;
-    }
-    let v6 = resolve_bare_network_name(&name_lower, table).await?;
-    if is_a {
-        // The roster holds the name, so this is ours to answer even though we
-        // have no address of that family; going upstream would resolve a mesh
-        // peer to whatever public name happens to collide with it.
-        tracing::debug!(name = %name_lower, "DNS A withheld (no mesh IPv4)");
-        Some(make_nodata(&packet))
+        v6
     } else {
+        // Outside `.ray`, `<host>.<network>` is also a perfectly good public name,
+        // so we take it only for A/AAAA and only when the peer is really there.
+        if !short_names || !(is_a || is_aaaa) {
+            return None;
+        }
+        resolve_bare_network_name(&name_lower, table).await?
+    };
+    if is_aaaa {
         tracing::info!(name = %name_lower, ip = %v6, "DNS resolved AAAA");
-        Some(make_aaaa_response(&packet, &question.qname, v6))
+        return Some(make_aaaa_response(&packet, &question.qname, v6));
     }
+    if is_a {
+        tracing::debug!(name = %name_lower, "DNS A withheld (no mesh IPv4)");
+    }
+    // The roster holds the name, so this is ours to answer even though the peer
+    // has no record of this type: the overlay carries no IPv4, so there is never
+    // an A record to give, and going upstream would resolve a mesh peer to
+    // whatever public name happens to collide with it. NODATA and not NXDOMAIN:
+    // the name exists, and NXDOMAIN here would fail the AAAA lookup alongside it.
+    Some(make_nodata(&packet))
+}
+
+/// Whether a lowercase name without its trailing dot is `ray` or under it.
+fn in_zone(name: &str) -> bool {
+    name.strip_suffix(DNS_DOMAIN)
+        .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
 }
 
 /// NXDOMAIN for a `.ray` name, used when the upstream fallback found nobody to
@@ -311,7 +305,7 @@ pub(crate) fn nxdomain_if_in_zone(data: &[u8]) -> Option<Vec<u8>> {
     let packet = Packet::parse(data).ok()?;
     let name = packet.questions.first()?.qname.to_string();
     let name_lower = name.trim_end_matches('.').to_lowercase();
-    if name_lower != DNS_DOMAIN && !name_lower.ends_with(&format!(".{DNS_DOMAIN}")) {
+    if !in_zone(&name_lower) {
         return None;
     }
     tracing::info!(name = %name_lower, "DNS query NXDOMAIN");
@@ -328,9 +322,7 @@ async fn handle_ptr_query(
     // authoritative NXDOMAIN would break reverse lookups for its nodes. Only
     // reachable when we are the system-wide resolver; with split DNS,
     // `in-addr.arpa` is not routed to us at all.
-    let IpAddr::V6(ip) = parse_ptr_name(name)? else {
-        return None;
-    };
+    let ip = parse_ptr_name(name)?;
 
     if let Some(entry) = reverse.get(&ip) {
         let (hostname, network) = entry.value();
@@ -358,32 +350,19 @@ async fn resolve_bare_network_name(name: &str, table: &HostnameTable) -> Option<
     table_guard.get(network)?.get(hostname).copied()
 }
 
-fn parse_ptr_name(name: &str) -> Option<IpAddr> {
-    if let Some(stripped) = name.strip_suffix(".in-addr.arpa") {
-        let parts: Vec<&str> = stripped.split('.').collect();
-        if parts.len() == 4 {
-            let a: u8 = parts[3].parse().ok()?;
-            let b: u8 = parts[2].parse().ok()?;
-            let c: u8 = parts[1].parse().ok()?;
-            let d: u8 = parts[0].parse().ok()?;
-            return Some(IpAddr::V4(Ipv4Addr::new(a, b, c, d)));
-        }
+/// The address an `ip6.arpa` name asks about.
+fn parse_ptr_name(name: &str) -> Option<Ipv6Addr> {
+    let nibbles: Vec<&str> = name.strip_suffix(".ip6.arpa")?.split('.').collect();
+    if nibbles.len() != 32 {
+        return None;
     }
-
-    if let Some(stripped) = name.strip_suffix(".ip6.arpa") {
-        let nibbles: Vec<&str> = stripped.split('.').collect();
-        if nibbles.len() == 32 {
-            let mut octets = [0u8; 16];
-            for i in 0..16 {
-                let hi = u8::from_str_radix(nibbles[31 - i * 2], 16).ok()?;
-                let lo = u8::from_str_radix(nibbles[31 - i * 2 - 1], 16).ok()?;
-                octets[i] = (hi << 4) | lo;
-            }
-            return Some(IpAddr::V6(Ipv6Addr::from(octets)));
-        }
+    let mut octets = [0u8; 16];
+    for i in 0..16 {
+        let hi = u8::from_str_radix(nibbles[31 - i * 2], 16).ok()?;
+        let lo = u8::from_str_radix(nibbles[31 - i * 2 - 1], 16).ok()?;
+        octets[i] = (hi << 4) | lo;
     }
-
-    None
+    Some(Ipv6Addr::from(octets))
 }
 
 pub async fn resolve_name(
@@ -953,26 +932,18 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_ptr_ipv4() {
-        let ip = parse_ptr_name("5.10.64.100.in-addr.arpa");
-        assert_eq!(ip, Some(IpAddr::V4(Ipv4Addr::new(100, 64, 10, 5))));
-    }
-
-    #[test]
     fn test_parse_ptr_ipv6() {
         // 0200::1 in nibble format
         let name = "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.2.0.ip6.arpa";
         let ip = parse_ptr_name(name);
-        assert_eq!(
-            ip,
-            Some(IpAddr::V6(Ipv6Addr::new(0x0200, 0, 0, 0, 0, 0, 0, 1)))
-        );
+        assert_eq!(ip, Some(Ipv6Addr::new(0x0200, 0, 0, 0, 0, 0, 0, 1)));
     }
 
     #[test]
     fn test_parse_ptr_invalid() {
         assert_eq!(parse_ptr_name("example.com"), None);
-        assert_eq!(parse_ptr_name("1.2.3.in-addr.arpa"), None);
+        assert_eq!(parse_ptr_name("5.10.64.100.in-addr.arpa"), None);
+        assert_eq!(parse_ptr_name("1.0.0.2.ip6.arpa"), None);
     }
 
     #[tokio::test]
