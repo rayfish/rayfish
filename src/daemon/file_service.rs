@@ -256,16 +256,41 @@ impl FileService {
     /// Best-effort and detached: a failed reclaim wastes disk, it never fails
     /// the transfer that triggered it, so the error is logged and swallowed.
     fn reclaim_blob(&self, tag: String) {
-        reclaim_blob(self.transport.blob_store.clone(), tag);
+        let store = self.transport.blob_store.clone();
+        tokio::spawn(async move {
+            if let Err(e) = store.tags().delete(&tag).await {
+                tracing::warn!(%tag, error = %e, "could not drop blob tag");
+            }
+        });
     }
-}
 
-fn reclaim_blob(store: FsStore, tag: String) {
-    tokio::spawn(async move {
-        if let Err(e) = store.tags().delete(&tag).await {
-            tracing::warn!(%tag, error = %e, "could not drop blob tag");
+    /// Evict the oldest queued offer if the queue is full, and release the receive
+    /// tag that kept its partially fetched data.
+    fn make_room(&self, queue: &mut Vec<PendingFile>) {
+        if let Some(evicted) = evict_oldest_file(queue, MAX_PENDING_FILES) {
+            self.reclaim_blob(blob_tags::recv(&evicted.blob_hash, evicted.id));
         }
-    });
+    }
+
+    /// Save that accepted receive `offer_id` is about to be renamed to `name`,
+    /// for [`AcceptedReceive::saved_as`]. Runs on the blocking pool with the
+    /// rename. A failure is logged and the rename goes ahead: failing the receive
+    /// would put the offer back to be downloaded and saved again anyway.
+    fn note_saving_as(&self, offer_id: control::FileOfferId, name: &str) {
+        let pending = self.pending_files.lock().unwrap();
+        let mut active = self.active_files.lock().unwrap();
+        let Some(accepted) = active
+            .iter_mut()
+            .find(|entry| entry.offer_id == offer_id)
+            .and_then(|entry| entry.accepted.as_mut())
+        else {
+            return;
+        };
+        accepted.saved_as = Some(name.to_string());
+        if let Err(error) = save_pending_files(&pending, &active) {
+            tracing::warn!(%error, "could not note the name a received file is saved under");
+        }
+    }
 }
 
 /// Return an unsuccessful receive to the queue, including when its task is canceled.
@@ -273,48 +298,33 @@ fn reclaim_blob(store: FsStore, tag: String) {
 /// A receive stopped by daemon shutdown keeps its accepted destination, so the
 /// next start resumes it; any other failure makes it a plain pending offer.
 struct ReceiveOfferGuard {
+    service: Arc<FileService>,
     file: Option<PendingFile>,
-    shutdown: CancellationToken,
-    pending: Arc<Mutex<Vec<PendingFile>>>,
-    active: Arc<Mutex<Vec<PendingFile>>>,
-    offer_id: control::FileOfferId,
-    transfers: Arc<transfers::TransferRegistry>,
-    store: FsStore,
 }
 
 impl Drop for ReceiveOfferGuard {
     fn drop(&mut self) {
         if let Some(mut file) = self.file.take() {
-            let mut queue = self.pending.lock().unwrap();
-            let mut active = self.active.lock().unwrap();
-            if self.shutdown.is_cancelled() {
+            let service = &self.service;
+            let mut queue = service.pending_files.lock().unwrap();
+            let mut active = service.active_files.lock().unwrap();
+            if service.registry.shutdown_token.is_cancelled() {
                 // The active entry is the latest word on where it is going,
                 // including any name it was being saved under.
-                if let Some(current) = active.iter().find(|entry| entry.offer_id == self.offer_id) {
+                if let Some(current) = active.iter().find(|entry| entry.offer_id == file.offer_id) {
                     file.accepted.clone_from(&current.accepted);
                 }
             } else {
                 file.accepted = None;
             }
-            active.retain(|entry| entry.offer_id != self.offer_id);
-            make_room(&mut queue, &self.store);
+            active.retain(|entry| entry.offer_id != file.offer_id);
+            service.make_room(&mut queue);
             queue.push(file);
             if let Err(error) = save_pending_files(&queue, &active) {
                 tracing::warn!(%error, "could not persist restored file offer");
             }
-            self.transfers.changed();
+            service.transfers.changed();
         }
-    }
-}
-
-/// Evict the oldest queued offer if the queue is full, and release the receive
-/// tag that kept its partially fetched data.
-fn make_room(queue: &mut Vec<PendingFile>, store: &FsStore) {
-    if let Some(evicted) = evict_oldest_file(queue, MAX_PENDING_FILES) {
-        reclaim_blob(
-            store.clone(),
-            blob_tags::recv(&evicted.blob_hash, evicted.id),
-        );
     }
 }
 
@@ -467,31 +477,6 @@ struct AcceptedReceive {
 
 fn load_pending_files() -> Vec<PendingFile> {
     load_json_list(state_path(PENDING_FILE), "load pending files")
-}
-
-/// Save that accepted receive `offer_id` is about to be renamed to `name`,
-/// for [`AcceptedReceive::saved_as`]. Runs on the blocking pool with the
-/// rename. A failure is logged and the rename goes ahead: failing the receive
-/// would put the offer back to be downloaded and saved again anyway.
-fn note_saving_as(
-    pending: &Mutex<Vec<PendingFile>>,
-    active: &Mutex<Vec<PendingFile>>,
-    offer_id: control::FileOfferId,
-    name: &str,
-) {
-    let pending = pending.lock().unwrap();
-    let mut active = active.lock().unwrap();
-    let Some(accepted) = active
-        .iter_mut()
-        .find(|entry| entry.offer_id == offer_id)
-        .and_then(|entry| entry.accepted.as_mut())
-    else {
-        return;
-    };
-    accepted.saved_as = Some(name.to_string());
-    if let Err(error) = save_pending_files(&pending, &active) {
-        tracing::warn!(%error, "could not note the name a received file is saved under");
-    }
 }
 
 /// Save the queue and the receives under way, which is everything a restart
@@ -692,10 +677,10 @@ async fn read_pair_request(
 
 pub(crate) struct FileService {
     /// Received file offers awaiting `ray files accept`.
-    pub(crate) pending_files: Arc<Mutex<Vec<PendingFile>>>,
+    pub(crate) pending_files: Mutex<Vec<PendingFile>>,
     /// Monotonic id source for pending offers.
     file_id_counter: AtomicU64,
-    active_files: Arc<Mutex<Vec<PendingFile>>>,
+    active_files: Mutex<Vec<PendingFile>>,
     /// Active pairing secret and when it was opened (set by `start_pairing`,
     /// consumed by a matching pair request, and expired by [`PAIRING_TTL`]).
     pairing_secret: Mutex<Option<PairingSession>>,
@@ -769,9 +754,9 @@ impl FileService {
             ids.fetch_max(file.id.saturating_add(1), Ordering::Relaxed);
         }
         Self {
-            pending_files: Arc::new(Mutex::new(pending)),
+            pending_files: Mutex::new(pending),
             file_id_counter: ids,
-            active_files: Arc::new(Mutex::new(Vec::new())),
+            active_files: Mutex::default(),
             pairing_secret: Mutex::new(None),
             secret_key,
             transport,
@@ -2088,7 +2073,10 @@ mod tests {
     use std::time::Instant;
 
     pub(super) async fn file_service(endpoint: Endpoint, dir: &Path) -> Arc<FileService> {
-        let store = FsStore::load(dir).await.unwrap();
+        service_with_store(endpoint, FsStore::load(dir).await.unwrap())
+    }
+
+    fn service_with_store(endpoint: Endpoint, store: FsStore) -> Arc<FileService> {
         let registry = crate::daemon::accept_handler_tests::sample_registry(
             endpoint.clone(),
             IrohIdentityProvider::new(endpoint.id()),
@@ -2531,18 +2519,12 @@ mod tests {
         let service = file_service(endpoint, &tmp.path().join("receiver")).await;
         let first = pending(1);
         let from = first.from;
-        let offer_id = first.offer_id;
         service.queue_incoming_offer(from, first);
         let file = take_pending(&mut service.pending_files.lock().unwrap(), 1).unwrap();
         service.active_files.lock().unwrap().push(file.clone());
         let guard = ReceiveOfferGuard {
-            shutdown: CancellationToken::new(),
+            service: Arc::clone(&service),
             file: Some(file),
-            offer_id,
-            pending: Arc::clone(&service.pending_files),
-            active: Arc::clone(&service.active_files),
-            transfers: Arc::clone(&service.transfers),
-            store: service.transport.blob_store.clone(),
         };
         let second = pending(2);
         service.queue_incoming_offer(second.from, second);
@@ -3028,8 +3010,7 @@ mod tests {
     #[tokio::test]
     async fn canceled_receive_restores_the_offer_and_keeps_its_blob() {
         let tmp = tempfile::tempdir().unwrap();
-        config::set_thread_config_dir(tmp.path().join("config"));
-        let store = gc_store(tmp.path()).await;
+        let (service, store) = gc_service(tmp.path()).await;
         let src = tmp.path().join("payload.bin");
         std::fs::write(&src, vec![7u8; 64 * 1024]).unwrap();
         let temp = store.blobs().add_path(&src).temp_tag().await.unwrap();
@@ -3044,17 +3025,12 @@ mod tests {
 
         let mut file = pending(1);
         file.blob_hash = hash;
-        let queue = Arc::new(Mutex::new(vec![file, pending(2)]));
-        let transfers = Arc::new(transfers::TransferRegistry::new());
-        let mut changes = transfers.subscribe();
+        let queue = &service.pending_files;
+        queue.lock().unwrap().extend([file, pending(2)]);
+        let mut changes = service.transfers.subscribe();
         let offer = ReceiveOfferGuard {
-            shutdown: CancellationToken::new(),
+            service: Arc::clone(&service),
             file: take_pending(&mut queue.lock().unwrap(), 1),
-            pending: Arc::clone(&queue),
-            active: Arc::new(Mutex::new(Vec::new())),
-            offer_id: control::FileOfferId::new(),
-            transfers,
-            store: store.clone(),
         };
         assert!(take_pending(&mut queue.lock().unwrap(), 1).is_none());
         assert!(!changes.has_changed().unwrap());
@@ -3069,24 +3045,19 @@ mod tests {
         assert!(store.blobs().has(hash).await.unwrap());
 
         // Once the retained receive tag is released, GC can collect the data.
-        reclaim_blob(store.clone(), tag);
+        service.reclaim_blob(tag);
         collected(&store, hash, "the rejected receive").await;
     }
 
     #[tokio::test]
     async fn successful_receive_does_not_restore_the_offer() {
         let tmp = tempfile::tempdir().unwrap();
-        config::set_thread_config_dir(tmp.path().join("config"));
-        let store = FsStore::load(tmp.path()).await.unwrap();
-        let queue = Arc::new(Mutex::new(vec![pending(2)]));
+        let service = receiver_service(tmp.path()).await;
+        let queue = &service.pending_files;
+        queue.lock().unwrap().push(pending(2));
         let mut offer = ReceiveOfferGuard {
-            shutdown: CancellationToken::new(),
+            service: Arc::clone(&service),
             file: Some(pending(1)),
-            pending: Arc::clone(&queue),
-            active: Arc::new(Mutex::new(Vec::new())),
-            offer_id: control::FileOfferId::new(),
-            transfers: Arc::new(transfers::TransferRegistry::new()),
-            store,
         };
         offer.file.take();
         drop(offer);
@@ -3097,8 +3068,7 @@ mod tests {
     #[tokio::test]
     async fn restored_receive_caps_the_queue_and_reclaims_evicted_data() {
         let tmp = tempfile::tempdir().unwrap();
-        config::set_thread_config_dir(tmp.path().join("config"));
-        let store = gc_store(tmp.path()).await;
+        let (service, store) = gc_service(tmp.path()).await;
         let src = tmp.path().join("payload.bin");
         std::fs::write(&src, vec![5u8; 64 * 1024]).unwrap();
         let temp = store.blobs().add_path(&src).temp_tag().await.unwrap();
@@ -3111,15 +3081,11 @@ mod tests {
         drop(temp);
         let mut files: Vec<_> = (1..=MAX_PENDING_FILES as u64).map(pending).collect();
         files[0].blob_hash = hash;
-        let queue = Arc::new(Mutex::new(files));
+        let queue = &service.pending_files;
+        *queue.lock().unwrap() = files;
         let offer = ReceiveOfferGuard {
-            shutdown: CancellationToken::new(),
+            service: Arc::clone(&service),
             file: Some(pending(999)),
-            pending: Arc::clone(&queue),
-            active: Arc::new(Mutex::new(Vec::new())),
-            offer_id: control::FileOfferId::new(),
-            transfers: Arc::new(transfers::TransferRegistry::new()),
-            store: store.clone(),
         };
         drop(offer);
         assert_eq!(queue.lock().unwrap().len(), MAX_PENDING_FILES);
@@ -3222,6 +3188,14 @@ mod tests {
         FsStore::load_with_opts(dir.join("blobs.db"), opts)
             .await
             .unwrap()
+    }
+
+    /// A receiver on a [`gc_store`], and that store.
+    async fn gc_service(tmp: &Path) -> (Arc<FileService>, FsStore) {
+        config::set_thread_config_dir(tmp.join("config"));
+        let store = gc_store(tmp).await;
+        let endpoint = file_endpoint(iroh::address_lookup::memory::MemoryLookup::new()).await;
+        (service_with_store(endpoint, store.clone()), store)
     }
 
     /// An untagged blob, there to be collected. Its disappearance is the only

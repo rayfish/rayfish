@@ -241,13 +241,8 @@ impl FileService {
         // while it connects, fetches and retries.
         let finish = transfers::FinishGuard::new(Arc::clone(&self.transfers), transfer_id);
         let offer = ReceiveOfferGuard {
-            shutdown: self.registry.shutdown_token.clone(),
-            offer_id: file.offer_id,
+            service: Arc::clone(self),
             file: Some(file.clone()),
-            pending: Arc::clone(&self.pending_files),
-            active: Arc::clone(&self.active_files),
-            transfers: Arc::clone(&self.transfers),
-            store: self.transport.blob_store.clone(),
         };
         let cancel = self.registry.shutdown_token.child_token();
         self.receives
@@ -262,10 +257,9 @@ impl FileService {
             saved_as,
         };
         let before_rename = {
-            let pending = Arc::clone(&self.pending_files);
-            let active = Arc::clone(&self.active_files);
+            let service = Arc::clone(self);
             let offer_id = file.offer_id;
-            move |name: &str| note_saving_as(&pending, &active, offer_id, name)
+            move |name: &str| service.note_saving_as(offer_id, name)
         };
         tokio::spawn(async move {
             // Biased so a receive that finished in the same poll as a cancel
@@ -349,7 +343,7 @@ impl FileService {
             }
         };
         let recorded = self.record_decision(&file, true);
-        self.forget_active(offer.offer_id);
+        self.forget_active(file.offer_id);
         // The file is where the user wanted it, so the store's copy is now pure
         // duplication: every accepted file used to be kept twice, forever.
         self.reclaim_blob(blob_tags::recv(&file.blob_hash, file.id));
