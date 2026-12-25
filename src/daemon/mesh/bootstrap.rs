@@ -46,7 +46,6 @@ use crate::windows_identity;
 const BLOB_GC_INTERVAL: Duration = Duration::from_secs(600);
 
 pub async fn run_daemon(token: CancellationToken, stats: Arc<ForwardMetrics>) -> Result<()> {
-    let overrides = Overrides::default();
     #[cfg(target_os = "linux")]
     crate::rlimit::raise_nofile_limit();
 
@@ -74,7 +73,7 @@ pub async fn run_daemon(token: CancellationToken, stats: Arc<ForwardMetrics>) ->
     // identical construction.
     // Desktop honors the persisted `on_demand` config (default off); the mobile
     // embedder forces it on via `build_headless`.
-    let daemon = build_daemon(token.clone(), stats, overrides).await?;
+    let daemon = build_daemon(token.clone(), stats, None).await?;
 
     // Attach the real OS TUN device: create it, record its name, and spawn the
     // writer + `MeshForwarder::run` forwarding loop. On Android the packet interface is a
@@ -148,12 +147,7 @@ pub async fn run_rootless(
     ensure_private_dir(&crate::logdir::log_dir(), instance.owner_uid)?;
     let socket = bind_ipc_socket(&ipc::socket_path()).await?;
     let proxy = Proxy::bind(options, instance).await?;
-    let daemon = build_daemon(
-        token.clone(),
-        Arc::new(ForwardMetrics::default()),
-        Overrides::default(),
-    )
-    .await?;
+    let daemon = build_daemon(token.clone(), Arc::new(ForwardMetrics::default()), None).await?;
     let result = async {
         let mut network = stack::new(
             daemon.transport.identity.local_ipv6(),
@@ -226,20 +220,6 @@ fn initial_alpns() -> Vec<Vec<u8>> {
     alpns
 }
 
-/// Settings an embedder decides for itself instead of reading from
-/// `settings.toml`. `None` means "take the config value" (the desktop daemon
-/// passes [`Overrides::default`], so its behavior is entirely config-driven).
-///
-/// These exist because the config file is not the embedder's source of truth:
-/// on Android the user's choice lives in the app's own preferences and the
-/// config directory is app-private, so the value has to arrive as an argument
-/// at construction time.
-#[derive(Default)]
-struct Overrides {
-    /// Force on-demand mode (mobile always forces it on; desktop honors config).
-    on_demand: Option<bool>,
-}
-
 /// Construct a headless [`Daemon`] for an embedder (used by `ray-mobile`
 /// and future embedders). Builds the same infrastructure as `run_daemon` minus
 /// the OS TUN device and the Unix-socket IPC server: the caller supplies a
@@ -248,10 +228,7 @@ struct Overrides {
 pub async fn build_headless(on_demand: bool) -> Result<Arc<Daemon>> {
     let token = CancellationToken::new();
     let stats = Arc::new(ForwardMetrics::default());
-    let overrides = Overrides {
-        on_demand: Some(on_demand),
-    };
-    let daemon = build_daemon(token, stats, overrides).await?;
+    let daemon = build_daemon(token, stats, Some(on_demand)).await?;
     // Bring the saved networks' control plane up, matching `run_daemon`.
     daemon.registry.connect_all_networks().await;
     tokio::spawn(Arc::clone(&daemon.registry).run_restore_supervisor());
@@ -272,6 +249,12 @@ pub async fn build_headless(on_demand: bool) -> Result<Arc<Daemon>> {
 ///
 /// Shared by [`run_daemon`] (desktop) and [`build_headless`] (embedders).
 ///
+/// `on_demand` is the embedder's own choice; `None` takes the config value, as
+/// the desktop daemon does. The config file is not the embedder's source of
+/// truth: on Android the user's choice lives in the app's own preferences and
+/// the config directory is app-private, so the value has to arrive as an
+/// argument at construction time.
+///
 /// The endpoint is built long before the rest of the infrastructure, so every
 /// `?` after that point would drop a live endpoint (iroh logs "Endpoint dropped
 /// without calling `Endpoint::close`. Aborting ungracefully."). That is only
@@ -282,10 +265,10 @@ pub async fn build_headless(on_demand: bool) -> Result<Arc<Daemon>> {
 async fn build_daemon(
     token: CancellationToken,
     stats: Arc<ForwardMetrics>,
-    overrides: Overrides,
+    on_demand: Option<bool>,
 ) -> Result<Arc<Daemon>> {
     let mut endpoint = None;
-    let result = build_daemon_inner(token, stats, overrides, &mut endpoint).await;
+    let result = build_daemon_inner(token, stats, on_demand, &mut endpoint).await;
     if result.is_err()
         && let Some(ep) = endpoint
     {
@@ -300,7 +283,7 @@ async fn build_daemon(
 async fn build_daemon_inner(
     token: CancellationToken,
     stats: Arc<ForwardMetrics>,
-    overrides: Overrides,
+    on_demand: Option<bool>,
     endpoint_out: &mut Option<Endpoint>,
 ) -> Result<Arc<Daemon>> {
     // Relocate a pre-/etc config tree into /etc/rayfish (Linux upgrade path)
@@ -332,7 +315,7 @@ async fn build_daemon_inner(
         .context("endpoint hint cleanup task failed")??;
     // On-demand mode: the platform (mobile embedder) may force it; otherwise honor
     // config (on by default). Computed here so it can thread into the registry.
-    let on_demand = overrides.on_demand.unwrap_or(app_config.on_demand);
+    let on_demand = on_demand.unwrap_or(app_config.on_demand);
     // Resolve the pkarr relay once for this daemon. It travels with the
     // transport foundation so an embedded stop/start cannot inherit a prior
     // daemon's discovery-DNS configuration.
