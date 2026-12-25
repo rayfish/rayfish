@@ -57,17 +57,6 @@ enum IdentityKeychain {
         guard status == errSecSuccess else { throw KeychainError(status) }
     }
 
-    static func remove(_ publicKey: String) throws {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: publicKey,
-            kSecAttrSynchronizable as String: true,
-        ]
-        let status = SecItemDelete(query as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else { throw KeychainError(status) }
-    }
-
     private static func randomPassword() throws -> String {
         var bytes = [UInt8](repeating: 0, count: 32)
         let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)

@@ -11,7 +11,6 @@ enum Command: Codable, Equatable {
     case setHostname(network: String, hostname: String)
     case setDeviceName(String)
     case firewall
-    case allowInbound(network: String, protocolName: String, port: String?, peer: String?)
     case addFirewallRule(direction: String, action: String, protocolName: String, port: String?, peer: String?, network: String?)
     case removeFirewallRule(index: UInt32)
     case setDefaultInbound(String)

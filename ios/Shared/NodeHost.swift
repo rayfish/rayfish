@@ -58,10 +58,6 @@ final class NodeHost: @unchecked Sendable {
             }
         case .firewall:
             return Reply(firewall: try node.firewallShow())
-        case .allowInbound(let network, let protocolName, let port, let peer):
-            try node.firewallAdd(direction: "in", action: "allow", protocol: protocolName,
-                                 port: Self.nonEmpty(port), peer: Self.nonEmpty(peer), network: Self.nonEmpty(network))
-            return Reply(snapshot: snapshot(), firewall: try node.firewallShow())
         case .addFirewallRule(let direction, let action, let protocolName, let port, let peer, let network):
             try node.firewallAdd(direction: direction, action: action, protocol: protocolName,
                                  port: Self.nonEmpty(port), peer: Self.nonEmpty(peer), network: Self.nonEmpty(network))
