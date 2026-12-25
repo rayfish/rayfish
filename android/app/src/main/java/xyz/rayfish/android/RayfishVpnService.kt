@@ -117,26 +117,17 @@ class RayfishVpnService : VpnService() {
                     // "Mesh tunnel active" while downNode() is still running.
                     startForegroundNotification(standby = true)
                 }
-                nodeExecutor.execute {
-                    // A Runnable submitted with execute() has no Future to surface a
-                    // throw through; an uncaught one reaches the default
-                    // uncaught-exception handler and kills the process, which is
-                    // worse than whatever this task was trying to clean up. Catch
-                    // and log instead of letting that happen.
-                    try {
-                        stopTunnel(standby)
-                        if (!standby) {
-                            // stopSelf(startId), not the bare stopSelf(): fast off-then-on
-                            // toggling queues this stop behind a start that already
-                            // landed. stopSelf(startId) is a no-op once a newer start
-                            // command has been delivered, so it only kills the service
-                            // if no start arrived after this one; the bare form would
-                            // kill it either way and undo the newer start's tunnel.
-                            Log.i(TAG, "stopTunnel returned; calling stopSelf(startId=$startId)")
-                            stopSelf(startId)
-                        }
-                    } catch (t: Throwable) {
-                        Log.e(TAG, "ACTION_STOP task crashed", t)
+                onNode("ACTION_STOP") {
+                    stopTunnel(standby)
+                    if (!standby) {
+                        // stopSelf(startId), not the bare stopSelf(): fast off-then-on
+                        // toggling queues this stop behind a start that already
+                        // landed. stopSelf(startId) is a no-op once a newer start
+                        // command has been delivered, so it only kills the service
+                        // if no start arrived after this one; the bare form would
+                        // kill it either way and undo the newer start's tunnel.
+                        Log.i(TAG, "stopTunnel returned; calling stopSelf(startId=$startId)")
+                        stopSelf(startId)
                     }
                 }
                 return if (standby) START_STICKY else START_NOT_STICKY
@@ -170,23 +161,17 @@ class RayfishVpnService : VpnService() {
                     stopSelf(startId)
                     return START_NOT_STICKY
                 }
-                nodeExecutor.execute {
-                    // See the ACTION_STOP execute() block for why this must never
-                    // let a throwable escape.
-                    try {
-                        if (tunnel != null) {
-                            // A tunnel is genuinely up (or came up while this call
-                            // queued behind a bring-up): never tear it down for
-                            // this. Correct the notification posted above, which
-                            // assumed standby.
-                            Log.i(TAG, "ACTION_STANDBY: tunnel is up, correcting notification instead of entering standby")
-                            startForegroundNotification(standby = false)
-                            return@execute
-                        }
-                        enterStandbyBlocking()
-                    } catch (t: Throwable) {
-                        Log.e(TAG, "ACTION_STANDBY task crashed", t)
+                onNode("ACTION_STANDBY") {
+                    if (tunnel != null) {
+                        // A tunnel is genuinely up (or came up while this call
+                        // queued behind a bring-up): never tear it down for
+                        // this. Correct the notification posted above, which
+                        // assumed standby.
+                        Log.i(TAG, "ACTION_STANDBY: tunnel is up, correcting notification instead of entering standby")
+                        startForegroundNotification(standby = false)
+                        return@onNode
                     }
+                    enterStandbyBlocking()
                 }
                 return START_STICKY
             }
@@ -211,25 +196,19 @@ class RayfishVpnService : VpnService() {
                 // leaves the service in standby so there is nothing true to say on
                 // a freshly created instance.
                 Log.i(TAG, "ACTION_EXIT_STANDBY received")
-                nodeExecutor.execute {
-                    // See the ACTION_STOP execute() block for why this must never
-                    // let a throwable escape.
-                    try {
-                        if (tunnel != null) {
-                            Log.i(TAG, "ACTION_EXIT_STANDBY: a tunnel came up, nothing to exit")
-                            return@execute
-                        }
-                        // No tunnel: either genuine standby the user no longer
-                        // wants, or a fresh service instance (process was dead)
-                        // with nothing started at all. Either way the same offline
-                        // teardown ACTION_STOP performs when go-fully-offline is enabled,
-                        // idempotent if there was nothing to tear down.
-                        stopTunnel(standby = false)
-                        Log.i(TAG, "ACTION_EXIT_STANDBY: stopTunnel returned; calling stopSelf(startId=$startId)")
-                        stopSelf(startId)
-                    } catch (t: Throwable) {
-                        Log.e(TAG, "ACTION_EXIT_STANDBY task crashed", t)
+                onNode("ACTION_EXIT_STANDBY") {
+                    if (tunnel != null) {
+                        Log.i(TAG, "ACTION_EXIT_STANDBY: a tunnel came up, nothing to exit")
+                        return@onNode
                     }
+                    // No tunnel: either genuine standby the user no longer
+                    // wants, or a fresh service instance (process was dead)
+                    // with nothing started at all. Either way the same offline
+                    // teardown ACTION_STOP performs when go-fully-offline is enabled,
+                    // idempotent if there was nothing to tear down.
+                    stopTunnel(standby = false)
+                    Log.i(TAG, "ACTION_EXIT_STANDBY: stopTunnel returned; calling stopSelf(startId=$startId)")
+                    stopSelf(startId)
                 }
                 // START_STICKY, not START_NOT_STICKY: stopSelf(startId) above still
                 // cancels the sticky restart on the path that actually stops.
@@ -264,43 +243,37 @@ class RayfishVpnService : VpnService() {
                     stopSelf(startId)
                     return START_NOT_STICKY
                 }
-                nodeExecutor.execute {
-                    // See the ACTION_STOP execute() block for why this must never
-                    // let a throwable escape.
-                    try {
-                        val hadTunnel = tunnel != null
-                        // standby = false: a full stopNode, not a Node.down. The
-                        // point is to discard the daemon and build a new one, and
-                        // down() keeps the old one, mode and all.
-                        stopTunnel(standby = false)
-                        if (hadTunnel) {
-                            // Back to where the user left it. The ensureStarted
-                            // inside reads the new setting and builds the new
-                            // daemon, and the tunnel is built to match it.
-                            startTunnelBlocking(startId)
-                            if (tunnel != null) {
-                                // Correct the guess above if it read a stale null
-                                // (a teardown was still in flight when it ran).
-                                // Only upward: a rebuild that failed has already
-                                // posted its own text through handleBringUpFailure,
-                                // or stopped the service outright, and a service on
-                                // its way out must not be handed a new foreground
-                                // notification.
-                                startForegroundNotification(standby = false)
-                            }
-                        } else if (NodeHolder.isGoOfflineWhenDisabled(applicationContext)) {
-                            // No tunnel and the user asked for offline-when-off:
-                            // stopTunnel above already left the node exactly there.
-                            Log.i(TAG, "ACTION_RESTART_NODE: staying offline; calling stopSelf(startId=$startId)")
-                            stopSelf(startId)
-                        } else {
-                            // Standby, the default: the control plane comes back up
-                            // in the new mode with no tunnel.
-                            enterStandbyBlocking()
-                            startForegroundNotification(standby = true)
+                onNode("ACTION_RESTART_NODE") {
+                    val hadTunnel = tunnel != null
+                    // standby = false: a full stopNode, not a Node.down. The
+                    // point is to discard the daemon and build a new one, and
+                    // down() keeps the old one, mode and all.
+                    stopTunnel(standby = false)
+                    if (hadTunnel) {
+                        // Back to where the user left it. The ensureStarted
+                        // inside reads the new setting and builds the new
+                        // daemon, and the tunnel is built to match it.
+                        startTunnelBlocking(startId)
+                        if (tunnel != null) {
+                            // Correct the guess above if it read a stale null
+                            // (a teardown was still in flight when it ran).
+                            // Only upward: a rebuild that failed has already
+                            // posted its own text through handleBringUpFailure,
+                            // or stopped the service outright, and a service on
+                            // its way out must not be handed a new foreground
+                            // notification.
+                            startForegroundNotification(standby = false)
                         }
-                    } catch (t: Throwable) {
-                        Log.e(TAG, "ACTION_RESTART_NODE task crashed", t)
+                    } else if (NodeHolder.isGoOfflineWhenDisabled(applicationContext)) {
+                        // No tunnel and the user asked for offline-when-off:
+                        // stopTunnel above already left the node exactly there.
+                        Log.i(TAG, "ACTION_RESTART_NODE: staying offline; calling stopSelf(startId=$startId)")
+                        stopSelf(startId)
+                    } else {
+                        // Standby, the default: the control plane comes back up
+                        // in the new mode with no tunnel.
+                        enterStandbyBlocking()
+                        startForegroundNotification(standby = true)
                     }
                 }
                 return START_STICKY
@@ -321,6 +294,20 @@ class RayfishVpnService : VpnService() {
         return START_STICKY
     }
 
+    /**
+     * Queue [task] on [nodeExecutor]. A Runnable submitted with execute() has no
+     * Future to surface a throw through; an uncaught one reaches the default
+     * uncaught-exception handler and kills the process, which is worse than
+     * whatever the task was trying to do. Catch and log instead.
+     */
+    private fun onNode(name: String, task: () -> Unit) = nodeExecutor.execute {
+        try {
+            task()
+        } catch (t: Throwable) {
+            Log.e(TAG, "$name task crashed", t)
+        }
+    }
+
     private fun startTunnel(startId: Int) {
         // startForeground must be called promptly so the foreground-service
         // deadline is met; only the blocking node work goes to the executor.
@@ -335,15 +322,7 @@ class RayfishVpnService : VpnService() {
             stopSelf(startId)
             return
         }
-        nodeExecutor.execute {
-            // See the ACTION_STOP execute() block for why this must never let a
-            // throwable escape: an uncaught one here kills the process outright.
-            try {
-                startTunnelBlocking(startId)
-            } catch (t: Throwable) {
-                Log.e(TAG, "startTunnelBlocking task crashed", t)
-            }
-        }
+        onNode("startTunnelBlocking") { startTunnelBlocking(startId) }
     }
 
     private fun startTunnelBlocking(startId: Int) {
@@ -693,15 +672,7 @@ class RayfishVpnService : VpnService() {
             stopSelf()
             return
         }
-        nodeExecutor.execute {
-            // See the ACTION_STOP execute() block for why this must never let a
-            // throwable escape.
-            try {
-                enterStandbyBlocking()
-            } catch (t: Throwable) {
-                Log.e(TAG, "enterStandby task crashed", t)
-            }
-        }
+        onNode("enterStandby") { enterStandbyBlocking() }
     }
 
     /**
@@ -749,15 +720,9 @@ class RayfishVpnService : VpnService() {
             // returns (see the same fix in the ACTION_STOP path above).
             startForegroundNotification(standby = true)
         }
-        nodeExecutor.execute {
-            // See the ACTION_STOP execute() block for why this must never let a
-            // throwable escape.
-            try {
-                stopTunnel(standby)
-                if (!standby) stopSelf()
-            } catch (t: Throwable) {
-                Log.e(TAG, "onRevoke task crashed", t)
-            }
+        onNode("onRevoke") {
+            stopTunnel(standby)
+            if (!standby) stopSelf()
         }
     }
 
@@ -942,15 +907,7 @@ class RayfishVpnService : VpnService() {
         // tunnel is going with it. Set here rather than left to the queued
         // teardown below, which can sit behind a whole bring-up before it runs.
         tunnelUp = false
-        nodeExecutor.execute {
-            // See the ACTION_STOP execute() block for why this must never let a
-            // throwable escape.
-            try {
-                stopTunnel(standby = false)
-            } catch (t: Throwable) {
-                Log.e(TAG, "onDestroy teardown task crashed", t)
-            }
-        }
+        onNode("onDestroy teardown") { stopTunnel(standby = false) }
         // nodeExecutor is process-wide (see the companion object), not shut down
         // here: a fast off-then-on can create a brand new service instance while
         // this queued teardown is still running or waiting its turn, and that new
