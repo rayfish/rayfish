@@ -871,16 +871,6 @@ pub async fn route_peer_range(tun_name: &str) -> Result<()> {
 }
 
 #[cfg(target_os = "windows")]
-pub async fn unroute_peer_range(tun_name: &str) -> Result<()> {
-    windows_routes::remove(tun_name, WINDOWS_PEER_PREFIX, WINDOWS_PEER_PREFIX_LEN).await
-}
-
-#[cfg(all(not(target_os = "android"), not(target_os = "windows")))]
-pub async fn unroute_peer_range(_tun_name: &str) -> Result<()> {
-    Ok(())
-}
-
-#[cfg(target_os = "windows")]
 pub async fn route_peer_range(tun_name: &str) -> Result<()> {
     windows_routes::ensure(tun_name, WINDOWS_PEER_PREFIX, WINDOWS_PEER_PREFIX_LEN).await
 }

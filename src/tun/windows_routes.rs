@@ -208,23 +208,6 @@ pub(super) async fn ensure(alias: &str, address: Ipv6Addr, prefix: u8) -> Result
         .context("join native Windows route setup")?
 }
 
-pub(super) async fn remove(alias: &str, address: Ipv6Addr, prefix: u8) -> Result<()> {
-    let alias = alias.to_owned();
-    spawn_blocking(move || {
-        validate_prefix(address, prefix)?;
-        let luid = interface_luid(&alias)?;
-        for row in routes()?
-            .iter()
-            .filter(|row| in_scope(row, &luid, address, prefix))
-        {
-            delete(row)?;
-        }
-        Ok(())
-    })
-    .await
-    .context("join native Windows route cleanup")?
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
