@@ -174,6 +174,7 @@ pub(crate) async fn ipc_controller(action: Option<ControllerAction>) -> Result<(
     }
 }
 
+#[derive(Default)]
 struct BatchEnrollOutcome {
     enrolled: Vec<String>,
     failed: Vec<(iroh::EndpointId, String)>,
@@ -188,27 +189,20 @@ where
     F: FnMut(ipc::EnrollmentTicket) -> Fut,
     Fut: std::future::Future<Output = Result<ipc::IpcMessage>>,
 {
-    let mut enrolled = Vec::new();
-    let mut failed = Vec::new();
+    let mut outcome = BatchEnrollOutcome::default();
     for ticket in tickets {
-        let controller_id = ticket.controller().id;
         match send(ticket.clone()).await? {
-            ipc::IpcMessage::Ok { message } => enrolled.push(message),
-            ipc::IpcMessage::Error { message } => failed.push((controller_id, message)),
+            ipc::IpcMessage::Ok { message } => outcome.enrolled.push(message),
+            ipc::IpcMessage::Error { message } => {
+                outcome.failed.push((ticket.controller().id, message));
+            }
             other => {
-                return Ok(BatchEnrollOutcome {
-                    enrolled,
-                    failed,
-                    unexpected: Some(other),
-                });
+                outcome.unexpected = Some(other);
+                break;
             }
         }
     }
-    Ok(BatchEnrollOutcome {
-        enrolled,
-        failed,
-        unexpected: None,
-    })
+    Ok(outcome)
 }
 
 fn format_enroll_failures(total_tickets: usize, failed: &[(iroh::EndpointId, String)]) -> String {
@@ -230,10 +224,7 @@ pub(crate) async fn ipc_enroll_controllers(tickets: &[ipc::EnrollmentTicket]) ->
         ipc_request(ipc::IpcMessage::EnrollController { ticket })
     })
     .await?;
-    if !json_enabled()
-        && !outcome.enrolled.is_empty()
-        && (outcome.unexpected.is_some() || !outcome.failed.is_empty())
-    {
+    if !json_enabled() && (outcome.unexpected.is_some() || !outcome.failed.is_empty()) {
         for message in &outcome.enrolled {
             println!("{}", style::printable_lines(message));
         }
