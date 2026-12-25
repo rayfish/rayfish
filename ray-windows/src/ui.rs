@@ -8,8 +8,8 @@ use eframe::egui::{
     Margin, RichText, ScrollArea, Stroke, TextureHandle, Ui, Vec2,
 };
 use ray_proto::ipc::{
-    FirewallRuleView, InactiveNetwork, IpcMessage, NetworkRole, NetworkStatus, PeerState,
-    PeerStatus,
+    FirewallRuleView, InactiveNetwork, IpcMessage, NetworkRole, NetworkStatus, NodeStatus,
+    PeerState, PeerStatus,
 };
 use ray_proto::{Action as FirewallAction, FirewallKey, GlobalKey, NetworkKey, NodeKey};
 
@@ -2110,29 +2110,7 @@ impl Dashboard {
                                     .size(13.0)
                                     .color(MUTED),
                             );
-                            ScrollArea::vertical()
-                                .id_salt("group-create-nets")
-                                .max_height(180.0)
-                                .show(ui, |ui| {
-                                    for net in visible_networks(&snap.status) {
-                                        let mut checked = selected_networks.contains(&net.name);
-                                        let suffix = net
-                                            .group
-                                            .as_deref()
-                                            .map(|g| format!("  (in {g})"))
-                                            .unwrap_or_else(|| "  (ungrouped)".into());
-                                        if ui
-                                            .checkbox(&mut checked, format!("{}{suffix}", net.name))
-                                            .changed()
-                                        {
-                                            if checked {
-                                                selected_networks.insert(net.name.clone());
-                                            } else {
-                                                selected_networks.remove(&net.name);
-                                            }
-                                        }
-                                    }
-                                });
+                            network_checkboxes(ui, "group-create-nets", 180.0, &snap.status, None, selected_networks);
                         }
                         ui.add_space(10.0);
                         action_row(ui, |ui| {
@@ -2178,31 +2156,7 @@ impl Dashboard {
                         );
                         ui.add_space(6.0);
                         if let Some(snap) = snapshot {
-                            ScrollArea::vertical()
-                                .id_salt("group-assign-nets")
-                                .max_height(240.0)
-                                .show(ui, |ui| {
-                                    for net in visible_networks(&snap.status) {
-                                        let mut checked = selected_networks.contains(&net.name);
-                                        let suffix = match net.group.as_deref() {
-                                            Some(g) if g.eq_ignore_ascii_case(group) => {
-                                                "  (in this group)".into()
-                                            }
-                                            Some(g) => format!("  (in {g})"),
-                                            None => "  (ungrouped)".into(),
-                                        };
-                                        if ui
-                                            .checkbox(&mut checked, format!("{}{suffix}", net.name))
-                                            .changed()
-                                        {
-                                            if checked {
-                                                selected_networks.insert(net.name.clone());
-                                            } else {
-                                                selected_networks.remove(&net.name);
-                                            }
-                                        }
-                                    }
-                                });
+                            network_checkboxes(ui, "group-assign-nets", 240.0, &snap.status, Some(group), selected_networks);
                         }
                         ui.add_space(10.0);
                         action_row(ui, |ui| {
@@ -2562,6 +2516,43 @@ fn empty(ui: &mut Ui, title: &str, detail: &str) {
                 ui.label(RichText::new(title).font(font("body", 16.0)).color(MUTED));
                 ui.label(RichText::new(detail).font(font("body", 14.0)).color(FAINT));
             });
+        });
+}
+
+/// A checkbox for each network, labelled with its group. `this_group` is the
+/// group that the dialog edits.
+fn network_checkboxes(
+    ui: &mut Ui,
+    id: &str,
+    max_height: f32,
+    status: &NodeStatus,
+    this_group: Option<&str>,
+    selected: &mut BTreeSet<String>,
+) {
+    ScrollArea::vertical()
+        .id_salt(id)
+        .max_height(max_height)
+        .show(ui, |ui| {
+            for net in visible_networks(status) {
+                let mut checked = selected.contains(&net.name);
+                let suffix = match net.group.as_deref() {
+                    Some(g) if this_group.is_some_and(|this| g.eq_ignore_ascii_case(this)) => {
+                        "in this group".into()
+                    }
+                    Some(g) => format!("in {g}"),
+                    None => "ungrouped".into(),
+                };
+                if ui
+                    .checkbox(&mut checked, format!("{}  ({suffix})", net.name))
+                    .changed()
+                {
+                    if checked {
+                        selected.insert(net.name.clone());
+                    } else {
+                        selected.remove(&net.name);
+                    }
+                }
+            }
         });
 }
 
