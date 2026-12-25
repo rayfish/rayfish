@@ -379,7 +379,6 @@ fn environment(login: &LoginInfo, extra: &[(String, String)]) -> Result<Vec<u16>
 
 struct Attributes {
     storage: Vec<usize>,
-    initialized: bool,
 }
 
 impl Attributes {
@@ -389,18 +388,15 @@ impl Attributes {
         unsafe {
             InitializeProcThreadAttributeList(null_mut(), count, 0, &mut size);
         }
-        let mut attributes = Self {
-            storage: vec![0; size.div_ceil(size_of::<usize>())],
-            initialized: false,
-        };
+        let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
         // SAFETY: Aligned storage has the size requested by the API.
-        if unsafe { InitializeProcThreadAttributeList(attributes.pointer(), count, 0, &mut size) }
-            == 0
+        if unsafe {
+            InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), count, 0, &mut size)
+        } == 0
         {
             return Err(IoError::last_os_error()).context("initializing SSH process attributes");
         }
-        attributes.initialized = true;
-        Ok(attributes)
+        Ok(Self { storage })
     }
 
     fn pointer(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
@@ -430,10 +426,8 @@ impl Attributes {
 impl Drop for Attributes {
     fn drop(&mut self) {
         // SAFETY: This owns an initialized attribute list and its backing memory.
-        if self.initialized {
-            unsafe {
-                DeleteProcThreadAttributeList(self.pointer());
-            }
+        unsafe {
+            DeleteProcThreadAttributeList(self.pointer());
         }
     }
 }

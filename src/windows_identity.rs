@@ -135,20 +135,9 @@ fn sid_to_string(sid: windows_sys::Win32::Security::PSID) -> Option<String> {
 }
 
 fn token_is_admin(token: HANDLE) -> bool {
-    let mut sid_size = 0u32;
-    unsafe {
-        let _ = CreateWellKnownSid(
-            WinBuiltinAdministratorsSid,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut sid_size,
-        );
-    }
-    if sid_size == 0 {
-        return false;
-    }
-    let words = (sid_size as usize).div_ceil(std::mem::size_of::<u64>());
-    let mut sid = vec![0u64; words];
+    // Room for any SID: SECURITY_MAX_SID_SIZE is 68 bytes.
+    let mut sid = [0u64; 9];
+    let mut sid_size = std::mem::size_of_val(&sid) as u32;
     if unsafe {
         CreateWellKnownSid(
             WinBuiltinAdministratorsSid,
