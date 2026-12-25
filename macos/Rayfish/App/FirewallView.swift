@@ -245,13 +245,7 @@ struct FirewallPageView: View {
             presenting: pendingDefaultChange
         ) { change in
             Button("Set to \(change.nextAction)", role: change.nextAction == "allow" && change.direction == "inbound" ? .destructive : nil) {
-                Task {
-                    if change.direction == "inbound" {
-                        await controller.setFirewallDefaultInbound(change.nextAction)
-                    } else {
-                        await controller.setFirewallDefaultOutbound(change.nextAction)
-                    }
-                }
+                setDefault(change.direction, to: change.nextAction)
                 pendingDefaultChange = nil
             }
         } message: { change in
@@ -365,43 +359,34 @@ struct FirewallPageView: View {
                 } else {
                     VStack(alignment: .leading, spacing: 6) {
                         ForEach(groups, id: \.self) { groupName in
-                            let members = filteredNetworks.filter {
+                            scopeGroup(groupName.uppercased(), networks: filteredNetworks.filter {
                                 $0.group?.caseInsensitiveCompare(groupName) == .orderedSame
-                            }
-                            if !members.isEmpty {
-                                Text(groupName.uppercased())
-                                    .font(RayfishTheme.mono(9.5))
-                                    .tracking(1.0)
-                                    .foregroundColor(RayfishTheme.faint)
-                                    .padding(.horizontal, 6)
-                                    .padding(.top, 4)
-                                VStack(spacing: 3) {
-                                    ForEach(members) { network in
-                                        firewallScopeRow(for: network)
-                                    }
-                                }
-                            }
+                            })
                         }
-                        let ungrouped = filteredNetworks.filter { $0.group == nil }
-                        if !ungrouped.isEmpty {
-                            Text("UNGROUPED")
-                                .font(RayfishTheme.mono(9.5))
-                                .tracking(1.0)
-                                .foregroundColor(RayfishTheme.faint)
-                                .padding(.horizontal, 6)
-                                .padding(.top, 4)
-                            VStack(spacing: 3) {
-                                ForEach(ungrouped) { network in
-                                    firewallScopeRow(for: network)
-                                }
-                            }
-                        }
+                        scopeGroup("UNGROUPED", networks: filteredNetworks.filter { $0.group == nil })
                     }
                 }
             }
         }
         .padding(12)
         .rayfishCard()
+    }
+
+    @ViewBuilder
+    private func scopeGroup(_ title: String, networks: [ProviderNetwork]) -> some View {
+        if !networks.isEmpty {
+            Text(title)
+                .font(RayfishTheme.mono(9.5))
+                .tracking(1.0)
+                .foregroundColor(RayfishTheme.faint)
+                .padding(.horizontal, 6)
+                .padding(.top, 4)
+            VStack(spacing: 3) {
+                ForEach(networks) { network in
+                    firewallScopeRow(for: network)
+                }
+            }
+        }
     }
 
     @ViewBuilder
@@ -545,45 +530,15 @@ struct FirewallPageView: View {
                 Rectangle().fill(RayfishTheme.line).frame(height: 1)
 
                 SettingRow("Inbound default", "Unsolicited incoming traffic from peers when no rule matches.") {
-                    Picker("Inbound default", selection: Binding(
-                        get: { firewall.defaultInbound },
-                        set: { next in
-                            guard next != firewall.defaultInbound else { return }
-                            if next == "allow" {
-                                pendingDefaultChange = DefaultPolicyChange(direction: "inbound", nextAction: next)
-                            } else {
-                                Task { await controller.setFirewallDefaultInbound(next) }
-                            }
-                        }
-                    )) {
-                        Text("Deny (recommended)").tag("deny")
-                        Text("Allow").tag("allow")
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    .frame(width: 175)
+                    defaultPicker("Inbound default", direction: "inbound", current: firewall.defaultInbound,
+                                  recommended: "deny", guarded: "allow")
                 }
 
                 Rectangle().fill(RayfishTheme.line).frame(height: 1)
 
                 SettingRow("Outbound default", "Outgoing connections started from this Mac when no rule matches.") {
-                    Picker("Outbound default", selection: Binding(
-                        get: { firewall.defaultOutbound },
-                        set: { next in
-                            guard next != firewall.defaultOutbound else { return }
-                            if next == "deny" {
-                                pendingDefaultChange = DefaultPolicyChange(direction: "outbound", nextAction: next)
-                            } else {
-                                Task { await controller.setFirewallDefaultOutbound(next) }
-                            }
-                        }
-                    )) {
-                        Text("Allow (recommended)").tag("allow")
-                        Text("Deny").tag("deny")
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    .frame(width: 175)
+                    defaultPicker("Outbound default", direction: "outbound", current: firewall.defaultOutbound,
+                                  recommended: "allow", guarded: "deny")
                 }
 
                 Rectangle().fill(RayfishTheme.line).frame(height: 1)
@@ -647,6 +602,38 @@ struct FirewallPageView: View {
                 }
                 .padding(14)
                 .rayfishCard()
+            }
+        }
+    }
+
+    /// Picks a default policy. The guarded action asks for confirmation first.
+    private func defaultPicker(_ title: LocalizedStringKey, direction: String, current: String,
+                               recommended: String, guarded: String) -> some View {
+        Picker(title, selection: Binding(
+            get: { current },
+            set: { next in
+                guard next != current else { return }
+                if next == guarded {
+                    pendingDefaultChange = DefaultPolicyChange(direction: direction, nextAction: next)
+                } else {
+                    setDefault(direction, to: next)
+                }
+            }
+        )) {
+            Text("\(recommended.capitalized) (recommended)").tag(recommended)
+            Text(guarded.capitalized).tag(guarded)
+        }
+        .labelsHidden()
+        .pickerStyle(.menu)
+        .frame(width: 175)
+    }
+
+    private func setDefault(_ direction: String, to action: String) {
+        Task {
+            if direction == "inbound" {
+                await controller.setFirewallDefaultInbound(action)
+            } else {
+                await controller.setFirewallDefaultOutbound(action)
             }
         }
     }
