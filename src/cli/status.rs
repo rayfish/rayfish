@@ -24,6 +24,16 @@ pub(crate) fn format_bytes(b: u64) -> String {
     bytesize::ByteSize(b).to_string()
 }
 
+/// Short name of a connection's path type.
+pub(crate) fn conn_type_label(conn_type: &ipc::ConnType) -> &'static str {
+    match conn_type {
+        ipc::ConnType::Direct => "direct",
+        ipc::ConnType::Relay => "relay",
+        ipc::ConnType::Tor => "tor",
+        ipc::ConnType::Unknown => "?",
+    }
+}
+
 /// Render a styled error block to stderr:
 /// ```text
 ///   ✗ <title>
@@ -342,10 +352,6 @@ struct StatusOutput<'a> {
     #[serde(skip)]
     nearby: &'a [ipc::LanPeerInfo],
     #[serde(skip)]
-    machines: &'a [ipc::ManagedMachineInfo],
-    #[serde(skip)]
-    show_machines: bool,
-    #[serde(skip)]
     with_ips: bool,
 }
 
@@ -480,10 +486,12 @@ impl DisplayOut for StatusOutput<'_> {
             }
         }
 
-        if self.show_machines && !self.machines.is_empty() {
+        if let Some(machines) = json.managed_machines
+            && !machines.is_empty()
+        {
             println!();
             println!("  {}", style::faint("managed machines:"));
-            for machine in self.machines {
+            for machine in machines {
                 let short_id = machine.identity.fmt_short().to_string();
                 let state = managed_machine_state(machine.state);
                 println!(
@@ -645,8 +653,6 @@ pub(crate) async fn ipc_status(show_machines: bool, with_ips: bool) -> Result<()
                 },
                 endpoint_id: &endpoint_id,
                 nearby: &lan_peers,
-                machines: &managed_machines,
-                show_machines,
                 with_ips,
             };
             printout(&output)
@@ -1067,17 +1073,12 @@ fn user_parent_row(
     let n = devices.len();
     // Show connected devices when any, else the reachable (idle) count so an
     // all-idle group doesn't read as "0 online".
-    let rollup = if active > 0 || reachable == 0 {
-        format!(
-            "{n} device{}, {active} online",
-            if n == 1 { "" } else { "s" }
-        )
+    let (count, word) = if active > 0 || reachable == 0 {
+        (active, "online")
     } else {
-        format!(
-            "{n} device{}, {reachable} idle",
-            if n == 1 { "" } else { "s" }
-        )
+        (reachable, "idle")
     };
+    let rollup = format!("{n} {}, {count} {word}", pluralize(n, "device"));
     vec![
         layout::Cell::new(name_plain, name_styled),
         layout::Cell::new(rollup.clone(), style::faint(&rollup)),
@@ -1202,12 +1203,7 @@ fn device_row(
     );
     let mut cells = match &peer.connection {
         Some(ci) => {
-            let via = match ci.conn_type {
-                ipc::ConnType::Direct => "direct",
-                ipc::ConnType::Relay => "relay",
-                ipc::ConnType::Tor => "tor",
-                ipc::ConnType::Unknown => "?",
-            };
+            let via = conn_type_label(&ci.conn_type);
             let (rtt_plain, rtt_styled) = match ci.rtt_ms {
                 Some(ms) => {
                     let text = format!("{ms:.0}ms");

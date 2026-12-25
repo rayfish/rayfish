@@ -432,18 +432,12 @@ pub(crate) async fn ipc_ping(peer: &str, count: u32, interval: u64) -> Result<()
             probes,
             probe_details,
         } => {
-            let conn_str = match conn_type {
-                ipc::ConnType::Direct => "direct",
-                ipc::ConnType::Relay => "relay",
-                ipc::ConnType::Tor => "tor",
-                ipc::ConnType::Unknown => "?",
-            };
             let sent = probes.len();
             let received = probes.iter().filter(|probe| probe.is_some()).count();
             printout(&PingOutput {
                 peer: peer_name,
                 network,
-                conn_type: conn_str,
+                conn_type: conn_type_label(&conn_type),
                 remote_addr,
                 summary_path_scope: "end_of_run",
                 sent,
