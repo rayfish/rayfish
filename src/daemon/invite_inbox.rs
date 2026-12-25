@@ -47,14 +47,6 @@ pub(super) enum OfferRefusal {
     Denied(String),
 }
 
-impl std::fmt::Display for OfferRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Later(reason) | Self::Denied(reason) => f.write_str(reason),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct ReceivedInvitation {
     id: String,
