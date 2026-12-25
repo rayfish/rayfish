@@ -232,9 +232,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func handle(_ request: ProviderRequest, node: Node) throws -> ProviderResponse {
         var inviteCode: String?
         var message: String?
-        var firewall: ProviderFirewallState?
         switch request.action {
-        case .status:
+        case .status, .firewallShow:
             break
         case .selectExitNode:
             guard let network = request.network else { throw ProviderError.missingNetworkName }
@@ -269,74 +268,57 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             guard let network = request.name, let peer = request.id,
                   let users = request.users, let allow = request.enabled else { throw ProviderError.missingSetting }
             try node.setSshRule(network: network, peer: peer, users: users, allow: allow)
-        case .firewallShow:
-            firewall = try providerFirewall(node.firewallShow())
         case .firewallAdd:
             guard let direction = request.direction, let action = request.ruleAction,
                   let protocolName = request.protocolName else { throw ProviderError.missingSetting }
             try node.firewallAdd(direction: direction, action: action, protocol: protocolName,
                                  port: request.port, peer: request.peer, network: request.network)
-            firewall = try providerFirewall(node.firewallShow())
         case .firewallRemove:
             guard let index = request.ruleIndex else { throw ProviderError.missingSetting }
             try node.firewallRemove(index: index)
-            firewall = try providerFirewall(node.firewallShow())
         case .firewallSetDefault:
             guard let action = request.ruleAction else { throw ProviderError.missingSetting }
             try node.firewallSetDefaultInbound(action: action)
-            firewall = try providerFirewall(node.firewallShow())
         case .firewallSetOutboundDefault:
             guard let action = request.ruleAction else { throw ProviderError.missingSetting }
             try node.firewallSetDefaultOutbound(action: action)
-            firewall = try providerFirewall(node.firewallShow())
         case .firewallSetEnabled:
             guard let enabled = request.enabled else { throw ProviderError.missingSetting }
             try node.firewallSetEnabled(enabled: enabled)
-            firewall = try providerFirewall(node.firewallShow())
         case .firewallSetReject:
             guard let reject = request.enabled else { throw ProviderError.missingSetting }
             try node.firewallSetReject(reject: reject)
-            firewall = try providerFirewall(node.firewallShow())
         case .firewallAcceptSuggestions:
-            guard let network = request.network ?? request.name, !network.isEmpty else {
-                throw ProviderError.missingNetworkName
-            }
+            let network = try required(request.network ?? request.name, .missingNetworkName)
             try node.firewallAcceptSuggestions(network: network)
-            firewall = try providerFirewall(node.firewallShow())
         case .firewallDenySuggestions:
-            guard let network = request.network ?? request.name, !network.isEmpty else {
-                throw ProviderError.missingNetworkName
-            }
+            let network = try required(request.network ?? request.name, .missingNetworkName)
             try node.firewallDenySuggestions(network: network)
-            firewall = try providerFirewall(node.firewallShow())
         case .setNetworkFirewallAutoAccept:
-            guard let network = request.network ?? request.name, !network.isEmpty else {
-                throw ProviderError.missingNetworkName
-            }
+            let network = try required(request.network ?? request.name, .missingNetworkName)
             guard let enabled = request.enabled else { throw ProviderError.missingSetting }
             try node.setNetworkFirewallAutoAccept(network: network, enabled: enabled)
-            firewall = try providerFirewall(node.firewallShow())
         case .connectPeer:
-            guard let id = request.id, !id.isEmpty else { throw ProviderError.missingPeer }
+            let id = try required(request.id, .missingPeer)
             message = try node.connectPeer(peer: id, hostname: request.hostname)
         case .approveConnection:
-            guard let id = request.id, !id.isEmpty else { throw ProviderError.missingPeer }
+            let id = try required(request.id, .missingPeer)
             try node.approveConnection(id: id)
         case .rejectConnection:
-            guard let id = request.id, !id.isEmpty else { throw ProviderError.missingPeer }
+            let id = try required(request.id, .missingPeer)
             try node.rejectConnection(id: id)
         case .blockConnection:
-            guard let id = request.id, !id.isEmpty else { throw ProviderError.missingPeer }
+            let id = try required(request.id, .missingPeer)
             try node.blockConnection(id: id)
         case .acceptInvitation:
-            guard let id = request.id, !id.isEmpty else { throw ProviderError.missingInvitation }
+            let id = try required(request.id, .missingInvitation)
             try node.acceptInvitation(id: id)
         case .declineInvitation:
-            guard let id = request.id, !id.isEmpty else { throw ProviderError.missingInvitation }
+            let id = try required(request.id, .missingInvitation)
             try node.declineInvitation(id: id)
         case .sendInvite:
-            guard let name = request.name, !name.isEmpty else { throw ProviderError.missingNetworkName }
-            guard let peer = request.peer, !peer.isEmpty else { throw ProviderError.missingPeer }
+            let name = try required(request.name, .missingNetworkName)
+            let peer = try required(request.peer, .missingPeer)
             message = try node.sendInvite(network: name, recipient: peer)
         case .setInboundPolicy:
             guard let policy = request.inboundPolicy else { throw ProviderError.missingSetting }
@@ -346,10 +328,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             case .nobody: try node.setInboundPolicy(policy: .nobody)
             }
         case .blockPeer:
-            guard let peer = request.peer, !peer.isEmpty else { throw ProviderError.missingPeer }
+            let peer = try required(request.peer, .missingPeer)
             try node.blockPeer(peer: peer)
         case .unblockPeer:
-            guard let peer = request.peer, !peer.isEmpty else { throw ProviderError.missingPeer }
+            let peer = try required(request.peer, .missingPeer)
             try node.unblockPeer(peer: peer)
         case .acceptFile:
             guard let id = request.fileId, let directory = request.directory, !directory.isEmpty,
@@ -363,24 +345,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         case .create:
             try node.createNetwork(name: request.name, hostname: request.hostname)
         case .join:
-            guard let code = request.code, !code.isEmpty else {
-                throw ProviderError.missingInviteCode
-            }
+            let code = try required(request.code, .missingInviteCode)
             try node.joinNetwork(code: code, hostname: request.hostname)
         case .invite:
-            guard let name = request.name, !name.isEmpty else {
-                throw ProviderError.missingNetworkName
-            }
+            let name = try required(request.name, .missingNetworkName)
             inviteCode = try node.createInvite(network: name)
         case .leave:
-            guard let name = request.name, !name.isEmpty else {
-                throw ProviderError.missingNetworkName
-            }
+            let name = try required(request.name, .missingNetworkName)
             try node.leaveNetwork(network: name)
         case .setHostname:
-            guard let name = request.name, !name.isEmpty, let hostname = request.hostname, !hostname.isEmpty else {
-                throw ProviderError.missingNetworkName
-            }
+            let name = try required(request.name, .missingNetworkName)
+            let hostname = try required(request.hostname, .missingNetworkName)
             try node.setHostname(network: name, hostname: hostname)
         case .acceptRequest:
             guard let name = request.name, let id = request.id else {
@@ -393,38 +368,33 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             try node.denyRequest(network: name, id: id)
         case .createNetworkGroup:
-            guard let name = request.name, !name.isEmpty else {
-                throw ProviderError.missingSetting
-            }
+            let name = try required(request.name, .missingSetting)
             try node.createNetworkGroup(name: name)
         case .renameNetworkGroup:
-            guard let name = request.name, !name.isEmpty, let newName = request.newName, !newName.isEmpty else {
-                throw ProviderError.missingSetting
-            }
+            let name = try required(request.name, .missingSetting)
+            let newName = try required(request.newName, .missingSetting)
             try node.renameNetworkGroup(name: name, newName: newName)
         case .deleteNetworkGroup:
-            guard let name = request.name, !name.isEmpty else {
-                throw ProviderError.missingSetting
-            }
+            let name = try required(request.name, .missingSetting)
             try node.deleteNetworkGroup(name: name)
         case .setNetworkGroup:
-            guard let network = request.network ?? request.name, !network.isEmpty else {
-                throw ProviderError.missingNetworkName
-            }
+            let network = try required(request.network ?? request.name, .missingNetworkName)
             try node.setNetworkGroup(network: network, group: request.group)
         case .adminAdd:
-            guard let network = request.network, !network.isEmpty, let peer = request.peer, !peer.isEmpty else {
-                throw ProviderError.missingNetworkName
-            }
+            let network = try required(request.network, .missingNetworkName)
+            let peer = try required(request.peer, .missingNetworkName)
             try node.adminAdd(network: network, peer: peer)
         }
-        if firewall == nil {
-            firewall = try? providerFirewall(node.firewallShow())
-        }
+        let firewall = providerFirewall(try node.firewallShow())
         return ProviderResponse(success: true, error: nil, status: status(from: try node.status()), inviteCode: inviteCode, message: message, firewall: firewall)
     }
 
-    private func providerFirewall(_ state: FirewallState) throws -> ProviderFirewallState {
+    private func required(_ value: String?, _ error: ProviderError) throws -> String {
+        guard let value, !value.isEmpty else { throw error }
+        return value
+    }
+
+    private func providerFirewall(_ state: FirewallState) -> ProviderFirewallState {
         ProviderFirewallState(
             defaultInbound: state.defaultInbound,
             defaultOutbound: state.defaultOutbound,
