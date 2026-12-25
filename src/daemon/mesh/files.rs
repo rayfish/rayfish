@@ -1,6 +1,8 @@
 //! File-sharing and device-pairing handlers for `Daemon`: `send_file`,
 //! `list_files`, `accept_file`, pairing. Split out of `daemon/mod.rs`.
 
+#[cfg(unix)]
+use super::super::file_service::configured_dir_owner as dir_owner;
 use super::super::*;
 
 /// Upper bound on the pairing dial to a primary device. `Endpoint::connect`
@@ -428,14 +430,6 @@ fn user_downloads(uid: u32) -> Option<(PathBuf, (u32, u32))> {
 #[cfg(not(unix))]
 fn user_downloads(_uid: u32) -> Option<(PathBuf, (u32, u32))> {
     None
-}
-
-/// (uid, gid) that owns the configured directory `path`, if it exists and is
-/// reached through no link that another user could have aimed (see
-/// [`configured_dir_owner`](super::super::file_service::configured_dir_owner)).
-#[cfg(unix)]
-fn dir_owner(path: &std::path::Path) -> Option<(u32, u32)> {
-    super::super::file_service::configured_dir_owner(path)
 }
 
 #[cfg(not(unix))]
