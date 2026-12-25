@@ -385,7 +385,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let peer = try required(request.peer, .missingNetworkName)
             try node.adminAdd(network: network, peer: peer)
         }
-        let firewall = providerFirewall(try node.firewallShow())
+        let firewall = try? providerFirewall(node.firewallShow())
         return ProviderResponse(success: true, error: nil, status: status(from: try node.status()), inviteCode: inviteCode, message: message, firewall: firewall)
     }
 
