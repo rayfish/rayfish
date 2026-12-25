@@ -1898,210 +1898,193 @@ impl FileService {
     /// unpair request.
     pub(crate) async fn accept_pair_request(&self, conn: Connection) {
         let remote_id = conn.remote_id();
-        match read_pair_request(&conn, PAIR_REQUEST_TIMEOUT).await {
-            Ok((mut send, request)) => {
-                match request {
-                    control::PairMsg::Request {
-                        secret,
-                        device_pubkey,
-                    } => {
-                        // Certify the key that actually dialed us. The client
-                        // always sends its own endpoint id here (`mesh/files.rs`),
-                        // so requiring it costs nothing and removes the question
-                        // of what a cert for a third key would mean if a ticket
-                        // were ever relayed.
-                        if device_pubkey != remote_id {
-                            tracing::warn!(
-                                claimed = %device_pubkey.fmt_short(),
-                                actual = %remote_id.fmt_short(),
-                                "pair request asks to certify a different key; refusing"
-                            );
-                            return;
-                        }
-                        // Compare against the stored pairing secret and consume
-                        // it only on a match, both under one lock. Taking it
-                        // first meant any dialer that sent the wrong bytes (or
-                        // garbage) closed the user's pairing window from across
-                        // the internet: the ticket names our endpoint and nothing
-                        // else gates this ALPN.
-                        //
-                        // Leaving the secret in place on a mismatch is what makes
-                        // the comparison's timing matter, so it is constant-time,
-                        // as `blake3::Hash` equality is. A wrong guess no longer
-                        // ends the session, so guesses are now unlimited for as
-                        // long as the window is open, and an early-exiting `==`
-                        // over 32 bytes would answer how much of the prefix was
-                        // right.
-                        let check = {
-                            let mut held = self.pairing_secret.lock().unwrap();
-                            match held.as_ref() {
-                                // Expired: clear it on the way past, so the state
-                                // does not outlive the window the user opened.
-                                Some(s) if s.opened.elapsed() >= PAIRING_TTL => {
-                                    held.take();
-                                    PairCheck::NoSession
-                                }
-                                Some(s) if blake3::Hash::from(s.secret) == secret => {
-                                    held.take();
-                                    PairCheck::Accepted
-                                }
-                                // Keep the window open for the real device.
-                                Some(_) => PairCheck::Mismatch,
-                                None => PairCheck::NoSession,
-                            }
-                        };
-                        match check {
-                            PairCheck::Accepted => {
-                                if let Err(error) = self
-                                    .registry
-                                    .remember_independent_paired_device(device_pubkey)
-                                {
-                                    tracing::warn!(%error, "could not record existing memberships before pairing");
-                                    return;
-                                }
-                                // The pairing's generation, one above the device's
-                                // last, saved before it gets the cert signed at it,
-                                // in the same write that ends the notices `ray
-                                // unpair` left it. A notice or request about an
-                                // earlier pairing names a lower generation, so
-                                // neither undoes this one if it is acted on late.
-                                // A deliberate (re-)pair also re-authorizes this
-                                // device first, clearing any nullifier for it
-                                // (durable seed + every coordinated blob) with
-                                // the records published: the device joins the
-                                // networks shared below at once, and a record
-                                // still nullifying it would end the new pairing.
-                                let generation = match self
-                                    .registry
-                                    .save_new_pairing(device_pubkey)
-                                    .await
-                                {
-                                    Ok(generation) => generation,
-                                    Err(message) => {
-                                        tracing::warn!(device = %device_pubkey.fmt_short(), %message, "could not save the pairing; refusing it");
-                                        conn.close(
-                                            VarInt::from_u32(0),
-                                            b"the primary could not save the pairing; pair again",
-                                        );
-                                        return;
-                                    }
-                                };
-                                // Sign the device's public key
-                                // Share our saved networks so the new device can auto-join them. Only
-                                // networks with a known public key (skips freshly created, unsynced ones).
-                                let networks = saved_pair_networks().unwrap_or_default();
-                                let cert = control::DeviceCert::create(
-                                    &self.secret_key,
-                                    &device_pubkey,
-                                    generation,
-                                );
-                                let response = control::PairMsg::Response { cert, networks };
-                                if let Err(e) = control::send_framed(&mut send, &response).await {
-                                    tracing::warn!(error = %e, "failed to send pair response");
-                                    return;
-                                }
-                                // Flush before the connection drops: finish the stream and wait
-                                // (briefly) for the joiner to close. Returning here drops `conn`,
-                                // which RSTs the stream: without this the joiner often sees
-                                // "connection lost" and never receives the cert even though we
-                                // logged success below.
-                                let _ = send.finish();
-                                // A device on version 3 confirms once the cert is
-                                // saved, which is what makes a request about its
-                                // earlier pairing obsolete.
-                                if conn.alpn() == PAIR_ALPN {
-                                    await_certificate_saved(&conn, device_pubkey, generation).await;
-                                }
-                                let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed())
-                                    .await;
-                                tracing::info!(device = %device_pubkey.fmt_short(), "device paired successfully");
-                            }
-                            PairCheck::Mismatch => {
-                                tracing::warn!(peer = %remote_id.fmt_short(), "pairing secret mismatch");
-                            }
-                            PairCheck::NoSession => {
-                                tracing::warn!(peer = %remote_id.fmt_short(), "no pairing session active");
-                            }
-                        }
-                    }
-                    control::PairMsg::NetworkListRequest { cert } => {
-                        let Ok(cfg) = config::load() else {
-                            return;
-                        };
-                        if !authorized_network_sync(
-                            &cert,
-                            remote_id,
-                            self.transport.endpoint.id(),
-                            &config::revoked_device_ids(&cfg),
-                        ) {
-                            tracing::warn!(device = %remote_id.fmt_short(), "refused paired network sync");
-                            return;
-                        }
-                        let Ok(networks) = saved_pair_networks() else {
-                            return;
-                        };
-                        let response = control::PairMsg::NetworkListResponse { networks };
-                        if control::send_framed(&mut send, &response).await.is_ok() {
-                            let _ = send.finish();
-                            let _ =
-                                tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
-                        }
-                    }
-                    control::PairMsg::UnpairRequest { cert } => {
-                        // New in version 3; a version 2 peer never sends it.
-                        if conn.alpn() != PAIR_ALPN {
-                            tracing::warn!(device = %remote_id.fmt_short(), "unpair request over pairing version 2; ignoring");
-                            return;
-                        }
-                        // The certificate is the evidence of the pairing, checked in
-                        // place of the rosters, which a device that left its
-                        // networks is no longer on: it must be ours, and for the
-                        // key that dialed.
-                        if !cert.verify()
-                            || cert.user_identity != self.transport.endpoint.id()
-                            || cert.device_key != remote_id
-                        {
-                            tracing::warn!(device = %remote_id.fmt_short(), "refused unpair request without a certificate we issued to it");
-                            return;
-                        }
-                        // Answered only once the revocation is saved, and again
-                        // when it already was, so a lost answer is safe to ask for.
-                        // A pairing the device has replaced since, and confirmed
-                        // the replacement of, is answered without a revocation,
-                        // which would end the new one.
-                        match self
-                            .registry
-                            .record_unpair(remote_id, cert.generation)
-                            .await
-                        {
-                            Ok(true) => {
-                                tracing::info!(device = %remote_id.fmt_short(), "recorded unpair requested by the device");
-                            }
-                            Ok(false) => {
-                                tracing::info!(device = %remote_id.fmt_short(), "unpair request for a pairing the device has since replaced; nothing to revoke");
-                            }
-                            Err(error) => {
-                                tracing::warn!(device = %remote_id.fmt_short(), %error, "could not record unpair request");
-                                return;
-                            }
-                        }
-                        if control::send_framed(&mut send, &control::PairMsg::UnpairRecorded)
-                            .await
-                            .is_ok()
-                        {
-                            let _ = send.finish();
-                            let _ =
-                                tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
-                        }
-                    }
-                    _ => {
-                        tracing::warn!(peer = %remote_id.fmt_short(), "unexpected pair message type");
-                    }
-                }
-            }
+        let (mut send, request) = match read_pair_request(&conn, PAIR_REQUEST_TIMEOUT).await {
+            Ok(read) => read,
             Err(error) => {
                 tracing::warn!(error = %format!("{error:#}"), peer = %remote_id.fmt_short(), "failed to read pair request");
+                return;
             }
+        };
+        match request {
+            control::PairMsg::Request {
+                secret,
+                device_pubkey,
+            } => {
+                // Certify the key that actually dialed us. The client
+                // always sends its own endpoint id here (`mesh/files.rs`),
+                // so requiring it costs nothing and removes the question
+                // of what a cert for a third key would mean if a ticket
+                // were ever relayed.
+                if device_pubkey != remote_id {
+                    tracing::warn!(
+                        claimed = %device_pubkey.fmt_short(),
+                        actual = %remote_id.fmt_short(),
+                        "pair request asks to certify a different key; refusing"
+                    );
+                    return;
+                }
+                match self.check_pairing_secret(&secret) {
+                    PairCheck::Accepted => {}
+                    PairCheck::Mismatch => {
+                        tracing::warn!(peer = %remote_id.fmt_short(), "pairing secret mismatch");
+                        return;
+                    }
+                    PairCheck::NoSession => {
+                        tracing::warn!(peer = %remote_id.fmt_short(), "no pairing session active");
+                        return;
+                    }
+                }
+                if let Err(error) = self
+                    .registry
+                    .remember_independent_paired_device(device_pubkey)
+                {
+                    tracing::warn!(%error, "could not record existing memberships before pairing");
+                    return;
+                }
+                // The pairing's generation, one above the device's
+                // last, saved before it gets the cert signed at it,
+                // in the same write that ends the notices `ray
+                // unpair` left it. A notice or request about an
+                // earlier pairing names a lower generation, so
+                // neither undoes this one if it is acted on late.
+                // A deliberate (re-)pair also re-authorizes this
+                // device first, clearing any nullifier for it
+                // (durable seed + every coordinated blob) with
+                // the records published: the device joins the
+                // networks shared below at once, and a record
+                // still nullifying it would end the new pairing.
+                let generation = match self.registry.save_new_pairing(device_pubkey).await {
+                    Ok(generation) => generation,
+                    Err(message) => {
+                        tracing::warn!(device = %device_pubkey.fmt_short(), %message, "could not save the pairing; refusing it");
+                        conn.close(
+                            VarInt::from_u32(0),
+                            b"the primary could not save the pairing; pair again",
+                        );
+                        return;
+                    }
+                };
+                // Sign the device's public key
+                // Share our saved networks so the new device can auto-join them. Only
+                // networks with a known public key (skips freshly created, unsynced ones).
+                let networks = saved_pair_networks().unwrap_or_default();
+                let cert =
+                    control::DeviceCert::create(&self.secret_key, &device_pubkey, generation);
+                let response = control::PairMsg::Response { cert, networks };
+                if let Err(e) = control::send_framed(&mut send, &response).await {
+                    tracing::warn!(error = %e, "failed to send pair response");
+                    return;
+                }
+                // A device on version 3 confirms once the cert is saved, which is
+                // what makes a request about its earlier pairing obsolete.
+                if conn.alpn() == PAIR_ALPN {
+                    await_certificate_saved(&conn, device_pubkey, generation).await;
+                }
+                // Flush before the connection drops: wait (briefly) for the joiner
+                // to close. Returning here drops `conn`, which RSTs the stream:
+                // without this the joiner often sees "connection lost" and never
+                // receives the cert even though we log success below.
+                let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+                tracing::info!(device = %device_pubkey.fmt_short(), "device paired successfully");
+            }
+            control::PairMsg::NetworkListRequest { cert } => {
+                let Ok(cfg) = config::load() else {
+                    return;
+                };
+                if !authorized_network_sync(
+                    &cert,
+                    remote_id,
+                    self.transport.endpoint.id(),
+                    &config::revoked_device_ids(&cfg),
+                ) {
+                    tracing::warn!(device = %remote_id.fmt_short(), "refused paired network sync");
+                    return;
+                }
+                let Ok(networks) = saved_pair_networks() else {
+                    return;
+                };
+                let response = control::PairMsg::NetworkListResponse { networks };
+                if control::send_framed(&mut send, &response).await.is_ok() {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+                }
+            }
+            control::PairMsg::UnpairRequest { cert } => {
+                // New in version 3; a version 2 peer never sends it.
+                if conn.alpn() != PAIR_ALPN {
+                    tracing::warn!(device = %remote_id.fmt_short(), "unpair request over pairing version 2; ignoring");
+                    return;
+                }
+                // The certificate is the evidence of the pairing, checked in
+                // place of the rosters, which a device that left its
+                // networks is no longer on: it must be ours, and for the
+                // key that dialed.
+                if !cert.verify()
+                    || cert.user_identity != self.transport.endpoint.id()
+                    || cert.device_key != remote_id
+                {
+                    tracing::warn!(device = %remote_id.fmt_short(), "refused unpair request without a certificate we issued to it");
+                    return;
+                }
+                // Answered only once the revocation is saved, and again
+                // when it already was, so a lost answer is safe to ask for.
+                // A pairing the device has replaced since, and confirmed
+                // the replacement of, is answered without a revocation,
+                // which would end the new one.
+                match self
+                    .registry
+                    .record_unpair(remote_id, cert.generation)
+                    .await
+                {
+                    Ok(true) => {
+                        tracing::info!(device = %remote_id.fmt_short(), "recorded unpair requested by the device");
+                    }
+                    Ok(false) => {
+                        tracing::info!(device = %remote_id.fmt_short(), "unpair request for a pairing the device has since replaced; nothing to revoke");
+                    }
+                    Err(error) => {
+                        tracing::warn!(device = %remote_id.fmt_short(), %error, "could not record unpair request");
+                        return;
+                    }
+                }
+                if control::send_framed(&mut send, &control::PairMsg::UnpairRecorded)
+                    .await
+                    .is_ok()
+                {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+                }
+            }
+            _ => {
+                tracing::warn!(peer = %remote_id.fmt_short(), "unexpected pair message type");
+            }
+        }
+    }
+
+    /// Compare against the stored pairing secret and consume it only on a match,
+    /// both under one lock. Taking it first meant any dialer that sent the wrong
+    /// bytes (or garbage) closed the user's pairing window from across the
+    /// internet: the ticket names our endpoint and nothing else gates this ALPN.
+    ///
+    /// Leaving the secret in place on a mismatch is what makes the comparison's
+    /// timing matter, so it is constant-time, as `blake3::Hash` equality is. A
+    /// wrong guess no longer ends the session, so guesses are now unlimited for
+    /// as long as the window is open, and an early-exiting `==` over 32 bytes
+    /// would answer how much of the prefix was right.
+    fn check_pairing_secret(&self, secret: &[u8; 32]) -> PairCheck {
+        let mut held = self.pairing_secret.lock().unwrap();
+        match held.as_ref() {
+            // Expired: clear it on the way past, so the state
+            // does not outlive the window the user opened.
+            Some(s) if s.opened.elapsed() >= PAIRING_TTL => {
+                held.take();
+                PairCheck::NoSession
+            }
+            Some(s) if blake3::Hash::from(s.secret) == *secret => {
+                held.take();
+                PairCheck::Accepted
+            }
+            // Keep the window open for the real device.
+            Some(_) => PairCheck::Mismatch,
+            None => PairCheck::NoSession,
         }
     }
 }
@@ -2384,6 +2367,27 @@ mod tests {
         };
         assert!(message.contains("already has the offer"), "{message}");
         assert!(service.outbox.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_wrong_pairing_secret_keeps_the_session_open_and_the_right_one_ends_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = receiver_service(tmp.path()).await;
+        let secret = [7; 32];
+        *service.pairing_secret.lock().unwrap() = Some(PairingSession {
+            secret,
+            opened: Instant::now(),
+        });
+        for position in [0, 15, 31] {
+            let mut wrong = secret;
+            wrong[position] ^= 1;
+            let check = service.check_pairing_secret(&wrong);
+            assert!(matches!(check, PairCheck::Mismatch), "byte {position}");
+        }
+        let check = service.check_pairing_secret(&secret);
+        assert!(matches!(check, PairCheck::Accepted));
+        let check = service.check_pairing_secret(&secret);
+        assert!(matches!(check, PairCheck::NoSession));
     }
 
     #[tokio::test]
