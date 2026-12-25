@@ -31,33 +31,18 @@ pub const MACOS_APP_UPDATE_HINT: &str = "Rayfish.app manages its own updates. Op
 
 /// Whether `path` sits inside a macOS `.app` bundle (`*.app/Contents/MacOS/<bin>`).
 pub fn is_macos_app_bundle_path(path: &Path) -> bool {
-    let Some(macos_dir) = path.parent() else {
-        return false;
+    let mut dirs = path.ancestors().skip(1);
+    let mut dir_named = |expected: &str| {
+        dirs.next()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name.eq_ignore_ascii_case(expected))
     };
-    if !macos_dir
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.eq_ignore_ascii_case("MacOS"))
-    {
-        return false;
-    }
-    let Some(contents_dir) = macos_dir.parent() else {
-        return false;
-    };
-    if !contents_dir
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.eq_ignore_ascii_case("Contents"))
-    {
-        return false;
-    }
-    let Some(bundle_dir) = contents_dir.parent() else {
-        return false;
-    };
-    bundle_dir
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+    dir_named("MacOS")
+        && dir_named("Contents")
+        && dirs
+            .next()
+            .and_then(Path::extension)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
 }
 
 /// Whether `exe` (or its canonical target, if symlinked) lives inside a macOS `.app` bundle.
