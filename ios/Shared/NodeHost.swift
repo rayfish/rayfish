@@ -59,33 +59,26 @@ final class NodeHost: @unchecked Sendable {
         case .firewall:
             return Reply(firewall: try node.firewallShow())
         case .addFirewallRule(let direction, let action, let protocolName, let port, let peer, let network):
-            try node.firewallAdd(direction: direction, action: action, protocol: protocolName,
-                                 port: Self.nonEmpty(port), peer: Self.nonEmpty(peer), network: Self.nonEmpty(network))
-            return Reply(snapshot: snapshot(), firewall: try node.firewallShow())
+            return try firewallReply {
+                try node.firewallAdd(direction: direction, action: action, protocol: protocolName,
+                                     port: Self.nonEmpty(port), peer: Self.nonEmpty(peer), network: Self.nonEmpty(network))
+            }
         case .removeFirewallRule(let index):
-            try node.firewallRemove(index: index)
-            return Reply(snapshot: snapshot(), firewall: try node.firewallShow())
+            return try firewallReply { try node.firewallRemove(index: index) }
         case .setDefaultInbound(let action):
-            try node.firewallSetDefaultInbound(action: action)
-            return Reply(snapshot: snapshot(), firewall: try node.firewallShow())
+            return try firewallReply { try node.firewallSetDefaultInbound(action: action) }
         case .setDefaultOutbound(let action):
-            try node.firewallSetDefaultOutbound(action: action)
-            return Reply(snapshot: snapshot(), firewall: try node.firewallShow())
+            return try firewallReply { try node.firewallSetDefaultOutbound(action: action) }
         case .setFirewallEnabled(let enabled):
-            try node.firewallSetEnabled(enabled: enabled)
-            return Reply(snapshot: snapshot(), firewall: try node.firewallShow())
+            return try firewallReply { try node.firewallSetEnabled(enabled: enabled) }
         case .setFirewallReject(let reject):
-            try node.firewallSetReject(reject: reject)
-            return Reply(snapshot: snapshot(), firewall: try node.firewallShow())
+            return try firewallReply { try node.firewallSetReject(reject: reject) }
         case .acceptFirewallSuggestions(let network):
-            try node.firewallAcceptSuggestions(network: network)
-            return Reply(snapshot: snapshot(), firewall: try node.firewallShow())
+            return try firewallReply { try node.firewallAcceptSuggestions(network: network) }
         case .denyFirewallSuggestions(let network):
-            try node.firewallDenySuggestions(network: network)
-            return Reply(snapshot: snapshot(), firewall: try node.firewallShow())
+            return try firewallReply { try node.firewallDenySuggestions(network: network) }
         case .setNetworkFirewallAutoAccept(let network, let enabled):
-            try node.setNetworkFirewallAutoAccept(network: network, enabled: enabled)
-            return Reply(snapshot: snapshot(), firewall: try node.firewallShow())
+            return try firewallReply { try node.setNetworkFirewallAutoAccept(network: network, enabled: enabled) }
         case .createNetworkGroup(let name, let networks):
             try node.createNetworkGroup(name: name)
             for net in networks {
@@ -144,6 +137,12 @@ final class NodeHost: @unchecked Sendable {
             return Reply(message: "Diagnostics sent")
         }
         return Reply(snapshot: snapshot())
+    }
+
+    /// Make a firewall change and answer with the rules it left.
+    private func firewallReply(_ change: () throws -> Void) throws -> Reply {
+        try change()
+        return Reply(snapshot: snapshot(), firewall: try node.firewallShow())
     }
 
     func snapshot() -> Snapshot {
