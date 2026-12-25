@@ -19,7 +19,7 @@ use ray_proto::{firewall::Protocol, ipc::FirewallRuleView};
 use unicode_width::UnicodeWidthStr;
 
 use super::{
-    firewall::{PeerDisplay, action_cell, describe_rule_cells, summarize_rules},
+    firewall::{PeerDisplay, StyledText, action_cell, describe_rule_cells, summarize_rules},
     layout, style,
 };
 
@@ -59,9 +59,10 @@ pub fn run(
 
     terminal::enable_raw_mode()?;
     let mut prev_rows = 0usize;
-    let outcome = (|| -> Result<Option<()>> {
+    // `false` when the user aborted.
+    let outcome = (|| -> Result<bool> {
         loop {
-            let rendered = render(network, rules, peers, &decisions, idx);
+            let lines = render(network, rules, peers, &decisions, idx);
             if prev_rows > 0 {
                 queue!(
                     out,
@@ -72,18 +73,23 @@ pub fn run(
             queue!(
                 out,
                 terminal::Clear(terminal::ClearType::FromCursorDown),
-                Print(&rendered.styled)
+                Print(
+                    lines
+                        .iter()
+                        .map(|l| format!("{}\r\n", l.styled))
+                        .collect::<String>()
+                )
             )?;
             out.flush()?;
             let cols = terminal::size().map(|(w, _)| usize::from(w)).unwrap_or(0);
-            prev_rows = visual_rows(&rendered.plain_lines, cols);
+            prev_rows = visual_rows(&lines, cols);
 
             if let Event::Key(k) = event::read()?
                 && k.kind == KeyEventKind::Press
             {
                 let last = rules.len().saturating_sub(1);
                 match (k.code, k.modifiers) {
-                    (KeyCode::Char('c'), KeyModifiers::CONTROL) => return Ok(None),
+                    (KeyCode::Char('c'), KeyModifiers::CONTROL) => return Ok(false),
                     (KeyCode::Up, _) | (KeyCode::Char('k'), _) => idx = idx.saturating_sub(1),
                     (KeyCode::Down, _) | (KeyCode::Char('j'), _) => idx = (idx + 1).min(last),
                     (KeyCode::Enter, _) => {
@@ -102,7 +108,7 @@ pub fn run(
                 }
             }
         }
-        Ok(Some(()))
+        Ok(true)
     })();
 
     // Erase the interactive frame so the caller's result line prints on a clean
@@ -118,43 +124,33 @@ pub fn run(
     let _ = out.flush();
     terminal::disable_raw_mode()?;
 
-    match outcome? {
-        None => Ok(None),
-        Some(()) => {
-            let mut res = Resolution {
-                accept: Vec::new(),
-                deny: Vec::new(),
-            };
-            for (rule, d) in rules.iter().zip(&decisions) {
-                match d {
-                    Decision::Accept => res.accept.push(rule.clone()),
-                    Decision::Deny => res.deny.push(rule.clone()),
-                    Decision::Undecided => {}
-                }
-            }
-            Ok(Some(res))
+    if !outcome? {
+        return Ok(None);
+    }
+    let mut res = Resolution {
+        accept: Vec::new(),
+        deny: Vec::new(),
+    };
+    for (rule, d) in rules.iter().zip(&decisions) {
+        match d {
+            Decision::Accept => res.accept.push(rule.clone()),
+            Decision::Deny => res.deny.push(rule.clone()),
+            Decision::Undecided => {}
         }
     }
+    Ok(Some(res))
 }
 
-struct RenderedFrame {
-    styled: String,
-    plain_lines: Vec<String>,
-}
-
+/// One frame, as lines without their line ends.
 fn render(
     network: &str,
     rules: &[FirewallRuleView],
     peers: &[PeerDisplay],
     decisions: &[Decision],
     cursor: usize,
-) -> RenderedFrame {
-    let n_accept = decisions.iter().filter(|d| **d == Decision::Accept).count();
-    let n_deny = decisions.iter().filter(|d| **d == Decision::Deny).count();
-
+) -> Vec<StyledText> {
     let include_port = rules.iter().any(|r| r.protocol != Protocol::Icmp);
     let mut rows: Vec<Vec<layout::Cell>> = Vec::with_capacity(rules.len());
-    let mut plain_rows: Vec<Vec<layout::Cell>> = Vec::with_capacity(rules.len());
     for (i, (r, peer)) in rules.iter().zip(peers).enumerate() {
         let pointer = if i == cursor { "›" } else { " " };
         let (mark_plain, mark_styled) = match decisions[i] {
@@ -162,99 +158,80 @@ fn render(
             Decision::Deny => ("✗", style::cross()),
             Decision::Undecided => ("·", style::faint("·")),
         };
-        let body_cells = describe_rule_cells(r, peer, include_port);
-        let action_word = r.action.to_string();
-
-        let mut plain_row = Vec::with_capacity(3 + body_cells.len());
-        plain_row.push(layout::Cell::plain(pointer));
-        plain_row.push(layout::Cell::plain(mark_plain));
-        plain_row.push(layout::Cell::plain(action_word));
-        for cell in &body_cells {
-            plain_row.push(layout::Cell::plain(cell.plain_text().to_string()));
-        }
-        plain_rows.push(plain_row);
-
-        let mut row = Vec::with_capacity(3 + body_cells.len());
-        row.push(layout::Cell::new(pointer, style::rose(pointer)));
-        row.push(layout::Cell::new(mark_plain, mark_styled));
-        row.push(action_cell(r.action));
-        row.extend(body_cells);
+        let mut row = vec![
+            layout::Cell::new(pointer, style::rose(pointer)),
+            layout::Cell::new(mark_plain, mark_styled),
+            action_cell(r.action),
+        ];
+        row.extend(describe_rule_cells(r, peer, include_port));
         rows.push(row);
     }
+    let plain_rows: Vec<Vec<layout::Cell>> = rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|cell| layout::Cell::plain(cell.plain_text()))
+                .collect()
+        })
+        .collect();
 
-    let safe_net = style::printable(network);
     let count = match rules.len() {
         1 => "1 firewall rule".to_string(),
         n => format!("{n} firewall rules"),
     };
-    let header_plain = format!("  {safe_net} suggests {count}");
-    let header_styled = format!(
-        "  {} {}",
-        style::bold(&safe_net),
-        style::faint(&format!("suggests {count}")),
-    );
+    let mut header = StyledText::default();
+    header.push_plain("  ");
+    header.push_bold(network);
+    header.push_plain(" ");
+    header.push_faint(&format!("suggests {count}"));
+    let mut lines = vec![header];
 
     let summary = summarize_rules(rules, peers);
-    let show_summary = summary.len() < rules.len();
-
-    let table_styled = layout::columns(&rows, 2);
-    let table_plain = layout::columns(&plain_rows, 2);
-
-    let footer_counts_plain = format!("  {n_accept} accepted · {n_deny} denied");
-    let footer_counts_styled = format!(
-        "  {} accepted · {} denied",
-        style::green(&n_accept.to_string()),
-        style::red(&n_deny.to_string()),
+    if summary.len() < rules.len() {
+        lines.extend(summary.iter().map(|item| StyledText {
+            plain: format!("    {}", item.plain),
+            styled: format!("    {}", item.styled),
+        }));
+    }
+    lines.push(StyledText::default());
+    lines.extend(
+        layout::columns(&plain_rows, 2)
+            .lines()
+            .zip(layout::columns(&rows, 2).lines())
+            .map(|(plain, styled)| StyledText {
+                plain: format!("  {plain}"),
+                styled: format!("  {styled}"),
+            }),
     );
-    let help = "↑↓ move · enter accept · d deny · a accept all · q done";
-    let footer_help_plain = format!("  {help}");
-    let footer_help_styled = format!("  {}", style::faint(help));
+    lines.push(StyledText::default());
 
-    let mut styled_lines = vec![header_styled];
-    let mut plain_lines = vec![header_plain];
-    if show_summary {
-        for item in &summary {
-            styled_lines.push(format!("    {}", item.styled));
-            plain_lines.push(format!("    {}", item.plain));
-        }
-    }
-    styled_lines.push(String::new());
-    plain_lines.push(String::new());
-    for line in table_styled.lines() {
-        styled_lines.push(format!("  {line}"));
-    }
-    for line in table_plain.lines() {
-        plain_lines.push(format!("  {line}"));
-    }
-    styled_lines.push(String::new());
-    plain_lines.push(String::new());
-    styled_lines.push(footer_counts_styled);
-    plain_lines.push(footer_counts_plain);
-    styled_lines.push(footer_help_styled);
-    plain_lines.push(footer_help_plain);
-
-    // Trailing CRLF so cursor-row math matches the number of rendered lines.
-    let styled = format!("{}\r\n", styled_lines.join("\r\n"));
-    RenderedFrame {
-        styled,
-        plain_lines,
-    }
+    let n_accept = decisions.iter().filter(|d| **d == Decision::Accept).count();
+    let n_deny = decisions.iter().filter(|d| **d == Decision::Deny).count();
+    lines.push(StyledText {
+        plain: format!("  {n_accept} accepted · {n_deny} denied"),
+        styled: format!(
+            "  {} accepted · {} denied",
+            style::green(&n_accept.to_string()),
+            style::red(&n_deny.to_string()),
+        ),
+    });
+    let mut help = StyledText::default();
+    help.push_plain("  ");
+    help.push_faint("↑↓ move · enter accept · d deny · a accept all · q done");
+    lines.push(help);
+    lines
 }
 
-/// Number of visual terminal rows occupied by `plain_lines` at width `cols`.
-fn visual_rows(plain_lines: &[String], cols: usize) -> usize {
+/// Number of visual terminal rows occupied by `lines` at width `cols`.
+fn visual_rows(lines: &[StyledText], cols: usize) -> usize {
     if cols == 0 {
-        return plain_lines.len();
+        return lines.len();
     }
-    plain_lines
+    lines
         .iter()
         .map(|line| {
-            let width = UnicodeWidthStr::width(line.as_str());
-            if width == 0 {
-                1
-            } else {
-                (width - 1) / cols + 1
-            }
+            let width = UnicodeWidthStr::width(line.plain.as_str());
+            width.saturating_sub(1) / cols + 1
         })
         .sum()
 }
@@ -291,14 +268,29 @@ mod tests {
             PeerDisplay::from_resolved("any", Some("any")),
             PeerDisplay::from_resolved("any except build-box", Some("any except build-box")),
         ];
-        let frame = render("work", &rules, &peers, &[Decision::Undecided; 4], 0);
-        let lines = &frame.plain_lines;
-        assert!(lines[0].contains("suggests 4 firewall rules"));
-        assert!(lines[2].contains("any protocol  on any port  from build-box (1122334455)"));
-        assert!(lines[2].ends_with("in work"));
-        assert!(lines[3].contains("tcp traffic   on port 22   from unknown peer (6677889900)"));
-        assert!(lines[4].contains("udp traffic   on any port  from all peers"));
-        assert!(lines[5].contains("icmp traffic               from all peers except build-box"));
+        let lines = render("work", &rules, &peers, &[Decision::Undecided; 4], 0);
+        assert!(lines[0].plain.contains("suggests 4 firewall rules"));
+        assert!(
+            lines[2]
+                .plain
+                .contains("any protocol  on any port  from build-box (1122334455)")
+        );
+        assert!(lines[2].plain.ends_with("in work"));
+        assert!(
+            lines[3]
+                .plain
+                .contains("tcp traffic   on port 22   from unknown peer (6677889900)")
+        );
+        assert!(
+            lines[4]
+                .plain
+                .contains("udp traffic   on any port  from all peers")
+        );
+        assert!(
+            lines[5]
+                .plain
+                .contains("icmp traffic               from all peers except build-box")
+        );
         // Every row's `from` and `in work` display columns line up.
         let display_col = |line: &str, needle: &str| {
             line.find(needle)
@@ -306,12 +298,12 @@ mod tests {
         };
         let from_cols: Vec<_> = lines[2..=5]
             .iter()
-            .map(|l| display_col(l, "from "))
+            .map(|l| display_col(&l.plain, "from "))
             .collect();
         assert!(from_cols.iter().all(|c| *c == from_cols[0] && c.is_some()));
         let net_cols: Vec<_> = lines[2..=5]
             .iter()
-            .map(|l| display_col(l, "in work"))
+            .map(|l| display_col(&l.plain, "in work"))
             .collect();
         assert!(net_cols.iter().all(|c| *c == net_cols[0] && c.is_some()));
     }
@@ -330,22 +322,26 @@ mod tests {
             PeerDisplay::from_resolved("6677889900", Some("userB")),
             PeerDisplay::from_resolved("6677889900", Some("userB")),
         ];
-        let frame = render("work", &rules, &peers, &[Decision::Undecided; 4], 0);
-        assert!(frame.plain_lines[0].contains("suggests 4 firewall rules"));
+        let lines = render("work", &rules, &peers, &[Decision::Undecided; 4], 0);
+        assert!(lines[0].plain.contains("suggests 4 firewall rules"));
         assert_eq!(
-            frame.plain_lines[1].trim(),
+            lines[1].plain.trim(),
             "allow tcp traffic on ports 8080, 1234 from userA and userB in work"
         );
     }
 
     #[test]
     fn visual_rows_accounts_for_line_wrapping() {
-        let lines = vec![
+        let lines = [
             "a".repeat(10),
             "b".repeat(20),
             "c".repeat(21),
             String::new(),
-        ];
+        ]
+        .map(|plain| StyledText {
+            plain,
+            ..Default::default()
+        });
         assert_eq!(visual_rows(&lines, 20), 1 + 1 + 2 + 1);
     }
 }
