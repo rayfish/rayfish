@@ -59,8 +59,9 @@ const DEGRADED_LOSS_PERCENT: u64 = 2;
 const DEGRADED_QUEUE_BYTES: usize = 256 * 1024;
 const CONGESTED_QUEUE_BYTES: usize = 1024 * 1024;
 
+/// The quality the send queue alone gives. [`Daemon::status`] adds packet loss
+/// and latency, which need the peer's earlier samples.
 fn connection_quality(
-    recent_packet_loss: bool,
     queued_bytes: usize,
 ) -> (ipc::ConnectionQuality, Option<ipc::ConnectionIssue>) {
     if queued_bytes >= CONGESTED_QUEUE_BYTES {
@@ -73,12 +74,6 @@ fn connection_quality(
         return (
             ipc::ConnectionQuality::Degraded,
             Some(ipc::ConnectionIssue::SendQueue),
-        );
-    }
-    if recent_packet_loss {
-        return (
-            ipc::ConnectionQuality::Degraded,
-            Some(ipc::ConnectionIssue::PacketLoss),
         );
     }
     (ipc::ConnectionQuality::Good, None)
@@ -342,30 +337,19 @@ mod connection_quality_tests {
     use super::*;
 
     #[test]
-    fn reports_queue_pressure_before_other_signals() {
+    fn reports_queue_pressure() {
         assert_eq!(
-            connection_quality(true, CONGESTED_QUEUE_BYTES),
+            connection_quality(CONGESTED_QUEUE_BYTES),
             (
                 ipc::ConnectionQuality::Congested,
                 Some(ipc::ConnectionIssue::SendQueue)
             )
         );
         assert_eq!(
-            connection_quality(false, DEGRADED_QUEUE_BYTES),
+            connection_quality(DEGRADED_QUEUE_BYTES),
             (
                 ipc::ConnectionQuality::Degraded,
                 Some(ipc::ConnectionIssue::SendQueue)
-            )
-        );
-    }
-
-    #[test]
-    fn reports_recent_packet_loss() {
-        assert_eq!(
-            connection_quality(true, 0),
-            (
-                ipc::ConnectionQuality::Degraded,
-                Some(ipc::ConnectionIssue::PacketLoss)
             )
         );
     }
@@ -902,7 +886,7 @@ impl Daemon {
 
         let stats = conn.stats();
         let queued_bytes = self.registry.peers.queued_bytes(conn);
-        let (quality, quality_issue) = connection_quality(false, queued_bytes);
+        let (quality, quality_issue) = connection_quality(queued_bytes);
         ipc::ConnectionInfo {
             conn_type,
             remote_addr,
