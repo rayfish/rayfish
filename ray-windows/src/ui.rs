@@ -621,7 +621,6 @@ impl Dashboard {
         let Some(snapshot) = &self.snapshot else {
             return;
         };
-        let mut dialog = None;
         let unavailable = self.busy || self.status_error.is_some();
         let pending: Vec<_> = snapshot
             .pending
@@ -633,14 +632,7 @@ impl Dashboard {
                 )
             })
             .collect();
-        pending_section(
-            ui,
-            "Needs attention",
-            &pending,
-            unavailable,
-            actions,
-            &mut dialog,
-        );
+        let mut dialog = pending_section(ui, "Needs attention", &pending, unavailable, actions);
         let visible_networks_count = visible_networks(&snapshot.status).count();
         let total_peers: usize = visible_networks(&snapshot.status)
             .map(|network| network.peers.len())
@@ -1171,14 +1163,7 @@ impl Dashboard {
             .iter()
             .filter(|item| matches!(item.kind, PendingKind::Connect { .. }))
             .collect::<Vec<_>>();
-        pending_section(
-            ui,
-            "Connection requests",
-            &connections,
-            self.busy,
-            actions,
-            &mut dialog,
-        );
+        pending_section(ui, "Connection requests", &connections, self.busy, actions);
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             ui.label(heading("Machines you control", 17.0));
@@ -1320,7 +1305,6 @@ impl Dashboard {
             .iter()
             .filter(|item| matches!(item.kind, PendingKind::File { .. }))
             .collect::<Vec<_>>();
-        let mut dialog = None;
         if pending.is_empty() {
             empty(
                 ui,
@@ -1328,17 +1312,7 @@ impl Dashboard {
                 "You can accept or decline files sent by your peers.",
             );
         } else {
-            pending_section(
-                ui,
-                "Incoming files",
-                &pending,
-                self.busy,
-                actions,
-                &mut dialog,
-            );
-        }
-        if let Some(dialog) = dialog {
-            self.dialog = Some(dialog);
+            pending_section(ui, "Incoming files", &pending, self.busy, actions);
         }
     }
 
@@ -1403,16 +1377,9 @@ impl Dashboard {
                 .iter()
                 .filter(|item| matches!(item.kind, PendingKind::Firewall { .. }))
                 .collect::<Vec<_>>();
-            let mut dialog = None;
-            pending_section(
-                ui,
-                "Suggested rules",
-                &pending,
-                !enabled,
-                actions,
-                &mut dialog,
-            );
-            if let Some(dialog) = dialog {
+            if let Some(dialog) =
+                pending_section(ui, "Suggested rules", &pending, !enabled, actions)
+            {
                 self.dialog = Some(dialog);
             }
         }
@@ -2839,17 +2806,19 @@ fn peer_row(
     });
 }
 
+/// Draw the `pending` requests, if any. Returns the confirmation to open when
+/// firewall rules are accepted.
 fn pending_section(
     ui: &mut Ui,
     title: &str,
     pending: &[&PendingItem],
     busy: bool,
     actions: &mut Vec<Action>,
-    dialog: &mut Option<Dialog>,
-) {
+) -> Option<Dialog> {
     if pending.is_empty() {
-        return;
+        return None;
     }
+    let mut dialog = None;
     ui.label(heading(title, 17.0));
     card().show(ui, |ui| {
         for (index, item) in pending.iter().enumerate() {
@@ -2860,7 +2829,7 @@ fn pending_section(
                     if button(ui, "Decline", Kind::Danger, !busy) { actions.push(Action::Run(item.command(false))); }
                     if button(ui, "Accept", Kind::Primary, !busy) {
                         if matches!(item.kind, PendingKind::Firewall { .. }) {
-                            *dialog = Some(Dialog::Confirm { title: "Accept firewall rules?".into(), message: "Suggested rules can open ports to peers. Review them before accepting.".into(), request: Some(Box::new(item.command(true))) });
+                            dialog = Some(Dialog::Confirm { title: "Accept firewall rules?".into(), message: "Suggested rules can open ports to peers. Review them before accepting.".into(), request: Some(Box::new(item.command(true))) });
                         } else { actions.push(Action::Run(item.command(true))); }
                     }
                     if let Some(request) = item.review_command() && button(ui, "Review", Kind::Secondary, !busy) { actions.push(Action::ShowResult { kind: OutputKind::Firewall, request }); }
@@ -2869,6 +2838,7 @@ fn pending_section(
         }
     });
     ui.add_space(14.0);
+    dialog
 }
 
 fn setting(ui: &mut Ui, title: &str, detail: &str, value: &mut bool, enabled: bool) -> bool {
