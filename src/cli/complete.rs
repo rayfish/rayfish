@@ -107,11 +107,9 @@ pub(crate) fn exit_peers() -> ArgValueCompleter {
 /// This user's other paired devices, for `ray unpair`.
 pub(crate) fn paired_devices() -> ArgValueCompleter {
     completer(|| {
-        let devices = ask(IpcMessage::ListPairedDevices, |reply| match reply {
-            IpcMessage::PairedDevices { devices } => Some(devices),
-            _ => None,
-        })
-        .unwrap_or_default();
+        let Some(IpcMessage::PairedDevices { devices }) = ask(IpcMessage::ListPairedDevices) else {
+            return Vec::new();
+        };
         devices
             .into_iter()
             .map(|d| (peer_value(d.hostname, &d.short_id), d.networks.join(", ")))
@@ -136,30 +134,25 @@ pub(crate) fn connect_requests() -> ArgValueCompleter {
 
 /// Requests this node sent and is still retrying, for `ray connect cancel`.
 pub(crate) fn outgoing_connects() -> ArgValueCompleter {
-    ArgValueCompleter::new(|current: &OsStr| {
-        let outgoing = ask(IpcMessage::Connections, |reply| match reply {
-            IpcMessage::PendingRequests { outgoing, .. } => Some(outgoing),
-            _ => None,
-        })
-        .unwrap_or_default();
-        described(
-            current,
-            outgoing
-                .into_iter()
-                .map(|req| (req.short_id, format!("sent, waiting {}s", req.waiting_secs))),
-        )
+    completer(|| {
+        let Some(IpcMessage::PendingRequests { outgoing, .. }) = ask(IpcMessage::Connections)
+        else {
+            return Vec::new();
+        };
+        outgoing
+            .into_iter()
+            .map(|req| (req.short_id, format!("sent, waiting {}s", req.waiting_secs)))
+            .collect()
     })
 }
 
 /// The two queues share a reply type, and a joiner and a would-be peer read
 /// the same on screen: an id, who it is, and how long they have been waiting.
 fn waiting_peers(request: IpcMessage) -> Rows {
-    let requests = ask(request, |reply| match reply {
-        IpcMessage::PendingRequests { requests, .. } => Some(requests),
-        _ => None,
-    })
-    .unwrap_or_default();
-    request_rows(requests)
+    match ask(request) {
+        Some(IpcMessage::PendingRequests { requests, .. }) => request_rows(requests),
+        _ => Vec::new(),
+    }
 }
 
 fn request_rows(requests: Vec<ipc::PendingRequestInfo>) -> Rows {
@@ -189,11 +182,11 @@ pub(crate) fn invite_ids() -> ArgValueCompleter {
         let Some(network) = scoped_network() else {
             return Vec::new();
         };
-        let invites = ask(IpcMessage::InviteList { network }, |reply| match reply {
-            IpcMessage::InviteListResponse { invites } => Some(invites),
-            _ => None,
-        })
-        .unwrap_or_default();
+        let Some(IpcMessage::InviteListResponse { invites }) =
+            ask(IpcMessage::InviteList { network })
+        else {
+            return Vec::new();
+        };
         invites
             .into_iter()
             .filter(|invite| invite.status == "pending")
@@ -258,11 +251,10 @@ pub(crate) fn queued_sends() -> ArgValueCompleter {
 }
 
 fn file_queues() -> (Vec<ipc::PendingFileInfo>, Vec<ipc::OutboxFileInfo>) {
-    ask(IpcMessage::ListFiles, |reply| match reply {
-        IpcMessage::FileList { files, outbox, .. } => Some((files, outbox)),
-        _ => None,
-    })
-    .unwrap_or_default()
+    match ask(IpcMessage::ListFiles) {
+        Some(IpcMessage::FileList { files, outbox, .. }) => (files, outbox),
+        _ => Default::default(),
+    }
 }
 
 /// Rule positions, for `ray firewall remove <index>`.
@@ -272,11 +264,9 @@ fn file_queues() -> (Vec<ipc::PendingFileInfo>, Vec<ipc::OutboxFileInfo>) {
 /// take out.
 pub(crate) fn firewall_rules() -> ArgValueCompleter {
     completer(|| {
-        let rules = ask(IpcMessage::FirewallShow, |reply| match reply {
-            IpcMessage::FirewallState { rules, .. } => Some(rules),
-            _ => None,
-        })
-        .unwrap_or_default();
+        let Some(IpcMessage::FirewallState { rules, .. }) = ask(IpcMessage::FirewallShow) else {
+            return Vec::new();
+        };
         rules
             .into_iter()
             .enumerate()
@@ -500,14 +490,14 @@ fn network_names() -> Vec<String> {
 /// Every failure is the same answer here: nothing to offer. A tab is not the
 /// place to explain that the daemon is down.
 fn status() -> Option<(Vec<NetworkStatus>, Vec<String>)> {
-    ask(IpcMessage::Status, |reply| match reply {
+    match ask(IpcMessage::Status)? {
         IpcMessage::StatusResponse(NodeStatus {
             networks,
             pending_networks,
             ..
         }) => Some((networks, pending_networks)),
         _ => None,
-    })
+    }
 }
 
 /// One request, one reply, within [`BUDGET`].
@@ -517,7 +507,7 @@ fn status() -> Option<(Vec<NetworkStatus>, Vec<String>)> {
 /// uid, so completion works without sudo. A read it gates (`InviteList`) is
 /// still worth asking, since the reply is an error rather than a hang and the
 /// users it answers for are the ones who can run the command anyway.
-fn ask<T>(request: IpcMessage, reply: impl FnOnce(IpcMessage) -> Option<T>) -> Option<T> {
+fn ask(request: IpcMessage) -> Option<IpcMessage> {
     blocking(BUDGET, async {
         #[cfg(target_os = "linux")]
         if !std::env::args_os().any(|argument| argument == "--system") {
@@ -531,7 +521,7 @@ fn ask<T>(request: IpcMessage, reply: impl FnOnce(IpcMessage) -> Option<T>) -> O
         }
         let mut stream = ipc::connect().await.ok()?;
         ipc::send(&mut stream, request).await.ok()?;
-        reply(ipc::recv(&mut stream).await.ok()?)
+        ipc::recv(&mut stream).await.ok()
     })
     .flatten()
 }
@@ -757,14 +747,10 @@ const ZSH_FALLBACK_DIR: &str = match cfg!(target_os = "macos") {
 /// Falls back to [`ZSH_FALLBACK_DIR`] when there is no zsh to ask, which is the
 /// case where nothing we choose can be checked anyway.
 fn zsh_system_dir() -> PathBuf {
-    static DIR: OnceLock<PathBuf> = OnceLock::new();
-    DIR.get_or_init(|| {
-        zsh_default_fpath()
-            .into_iter()
-            .find(|dir| is_zsh_site_dir(dir))
-            .unwrap_or_else(|| PathBuf::from(ZSH_FALLBACK_DIR))
-    })
-    .clone()
+    zsh_default_fpath()
+        .into_iter()
+        .find(|dir| is_zsh_site_dir(dir))
+        .unwrap_or_else(|| PathBuf::from(ZSH_FALLBACK_DIR))
 }
 
 fn is_zsh_site_dir(dir: &Path) -> bool {
