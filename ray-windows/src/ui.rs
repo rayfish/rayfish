@@ -629,49 +629,36 @@ impl Dashboard {
     }
 
     fn networks(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
         let mut dialog = None;
         let unavailable = self.busy || self.status_error.is_some();
-        if let Some(snapshot) = &self.snapshot {
-            let pending: Vec<_> = snapshot
-                .pending
-                .iter()
-                .filter(|item| {
-                    matches!(
-                        item.kind,
-                        PendingKind::Join { .. } | PendingKind::Firewall { .. }
-                    )
-                })
-                .collect();
-            pending_section(
-                ui,
-                "Needs attention",
-                &pending,
-                unavailable,
-                actions,
-                &mut dialog,
-            );
-        }
-        let visible_networks_count = self
-            .snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.status.visible_networks().count())
-            .unwrap_or(0);
-        let total_peers: usize = self
-            .snapshot
-            .as_ref()
-            .map(|snapshot| {
-                snapshot
-                    .status
-                    .visible_networks()
-                    .map(|network| network.peers.len())
-                    .sum()
+        let pending: Vec<_> = snapshot
+            .pending
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.kind,
+                    PendingKind::Join { .. } | PendingKind::Firewall { .. }
+                )
             })
-            .unwrap_or(0);
-        let ordered_groups = self
-            .snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.status.ordered_groups())
-            .unwrap_or_default();
+            .collect();
+        pending_section(
+            ui,
+            "Needs attention",
+            &pending,
+            unavailable,
+            actions,
+            &mut dialog,
+        );
+        let visible_networks_count = snapshot.status.visible_networks().count();
+        let total_peers: usize = snapshot
+            .status
+            .visible_networks()
+            .map(|network| network.peers.len())
+            .sum();
+        let ordered_groups = snapshot.status.ordered_groups();
         let has_groups = !ordered_groups.is_empty();
         ui.horizontal(|ui| {
             ui.label(heading("Networks", 17.0));
@@ -691,14 +678,12 @@ impl Dashboard {
                     });
                 }
                 if has_groups {
-                    let ungrouped_exists = self.snapshot.as_ref().is_some_and(|snapshot| {
-                        snapshot
-                            .status
-                            .visible_networks()
-                            .any(|n| n.group.is_none())
-                    });
                     let mut group_keys = ordered_groups.clone();
-                    if ungrouped_exists {
+                    if snapshot
+                        .status
+                        .visible_networks()
+                        .any(|n| n.group.is_none())
+                    {
                         group_keys.push(UNGROUPED.into());
                     }
                     if !self.collapsed_groups.is_empty()
@@ -721,7 +706,6 @@ impl Dashboard {
                     }
                     if self.collapsed_networks.len() < visible_networks_count
                         && button(ui, "Collapse all", Kind::Secondary, true)
-                        && let Some(snapshot) = &self.snapshot
                     {
                         self.collapsed_networks = snapshot
                             .status
@@ -754,16 +738,8 @@ impl Dashboard {
             });
         }
         ui.add_space(4.0);
-        let networks = self
-            .snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.status.networks.as_slice())
-            .unwrap_or_default();
-        let inactive = self
-            .snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.status.inactive_networks.as_slice())
-            .unwrap_or_default();
+        let networks = &snapshot.status.networks;
+        let inactive = &snapshot.status.inactive_networks;
         if let Some(hostname) = &self.joining {
             card().show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -785,10 +761,7 @@ impl Dashboard {
             && !has_groups
             && self.joining.is_none()
             && self.status_error.is_none()
-            && self
-                .snapshot
-                .as_ref()
-                .is_none_or(|snapshot| snapshot.status.pending_networks.is_empty())
+            && snapshot.status.pending_networks.is_empty()
         {
             empty(
                 ui,
@@ -1274,24 +1247,22 @@ impl Dashboard {
                 );
             });
         }
-        if let Some(snapshot) = &self.snapshot {
-            for network in &snapshot.status.pending_networks {
-                card().show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(heading(network, 16.0).color(MUTED));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(mono("Awaiting approval", 12.0).color(AMBER));
-                            ui.spinner();
-                        });
+        for network in &snapshot.status.pending_networks {
+            card().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(heading(network, 16.0).color(MUTED));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(mono("Awaiting approval", 12.0).color(AMBER));
+                        ui.spinner();
                     });
-                    ui.label(
-                        RichText::new(
-                            "A network coordinator must approve this PC before it can connect.",
-                        )
-                        .color(MUTED),
-                    );
                 });
-            }
+                ui.label(
+                    RichText::new(
+                        "A network coordinator must approve this PC before it can connect.",
+                    )
+                    .color(MUTED),
+                );
+            });
         }
         if let Some(dialog) = dialog {
             self.dialog = Some(dialog);
@@ -1300,6 +1271,9 @@ impl Dashboard {
     }
 
     fn devices(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
         let mut dialog = None;
         ui.horizontal(|ui| {
             ui.label(heading("Devices", 17.0));
@@ -1308,171 +1282,158 @@ impl Dashboard {
                     ui,
                     "Connect to a peer",
                     Kind::Primary,
-                    !self.busy && self.snapshot.as_ref().is_some_and(|s| s.status.active),
+                    !self.busy && snapshot.status.active,
                 ) {
                     dialog = Some(form(FormKind::Connect, None, ""));
                 }
             });
         });
-        if let Some(snapshot) = &self.snapshot {
-            if let Some(identity) = &snapshot.status.identity {
-                card().show(ui, |ui| {
-                    ui.label(RichText::new("Your identity").color(MUTED));
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::Label::new(mono(identity, 11.0))
-                                .truncate()
-                                .selectable(true),
-                        );
-                        if button(ui, "Copy", Kind::Secondary, true) {
-                            ui.ctx().copy_text(identity.clone());
-                        }
-                    });
-                });
-            }
-            let connections = snapshot
-                .pending
-                .iter()
-                .filter(|item| matches!(item.kind, PendingKind::Connect { .. }))
-                .collect::<Vec<_>>();
-            pending_section(
-                ui,
-                "Connection requests",
-                &connections,
-                self.busy,
-                actions,
-                &mut dialog,
-            );
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.label(heading("Machines you control", 17.0));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if button(ui, "Refresh", Kind::Secondary, !self.busy) {
-                        actions.push(Action::Refresh);
+        if let Some(identity) = &snapshot.status.identity {
+            card().show(ui, |ui| {
+                ui.label(RichText::new("Your identity").color(MUTED));
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Label::new(mono(identity, 11.0))
+                            .truncate()
+                            .selectable(true),
+                    );
+                    if button(ui, "Copy", Kind::Secondary, true) {
+                        ui.ctx().copy_text(identity.clone());
                     }
                 });
             });
-            let machines = snapshot
-                .status
-                .managed_machines
-                .as_deref()
-                .unwrap_or_default();
-            if machines.is_empty() {
-                empty(
-                    ui,
-                    "No enrolled machines.",
-                    "Use ray machines enroll to add a machine you control.",
-                );
-            }
-            for machine in machines {
-                let state: &str = machine.state.into();
-                card().show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        dot(ui, if state == "online" { GREEN } else { FAINT });
-                        ui.vertical(|ui| {
-                            ui.label(heading(machine.hostname.to_string(), 15.0));
-                            ui.label(mono(machine.identity.to_string(), 11.0).color(MUTED));
-                            ui.label(
-                                mono(
-                                    machine
-                                        .networks
-                                        .iter()
-                                        .map(ToString::to_string)
-                                        .collect::<Vec<_>>()
-                                        .join(", "),
-                                    11.0,
-                                )
-                                .color(FAINT),
-                            );
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(mono(state, 12.0).color(if state == "online" {
-                                GREEN
-                            } else {
-                                FAINT
-                            }));
-                        });
-                    });
-                });
-            }
-            ui.add_space(14.0);
-            ui.label(heading("Network peers", 17.0));
-            let mut all_peers = Vec::new();
-            let mut seen = HashSet::new();
-            for network in &snapshot.status.networks {
-                for peer in &network.peers {
-                    if seen.insert(peer.endpoint_id) {
-                        all_peers.push((peer, network));
-                    }
+        }
+        let connections = snapshot
+            .pending
+            .iter()
+            .filter(|item| matches!(item.kind, PendingKind::Connect { .. }))
+            .collect::<Vec<_>>();
+        pending_section(
+            ui,
+            "Connection requests",
+            &connections,
+            self.busy,
+            actions,
+            &mut dialog,
+        );
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.label(heading("Machines you control", 17.0));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if button(ui, "Refresh", Kind::Secondary, !self.busy) {
+                    actions.push(Action::Refresh);
                 }
-            }
-            if all_peers.is_empty() {
-                empty(
-                    ui,
-                    "No devices to show.",
-                    "Devices appear here once this PC joins a network.",
-                );
-            } else {
-                if all_peers.len() >= 5
-                    || !self.device_filter.is_empty()
-                    || self.active_devices_only
-                {
-                    ui.horizontal(|ui| {
-                        let active_kind = if self.active_devices_only {
-                            Kind::Primary
-                        } else {
-                            Kind::Secondary
-                        };
-                        let right_controls = if self.device_filter.is_empty() {
-                            110.0
-                        } else {
-                            186.0
-                        };
-                        ui.add_sized(
-                            [(ui.available_width() - right_controls).max(120.0), 32.0],
-                            egui::TextEdit::singleline(&mut self.device_filter)
-                                .hint_text("Filter peers by name, network, or IPv6..."),
-                        );
-                        if button(ui, "Active only", active_kind, true) {
-                            self.active_devices_only = !self.active_devices_only;
-                        }
-                        if !self.device_filter.is_empty()
-                            && button(ui, "Clear", Kind::Secondary, true)
-                        {
-                            self.device_filter.clear();
-                        }
-                    });
-                }
-                let query = self.device_filter.trim().to_ascii_lowercase();
-                let filtered_peers: Vec<_> = all_peers
-                    .into_iter()
-                    .filter(|(peer, network)| {
-                        (!self.active_devices_only || peer_is_active(peer))
-                            && (query.is_empty()
-                                || peer_matches_filter(peer, &network.name, &query))
-                    })
-                    .collect();
-                if filtered_peers.is_empty() {
-                    empty(
-                        ui,
-                        "No matching devices.",
-                        "Try clearing the search filter or active-only toggle.",
-                    );
-                } else {
-                    let peer_actions_enabled = !self.busy && self.status_error.is_none();
-                    card().show(ui, |ui| {
-                        for (peer, network) in filtered_peers {
-                            peer_row(ui, peer, network, &mut dialog, peer_actions_enabled);
-                        }
-                    });
-                }
-            }
-        } else {
+            });
+        });
+        let machines = snapshot
+            .status
+            .managed_machines
+            .as_deref()
+            .unwrap_or_default();
+        if machines.is_empty() {
             empty(
                 ui,
-                "Service unreachable.",
-                "Check that the Rayfish Windows service is running.",
+                "No enrolled machines.",
+                "Use ray machines enroll to add a machine you control.",
             );
+        }
+        for machine in machines {
+            let state: &str = machine.state.into();
+            card().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    dot(ui, if state == "online" { GREEN } else { FAINT });
+                    ui.vertical(|ui| {
+                        ui.label(heading(machine.hostname.to_string(), 15.0));
+                        ui.label(mono(machine.identity.to_string(), 11.0).color(MUTED));
+                        ui.label(
+                            mono(
+                                machine
+                                    .networks
+                                    .iter()
+                                    .map(ToString::to_string)
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                                11.0,
+                            )
+                            .color(FAINT),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(mono(state, 12.0).color(if state == "online" {
+                            GREEN
+                        } else {
+                            FAINT
+                        }));
+                    });
+                });
+            });
+        }
+        ui.add_space(14.0);
+        ui.label(heading("Network peers", 17.0));
+        let mut all_peers = Vec::new();
+        let mut seen = HashSet::new();
+        for network in &snapshot.status.networks {
+            for peer in &network.peers {
+                if seen.insert(peer.endpoint_id) {
+                    all_peers.push((peer, network));
+                }
+            }
+        }
+        if all_peers.is_empty() {
+            empty(
+                ui,
+                "No devices to show.",
+                "Devices appear here once this PC joins a network.",
+            );
+        } else {
+            if all_peers.len() >= 5 || !self.device_filter.is_empty() || self.active_devices_only {
+                ui.horizontal(|ui| {
+                    let active_kind = if self.active_devices_only {
+                        Kind::Primary
+                    } else {
+                        Kind::Secondary
+                    };
+                    let right_controls = if self.device_filter.is_empty() {
+                        110.0
+                    } else {
+                        186.0
+                    };
+                    ui.add_sized(
+                        [(ui.available_width() - right_controls).max(120.0), 32.0],
+                        egui::TextEdit::singleline(&mut self.device_filter)
+                            .hint_text("Filter peers by name, network, or IPv6..."),
+                    );
+                    if button(ui, "Active only", active_kind, true) {
+                        self.active_devices_only = !self.active_devices_only;
+                    }
+                    if !self.device_filter.is_empty() && button(ui, "Clear", Kind::Secondary, true)
+                    {
+                        self.device_filter.clear();
+                    }
+                });
+            }
+            let query = self.device_filter.trim().to_ascii_lowercase();
+            let filtered_peers: Vec<_> = all_peers
+                .into_iter()
+                .filter(|(peer, network)| {
+                    (!self.active_devices_only || peer_is_active(peer))
+                        && (query.is_empty() || peer_matches_filter(peer, &network.name, &query))
+                })
+                .collect();
+            if filtered_peers.is_empty() {
+                empty(
+                    ui,
+                    "No matching devices.",
+                    "Try clearing the search filter or active-only toggle.",
+                );
+            } else {
+                let peer_actions_enabled = !self.busy && self.status_error.is_none();
+                card().show(ui, |ui| {
+                    for (peer, network) in filtered_peers {
+                        peer_row(ui, peer, network, &mut dialog, peer_actions_enabled);
+                    }
+                });
+            }
         }
         if let Some(dialog) = dialog {
             self.dialog = Some(dialog);
@@ -1481,6 +1442,9 @@ impl Dashboard {
     }
 
     fn files(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
         ui.horizontal(|ui| {
             ui.label(heading("Files", 17.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1492,17 +1456,11 @@ impl Dashboard {
                 }
             });
         });
-        let pending = self
-            .snapshot
-            .as_ref()
-            .map(|snapshot| {
-                snapshot
-                    .pending
-                    .iter()
-                    .filter(|item| matches!(item.kind, PendingKind::File { .. }))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let pending = snapshot
+            .pending
+            .iter()
+            .filter(|item| matches!(item.kind, PendingKind::File { .. }))
+            .collect::<Vec<_>>();
         let mut dialog = None;
         if pending.is_empty() {
             empty(
@@ -1536,19 +1494,16 @@ impl Dashboard {
 
     fn firewall(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let enabled = self.firewall_ready();
-        let active_networks: Vec<String> = self
-            .snapshot
-            .as_ref()
-            .map(|snapshot| {
-                snapshot
-                    .status
-                    .visible_networks()
-                    .map(|network| network.name.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
+        let active_networks: Vec<&str> = snapshot
+            .status
+            .visible_networks()
+            .map(|network| network.name.as_str())
+            .collect();
         if let FirewallScope::Network(selected) = &self.firewall_scope
-            && !active_networks.iter().any(|name| name == selected)
+            && !active_networks.contains(&selected.as_str())
         {
             self.firewall_scope = FirewallScope::General;
         }
@@ -1581,7 +1536,7 @@ impl Dashboard {
             ) {
                 self.firewall_scope = FirewallScope::All;
             }
-            for net_name in &active_networks {
+            for &net_name in &active_networks {
                 let selected =
                     matches!(&self.firewall_scope, FirewallScope::Network(current) if current == net_name);
                 if button(
@@ -1594,7 +1549,7 @@ impl Dashboard {
                     },
                     true,
                 ) {
-                    self.firewall_scope = FirewallScope::Network(net_name.clone());
+                    self.firewall_scope = FirewallScope::Network(net_name.to_owned());
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1613,9 +1568,6 @@ impl Dashboard {
         });
         ui.label(RichText::new("Rules apply to Rayfish mesh traffic. Windows Firewall can also block these connections.").color(MUTED));
         ui.add_space(8.0);
-        let Some(snapshot) = &self.snapshot else {
-            return;
-        };
         if !matches!(self.firewall_scope, FirewallScope::Network(_)) {
             let pending = snapshot
                 .pending
@@ -1653,12 +1605,12 @@ impl Dashboard {
                 return;
             }
         };
-        let active_set: HashSet<&str> = active_networks.iter().map(String::as_str).collect();
         let general_count = firewall
             .rules
             .iter()
             .filter(|item| {
-                scope_label(&item.network) == "Any" || !active_set.contains(item.network.as_str())
+                scope_label(&item.network) == "Any"
+                    || !active_networks.contains(&item.network.as_str())
             })
             .count();
         if let FirewallScope::Network(net_name) = &self.firewall_scope {
@@ -1841,7 +1793,7 @@ impl Dashboard {
                 FirewallScope::Network(net) => item.network == *net,
                 FirewallScope::General => {
                     scope_label(&item.network) == "Any"
-                        || !active_set.contains(item.network.as_str())
+                        || !active_networks.contains(&item.network.as_str())
                 }
             })
             .collect();
@@ -1959,20 +1911,19 @@ impl Dashboard {
     }
 
     fn settings(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
         ui.label(heading("Settings", 17.0));
         card().show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(heading("VPN", 15.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let active = self
-                        .snapshot
-                        .as_ref()
-                        .is_some_and(|snapshot| snapshot.status.active);
                     let (state, color) = if self.status_error.is_some() {
                         ("status unavailable", AMBER)
                     } else if self.awaiting_approval() {
                         ("awaiting approval", AMBER)
-                    } else if active {
+                    } else if snapshot.status.active {
                         ("connected", GREEN)
                     } else {
                         ("standby", MUTED)
@@ -1985,72 +1936,70 @@ impl Dashboard {
             );
         });
         ui.add_space(4.0);
-        if let Some(snapshot) = &self.snapshot {
-            card().show(ui, |ui| {
-                let mut value = snapshot.launch_at_login;
+        card().show(ui, |ui| {
+            let mut value = snapshot.launch_at_login;
+            if setting(
+                ui,
+                "Start at login",
+                "Open Rayfish after you sign in.",
+                &mut value,
+                !self.busy,
+            ) {
+                actions.push(Action::Startup(value));
+            }
+        });
+        card().show(ui, |ui| {
+            for (index, title, detail, key) in [
+                (
+                    0,
+                    "Magic DNS",
+                    "Resolve device names ending in .ray.",
+                    GlobalKey::Dns,
+                ),
+                (
+                    1,
+                    "mDNS discovery",
+                    "Discover peers on your local network.",
+                    GlobalKey::Mdns,
+                ),
+                (
+                    2,
+                    "Automatic updates",
+                    "Keep Rayfish up to date.",
+                    GlobalKey::AutoUpdate,
+                ),
+            ] {
+                if index != 0 {
+                    rule(ui);
+                }
+                let mut value = snapshot.enabled(key.name());
                 if setting(
                     ui,
-                    "Start at login",
-                    "Open Rayfish after you sign in.",
+                    title,
+                    detail,
                     &mut value,
-                    !self.busy,
+                    !self.busy && self.status_error.is_none() && snapshot.config.is_ok(),
                 ) {
-                    actions.push(Action::Startup(value));
-                }
-            });
-            card().show(ui, |ui| {
-                for (index, title, detail, key) in [
-                    (
-                        0,
-                        "Magic DNS",
-                        "Resolve device names ending in .ray.",
-                        GlobalKey::Dns,
-                    ),
-                    (
-                        1,
-                        "mDNS discovery",
-                        "Discover peers on your local network.",
-                        GlobalKey::Mdns,
-                    ),
-                    (
-                        2,
-                        "Automatic updates",
-                        "Keep Rayfish up to date.",
-                        GlobalKey::AutoUpdate,
-                    ),
-                ] {
-                    if index != 0 {
-                        rule(ui);
-                    }
-                    let mut value = snapshot.enabled(key.name());
-                    if setting(
-                        ui,
-                        title,
-                        detail,
-                        &mut value,
-                        !self.busy && self.status_error.is_none() && snapshot.config.is_ok(),
-                    ) {
-                        actions.push(Action::Run(IpcMessage::ConfigSet {
-                            key: NodeKey::Global(key),
-                            value: if value {
-                                if key == GlobalKey::Dns {
-                                    "partial"
-                                } else {
-                                    "on"
-                                }
+                    actions.push(Action::Run(IpcMessage::ConfigSet {
+                        key: NodeKey::Global(key),
+                        value: if value {
+                            if key == GlobalKey::Dns {
+                                "partial"
                             } else {
-                                "off"
+                                "on"
                             }
-                            .into(),
-                            replace: false,
-                        }));
-                    }
+                        } else {
+                            "off"
+                        }
+                        .into(),
+                        replace: false,
+                    }));
                 }
-                if let Err(error) = &snapshot.config {
-                    ui.colored_label(AMBER, error);
-                }
-            });
-        }
+            }
+            if let Err(error) = &snapshot.config {
+                ui.colored_label(AMBER, error);
+            }
+        });
         ui.add_space(10.0);
         self.ssh_settings(ui, actions);
         ui.add_space(10.0);
@@ -4219,7 +4168,7 @@ mod tests {
             .into();
         app.snapshot = Some(Box::new(snapshot));
         // Tall enough for every group, because egui does not paint clipped text.
-        let mut labels = |app: &mut Dashboard, filter: &str| {
+        let labels = |app: &mut Dashboard, filter: &str| {
             app.network_filter = filter.into();
             render_at(app, &ctx, Vec2::new(1000.0, 3000.0));
             render_at(app, &ctx, Vec2::new(1000.0, 3000.0))
