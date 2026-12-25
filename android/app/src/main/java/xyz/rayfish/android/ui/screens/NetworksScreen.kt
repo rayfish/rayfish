@@ -23,6 +23,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
@@ -75,7 +76,6 @@ private fun networkMatchesFilter(net: NetworkDetail, q: String): Boolean {
         }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun NetworksScreen(
     status: Status?, starting: Boolean, onToast: (String) -> Unit,
@@ -114,6 +114,20 @@ fun NetworksScreen(
     fun toggleCollapsed(key: String) {
         collapsedGroups = if (key in collapsedGroups) collapsedGroups - key else collapsedGroups + key
     }
+
+    @Composable
+    fun NetworkRow(net: NetworkDetail) = NetworkRowContent(
+        net = net,
+        running = running,
+        onOpen = onOpen,
+        onMoveToGroup = { movingNetworkName = net.name },
+        onInvite = { run({ NodeHolder.get(context).invite(net.name) }, { inviteCode = it }, R.string.error_invite_failed) },
+        onCopyAddress = { addr ->
+            copyToClipboard(context, context.getString(R.string.clipboard_address), addr)
+            onToast(context.getString(R.string.toast_address_copied))
+        },
+        onOpenFirewall = onOpenFirewall,
+    )
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         BrandHeader(title = stringResource(R.string.tab_networks)) {
@@ -156,22 +170,7 @@ fun NetworksScreen(
                     Text(stringResource(R.string.networks_no_matches), fontFamily = Chakra, fontSize = 14.sp, color = Rf.Muted)
                 }
             } else {
-                filteredNets.forEach { net ->
-                    SectionCard {
-                        NetworkRowContent(
-                            net = net,
-                            running = running,
-                            onOpen = onOpen,
-                            onMoveToGroup = { movingNetworkName = net.name },
-                            onInvite = { run({ NodeHolder.get(context).invite(net.name) }, { inviteCode = it }, R.string.error_invite_failed) },
-                            onCopyAddress = { addr ->
-                                copyToClipboard(context, context.getString(R.string.clipboard_address), addr)
-                                onToast(context.getString(R.string.toast_address_copied))
-                            },
-                            onOpenFirewall = onOpenFirewall,
-                        )
-                    }
-                }
+                filteredNets.forEach { net -> SectionCard { NetworkRow(net) } }
             }
         } else {
             var anyRendered = false
@@ -244,18 +243,7 @@ fun NetworksScreen(
                             } else {
                                 visible.forEach { net ->
                                     HorizontalDivider(color = Rf.CardBorder, modifier = Modifier.padding(vertical = 8.dp))
-                                    NetworkRowContent(
-                                        net = net,
-                                        running = running,
-                                        onOpen = onOpen,
-                                        onMoveToGroup = { movingNetworkName = net.name },
-                                        onInvite = { run({ NodeHolder.get(context).invite(net.name) }, { inviteCode = it }, R.string.error_invite_failed) },
-                                        onCopyAddress = { addr ->
-                                            copyToClipboard(context, context.getString(R.string.clipboard_address), addr)
-                                            onToast(context.getString(R.string.toast_address_copied))
-                                        },
-                                        onOpenFirewall = onOpenFirewall,
-                                    )
+                                    NetworkRow(net)
                                 }
                             }
                         }
@@ -295,18 +283,7 @@ fun NetworksScreen(
                     if (!collapsed) {
                         visibleUngrouped.forEach { net ->
                             HorizontalDivider(color = Rf.CardBorder, modifier = Modifier.padding(vertical = 8.dp))
-                            NetworkRowContent(
-                                net = net,
-                                running = running,
-                                onOpen = onOpen,
-                                onMoveToGroup = { movingNetworkName = net.name },
-                                onInvite = { run({ NodeHolder.get(context).invite(net.name) }, { inviteCode = it }, R.string.error_invite_failed) },
-                                onCopyAddress = { addr ->
-                                    copyToClipboard(context, context.getString(R.string.clipboard_address), addr)
-                                    onToast(context.getString(R.string.toast_address_copied))
-                                },
-                                onOpenFirewall = onOpenFirewall,
-                            )
+                            NetworkRow(net)
                         }
                     }
                 }
@@ -526,7 +503,52 @@ private fun NetworkRowContent(
     }
 }
 
+/** One network with a checkbox; [group] is the group it is in now, if worth naming. */
+@Composable
+private fun NetworkCheckRow(net: NetworkDetail, checked: Boolean, group: String?, onCheckedChange: (Boolean) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable { onCheckedChange(!checked) }.padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Checkbox(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = CheckboxDefaults.colors(checkedColor = Rf.Rose500, uncheckedColor = Rf.Faint),
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(net.name, fontFamily = Chakra, fontSize = 14.sp, color = Rf.Heading, modifier = Modifier.weight(1f))
+        if (group != null) {
+            Text(stringResource(R.string.groups_in_group, group), fontFamily = PlexMono, fontSize = 11.sp, color = Rf.Faint)
+        }
+    }
+}
+
+/** A bottom sheet that opens fully, with its content in one scrolling column. */
 @OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RayfishSheet(
+    onDismiss: () -> Unit,
+    spacing: Dp,
+    imePadding: Boolean = true,
+    bottomPadding: Dp = 24.dp,
+    alignment: Alignment.Horizontal = Alignment.Start,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss, containerColor = Rf.Sheet,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    ) {
+        val base = Modifier.fillMaxWidth()
+        Column(
+            (if (imePadding) base.imePadding() else base)
+                .verticalScroll(rememberScrollState()).padding(20.dp).padding(bottom = bottomPadding),
+            horizontalAlignment = alignment,
+            verticalArrangement = Arrangement.spacedBy(spacing),
+            content = content,
+        )
+    }
+}
+
 @Composable
 private fun GroupEditSheet(
     initialName: String,
@@ -537,51 +559,27 @@ private fun GroupEditSheet(
 ) {
     var name by rememberSaveable(initialName, isRename) { mutableStateOf(initialName) }
     var selected by remember { mutableStateOf(setOf<String>()) }
-    ModalBottomSheet(
-        onDismissRequest = onDismiss, containerColor = Rf.Sheet,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-    ) {
-        Column(
-            Modifier.fillMaxWidth().imePadding().verticalScroll(rememberScrollState()).padding(20.dp).padding(bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            SectionLabel(stringResource(if (isRename) R.string.dialog_rename_group else R.string.dialog_new_group))
-            RayfishTextField(name, { name = it }, stringResource(R.string.hint_group_name))
-            if (!isRename && networks.isNotEmpty()) {
-                SectionLabel(stringResource(R.string.groups_assign_optional))
-                networks.forEach { net ->
-                    val checked = net.name in selected
-                    Row(
-                        Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable {
-                            selected = if (checked) selected - net.name else selected + net.name
-                        }.padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Checkbox(
-                            checked = checked,
-                            onCheckedChange = { on -> selected = if (on) selected + net.name else selected - net.name },
-                            colors = CheckboxDefaults.colors(checkedColor = Rf.Rose500, uncheckedColor = Rf.Faint),
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(net.name, fontFamily = Chakra, fontSize = 14.sp, color = Rf.Heading, modifier = Modifier.weight(1f))
-                        net.group?.takeIf { it.isNotBlank() }?.let { g ->
-                            Text(stringResource(R.string.groups_in_group, g), fontFamily = PlexMono, fontSize = 11.sp, color = Rf.Faint)
-                        }
-                    }
+    RayfishSheet(onDismiss, spacing = 12.dp) {
+        SectionLabel(stringResource(if (isRename) R.string.dialog_rename_group else R.string.dialog_new_group))
+        RayfishTextField(name, { name = it }, stringResource(R.string.hint_group_name))
+        if (!isRename && networks.isNotEmpty()) {
+            SectionLabel(stringResource(R.string.groups_assign_optional))
+            networks.forEach { net ->
+                NetworkCheckRow(net, net.name in selected, net.group?.takeIf { it.isNotBlank() }) { on ->
+                    selected = if (on) selected + net.name else selected - net.name
                 }
             }
-            val trimmed = name.trim()
-            PillButton(
-                stringResource(if (isRename) R.string.action_rename else R.string.action_create_group),
-                onClick = { if (trimmed.isNotEmpty()) onSubmit(trimmed, selected) },
-                enabled = trimmed.isNotEmpty() && (!isRename || trimmed != initialName),
-                modifier = Modifier.fillMaxWidth(),
-            )
         }
+        val trimmed = name.trim()
+        PillButton(
+            stringResource(if (isRename) R.string.action_rename else R.string.action_create_group),
+            onClick = { if (trimmed.isNotEmpty()) onSubmit(trimmed, selected) },
+            enabled = trimmed.isNotEmpty() && (!isRename || trimmed != initialName),
+            modifier = Modifier.fillMaxWidth(),
+        )
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun GroupAssignSheet(
     groupName: String,
@@ -592,50 +590,25 @@ private fun GroupAssignSheet(
     var selected by remember(groupName, networks) {
         mutableStateOf(networks.filter { sameGroupName(it.group, groupName) }.map { it.name }.toSet())
     }
-    ModalBottomSheet(
-        onDismissRequest = onDismiss, containerColor = Rf.Sheet,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-    ) {
-        Column(
-            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp).padding(bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            SectionLabel(stringResource(R.string.dialog_assign_networks, groupName))
-            if (networks.isEmpty()) {
-                Text(stringResource(R.string.groups_no_networks_yet), fontFamily = PlexMono, fontSize = 13.sp, color = Rf.Muted)
-            } else {
-                networks.forEach { net ->
-                    val checked = net.name in selected
-                    Row(
-                        Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable {
-                            selected = if (checked) selected - net.name else selected + net.name
-                        }.padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Checkbox(
-                            checked = checked,
-                            onCheckedChange = { on -> selected = if (on) selected + net.name else selected - net.name },
-                            colors = CheckboxDefaults.colors(checkedColor = Rf.Rose500, uncheckedColor = Rf.Faint),
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(net.name, fontFamily = Chakra, fontSize = 14.sp, color = Rf.Heading, modifier = Modifier.weight(1f))
-                        val currentGroup = net.group?.takeIf { it.isNotBlank() && !sameGroupName(it, groupName) }
-                        if (currentGroup != null) {
-                            Text(stringResource(R.string.groups_in_group, currentGroup), fontFamily = PlexMono, fontSize = 11.sp, color = Rf.Faint)
-                        }
-                    }
+    RayfishSheet(onDismiss, spacing = 10.dp, imePadding = false) {
+        SectionLabel(stringResource(R.string.dialog_assign_networks, groupName))
+        if (networks.isEmpty()) {
+            Text(stringResource(R.string.groups_no_networks_yet), fontFamily = PlexMono, fontSize = 13.sp, color = Rf.Muted)
+        } else {
+            networks.forEach { net ->
+                NetworkCheckRow(net, net.name in selected, net.group?.takeIf { it.isNotBlank() && !sameGroupName(it, groupName) }) { on ->
+                    selected = if (on) selected + net.name else selected - net.name
                 }
             }
-            PillButton(
-                stringResource(R.string.action_save),
-                onClick = { onSave(selected) },
-                modifier = Modifier.fillMaxWidth(),
-            )
         }
+        PillButton(
+            stringResource(R.string.action_save),
+            onClick = { onSave(selected) },
+            modifier = Modifier.fillMaxWidth(),
+        )
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun MoveNetworkGroupSheet(
     network: NetworkDetail,
@@ -646,52 +619,43 @@ internal fun MoveNetworkGroupSheet(
 ) {
     var newGroupName by rememberSaveable { mutableStateOf("") }
     val ungroupedSelected = network.group.isNullOrBlank()
-    ModalBottomSheet(
-        onDismissRequest = onDismiss, containerColor = Rf.Sheet,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-    ) {
-        Column(
-            Modifier.fillMaxWidth().imePadding().verticalScroll(rememberScrollState()).padding(20.dp).padding(bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+    RayfishSheet(onDismiss, spacing = 10.dp) {
+        SectionLabel(stringResource(R.string.dialog_move_network, network.name))
+        Row(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable { onSelectGroup(null) }.padding(horizontal = 8.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            SectionLabel(stringResource(R.string.dialog_move_network, network.name))
+            Text(stringResource(R.string.label_ungrouped), fontFamily = Chakra, fontSize = 15.sp, color = Rf.Body, modifier = Modifier.weight(1f))
+            if (ungroupedSelected) {
+                Icon(Icons.Filled.Check, contentDescription = null, tint = Rf.Rose400, modifier = Modifier.size(18.dp))
+            }
+        }
+        orderedGroups.forEach { groupName ->
+            val active = sameGroupName(network.group, groupName)
             Row(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable { onSelectGroup(null) }.padding(horizontal = 8.dp, vertical = 10.dp),
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable { onSelectGroup(groupName) }.padding(horizontal = 8.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(stringResource(R.string.label_ungrouped), fontFamily = Chakra, fontSize = 15.sp, color = Rf.Body, modifier = Modifier.weight(1f))
-                if (ungroupedSelected) {
+                Icon(Icons.Filled.Folder, contentDescription = null, tint = Rf.Rose400, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(groupName, fontFamily = Chakra, fontSize = 15.sp, color = Rf.Heading, modifier = Modifier.weight(1f))
+                if (active) {
                     Icon(Icons.Filled.Check, contentDescription = null, tint = Rf.Rose400, modifier = Modifier.size(18.dp))
                 }
             }
-            orderedGroups.forEach { groupName ->
-                val active = sameGroupName(network.group, groupName)
-                Row(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable { onSelectGroup(groupName) }.padding(horizontal = 8.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(Icons.Filled.Folder, contentDescription = null, tint = Rf.Rose400, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(groupName, fontFamily = Chakra, fontSize = 15.sp, color = Rf.Heading, modifier = Modifier.weight(1f))
-                    if (active) {
-                        Icon(Icons.Filled.Check, contentDescription = null, tint = Rf.Rose400, modifier = Modifier.size(18.dp))
-                    }
-                }
-            }
-            HorizontalDivider(color = Rf.CardBorder, modifier = Modifier.padding(vertical = 4.dp))
-            RayfishTextField(newGroupName, { newGroupName = it }, stringResource(R.string.hint_new_group_name))
-            val trimmed = newGroupName.trim()
-            OutlinePillButton(
-                stringResource(R.string.action_create_and_move),
-                onClick = { if (trimmed.isNotEmpty()) onCreateAndMove(trimmed) },
-                enabled = trimmed.isNotEmpty(),
-                modifier = Modifier.fillMaxWidth(),
-            )
         }
+        HorizontalDivider(color = Rf.CardBorder, modifier = Modifier.padding(vertical = 4.dp))
+        RayfishTextField(newGroupName, { newGroupName = it }, stringResource(R.string.hint_new_group_name))
+        val trimmed = newGroupName.trim()
+        OutlinePillButton(
+            stringResource(R.string.action_create_and_move),
+            onClick = { if (trimmed.isNotEmpty()) onCreateAndMove(trimmed) },
+            enabled = trimmed.isNotEmpty(),
+            modifier = Modifier.fillMaxWidth(),
+        )
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AddNetworkSheet(
     orderedGroups: List<String>,
@@ -706,41 +670,36 @@ private fun AddNetworkSheet(
     var selectedGroup by rememberSaveable { mutableStateOf("") }
     val context = LocalContext.current
     val scan = rememberQrScanner { result -> if (result != null) onSubmitCode(result.trim()) }
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = Rf.Sheet,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-        Column(Modifier.fillMaxWidth().imePadding().verticalScroll(rememberScrollState()).padding(20.dp).padding(bottom = 20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            SectionLabel(stringResource(R.string.label_join_or_pair))
-            RayfishTextField(code, { code = it }, stringResource(R.string.hint_invite_or_pairing_code))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                PillButton(stringResource(R.string.action_continue), onClick = { if (code.isNotBlank()) onSubmitCode(code.trim()) else onToast(context.getString(R.string.toast_enter_code)) }, modifier = Modifier.weight(1f))
-                OutlinePillButton(stringResource(R.string.action_scan), onClick = scan, modifier = Modifier.weight(1f))
-            }
-            Spacer(Modifier.height(6.dp))
-            SectionLabel(stringResource(R.string.label_create_a_network))
-            RayfishTextField(name, { name = it }, stringResource(R.string.hint_network_name_optional))
-            if (orderedGroups.isNotEmpty()) {
-                val options = remember(orderedGroups, ungroupedLabel) { listOf(ungroupedLabel) + orderedGroups }
-                RayfishDropdown(
-                    value = selectedGroup.ifEmpty { ungroupedLabel },
-                    options = options,
-                    onValueChange = { picked -> selectedGroup = if (picked == ungroupedLabel) "" else picked },
-                    label = stringResource(R.string.label_group),
-                )
-            }
-            PillButton(
-                stringResource(R.string.action_create_network),
-                onClick = { onCreate(name.trim().ifEmpty { null }, selectedGroup.ifEmpty { null }) },
-                modifier = Modifier.fillMaxWidth(),
+    RayfishSheet(onDismiss, spacing = 12.dp, bottomPadding = 20.dp) {
+        SectionLabel(stringResource(R.string.label_join_or_pair))
+        RayfishTextField(code, { code = it }, stringResource(R.string.hint_invite_or_pairing_code))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            PillButton(stringResource(R.string.action_continue), onClick = { if (code.isNotBlank()) onSubmitCode(code.trim()) else onToast(context.getString(R.string.toast_enter_code)) }, modifier = Modifier.weight(1f))
+            OutlinePillButton(stringResource(R.string.action_scan), onClick = scan, modifier = Modifier.weight(1f))
+        }
+        Spacer(Modifier.height(6.dp))
+        SectionLabel(stringResource(R.string.label_create_a_network))
+        RayfishTextField(name, { name = it }, stringResource(R.string.hint_network_name_optional))
+        if (orderedGroups.isNotEmpty()) {
+            val options = remember(orderedGroups, ungroupedLabel) { listOf(ungroupedLabel) + orderedGroups }
+            RayfishDropdown(
+                value = selectedGroup.ifEmpty { ungroupedLabel },
+                options = options,
+                onValueChange = { picked -> selectedGroup = if (picked == ungroupedLabel) "" else picked },
+                label = stringResource(R.string.label_group),
             )
         }
+        PillButton(
+            stringResource(R.string.action_create_network),
+            onClick = { onCreate(name.trim().ifEmpty { null }, selectedGroup.ifEmpty { null }) },
+            modifier = Modifier.fillMaxWidth(),
+        )
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun QrCodeSheet(title: String, code: String, context: android.content.Context, onDismiss: () -> Unit) {
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = Rf.Sheet,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+    RayfishSheet(onDismiss, spacing = 14.dp, imePadding = false, alignment = Alignment.CenterHorizontally) {
         // The sheet has its own window, drawn above the Scaffold that hosts the
         // snackbar, so a snackbar confirmation would be hidden behind it and the
         // copy would look like it did nothing. Confirm in the button instead.
@@ -752,19 +711,17 @@ fun QrCodeSheet(title: String, code: String, context: android.content.Context, o
                 taps = 0
             }
         }
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp).padding(bottom = 24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            SectionLabel(title)
-            QrImage(code, size = 200.dp)
-            Text(code, fontFamily = PlexMono, fontSize = 12.sp, color = Rf.Muted, modifier = Modifier.fillMaxWidth())
-            PillButton(
-                if (taps == 0) stringResource(R.string.action_copy_code) else if (copied) stringResource(R.string.action_copied) else stringResource(R.string.action_copy_failed),
-                onClick = {
-                    copied = copyToClipboard(context, context.getString(R.string.clipboard_code), code)
-                    taps++
-                },
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
+        SectionLabel(title)
+        QrImage(code, size = 200.dp)
+        Text(code, fontFamily = PlexMono, fontSize = 12.sp, color = Rf.Muted, modifier = Modifier.fillMaxWidth())
+        PillButton(
+            if (taps == 0) stringResource(R.string.action_copy_code) else if (copied) stringResource(R.string.action_copied) else stringResource(R.string.action_copy_failed),
+            onClick = {
+                copied = copyToClipboard(context, context.getString(R.string.clipboard_code), code)
+                taps++
+            },
+            modifier = Modifier.fillMaxWidth(),
+        )
     }
 }
 
