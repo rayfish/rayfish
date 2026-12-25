@@ -52,7 +52,7 @@ pub(super) async fn set_search_domains_linux(
     rayfish_domains: &[SearchDomain],
     tun_name: &str,
 ) -> Result<()> {
-    let ifindex = linux::get_ifindex(tun_name);
+    let ifindex = get_ifindex(tun_name);
 
     // Try D-Bus first
     if let Some(idx) = ifindex
@@ -93,7 +93,7 @@ pub(super) async fn set_search_domains_linux(
 /// list cannot say (it always carries `.ray`).
 #[cfg(target_os = "linux")]
 pub(super) async fn revert_resolved_link(tun_name: &str) {
-    let Some(idx) = linux::get_ifindex(tun_name) else {
+    let Some(idx) = get_ifindex(tun_name) else {
         return; // the link is gone, and resolved forgot it with it
     };
     if let Ok(conn) = Connection::system().await
@@ -184,27 +184,27 @@ const RESOLVED_LINK_SETTINGS: [LinkSetting; 5] = [
     LinkSetting {
         method: "SetLinkDefaultRoute",
         verb: "default-route",
-        value: LinkValue::Bool(false),
+        value: LinkValue::False,
     },
     LinkSetting {
         method: "SetLinkDNSOverTLS",
         verb: "dnsovertls",
-        value: LinkValue::Str("no"),
+        value: LinkValue::No,
     },
     LinkSetting {
         method: "SetLinkDNSSEC",
         verb: "dnssec",
-        value: LinkValue::Str("no"),
+        value: LinkValue::No,
     },
     LinkSetting {
         method: "SetLinkLLMNR",
         verb: "llmnr",
-        value: LinkValue::Str("no"),
+        value: LinkValue::No,
     },
     LinkSetting {
         method: "SetLinkMulticastDNS",
         verb: "mdns",
-        value: LinkValue::Str("no"),
+        value: LinkValue::No,
     },
 ];
 
@@ -218,17 +218,16 @@ struct LinkSetting {
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy)]
 enum LinkValue {
-    Bool(bool),
-    Str(&'static str),
+    False,
+    No,
 }
 
 #[cfg(target_os = "linux")]
 impl LinkValue {
     fn cli(self) -> &'static str {
         match self {
-            Self::Bool(true) => "true",
-            Self::Bool(false) => "false",
-            Self::Str(s) => s,
+            Self::False => "false",
+            Self::No => "no",
         }
     }
 }
@@ -237,8 +236,8 @@ impl LinkValue {
 async fn apply_link_settings_dbus(conn: &Connection, ifindex: i32) {
     for s in &RESOLVED_LINK_SETTINGS {
         match s.value {
-            LinkValue::Bool(b) => resolved_best_effort(conn, s.method, &(ifindex, b)).await,
-            LinkValue::Str(v) => resolved_best_effort(conn, s.method, &(ifindex, v)).await,
+            LinkValue::False => resolved_best_effort(conn, s.method, &(ifindex, false)).await,
+            LinkValue::No => resolved_best_effort(conn, s.method, &(ifindex, "no")).await,
         }
     }
     resolved_best_effort(conn, "FlushCaches", &()).await;
@@ -257,13 +256,11 @@ async fn apply_link_settings_cli(tun: &str) {
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "linux")]
-mod linux {
-    pub fn get_ifindex(tun_name: &str) -> Option<u32> {
-        use std::ffi::CString;
-        let cname = CString::new(tun_name).ok()?;
-        let idx = unsafe { libc::if_nametoindex(cname.as_ptr()) };
-        if idx == 0 { None } else { Some(idx) }
-    }
+fn get_ifindex(tun_name: &str) -> Option<u32> {
+    use std::ffi::CString;
+    let cname = CString::new(tun_name).ok()?;
+    let idx = unsafe { libc::if_nametoindex(cname.as_ptr()) };
+    if idx == 0 { None } else { Some(idx) }
 }
 
 // ---------------------------------------------------------------------------
@@ -360,7 +357,7 @@ pub(super) struct SystemdResolvedDBus {
 
 #[cfg(target_os = "linux")]
 pub(super) async fn try_systemd_resolved_dbus(tun_name: &str) -> Option<SystemdResolvedDBus> {
-    let ifindex = linux::get_ifindex(tun_name)? as i32;
+    let ifindex = get_ifindex(tun_name)? as i32;
     resolved_reachable()
         .await
         .then_some(SystemdResolvedDBus { ifindex })
@@ -375,21 +372,15 @@ impl DnsConfigurator for SystemdResolvedDBus {
             .context("failed to connect to system D-Bus")?;
 
         // SetLinkDNS(ifindex, [(family, address)])
-        // AF_INET = 2 / AF_INET6 = 10; the address is the magic resolver IP,
-        // routed into the TUN (the v6 one by the `200::/7` peer-range route).
-        let dns_addrs: Vec<(i32, Vec<u8>)> = match resolver_addr() {
-            IpAddr::V4(v4) => vec![(2i32, v4.octets().to_vec())],
-            IpAddr::V6(v6) => vec![(10i32, v6.octets().to_vec())],
-        };
+        // AF_INET6 = 10; the address is the magic resolver IP, routed into the
+        // TUN by the `200::/7` peer-range route.
+        let dns_addrs = vec![(10i32, crate::dns::MAGIC_DNS_V6.octets().to_vec())];
         resolved_call(&conn, "SetLinkDNS", &(self.ifindex, &dns_addrs))
             .await
             .context("SetLinkDNS failed")?;
 
         // SetLinkDomains(ifindex, [(domain, routing_only)])
-        let mut domains: Vec<(&str, bool)> = vec![(DNS_DOMAIN, true)];
-        if crate::exit_node::full_tunnel_active() {
-            domains.push((".", true));
-        }
+        let domains = resolved_link_domains(&[]);
         resolved_call(&conn, "SetLinkDomains", &(self.ifindex, &domains))
             .await
             .context("SetLinkDomains failed")?;
@@ -415,10 +406,6 @@ impl DnsConfigurator for SystemdResolvedDBus {
         "systemd-resolved-dbus"
     }
 }
-
-// ---------------------------------------------------------------------------
-// Linux: NetworkManager via D-Bus
-// ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
 // Linux: systemd-resolved via resolvectl CLI (fallback)
@@ -454,8 +441,8 @@ impl DnsConfigurator for SystemdResolvedCli {
         anyhow::ensure!(status.success(), "resolvectl dns failed");
 
         let status = Command::new("resolvectl")
-            .args(["domain", &self.tun_iface, &format!("~{DNS_DOMAIN}")])
-            .args(crate::exit_node::full_tunnel_active().then_some("~."))
+            .args(["domain", &self.tun_iface])
+            .args(resolvectl_domain_args(&[]))
             .status()
             .await
             .context("resolvectl domain")?;
