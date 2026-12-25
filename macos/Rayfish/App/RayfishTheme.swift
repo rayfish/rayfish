@@ -72,6 +72,19 @@ struct SettingRow<Control: View>: View {
     }
 }
 
+/// A setting row with a switch. The title also names the switch for VoiceOver.
+struct SettingToggle: View {
+    let title: LocalizedStringKey
+    let detail: LocalizedStringKey
+    @Binding var isOn: Bool
+
+    var body: some View {
+        SettingRow(title, detail) {
+            Toggle(title, isOn: $isOn).labelsHidden().toggleStyle(.switch)
+        }
+    }
+}
+
 struct RayfishButtonStyle: ButtonStyle {
     enum Kind { case secondary, primary, danger, connected, subtle }
     enum Size { case regular, compact, inline }

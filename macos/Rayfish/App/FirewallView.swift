@@ -518,14 +518,10 @@ struct FirewallPageView: View {
 
                 Rectangle().fill(RayfishTheme.line).frame(height: 1)
 
-                SettingRow("Enforce mesh firewall", "Evaluate rules and defaults on every mesh packet.") {
-                    Toggle("Enforce mesh firewall", isOn: Binding(
-                        get: { !firewall.disabled },
-                        set: { enabled in Task { await controller.setFirewallEnabled(enabled) } }
-                    ))
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                }
+                SettingToggle(title: "Enforce mesh firewall", detail: "Evaluate rules and defaults on every mesh packet.", isOn: Binding(
+                    get: { !firewall.disabled },
+                    set: { enabled in Task { await controller.setFirewallEnabled(enabled) } }
+                ))
 
                 Rectangle().fill(RayfishTheme.line).frame(height: 1)
 
@@ -543,14 +539,10 @@ struct FirewallPageView: View {
 
                 Rectangle().fill(RayfishTheme.line).frame(height: 1)
 
-                SettingRow("Reject blocked traffic immediately", "Reply with TCP reset or ICMP unreachable instead of dropping silently.") {
-                    Toggle("Reject blocked traffic immediately", isOn: Binding(
-                        get: { firewall.reject },
-                        set: { reject in Task { await controller.setFirewallReject(reject) } }
-                    ))
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                }
+                SettingToggle(title: "Reject blocked traffic immediately", detail: "Reply with TCP reset or ICMP unreachable instead of dropping silently.", isOn: Binding(
+                    get: { firewall.reject },
+                    set: { reject in Task { await controller.setFirewallReject(reject) } }
+                ))
             }
             .disabled(controller.isLoading)
             .padding(18)

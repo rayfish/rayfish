@@ -1526,28 +1526,20 @@ private struct SettingsView: View {
                 }
                 if let updater {
                     Rectangle().fill(RayfishTheme.line).frame(height: 1)
-                    SettingRow("Automatically update Rayfish", "Updates download in the background. Restart when notified, or they install when you quit.") {
-                        Toggle("Automatically update Rayfish", isOn: Binding(
-                            get: { automaticUpdatesEnabled },
-                            set: { enabled in
-                                updater.automaticallyChecksForUpdates = enabled
-                                updater.automaticallyDownloadsUpdates = enabled
-                                automaticUpdatesEnabled = enabled
-                            }
-                        ))
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                    }
+                    SettingToggle(title: "Automatically update Rayfish", detail: "Updates download in the background. Restart when notified, or they install when you quit.", isOn: Binding(
+                        get: { automaticUpdatesEnabled },
+                        set: { enabled in
+                            updater.automaticallyChecksForUpdates = enabled
+                            updater.automaticallyDownloadsUpdates = enabled
+                            automaticUpdatesEnabled = enabled
+                        }
+                    ))
                 }
                 Rectangle().fill(RayfishTheme.line).frame(height: 1)
-                SettingRow("Start at login", "Open Rayfish and connect after you sign in.") {
-                    Toggle("Start at login", isOn: Binding(
-                        get: { controller.launchAtLoginEnabled },
-                        set: { controller.setLaunchAtLogin($0) }
-                    ))
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                }
+                SettingToggle(title: "Start at login", detail: "Open Rayfish and connect after you sign in.", isOn: Binding(
+                    get: { controller.launchAtLoginEnabled },
+                    set: { controller.setLaunchAtLogin($0) }
+                ))
             }
             .padding(18).rayfishCard()
             .onAppear {
@@ -1564,13 +1556,10 @@ private struct SettingsView: View {
                     )
                 }
                 Rectangle().fill(RayfishTheme.line).frame(height: 1)
-                SettingRow("Magic DNS", "Resolve device names ending in .ray.") {
-                    Toggle("Magic DNS", isOn: Binding(
-                        get: { controller.status?.dnsEnabled ?? false },
-                        set: { enabled in Task { await controller.setSetting(.dns, enabled: enabled) } }
-                    ))
-                    .labelsHidden()
-                }
+                SettingToggle(title: "Magic DNS", detail: "Resolve device names ending in .ray.", isOn: Binding(
+                    get: { controller.status?.dnsEnabled ?? false },
+                    set: { enabled in Task { await controller.setSetting(.dns, enabled: enabled) } }
+                ))
                 Rectangle().fill(RayfishTheme.line).frame(height: 1)
                 HStack {
                     VStack(alignment: .leading, spacing: 3) {
