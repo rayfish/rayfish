@@ -707,6 +707,18 @@ mod tests {
         Ok(())
     }
 
+    /// A grant for every account except root.
+    fn nonroot_grant(user: EndpointId) -> Grant {
+        let mut policy = UserPolicy::default();
+        policy.add(&[]);
+        Grant {
+            user,
+            policy,
+            banner: None,
+            mesh_port: 22,
+        }
+    }
+
     #[tokio::test]
     async fn one_peer_cannot_fill_every_session() -> Result<()> {
         let tcp = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await?;
@@ -719,15 +731,7 @@ mod tests {
         for n in 0..=super::super::MAX_CONNECTIONS_PER_SOURCE {
             let mut client = TcpStream::connect(address).await?;
             let _: Authorize = receive(&mut provider).await?;
-            let mut policy = UserPolicy::default();
-            policy.add(&[]);
-            let grant = Grant {
-                user: peer,
-                policy,
-                banner: None,
-                mesh_port: 22,
-            };
-            send(&mut provider, &Some(grant)).await?;
+            send(&mut provider, &Some(nonroot_grant(peer))).await?;
             let mut banner = [0; 128];
             let read = timeout(CONTROL_TIMEOUT, client.read(&mut banner)).await??;
             if n < super::super::MAX_CONNECTIONS_PER_SOURCE {
@@ -752,18 +756,8 @@ mod tests {
         let _: Ready = receive(&mut provider).await?;
         let mut client = TcpStream::connect(address).await?;
         let _: Authorize = receive(&mut provider).await?;
-        let mut policy = UserPolicy::default();
-        policy.add(&[]);
-        send(
-            &mut provider,
-            &Some(Grant {
-                user: iroh::SecretKey::generate().public(),
-                policy,
-                banner: None,
-                mesh_port: 22,
-            }),
-        )
-        .await?;
+        let peer = iroh::SecretKey::generate().public();
+        send(&mut provider, &Some(nonroot_grant(peer))).await?;
         let mut banner = [0; 128];
         let n = timeout(CONTROL_TIMEOUT, client.read(&mut banner)).await??;
         assert!(banner[..n].starts_with(b"SSH-2.0-"));
@@ -788,18 +782,8 @@ mod tests {
             Ok::<_, anyhow::Error>(connection.authenticate_none("root").await?.success())
         });
         let _: Authorize = receive(&mut provider).await?;
-        let mut policy = UserPolicy::default();
-        policy.add(&[]);
-        send(
-            &mut provider,
-            &Some(Grant {
-                user: iroh::SecretKey::generate().public(),
-                policy,
-                banner: None,
-                mesh_port: 22,
-            }),
-        )
-        .await?;
+        let peer = iroh::SecretKey::generate().public();
+        send(&mut provider, &Some(nonroot_grant(peer))).await?;
         assert!(!timeout(CONTROL_TIMEOUT, client).await???);
         drop(provider);
         assert!(timeout(CONTROL_TIMEOUT, server).await??.is_err());
