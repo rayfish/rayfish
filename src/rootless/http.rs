@@ -117,23 +117,17 @@ where
         );
         return response;
     }
-    let target = match target(&request) {
-        Ok(target) => target,
-        Err(_) => {
-            return failure(
-                StatusCode::BAD_REQUEST,
-                "Expected an HTTP URL or CONNECT authority\n",
-            );
-        }
+    let Ok(target) = target(&request) else {
+        return failure(
+            StatusCode::BAD_REQUEST,
+            "Expected an HTTP URL or CONNECT authority\n",
+        );
     };
-    let remote = match tokio::time::timeout(DIAL_TIMEOUT, dial(target)).await {
-        Ok(Ok(remote)) => remote,
-        _ => {
-            return failure(
-                StatusCode::BAD_GATEWAY,
-                "Unable to connect to the mesh destination\n",
-            );
-        }
+    let Ok(Ok(remote)) = tokio::time::timeout(DIAL_TIMEOUT, dial(target)).await else {
+        return failure(
+            StatusCode::BAD_GATEWAY,
+            "Unable to connect to the mesh destination\n",
+        );
     };
     if request.method() == Method::CONNECT {
         if tunnels
@@ -149,13 +143,12 @@ where
         return Response::new(body(Bytes::new()));
     }
     // The URI authority selects both the mesh destination and the upstream Host header.
-    let host = match request
+    let Some(host) = request
         .uri()
         .authority()
         .and_then(|authority| HeaderValue::from_str(authority.as_str()).ok())
-    {
-        Some(host) => host,
-        None => return failure(StatusCode::BAD_REQUEST, "Invalid HTTP authority\n"),
+    else {
+        return failure(StatusCode::BAD_REQUEST, "Invalid HTTP authority\n");
     };
     *request.uri_mut() = request
         .uri()
@@ -168,14 +161,11 @@ where
     request
         .headers_mut()
         .insert(CONNECTION, HeaderValue::from_static("close"));
-    let (mut sender, connection) = match client::handshake(TokioIo::new(remote)).await {
-        Ok(connection) => connection,
-        Err(_) => {
-            return failure(
-                StatusCode::BAD_GATEWAY,
-                "Unable to open an HTTP connection\n",
-            );
-        }
+    let Ok((mut sender, connection)) = client::handshake(TokioIo::new(remote)).await else {
+        return failure(
+            StatusCode::BAD_GATEWAY,
+            "Unable to open an HTTP connection\n",
+        );
     };
     if upstreams.send(connection).await.is_err() {
         return failure(StatusCode::BAD_GATEWAY, "Proxy connection closed\n");
