@@ -13,7 +13,6 @@
       color-scheme: dark;
       --bg: #18181b;
       --panel: #1c1c20;
-      --panel-hover: #222227;
       --deep: #09090b;
       --line: #27272a;
       --line-2: #3f3f46;
@@ -573,17 +572,7 @@
             <span class="spacer"></span>
             <span id="vpnState" class="badge">checking</span>
           </div>
-          <div id="vpnDescription" class="setting-description">Rayfish manages this connection through its background service.</div>
-        </div>
-        <div id="launchAtLoginCard" class="card settings-card" hidden>
-          <div class="setting-row">
-            <div>
-              <div class="setting-title">Start at login</div>
-              <div class="setting-description">Open Rayfish after you sign in.</div>
-            </div>
-            <span class="spacer"></span>
-            <span id="launchAtLoginToggle"></span>
-          </div>
+          <div class="setting-description">Rayfish manages this connection through its background service.</div>
         </div>
         <div class="card settings-card">
           <div class="setting-row">
@@ -882,14 +871,14 @@
         return null;
       }
     }
-    async function run(args, opts = {}) {
+    async function run(args) {
       openAdvanced();
       $("lastStatus").className = "badge";
       $("lastStatus").textContent = "running";
       out.innerHTML = `<span class="prompt">$ ray ${esc(args.join(" "))}</span>\n`;
       let res;
       try {
-        res = await call(args, opts.json);
+        res = await call(args);
       } catch (err) {
         $("lastStatus").className = "badge bad";
         $("lastStatus").textContent = "failed";
@@ -918,9 +907,6 @@
     let groupDialogMode = { kind: "create", oldName: null };
     let assignTargetGroup = "";
     let moveTargetNet = "";
-    let launchAtLoginAvailable = false;
-    let launchAtLoginEnabled = false;
-    let launchAtLoginPending = false;
 
     async function refresh() {
       if (statusBusy || document.hidden) return;
@@ -961,7 +947,6 @@
       const el = $("liveDot");
       el.className = "live" + (reachable ? " on" : "");
       $("liveText").textContent = reachable ? (active ? "connected" : "standby") : "daemon unreachable";
-      if (window.ipc) window.ipc.postMessage(reachable ? (active ? "active" : "standby") : "unreachable");
     }
 
     function peerKind(p) {
@@ -1282,23 +1267,6 @@
       return `<button type="button" class="switch${enabled ? " on" : ""}" aria-label="${esc(label)}" aria-pressed="${enabled}" ${disabled ? "disabled" : ""} data-act='${esc(JSON.stringify(args))}' data-ok="setting updated"></button>`;
     }
 
-    function renderLaunchAtLogin() {
-      $("launchAtLoginCard").hidden = !launchAtLoginAvailable;
-      $("launchAtLoginToggle").innerHTML = `<button type="button" class="switch${launchAtLoginEnabled ? " on" : ""}" aria-label="Start at login" aria-pressed="${launchAtLoginEnabled}" ${launchAtLoginPending ? "disabled" : ""} data-startup="${launchAtLoginEnabled ? "off" : "on"}"></button>`;
-    }
-    function requestLaunchAtLogin() {
-      if (!window.ipc || launchAtLoginPending) return;
-      launchAtLoginPending = true;
-      renderLaunchAtLogin();
-      window.ipc.postMessage("startup:get");
-    }
-    function setLaunchAtLoginState(enabled, error) {
-      launchAtLoginAvailable = true;
-      launchAtLoginEnabled = !!enabled;
-      launchAtLoginPending = false;
-      renderLaunchAtLogin();
-      if (error) toast(error, true);
-    }
     function configEnabled(key, fallback) {
       const value = lastConfig && lastConfig[key];
       return value == null ? !!fallback : value === true || String(value).toLowerCase() === "on";
@@ -1308,7 +1276,6 @@
       const active = !!data.active;
       $("vpnState").textContent = active ? "connected" : "standby";
       $("vpnState").className = "badge" + (active ? " good" : "");
-      $("vpnDescription").textContent = "Rayfish manages this connection through its background service.";
 
       const dns = configEnabled("dns", false) || String(lastConfig?.dns).toLowerCase() === "partial";
       const mdns = configEnabled("mdns", data.mdns);
@@ -1508,9 +1475,7 @@
           </div>
           ${pendRules.map((rule, idx) => renderRuleRow({ index: idx, rule, readonly: true }, firewallScope)).join("")}
         </div>` : "";
-        const autoAccept = autoAcceptByNet[firewallScope] != null
-          ? !!autoAcceptByNet[firewallScope]
-          : !!net?.auto_accept_firewall;
+        const autoAccept = !!autoAcceptByNet[firewallScope];
         $("fwDetail").innerHTML = `
           <div class="card summary-card">
             <div>
@@ -1677,7 +1642,7 @@
           menu.open = false;
         }
       });
-      const t = ev.target.closest("[data-copy],[data-leave],[data-invite],[data-rename],[data-startup],[data-act],[data-run],[data-firewall-remove],[data-close],[data-open-fw],[data-fw-scope],[data-open-rule-dlg],[data-toggle-net],[data-toggle-group],[data-assign-net],[data-unassign-net],[data-move-new-group],[data-open-assign],[data-rename-group],[data-delete-group],[data-preset],[data-auto-accept-net]");
+      const t = ev.target.closest("[data-copy],[data-leave],[data-invite],[data-rename],[data-act],[data-run],[data-firewall-remove],[data-close],[data-open-fw],[data-fw-scope],[data-open-rule-dlg],[data-toggle-net],[data-toggle-group],[data-assign-net],[data-unassign-net],[data-move-new-group],[data-open-assign],[data-rename-group],[data-delete-group],[data-preset],[data-auto-accept-net]");
       if (!t) {
         if (ev.target.id === "toggleFirewallDefault" && lastFirewall) {
           const next = lastFirewall.default_inbound === "deny" ? "allow" : "deny";
@@ -1757,10 +1722,6 @@
         $("renameHost").value = t.dataset.host || "";
         updateRenameDomain();
         $("renameDlg").showModal();
-      } else if (t.dataset.startup != null) {
-        launchAtLoginPending = true;
-        renderLaunchAtLogin();
-        window.ipc.postMessage("startup:" + t.dataset.startup);
       } else if (t.dataset.act != null) {
         act(JSON.parse(t.dataset.act), t.dataset.ok);
       } else if (t.dataset.firewallRemove != null) {
@@ -1779,7 +1740,6 @@
     function showPage(page) {
       document.querySelectorAll(".page").forEach(el => el.classList.toggle("active", el.id === "page" + page[0].toUpperCase() + page.slice(1)));
       document.querySelectorAll(".tab").forEach(el => el.classList.toggle("active", el.dataset.page === page));
-      if (page === "settings") requestLaunchAtLogin();
       if (page === "firewall") refreshFirewall();
       if (page === "devices") refreshSoon();
     }
