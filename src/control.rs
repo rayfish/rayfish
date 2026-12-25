@@ -645,42 +645,84 @@ mod tests {
     use iroh::SecretKey;
 
     #[test]
-    fn test_roundtrip_join_approved() {
-        let msg = ControlMsg::JoinApproved {
-            members: vec![Member {
-                is_coordinator: true,
-                ..Member::for_test(test_id(1))
-            }]
-            .into(),
+    fn control_messages_roundtrip() {
+        use crate::membership::ApprovedEntry;
+        let coordinator = Member {
+            is_coordinator: true,
+            ..Member::for_test(test_id(1))
         };
-        let bytes = encode_msg(None, &msg);
-        let decoded = decode_msg(&bytes).unwrap();
-        assert_eq!(msg, decoded.msg);
-    }
-
-    #[test]
-    fn test_roundtrip_mesh_hello() {
-        let msg = ControlMsg::MeshHello {
-            identity: test_id(1),
-            hostname: None,
-            device_cert: None,
+        let handles = |receive_mtu| ControlMsg::NetworkHandles {
+            entries: vec![NetworkHandle {
+                network: test_id(2),
+                handle: 1,
+            }],
+            features: crate::transport::FEATURE_IDLE_CLOSE,
+            receive_mtu,
         };
-        let bytes = encode_msg(None, &msg);
-        let decoded = decode_msg(&bytes).unwrap();
-        assert_eq!(msg, decoded.msg);
-    }
-
-    #[test]
-    fn network_handles_roundtrip_receive_mtu() {
-        for receive_mtu in [1280, 1500] {
-            let msg = ControlMsg::NetworkHandles {
-                entries: vec![NetworkHandle {
-                    network: test_id(2),
-                    handle: 1,
-                }],
-                features: crate::transport::FEATURE_IDLE_CLOSE,
-                receive_mtu,
-            };
+        for msg in [
+            ControlMsg::JoinRequest {
+                invite_secret: Some((1..=16).collect()),
+                hostname: Some("alice".to_string()),
+                device_cert: None,
+            },
+            ControlMsg::JoinRequest {
+                invite_secret: None,
+                hostname: None,
+                device_cert: None,
+            },
+            ControlMsg::JoinPending,
+            ControlMsg::JoinApproved {
+                members: vec![coordinator.clone()].into(),
+            },
+            ControlMsg::JoinDenied {
+                reason: "not authorized".to_string(),
+            },
+            ControlMsg::Welcome {
+                members: vec![coordinator].into(),
+                approved: vec![ApprovedEntry::for_test(test_id(2))].into(),
+                direct_key: Some([7u8; 32]),
+                direct_record: Some(vec![1, 2, 3]),
+                direct_record_published: true,
+            },
+            ControlMsg::MeshHello {
+                identity: test_id(1),
+                hostname: None,
+                device_cert: None,
+            },
+            handles(1280),
+            handles(1500),
+            ControlMsg::MemberSync,
+            ControlMsg::MemberApproved {
+                identity: test_id(1),
+                hostname: None,
+                device_cert: None,
+            },
+            ControlMsg::FileOffer {
+                offer_id: FileOfferId([7; 32]),
+                from: test_id(1),
+                filename: "report.pdf".to_string(),
+                size: 1_048_576,
+                mime_type: "application/pdf".to_string(),
+                blob_hash: blake3::hash(b"file contents"),
+            },
+            ControlMsg::BlobUpdated,
+            ControlMsg::InviteShare {
+                id: "ab3f".into(),
+                secret_hash: vec![1, 2, 3],
+                expires: 42,
+            },
+            ControlMsg::InviteUsed {
+                secret_hash: vec![4, 5, 6],
+            },
+            ControlMsg::Ping { nonce: 0 },
+            ControlMsg::Ping { nonce: u64::MAX },
+            ControlMsg::Pong {
+                nonce: 0x0123_4567_89ab_cdef,
+            },
+            ControlMsg::NotSupported {
+                msg_kind: "ExitNodeOffer".to_string(),
+            },
+        ] {
             let decoded = decode_msg(&encode_msg(None, &msg)).unwrap();
             assert_eq!(decoded.msg, msg);
         }
@@ -718,16 +760,6 @@ mod tests {
             }
             other => panic!("wrong variant: {other:?}"),
         }
-    }
-
-    #[test]
-    fn test_roundtrip_not_supported() {
-        let msg = ControlMsg::NotSupported {
-            msg_kind: "ExitNodeOffer".to_string(),
-        };
-        let bytes = encode_msg(None, &msg);
-        let decoded = decode_msg(&bytes).unwrap();
-        assert_eq!(msg, decoded.msg);
     }
 
     /// A frame from a newer build, encoded the way that build would actually
@@ -813,38 +845,6 @@ mod tests {
         // Bytes that are not even a frame envelope: no kind to nack, plain error
         // (the demux skips it, as it always has).
         assert!(decode_frame(&[0xc1, 0xff, 0x00]).is_err());
-    }
-
-    #[test]
-    fn test_roundtrip_join_request() {
-        let msg = ControlMsg::JoinRequest {
-            invite_secret: Some(vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]),
-            hostname: Some("alice".to_string()),
-            device_cert: None,
-        };
-        let bytes = encode_msg(None, &msg);
-        let decoded = decode_msg(&bytes).unwrap();
-        assert_eq!(msg, decoded.msg);
-    }
-
-    #[test]
-    fn test_roundtrip_join_request_no_invite() {
-        let msg = ControlMsg::JoinRequest {
-            invite_secret: None,
-            hostname: None,
-            device_cert: None,
-        };
-        let bytes = encode_msg(None, &msg);
-        let decoded = decode_msg(&bytes).unwrap();
-        assert_eq!(msg, decoded.msg);
-    }
-
-    #[test]
-    fn test_roundtrip_join_pending() {
-        let msg = ControlMsg::JoinPending;
-        let bytes = encode_msg(None, &msg);
-        let decoded = decode_msg(&bytes).unwrap();
-        assert_eq!(msg, decoded.msg);
     }
 
     #[test]
@@ -960,78 +960,6 @@ mod tests {
     }
 
     #[test]
-    fn test_roundtrip_join_denied() {
-        let msg = ControlMsg::JoinDenied {
-            reason: "not authorized".to_string(),
-        };
-        let bytes = encode_msg(None, &msg);
-        let decoded = decode_msg(&bytes).unwrap();
-        assert_eq!(msg, decoded.msg);
-    }
-
-    #[test]
-    fn test_roundtrip_member_sync() {
-        let msg = ControlMsg::MemberSync;
-        let bytes = encode_msg(None, &msg);
-        let decoded = decode_msg(&bytes).unwrap();
-        assert_eq!(msg, decoded.msg);
-    }
-
-    #[test]
-    fn test_roundtrip_member_approved() {
-        let msg = ControlMsg::MemberApproved {
-            identity: test_id(1),
-            hostname: None,
-            device_cert: None,
-        };
-        let bytes = encode_msg(None, &msg);
-        let decoded = decode_msg(&bytes).unwrap();
-        assert_eq!(msg, decoded.msg);
-    }
-
-    #[test]
-    fn test_roundtrip_welcome() {
-        use crate::membership::ApprovedEntry;
-        let msg = ControlMsg::Welcome {
-            members: vec![Member {
-                is_coordinator: true,
-                ..Member::for_test(test_id(1))
-            }]
-            .into(),
-            approved: vec![ApprovedEntry::for_test(test_id(2))].into(),
-            direct_key: Some([7u8; 32]),
-            direct_record: Some(vec![1, 2, 3]),
-            direct_record_published: true,
-        };
-        let bytes = encode_msg(None, &msg);
-        let decoded = decode_msg(&bytes).unwrap();
-        assert_eq!(msg, decoded.msg);
-    }
-
-    #[test]
-    fn test_roundtrip_file_offer() {
-        let msg = ControlMsg::FileOffer {
-            offer_id: FileOfferId([7; 32]),
-            from: test_id(1),
-            filename: "report.pdf".to_string(),
-            size: 1_048_576,
-            mime_type: "application/pdf".to_string(),
-            blob_hash: blake3::hash(b"file contents"),
-        };
-        let bytes = encode_msg(None, &msg);
-        let decoded = decode_msg(&bytes).unwrap();
-        assert_eq!(msg, decoded.msg);
-    }
-
-    #[test]
-    fn test_roundtrip_blob_updated() {
-        let msg = ControlMsg::BlobUpdated;
-        let bytes = encode_msg(None, &msg);
-        let decoded = decode_msg(&bytes).unwrap();
-        assert_eq!(msg, decoded.msg);
-    }
-
-    #[test]
     fn test_roundtrip_admin_grant() {
         let key = test_key(7);
         let msg = ControlMsg::AdminGrant {
@@ -1122,37 +1050,6 @@ mod tests {
             assert!(c.verify());
         } else {
             panic!("expected MeshHello with cert");
-        }
-    }
-
-    #[test]
-    fn test_roundtrip_invite_share_and_used() {
-        for msg in [
-            ControlMsg::InviteShare {
-                id: "ab3f".into(),
-                secret_hash: vec![1, 2, 3],
-                expires: 42,
-            },
-            ControlMsg::InviteUsed {
-                secret_hash: vec![4, 5, 6],
-            },
-        ] {
-            let bytes = encode_msg(None, &msg);
-            assert_eq!(decode_msg(&bytes).unwrap().msg, msg);
-        }
-    }
-
-    #[test]
-    fn test_roundtrip_ping_pong() {
-        for msg in [
-            ControlMsg::Ping { nonce: 0 },
-            ControlMsg::Ping { nonce: u64::MAX },
-            ControlMsg::Pong {
-                nonce: 0x0123_4567_89ab_cdef,
-            },
-        ] {
-            let bytes = encode_msg(None, &msg);
-            assert_eq!(decode_msg(&bytes).unwrap().msg, msg);
         }
     }
 
