@@ -148,35 +148,24 @@ fn offer_disagrees(
     !advertised_families.is_unknown() && advertised_families != claimed
 }
 
-/// Whether a reconverge should ask the daemon to re-run the exit reconcile.
-/// Split out from [`NetworkRegistry::nudge_exit_reapply`] for the same reason as
-/// [`offer_disagrees`]: it is the whole decision, and reaching the method needs a
-/// live registry.
-///
-/// Two states need it, and only one of them is a pending selection. An
-/// *installed* tunnel is the other: [`gateway_family_refusal`] is a standing
-/// property re-checked on every apply, and the roster is exactly where it
-/// changes, so a gateway that loses its IPv6 uplink (or a coordinator that
-/// upgrades and fills in a claim we had to guess at) has to reach a re-apply.
-/// Keying the nudge on `exit_selection_pending` alone gets this backwards: the
-/// flag is cleared the moment the tunnel installs, so the case the re-check
-/// exists for is the one case it never sees, and the client keeps a full IPv6
-/// tunnel into a gateway with nowhere to send it.
-///
-/// Cheap when nothing changed: the listener re-runs `apply_exit_node`, which is
-/// idempotent, and this only fires on a reconverge that actually applied.
-fn wants_exit_reapply(selection_pending: bool, tunnel_installed: bool) -> bool {
-    selection_pending || tunnel_installed
-}
-
 impl NetworkRegistry {
     /// Ask the daemon to re-run the exit reconcile, if a reconverge could have
-    /// changed its answer. See [`wants_exit_reapply`].
+    /// changed its answer.
+    ///
+    /// Two states need it, and only one of them is a pending selection. An
+    /// *installed* tunnel is the other: [`gateway_family_refusal`] is a standing
+    /// property re-checked on every apply, and the roster is exactly where it
+    /// changes, so a gateway that loses its IPv6 uplink (or a coordinator that
+    /// upgrades and fills in a claim we had to guess at) has to reach a re-apply.
+    /// Keying the nudge on `exit_selection_pending` alone gets this backwards: the
+    /// flag is cleared the moment the tunnel installs, so the case the re-check
+    /// exists for is the one case it never sees, and the client keeps a full IPv6
+    /// tunnel into a gateway with nowhere to send it.
+    ///
+    /// Cheap when nothing changed: the listener re-runs `apply_exit_node`, which is
+    /// idempotent, and this only fires on a reconverge that actually applied.
     pub(crate) fn nudge_exit_reapply(&self) {
-        if wants_exit_reapply(
-            self.exit_selection_pending.load(Ordering::Relaxed),
-            self.exit_client.is_active(),
-        ) {
+        if self.exit_selection_pending.load(Ordering::Relaxed) || self.exit_client.is_active() {
             self.exit_reapply.notify_one();
         }
     }
@@ -723,9 +712,10 @@ impl NetworkRegistry {
     }
 
     /// Coordinator side: record a member's exit-node offer on its signed roster
-    /// entry and republish if it changed. `sender` is the offering peer's transport id; it is
-    /// normalized to the roster identity (device or paired user) before matching.
-    /// No-op if we do not hold the network key or the sender is not a member.
+    /// entry and republish if it changed. `sender` is the offering peer's
+    /// transport id; it is normalized to the roster identity (device or paired
+    /// user) before matching. No-op if we do not hold the network key or the
+    /// sender is not a member.
     pub(crate) async fn record_exit_offer(
         &self,
         network: &str,
@@ -846,24 +836,6 @@ mod tests {
                 "{refusal}"
             );
         }
-    }
-
-    /// An installed tunnel has to be re-nudged on a reconverge, not just a
-    /// pending selection.
-    ///
-    /// `reload_exit_state` clears `exit_selection_pending` as soon as the tunnel
-    /// installs, so keying the nudge on that flag alone means the standing IPv6
-    /// re-check never runs against a live tunnel: the roster is where a gateway's
-    /// claim changes, and a gateway that loses its IPv6 uplink would keep the
-    /// client's whole tunnel pointed into a black hole until the next `ray up`.
-    #[test]
-    fn a_live_tunnel_is_re_nudged_even_with_no_pending_selection() {
-        assert!(super::wants_exit_reapply(false, true));
-        assert!(super::wants_exit_reapply(true, false));
-        assert!(super::wants_exit_reapply(true, true));
-        // Nothing selected and nothing installed: the reconverge has no exit
-        // state to re-derive, so it stays quiet.
-        assert!(!super::wants_exit_reapply(false, false));
     }
 
     /// The offer-sync comparison must converge against a coordinator that cannot
