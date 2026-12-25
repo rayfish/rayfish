@@ -179,6 +179,20 @@ struct Flow {
     write_closed: bool,
 }
 
+impl Flow {
+    /// A flow on `handle`, whose other end goes to `reply` once it connects.
+    fn new(handle: SocketHandle, reply: Completion) -> Self {
+        let (local, stream) = duplex(BUFFER);
+        Self {
+            handle,
+            local,
+            pending: Some(PendingConnect { reply, stream }),
+            read_closed: false,
+            write_closed: false,
+        }
+    }
+}
+
 struct Listener {
     port: u16,
     handle: SocketHandle,
@@ -311,19 +325,16 @@ impl Driver {
     }
 
     fn open(&mut self, open: Open) {
-        if !self.active.load(Ordering::SeqCst) {
-            drop(
-                open.reply
-                    .send(Err(io::Error::other("rootless data plane is on standby"))),
-            );
-            return;
-        }
-        if at_limit(&self.sockets, &self.flows, self.retired.len()) {
+        let refusal = if !self.active.load(Ordering::SeqCst) {
+            Some("rootless data plane is on standby")
+        } else if at_limit(&self.sockets, &self.flows, self.retired.len()) {
+            Some("userspace connection limit reached")
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
             // A cancelled caller deliberately drops its error receiver.
-            drop(
-                open.reply
-                    .send(Err(io::Error::other("userspace connection limit reached"))),
-            );
+            drop(open.reply.send(Err(io::Error::other(refusal))));
             return;
         }
         let mut tcp = socket();
@@ -355,17 +366,8 @@ impl Driver {
             return;
         }
         let handle = self.sockets.add(tcp);
-        let (local, stream) = duplex(BUFFER);
-        self.flows.push(Flow {
-            handle,
-            local,
-            pending: Some(PendingConnect {
-                reply: Completion::Outgoing(open.reply),
-                stream,
-            }),
-            read_closed: false,
-            write_closed: false,
-        });
+        self.flows
+            .push(Flow::new(handle, Completion::Outgoing(open.reply)));
     }
 
     fn path_mtu(&self, packet: &[u8]) -> Option<usize> {
@@ -473,17 +475,8 @@ impl Driver {
                     return Poll::Ready(Err(anyhow::anyhow!("userspace listen failed: {error}")));
                 }
                 listener.handle = self.sockets.add(replacement);
-                let (local, stream) = duplex(BUFFER);
-                self.flows.push(Flow {
-                    handle,
-                    local,
-                    pending: Some(PendingConnect {
-                        reply: Completion::Incoming(listener.accepted.clone()),
-                        stream,
-                    }),
-                    read_closed: false,
-                    write_closed: false,
-                });
+                let reply = Completion::Incoming(listener.accepted.clone());
+                self.flows.push(Flow::new(handle, reply));
             } else if tcp.state() == State::Closed
                 && tcp.local_endpoint().is_none()
                 && let Err(error) = tcp.listen(listener.port)
