@@ -1247,11 +1247,6 @@ impl Dashboard {
         } else {
             if all_peers.len() >= 5 || !self.device_filter.is_empty() || self.active_devices_only {
                 ui.horizontal(|ui| {
-                    let active_kind = if self.active_devices_only {
-                        Kind::Primary
-                    } else {
-                        Kind::Secondary
-                    };
                     let right_controls = if self.device_filter.is_empty() {
                         110.0
                     } else {
@@ -1262,7 +1257,12 @@ impl Dashboard {
                         egui::TextEdit::singleline(&mut self.device_filter)
                             .hint_text("Filter peers by name, network, or IPv6..."),
                     );
-                    if button(ui, "Active only", active_kind, true) {
+                    if button(
+                        ui,
+                        "Active only",
+                        Kind::selected(self.active_devices_only),
+                        true,
+                    ) {
                         self.active_devices_only = !self.active_devices_only;
                     }
                     if !self.device_filter.is_empty() && button(ui, "Clear", Kind::Secondary, true)
@@ -1367,46 +1367,21 @@ impl Dashboard {
         ui.horizontal_wrapped(|ui| {
             ui.label(heading("Firewall", 17.0));
             ui.add_space(6.0);
-            let is_general = self.firewall_scope == FirewallScope::General;
-            if button(
-                ui,
-                "General",
-                if is_general {
-                    Kind::Primary
-                } else {
-                    Kind::Secondary
-                },
-                true,
-            ) {
-                self.firewall_scope = FirewallScope::General;
-            }
-            let is_all = self.firewall_scope == FirewallScope::All;
-            if button(
-                ui,
-                "All rules",
-                if is_all {
-                    Kind::Primary
-                } else {
-                    Kind::Secondary
-                },
-                true,
-            ) {
-                self.firewall_scope = FirewallScope::All;
-            }
-            for &net_name in &active_networks {
-                let selected =
-                    matches!(&self.firewall_scope, FirewallScope::Network(current) if current == net_name);
+            let scopes = [
+                ("General", FirewallScope::General),
+                ("All rules", FirewallScope::All),
+            ];
+            let networks = active_networks
+                .iter()
+                .map(|name| (*name, FirewallScope::Network((*name).to_owned())));
+            for (title, scope) in scopes.into_iter().chain(networks) {
                 if button(
                     ui,
-                    net_name,
-                    if selected {
-                        Kind::Primary
-                    } else {
-                        Kind::Secondary
-                    },
+                    title,
+                    Kind::selected(self.firewall_scope == scope),
                     true,
                 ) {
-                    self.firewall_scope = FirewallScope::Network(net_name.to_owned());
+                    self.firewall_scope = scope;
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1595,12 +1570,7 @@ impl Dashboard {
                                 replace: false,
                             }));
                         }
-                        let reject_kind = if firewall.reject {
-                            Kind::Primary
-                        } else {
-                            Kind::Secondary
-                        };
-                        if button(ui, "Reject blocked traffic", reject_kind, enabled) {
+                        if button(ui, "Reject blocked traffic", Kind::selected(firewall.reject), enabled) {
                             actions.push(Action::Run(IpcMessage::ConfigSet {
                                 key: NodeKey::Firewall(FirewallKey::Reject),
                                 value: if firewall.reject { "off" } else { "on" }.into(),
@@ -2554,6 +2524,16 @@ enum Kind {
     Primary,
     Danger,
     Connected,
+}
+
+impl Kind {
+    fn selected(selected: bool) -> Self {
+        if selected {
+            Self::Primary
+        } else {
+            Self::Secondary
+        }
+    }
 }
 
 /// A full-width, 34 pt tall row of dialog buttons, laid out right to left.
