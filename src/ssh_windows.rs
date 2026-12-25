@@ -301,13 +301,8 @@ impl SshHandler {
         program: Option<PathBuf>,
         session: &mut Session,
     ) -> Result<(), russh::Error> {
-        let Some(login) = self.login.clone() else {
-            session.channel_failure(id)?;
-            return Ok(());
-        };
-        let Some(state) = self.channels.get_mut(&id) else {
-            session.channel_failure(id)?;
-            return Ok(());
+        let (Some(login), Some(state)) = (self.login.clone(), self.channels.get_mut(&id)) else {
+            return session.channel_failure(id);
         };
         let started = self.sessions.spawn(&self.tasks, || {
             let channel = state.channel.take()?;
@@ -352,11 +347,10 @@ impl SshHandler {
             })
         });
         if started {
-            session.channel_success(id)?;
+            session.channel_success(id)
         } else {
-            session.channel_failure(id)?;
+            session.channel_failure(id)
         }
-        Ok(())
     }
 }
 
@@ -455,11 +449,10 @@ impl Handler for SshHandler {
         {
             state.terminal = Some(size);
             state.resize.send_replace(size);
-            session.channel_success(id)?;
+            session.channel_success(id)
         } else {
-            session.channel_failure(id)?;
+            session.channel_failure(id)
         }
-        Ok(())
     }
 
     async fn window_change_request(
@@ -475,11 +468,10 @@ impl Handler for SshHandler {
             && state.terminal.is_some()
         {
             state.resize.send_replace(size);
-            session.channel_success(id)?;
+            session.channel_success(id)
         } else {
-            session.channel_failure(id)?;
+            session.channel_failure(id)
         }
-        Ok(())
     }
 
     async fn env_request(
@@ -501,11 +493,10 @@ impl Handler for SshHandler {
             && state.env.len() < 16
         {
             state.env.push((name.to_owned(), value.to_owned()));
-            session.channel_success(id)?;
+            session.channel_success(id)
         } else {
-            session.channel_failure(id)?;
+            session.channel_failure(id)
         }
-        Ok(())
     }
 
     async fn shell_request(
@@ -528,8 +519,7 @@ impl Handler for SshHandler {
         {
             self.start(id, Some(command.to_owned()), None, session)
         } else {
-            session.channel_failure(id)?;
-            Ok(())
+            session.channel_failure(id)
         }
     }
 
@@ -554,11 +544,10 @@ impl Handler for SshHandler {
             && let Some(state) = self.channels.get(&id)
         {
             state.cancel.cancel();
-            session.channel_success(id)?;
+            session.channel_success(id)
         } else {
-            session.channel_failure(id)?;
+            session.channel_failure(id)
         }
-        Ok(())
     }
 
     async fn channel_open_direct_tcpip(
@@ -674,12 +663,11 @@ impl Handler for SshHandler {
         port: u32,
         _session: &mut Session,
     ) -> Result<bool, Self::Error> {
-        if let Some(cancel) = self.forwards.remove(&(address.to_owned(), port)) {
-            cancel.cancel();
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        Ok(self
+            .forwards
+            .remove(&(address.to_owned(), port))
+            .inspect(CancellationToken::cancel)
+            .is_some())
     }
 
     async fn subsystem_request(
@@ -700,8 +688,7 @@ impl Handler for SshHandler {
                 Err(error) => warn!(%error, "finding Windows SFTP helper"),
             }
         }
-        session.channel_failure(id)?;
-        Ok(())
+        session.channel_failure(id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -714,8 +701,7 @@ impl Handler for SshHandler {
         _screen: u32,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        session.channel_failure(id)?;
-        Ok(())
+        session.channel_failure(id)
     }
 }
 

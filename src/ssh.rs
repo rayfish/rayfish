@@ -603,6 +603,20 @@ impl SshHandler {
         true
     }
 
+    /// [`Self::start`] a session and answer the request that asked for it.
+    fn start_or_fail(
+        &mut self,
+        channel: ChannelId,
+        command: Option<String>,
+        reason: &str,
+        session: &mut Session,
+    ) -> Result<(), russh::Error> {
+        if !self.start(channel, command, session) {
+            return self.fail(channel, reason, session);
+        }
+        session.channel_success(channel)
+    }
+
     /// Answer a session request we cannot serve, and end the channel with it.
     /// Every "cannot happen" path has to reach the client: answering success
     /// with nothing spawned behind it (or not answering at all) leaves the
@@ -1051,18 +1065,15 @@ impl Handler for SshHandler {
         if !env_accepted(variable_name) {
             debug!(peer = %self.user.fmt_short(), variable = variable_name,
                 "mesh SSH: not accepting this environment variable");
-            session.channel_failure(channel)?;
-            return Ok(());
+            return session.channel_failure(channel);
         }
         let Some(state) = self.channels.get_mut(&channel) else {
-            session.channel_failure(channel)?;
-            return Ok(());
+            return session.channel_failure(channel);
         };
         state
             .env
             .push((variable_name.to_string(), variable_value.to_string()));
-        session.channel_success(channel)?;
-        Ok(())
+        session.channel_success(channel)
     }
 
     async fn signal(
@@ -1097,8 +1108,7 @@ impl Handler for SshHandler {
         // come back instead of printing "X11 forwarding request failed" and
         // carrying on with a working shell.
         debug!(peer = %self.user.fmt_short(), "mesh SSH: refusing X11 forwarding (not supported)");
-        session.channel_failure(channel)?;
-        Ok(())
+        session.channel_failure(channel)
     }
 
     async fn channel_close(
@@ -1142,8 +1152,7 @@ impl Handler for SshHandler {
             col: col_width as u16,
             row: row_height as u16,
         });
-        session.channel_success(channel)?;
-        Ok(())
+        session.channel_success(channel)
     }
 
     async fn shell_request(
@@ -1151,15 +1160,12 @@ impl Handler for SshHandler {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if !self.start(channel, None, session) {
-            return self.fail(
-                channel,
-                "shell requested on a channel with no session",
-                session,
-            );
-        }
-        session.channel_success(channel)?;
-        Ok(())
+        self.start_or_fail(
+            channel,
+            None,
+            "shell requested on a channel with no session",
+            session,
+        )
     }
 
     async fn exec_request(
@@ -1169,15 +1175,12 @@ impl Handler for SshHandler {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         let cmd = String::from_utf8_lossy(data).to_string();
-        if !self.start(channel, Some(cmd), session) {
-            return self.fail(
-                channel,
-                "exec requested on a channel with no session",
-                session,
-            );
-        }
-        session.channel_success(channel)?;
-        Ok(())
+        self.start_or_fail(
+            channel,
+            Some(cmd),
+            "exec requested on a channel with no session",
+            session,
+        )
     }
 
     async fn subsystem_request(
@@ -1194,8 +1197,7 @@ impl Handler for SshHandler {
         if name != "sftp" {
             debug!(peer = %self.user.fmt_short(), subsystem = name,
                 "mesh SSH: rejecting unsupported subsystem");
-            session.channel_failure(channel)?;
-            return Ok(());
+            return session.channel_failure(channel);
         }
         // `sshd -T` behind it is a child process: keep it off the worker.
         let command = match tokio::task::spawn_blocking(sftp_subsystem_command).await {
@@ -1210,20 +1212,16 @@ impl Handler for SshHandler {
                 "mesh SSH: no sftp-server binary found, so scp and sftp cannot work. \
                  Install the OpenSSH sftp server package (openssh-sftp-server on Debian \
                  and Ubuntu, openssh-server elsewhere)");
-            session.channel_failure(channel)?;
-            return Ok(());
+            return session.channel_failure(channel);
         };
         // Run it through the login shell like the exec path, which is what a
         // stock sshd does for a subsystem too.
-        if !self.start(channel, Some(command), session) {
-            return self.fail(
-                channel,
-                "subsystem requested on a channel with no session",
-                session,
-            );
-        }
-        session.channel_success(channel)?;
-        Ok(())
+        self.start_or_fail(
+            channel,
+            Some(command),
+            "subsystem requested on a channel with no session",
+            session,
+        )
     }
 
     async fn window_change_request(
@@ -1244,8 +1242,7 @@ impl Handler for SshHandler {
         {
             let _ = tx.send(Size::new(row_height as u16, col_width as u16));
         }
-        session.channel_success(channel)?;
-        Ok(())
+        session.channel_success(channel)
     }
 }
 
