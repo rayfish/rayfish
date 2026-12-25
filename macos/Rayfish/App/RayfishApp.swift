@@ -659,7 +659,15 @@ private struct NetworksView: View {
                  : "This empty group will be removed.")
         }
         .sheet(item: $renamingNetwork) { network in RenameHostSheet(controller: controller, network: network) }
-        .sheet(item: $sendingInvite) { network in SendInviteSheet(controller: controller, network: network) }
+        .sheet(item: $sendingInvite) { network in
+            IdentityRequestSheet(
+                controller: controller,
+                title: "Invite to \(network.name)",
+                detail: "Paste their identity. The invite goes straight to their device, and they choose whether to join. If they are offline, Rayfish keeps trying for seven days.",
+                placeholder: "Identity",
+                action: "Send invite"
+            ) { identity, _ in await controller.sendInvite(network: network.name, recipient: identity) }
+        }
         .sheet(item: $networkAction) { action in NetworkSheet(controller: controller, action: action) }
         .sheet(item: $peerFirewallDraft) { draft in AddFirewallRuleSheet(controller: controller, draft: draft) }
         .sheet(item: $groupEdit) { request in GroupEditSheet(controller: controller, mode: request) }
@@ -1345,7 +1353,16 @@ private struct DevicesView: View {
                 }.rayfishCard()
             }
         }
-        .sheet(isPresented: $connectingPeer) { ConnectPeerSheet(controller: controller) }
+        .sheet(isPresented: $connectingPeer) {
+            IdentityRequestSheet(
+                controller: controller,
+                title: "Connect to a peer",
+                detail: "Paste their identity. They must approve the request before a private network is created.",
+                placeholder: "Identity or nearby peer ID",
+                action: "Send request",
+                asksName: true
+            ) { identity, name in await controller.connectPeer(id: identity, hostname: name) }
+        }
     }
 }
 
@@ -1380,23 +1397,34 @@ private struct MachineRow: View {
     }
 }
 
-private struct ConnectPeerSheet: View {
+/// Sends one request to a pasted identity and shows the answer.
+private struct IdentityRequestSheet: View {
     @ObservedObject var controller: TunnelController
+    let title: LocalizedStringKey
+    let detail: LocalizedStringKey
+    let placeholder: LocalizedStringKey
+    let action: LocalizedStringKey
+    var asksName = false
+    /// Takes the identity and this Mac's name, or nil when the name is empty.
+    let send: (String, String?) async -> String?
     @Environment(\.dismiss) private var dismiss
-    @State private var peerIdentity = ""
+    @State private var identity = ""
     @State private var hostname = ""
     @State private var message: String?
 
+    private var trimmed: String { identity.trimmingCharacters(in: .whitespacesAndNewlines) }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Text("Connect to a peer").font(RayfishTheme.heading(18))
-            Text("Paste their identity. They must approve the request before a private network is created.")
-                .foregroundColor(RayfishTheme.muted)
-            TextField("Identity or nearby peer ID", text: $peerIdentity)
+            Text(title).font(RayfishTheme.heading(18))
+            Text(detail).foregroundColor(RayfishTheme.muted)
+            TextField(placeholder, text: $identity)
                 .font(RayfishTheme.mono(12))
                 .disabled(controller.isLoading || message != nil)
-            TextField("This Mac's name (optional)", text: $hostname)
-                .disabled(controller.isLoading || message != nil)
+            if asksName {
+                TextField("This Mac's name (optional)", text: $hostname)
+                    .disabled(controller.isLoading || message != nil)
+            }
             if let message { Text(message).foregroundColor(RayfishTheme.green) }
             if let error = controller.visibleError { Text(error).foregroundColor(RayfishTheme.amber) }
             HStack {
@@ -1405,50 +1433,11 @@ private struct ConnectPeerSheet: View {
                 Button(message == nil ? "Cancel" : "Done") { dismiss() }
                     .disabled(controller.isLoading)
                 if message == nil {
-                    Button("Send request") {
+                    Button(action) {
                         Task {
                             let name = hostname.trimmingCharacters(in: .whitespacesAndNewlines)
-                            message = await controller.connectPeer(
-                                id: peerIdentity.trimmingCharacters(in: .whitespacesAndNewlines),
-                                hostname: name.isEmpty ? nil : name)
+                            message = await send(trimmed, name.isEmpty ? nil : name)
                         }
-                    }.buttonStyle(RayfishButtonStyle(kind: .primary))
-                        .disabled(peerIdentity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || controller.isLoading || !controller.isConnected)
-                }
-            }
-        }.rayfishSheet().frame(width: 480)
-            .interactiveDismissDisabled(controller.isLoading)
-            .onAppear { controller.error = nil }
-    }
-}
-
-private struct SendInviteSheet: View {
-    @ObservedObject var controller: TunnelController
-    let network: ProviderNetwork
-    @Environment(\.dismiss) private var dismiss
-    @State private var recipient = ""
-    @State private var message: String?
-
-    private var trimmed: String { recipient.trimmingCharacters(in: .whitespacesAndNewlines) }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            Text("Invite to \(network.name)").font(RayfishTheme.heading(18))
-            Text("Paste their identity. The invite goes straight to their device, and they choose whether to join. If they are offline, Rayfish keeps trying for seven days.")
-                .foregroundColor(RayfishTheme.muted)
-            TextField("Identity", text: $recipient)
-                .font(RayfishTheme.mono(12))
-                .disabled(controller.isLoading || message != nil)
-            if let message { Text(message).foregroundColor(RayfishTheme.green) }
-            if let error = controller.visibleError { Text(error).foregroundColor(RayfishTheme.amber) }
-            HStack {
-                if controller.isLoading { ProgressView().controlSize(.small) }
-                Spacer()
-                Button(message == nil ? "Cancel" : "Done") { dismiss() }
-                    .disabled(controller.isLoading)
-                if message == nil {
-                    Button("Send invite") {
-                        Task { message = await controller.sendInvite(network: network.name, recipient: trimmed) }
                     }.buttonStyle(RayfishButtonStyle(kind: .primary))
                         .disabled(trimmed.isEmpty || controller.isLoading || !controller.isConnected)
                 }
