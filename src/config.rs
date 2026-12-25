@@ -68,7 +68,7 @@ const NETWORKS_SUBDIR: &str = "networks";
 /// fields or resurrect a deleted network.
 static NETWORK_CONFIG_LOCK: RwLock<()> = RwLock::new(());
 
-/// Both locks check the update tripwire first: taken inside an update callback
+/// Both lock modes check the update tripwire first: taken inside an update callback
 /// they would deadlock.
 fn read_lock() -> Result<RwLockReadGuard<'static, ()>> {
     ensure_not_in_network_update()?;

@@ -23,7 +23,7 @@ pub(crate) use linux::{overlay_route_warnings, spawn_repair_watcher};
 // `ifconfig`/`ip`/netlink) and the CGNAT preflight, none of which compile on
 // Android where the packet interface is a `VpnService` fd.
 use std::future::Future;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::io::Error as IoError;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use std::mem::{size_of, zeroed};
