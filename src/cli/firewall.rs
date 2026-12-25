@@ -233,12 +233,12 @@ pub(crate) async fn ipc_firewall(action: FirewallAction) -> Result<()> {
         return ipc_firewall_test(req, direction, protocol, port).await;
     }
     match ipc_request(req).await? {
-        ipc::IpcMessage::Ok { message } => print_message(&message)?,
+        ipc::IpcMessage::Ok { message } => print_message(&message),
         ipc::IpcMessage::ConfigValues { rows } => {
             let enabled = rows.first().is_some_and(|(_, v)| {
                 crate::config::settings::parse_bool(v, false).unwrap_or(false)
             });
-            printout(&FirewallAutoAcceptOutput { enabled })?;
+            printout(&FirewallAutoAcceptOutput { enabled })
         }
         ipc::IpcMessage::FirewallState {
             default_inbound,
@@ -259,11 +259,10 @@ pub(crate) async fn ipc_firewall(action: FirewallAction) -> Result<()> {
                 disabled,
                 rules: &rules,
                 peers: &peers,
-            })?;
+            })
         }
         other => fail_reply("firewall", other),
     }
-    Ok(())
 }
 
 /// `ray firewall test`: send the request [`to_ipc`] built and print the verdict.
@@ -318,11 +317,10 @@ async fn ipc_firewall_test(
                 return_traffic,
                 networks,
                 connected,
-            })?;
+            })
         }
         other => fail_reply("firewall test", other),
     }
-    Ok(())
 }
 
 /// Map a `ray firewall` subcommand onto the IPC request that serves it. The
@@ -445,10 +443,8 @@ pub(crate) async fn ipc_firewall_ssh(action: SshAction) -> Result<()> {
         SshAction::Show { network } => network.clone(),
         _ => None,
     };
-    let req = ssh_to_ipc(action);
-    let resp = ipc_request(req).await?;
-    match resp {
-        ipc::IpcMessage::Ok { message } => print_message(&message)?,
+    match ipc_request(ssh_to_ipc(action)).await? {
+        ipc::IpcMessage::Ok { message } => print_message(&message),
         ipc::IpcMessage::FirewallSshState {
             enabled,
             port,
@@ -461,10 +457,9 @@ pub(crate) async fn ipc_firewall_ssh(action: SshAction) -> Result<()> {
                 .filter(|(network, _)| filter.as_ref().is_none_or(|name| name == network))
                 .map(|(network, allow)| SshNetworkOutput { network, allow })
                 .collect(),
-        })?,
+        }),
         other => fail_reply("ssh", other),
     }
-    Ok(())
 }
 
 /// Resolve within the rule's network, including local aliases and every device

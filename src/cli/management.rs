@@ -130,46 +130,38 @@ pub(crate) async fn ipc_machines(action: Option<MachinesAction>) -> Result<()> {
             ipc::IpcMessage::ManagedMachineConfirm { machine }
         }
     };
-    let response = ipc_request(request).await?;
-    match response {
+    match ipc_request(request).await? {
         ipc::IpcMessage::ManagedMachinesResponse { machines } => {
-            printout(&ManagedMachinesOutput(&machines))?;
+            printout(&ManagedMachinesOutput(&machines))
         }
         ipc::IpcMessage::MachineEnrollmentCreated {
             id,
             ticket,
             expires_at,
             reusable,
-        } => {
-            printout(&MachineEnrollmentCreatedOutput {
-                id: &id,
-                ticket: &ticket,
-                expires_at,
-                reusable,
-            })?;
-        }
+        } => printout(&MachineEnrollmentCreatedOutput {
+            id: &id,
+            ticket: &ticket,
+            expires_at,
+            reusable,
+        }),
         ipc::IpcMessage::MachineEnrollments { enrollments } => {
-            printout(&MachineEnrollmentsOutput(&enrollments))?;
+            printout(&MachineEnrollmentsOutput(&enrollments))
         }
-        ipc::IpcMessage::Ok { message } => print_message(&message)?,
+        ipc::IpcMessage::Ok { message } => print_message(&message),
         other => fail_reply("error", other),
     }
-    Ok(())
 }
 
 pub(crate) async fn ipc_controller(action: Option<ControllerAction>) -> Result<()> {
     match action.unwrap_or(ControllerAction::List) {
         ControllerAction::Add { tickets } => ipc_enroll_controllers(&tickets).await,
-        ControllerAction::List => {
-            let response = ipc_request(ipc::IpcMessage::ControllerList).await?;
-            match response {
-                ipc::IpcMessage::Controllers { controllers } => {
-                    printout(&ControllersOutput(&controllers))?;
-                }
-                other => fail_reply("error", other),
+        ControllerAction::List => match ipc_request(ipc::IpcMessage::ControllerList).await? {
+            ipc::IpcMessage::Controllers { controllers } => {
+                printout(&ControllersOutput(&controllers))
             }
-            Ok(())
-        }
+            other => fail_reply("error", other),
+        },
         ControllerAction::Revoke { identity, all } => {
             if !all && identity.is_none() {
                 anyhow::bail!("controller identity is required, or pass --all");

@@ -581,11 +581,10 @@ async fn cmd_config(action: Option<ConfigAction>) -> Result<()> {
                             .collect(),
                         rows: &rows,
                     };
-                    printout(&output)?;
+                    printout(&output)
                 }
                 other => fail_reply("error", other),
             }
-            Ok(())
         }
         ConfigAction::Set {
             key,

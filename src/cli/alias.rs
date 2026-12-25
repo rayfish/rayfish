@@ -91,10 +91,7 @@ async fn alias_list(network: &str) -> Result<()> {
     })
     .await?
     {
-        ipc::IpcMessage::AliasListResponse { aliases } => {
-            printout(&AliasesOutput(&aliases))?;
-        }
+        ipc::IpcMessage::AliasListResponse { aliases } => printout(&AliasesOutput(&aliases)),
         other => fail_reply("error", other),
     }
-    Ok(())
 }

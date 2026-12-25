@@ -649,11 +649,10 @@ pub(crate) async fn ipc_status(show_machines: bool, with_ips: bool) -> Result<()
                 show_machines,
                 with_ips,
             };
-            printout(&output)?;
+            printout(&output)
         }
         other => fail_reply("status failed", other),
     }
-    Ok(())
 }
 
 /// How many LAN neighbours `ray status` lists before deferring to `ray mdns

@@ -38,10 +38,7 @@ pub(crate) async fn cmd_group(action: GroupAction) -> Result<()> {
         }
         GroupAction::Delete { name } => ipc_mutate(ipc::IpcMessage::GroupDelete { name }).await,
         GroupAction::List => match ipc_request(ipc::IpcMessage::GroupList).await? {
-            ipc::IpcMessage::GroupListResponse { groups } => {
-                printout(&GroupsOutput(&groups))?;
-                Ok(())
-            }
+            ipc::IpcMessage::GroupListResponse { groups } => printout(&GroupsOutput(&groups)),
             other => fail_reply("error", other),
         },
         GroupAction::Assign { network, group } => {

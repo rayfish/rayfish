@@ -327,17 +327,14 @@ pub(crate) async fn ipc_connect(peer: &str, hostname: Option<String>) -> Result<
     })
     .await?
     {
-        ipc::IpcMessage::Ok { message } => print_message(&message)?,
-        ipc::IpcMessage::Joined { name, my_ipv6, .. } => {
-            printout(&JoinedOutput {
-                network: &name,
-                ipv6: my_ipv6,
-                direct: true,
-            })?;
-        }
+        ipc::IpcMessage::Ok { message } => print_message(&message),
+        ipc::IpcMessage::Joined { name, my_ipv6, .. } => printout(&JoinedOutput {
+            network: &name,
+            ipv6: my_ipv6,
+            direct: true,
+        }),
         other => fail_reply("connect failed", other),
     }
-    Ok(())
 }
 
 pub(crate) async fn ipc_connections(action: Option<ConnectAction>) -> Result<()> {
@@ -411,15 +408,12 @@ pub(crate) async fn ipc_lan_peers() -> Result<()> {
         ipc::IpcMessage::LanPeersList {
             peers,
             mdns_enabled,
-        } => {
-            printout(&LanPeersOutput {
-                mdns_enabled,
-                peers: peers.into_iter().map(LanPeerOutput::from).collect(),
-            })?;
-        }
+        } => printout(&LanPeersOutput {
+            mdns_enabled,
+            peers: peers.into_iter().map(LanPeerOutput::from).collect(),
+        }),
         other => fail_reply("error", other),
     }
-    Ok(())
 }
 
 pub(crate) async fn ipc_ping(peer: &str, count: u32, interval: u64) -> Result<()> {
@@ -456,11 +450,10 @@ pub(crate) async fn ipc_ping(peer: &str, count: u32, interval: u64) -> Result<()
                 received,
                 rtts_ms: probes,
                 probe_details,
-            })?;
+            })
         }
         other => fail_reply("error", other),
     }
-    Ok(())
 }
 
 pub(crate) async fn ipc_netcheck() -> Result<()> {
@@ -473,20 +466,17 @@ pub(crate) async fn ipc_netcheck() -> Result<()> {
             public_ipv4,
             public_ipv6,
             udp,
-        } => {
-            printout(&NetcheckOutput {
-                bound_port,
-                port_is_fixed,
-                home_relay,
-                relay_latency_ms,
-                public_ipv4,
-                public_ipv6,
-                udp,
-            })?;
-        }
+        } => printout(&NetcheckOutput {
+            bound_port,
+            port_is_fixed,
+            home_relay,
+            relay_latency_ms,
+            public_ipv4,
+            public_ipv6,
+            udp,
+        }),
         other => fail_reply("error", other),
     }
-    Ok(())
 }
 
 pub(crate) async fn ipc_admin(network: &str, action: AdminAction) -> Result<()> {
@@ -504,23 +494,20 @@ pub(crate) async fn ipc_admin(network: &str, action: AdminAction) -> Result<()> 
         },
     };
     match ipc_request(req).await? {
-        ipc::IpcMessage::Ok { message } => print_message(&message)?,
-        ipc::IpcMessage::AdminListResponse { admins } => {
-            printout(&AdminsOutput(
-                admins
-                    .into_iter()
-                    .map(|admin| AdminOutput {
-                        id: admin.short_id,
-                        self_node: admin.self_node,
-                        pending: admin.pending,
-                        hostname: admin.hostname,
-                    })
-                    .collect(),
-            ))?;
-        }
+        ipc::IpcMessage::Ok { message } => print_message(&message),
+        ipc::IpcMessage::AdminListResponse { admins } => printout(&AdminsOutput(
+            admins
+                .into_iter()
+                .map(|admin| AdminOutput {
+                    id: admin.short_id,
+                    self_node: admin.self_node,
+                    pending: admin.pending,
+                    hostname: admin.hostname,
+                })
+                .collect(),
+        )),
         other => fail_reply("error", other),
     }
-    Ok(())
 }
 
 #[cfg(test)]

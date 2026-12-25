@@ -117,15 +117,13 @@ pub(crate) async fn cmd_pair(action: Option<PairAction>, ticket: Option<String>)
 }
 
 pub(crate) async fn ipc_pair_start() -> Result<()> {
-    let resp = ipc_request(ipc::IpcMessage::StartPairing).await?;
-    match resp {
+    match ipc_request(ipc::IpcMessage::StartPairing).await? {
         // The daemon handles the pairing asynchronously via the accept loop.
         // We could poll for completion, but the daemon logs when it happens.
         // For now, just tell the user it's ready.
-        ipc::IpcMessage::PairingTicket { ticket } => printout(&PairingTicketOutput { ticket })?,
+        ipc::IpcMessage::PairingTicket { ticket } => printout(&PairingTicketOutput { ticket }),
         other => fail_reply("error", other),
     }
-    Ok(())
 }
 
 pub(crate) async fn ipc_pair_accept(ticket: &str) -> Result<()> {
@@ -140,18 +138,16 @@ pub(crate) async fn ipc_pair_accept(ticket: &str) -> Result<()> {
     match resp {
         ipc::IpcMessage::PairingComplete { user_identity } => printout(&PairedOutput {
             user_identity: user_identity.to_string(),
-        })?,
+        }),
         other => fail_reply("error", other),
     }
-    Ok(())
 }
 
 pub(crate) async fn ipc_pair_list() -> Result<()> {
     match ipc_request(ipc::IpcMessage::ListPairedDevices).await? {
-        ipc::IpcMessage::PairedDevices { devices } => printout(&PairedDevicesOutput(&devices))?,
+        ipc::IpcMessage::PairedDevices { devices } => printout(&PairedDevicesOutput(&devices)),
         other => fail_reply("error", other),
     }
-    Ok(())
 }
 
 /// Produce the encrypted `enc1…` backup blob for the local identity, prompting

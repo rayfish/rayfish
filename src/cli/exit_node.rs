@@ -77,11 +77,10 @@ pub(crate) async fn ipc_exit_node(action: ExitNodeAction) -> Result<()> {
         ExitNodeAction::Status { network } => ipc::IpcMessage::ExitNodeStatus { network },
     };
     match ipc_request(req).await? {
-        ipc::IpcMessage::Ok { message } => print_message(&message)?,
-        ipc::IpcMessage::ExitNodeState { networks } => printout(&ExitNodeOutput::new(&networks))?,
+        ipc::IpcMessage::Ok { message } => print_message(&message),
+        ipc::IpcMessage::ExitNodeState { networks } => printout(&ExitNodeOutput::new(&networks)),
         other => fail_reply("exit-node", other),
     }
-    Ok(())
 }
 
 /// Clear the exit selection on every network that currently has one. Queries

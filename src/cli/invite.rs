@@ -222,10 +222,9 @@ pub(crate) async fn ipc_requests(network: &str) -> Result<()> {
             &requests,
             "no pending join requests",
             &format!("admit with: ray requests {network} accept <name>"),
-        )?,
+        ),
         other => fail_reply("error", other),
     }
-    Ok(())
 }
 
 #[derive(serde::Serialize)]
