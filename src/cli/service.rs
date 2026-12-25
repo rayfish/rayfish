@@ -34,7 +34,8 @@ pub(crate) fn ensure_service_managed() -> Result<()> {
 }
 
 /// Whether this process is root, or an elevated Administrator on Windows, which
-/// has no euid.
+/// has no euid. The Windows arm is there to compile rather than to decide
+/// anything: the callers that reach it check `HAS_SYSTEM_DIRS` first.
 pub(crate) fn is_root() -> bool {
     #[cfg(unix)]
     {

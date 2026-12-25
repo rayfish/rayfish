@@ -70,6 +70,7 @@ pub fn run(
                     cursor::MoveUp(prev_rows as u16)
                 )?;
             }
+            // Trailing CRLF so cursor-row math matches the number of rendered lines.
             queue!(
                 out,
                 terminal::Clear(terminal::ClearType::FromCursorDown),

@@ -118,6 +118,7 @@ async fn clear_all_exit_selections() -> Result<()> {
                 continue;
             }
             ipc::IpcMessage::Error { message } => message,
+            // Counted, not exited, for the same reason as the arm above.
             other => unexpected_detail(&other),
         };
         print_error("exit-node", &format!("{network}: {failure}"), None);
