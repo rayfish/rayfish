@@ -2103,6 +2103,83 @@ mod tests {
             .unwrap()
     }
 
+    /// A receiver nothing is offered to yet.
+    async fn receiver_service(tmp: &Path) -> Arc<FileService> {
+        config::set_thread_config_dir(tmp.join("config"));
+        let endpoint = file_endpoint(iroh::address_lookup::memory::MemoryLookup::new()).await;
+        file_service(endpoint, &tmp.join("receiver")).await
+    }
+
+    /// A sender and a receiver that can dial each other.
+    async fn connected_pair(tmp: &Path) -> (Arc<FileService>, Arc<FileService>) {
+        config::set_thread_config_dir(tmp.join("config"));
+        let lookup = iroh::address_lookup::memory::MemoryLookup::new();
+        let sender = file_endpoint(lookup.clone()).await;
+        let receiver = file_endpoint(lookup.clone()).await;
+        lookup.add_endpoint_info(sender.addr());
+        lookup.add_endpoint_info(receiver.addr());
+        (
+            file_service(sender, &tmp.join("sender")).await,
+            file_service(receiver, &tmp.join("receiver")).await,
+        )
+    }
+
+    fn id(service: &FileService) -> EndpointId {
+        service.transport.endpoint.id()
+    }
+
+    fn transfer(service: &FileService, id: u64) -> transfers::TransferInfo {
+        let mut listed = service.transfers.list().into_iter();
+        listed.find(|entry| entry.id == id).unwrap()
+    }
+
+    /// `path` as the output directory of an accept.
+    pub(super) fn path_arg(path: &Path) -> Option<String> {
+        Some(path.to_string_lossy().into_owned())
+    }
+
+    /// Answer the next file connection to `service`.
+    async fn answer_next(service: &Arc<FileService>) {
+        let incoming = service.transport.endpoint.accept().await.unwrap();
+        service.accept_file_offer(incoming.await.unwrap()).await;
+    }
+
+    /// Hand over the first file connection to `receiver` unanswered, and answer
+    /// every later one until the task is aborted.
+    fn hold_first_offer(
+        receiver: &Arc<FileService>,
+    ) -> (
+        tokio::sync::oneshot::Receiver<Connection>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (conn_tx, conn_rx) = tokio::sync::oneshot::channel();
+        let receiver = Arc::clone(receiver);
+        let accept_rest = tokio::spawn(async move {
+            let endpoint = &receiver.transport.endpoint;
+            let first = endpoint.accept().await.unwrap().await.unwrap();
+            conn_tx.send(first).unwrap();
+            while let Some(incoming) = endpoint.accept().await {
+                if let Ok(conn) = incoming.await {
+                    receiver.accept_file_offer(conn).await;
+                }
+            }
+        });
+        (conn_rx, accept_rest)
+    }
+
+    /// Put the bytes of `payload` in the blob store, as if already fetched.
+    async fn cache_payload(service: &FileService, tmp: &Path) {
+        let source = tmp.join("cached.bin");
+        std::fs::write(&source, b"payload").unwrap();
+        let tag = (service.transport.blob_store.blobs())
+            .add_path(&source)
+            .temp_tag()
+            .await
+            .unwrap();
+        // Keep the blob past this helper; a receive tags it itself.
+        std::mem::forget(tag);
+    }
+
     fn outgoing(service: &FileService, peer: EndpointId, seed: u8) -> OutboxEntry {
         let hash = blake3::hash(b"payload");
         OutboxEntry {
@@ -2124,30 +2201,20 @@ mod tests {
     #[tokio::test]
     async fn file_receipt_deduplicates_and_survives_a_receiver_restart() {
         let tmp = tempfile::tempdir().unwrap();
-        config::set_thread_config_dir(tmp.path().join("config"));
-        let lookup = iroh::address_lookup::memory::MemoryLookup::new();
-        let sender_endpoint = file_endpoint(lookup.clone()).await;
-        let receiver_endpoint = file_endpoint(lookup.clone()).await;
-        lookup.add_endpoint_info(sender_endpoint.addr());
-        lookup.add_endpoint_info(receiver_endpoint.addr());
-        let sender = file_service(sender_endpoint, &tmp.path().join("sender")).await;
-        let receiver = file_service(receiver_endpoint.clone(), &tmp.path().join("receiver")).await;
-        let entry = outgoing(&sender, receiver_endpoint.id(), 1);
+        let (sender, receiver) = connected_pair(tmp.path()).await;
+        let entry = outgoing(&sender, id(&receiver), 1);
         for _ in 0..2 {
-            let (reply, ()) = tokio::join!(sender.deliver_offer(&entry), async {
-                let conn = receiver_endpoint.accept().await.unwrap().await.unwrap();
-                receiver.accept_file_offer(conn).await;
-            });
+            let (reply, ()) = tokio::join!(sender.deliver_offer(&entry), answer_next(&receiver));
             assert!(matches!(reply.unwrap(), control::FileReply::Received));
         }
         assert_eq!(receiver.pending_files.lock().unwrap().len(), 1);
-        let restarted =
-            file_service(receiver_endpoint.clone(), &tmp.path().join("restarted")).await;
+        let restarted = file_service(
+            receiver.transport.endpoint.clone(),
+            &tmp.path().join("restarted"),
+        )
+        .await;
         assert_eq!(restarted.pending_files.lock().unwrap().len(), 1);
-        let (reply, ()) = tokio::join!(sender.deliver_offer(&entry), async {
-            let conn = receiver_endpoint.accept().await.unwrap().await.unwrap();
-            restarted.accept_file_offer(conn).await;
-        });
+        let (reply, ()) = tokio::join!(sender.deliver_offer(&entry), answer_next(&restarted));
         assert!(matches!(reply.unwrap(), control::FileReply::Received));
         assert_eq!(restarted.pending_files.lock().unwrap().len(), 1);
     }
@@ -2188,15 +2255,8 @@ mod tests {
     #[tokio::test]
     async fn an_offer_queued_during_a_running_flush_is_delivered_by_that_flush() {
         let tmp = tempfile::tempdir().unwrap();
-        config::set_thread_config_dir(tmp.path().join("config"));
-        let lookup = iroh::address_lookup::memory::MemoryLookup::new();
-        let sender_endpoint = file_endpoint(lookup.clone()).await;
-        let receiver_endpoint = file_endpoint(lookup.clone()).await;
-        lookup.add_endpoint_info(sender_endpoint.addr());
-        lookup.add_endpoint_info(receiver_endpoint.addr());
-        let sender = file_service(sender_endpoint, &tmp.path().join("sender")).await;
-        let receiver = file_service(receiver_endpoint.clone(), &tmp.path().join("receiver")).await;
-        let peer = receiver_endpoint.id();
+        let (sender, receiver) = connected_pair(tmp.path()).await;
+        let peer = id(&receiver);
         sender
             .outbox
             .lock()
@@ -2206,20 +2266,7 @@ mod tests {
         // The first offer's connection is held unanswered, so the pass is
         // still in flight when the second offer is queued and its trigger
         // arrives. Every later connection is answered normally.
-        let (conn_tx, conn_rx) = tokio::sync::oneshot::channel();
-        let accept_rest = {
-            let receiver = Arc::clone(&receiver);
-            let receiver_endpoint = receiver_endpoint.clone();
-            tokio::spawn(async move {
-                let first = receiver_endpoint.accept().await.unwrap().await.unwrap();
-                conn_tx.send(first).unwrap();
-                while let Some(incoming) = receiver_endpoint.accept().await {
-                    if let Ok(conn) = incoming.await {
-                        receiver.accept_file_offer(conn).await;
-                    }
-                }
-            })
-        };
+        let (conn_rx, accept_rest) = hold_first_offer(&receiver);
         let ((), ()) = tokio::join!(Arc::clone(&sender).flush_outbox_for(peer), async {
             let conn = conn_rx.await.unwrap();
             sender
@@ -2246,34 +2293,14 @@ mod tests {
     #[tokio::test]
     async fn a_send_canceled_during_a_flush_is_not_offered() {
         let tmp = tempfile::tempdir().unwrap();
-        config::set_thread_config_dir(tmp.path().join("config"));
-        let lookup = iroh::address_lookup::memory::MemoryLookup::new();
-        let sender_endpoint = file_endpoint(lookup.clone()).await;
-        let receiver_endpoint = file_endpoint(lookup.clone()).await;
-        lookup.add_endpoint_info(sender_endpoint.addr());
-        lookup.add_endpoint_info(receiver_endpoint.addr());
-        let sender = file_service(sender_endpoint, &tmp.path().join("sender")).await;
-        let receiver = file_service(receiver_endpoint.clone(), &tmp.path().join("receiver")).await;
-        let peer = receiver_endpoint.id();
+        let (sender, receiver) = connected_pair(tmp.path()).await;
+        let peer = id(&receiver);
         for seed in [1, 2] {
             let entry = outgoing(&sender, peer, seed);
             sender.outbox.lock().unwrap().push(entry);
         }
 
-        let (conn_tx, conn_rx) = tokio::sync::oneshot::channel();
-        let accept_rest = {
-            let receiver = Arc::clone(&receiver);
-            let receiver_endpoint = receiver_endpoint.clone();
-            tokio::spawn(async move {
-                let first = receiver_endpoint.accept().await.unwrap().await.unwrap();
-                conn_tx.send(first).unwrap();
-                while let Some(incoming) = receiver_endpoint.accept().await {
-                    if let Ok(conn) = incoming.await {
-                        receiver.accept_file_offer(conn).await;
-                    }
-                }
-            })
-        };
+        let (conn_rx, accept_rest) = hold_first_offer(&receiver);
         let ((), ()) = tokio::join!(Arc::clone(&sender).flush_outbox_for(peer), async {
             let conn = conn_rx.await.unwrap();
             // The second offer has not left yet, the first is on its way.
@@ -2302,9 +2329,7 @@ mod tests {
         use std::io::{Seek, SeekFrom};
 
         let tmp = tempfile::tempdir().unwrap();
-        config::set_thread_config_dir(tmp.path().join("config"));
-        let endpoint = file_endpoint(iroh::address_lookup::memory::MemoryLookup::new()).await;
-        let service = file_service(endpoint, &tmp.path().join("sender")).await;
+        let service = receiver_service(tmp.path()).await;
         let peer = crate::membership::test_id(7);
         crate::daemon::accept_handler_tests::hold_network(
             &service.registry,
@@ -2391,17 +2416,10 @@ mod tests {
     #[tokio::test]
     async fn decline_retries_after_a_lost_connection_and_fails_only_its_offer() {
         let tmp = tempfile::tempdir().unwrap();
-        config::set_thread_config_dir(tmp.path().join("config"));
-        let lookup = iroh::address_lookup::memory::MemoryLookup::new();
-        let sender_endpoint = file_endpoint(lookup.clone()).await;
-        let receiver_endpoint = file_endpoint(lookup.clone()).await;
-        lookup.add_endpoint_info(sender_endpoint.addr());
-        lookup.add_endpoint_info(receiver_endpoint.addr());
-        let sender = file_service(sender_endpoint.clone(), &tmp.path().join("sender")).await;
-        let receiver = file_service(receiver_endpoint.clone(), &tmp.path().join("receiver")).await;
-        let mut first = outgoing(&sender, receiver_endpoint.id(), 1);
+        let (sender, receiver) = connected_pair(tmp.path()).await;
+        let mut first = outgoing(&sender, id(&receiver), 1);
         first.delivered = true;
-        let mut second = outgoing(&sender, receiver_endpoint.id(), 2);
+        let mut second = outgoing(&sender, id(&receiver), 2);
         second.delivered = true;
         let first_id = first.transfer_id;
         let second_id = second.transfer_id;
@@ -2410,50 +2428,44 @@ mod tests {
         sender.save_outbox();
         receiver.declines.lock().unwrap().push(FileDecision {
             accepted: false,
-            peer: sender_endpoint.id(),
+            peer: id(&sender),
             offer_id,
             delivered: false,
         });
         receiver.save_declines().unwrap();
-        let ((), ()) = tokio::join!(
-            Arc::clone(&receiver).flush_outbox_for(sender_endpoint.id()),
-            async {
-                let conn = sender_endpoint.accept().await.unwrap().await.unwrap();
-                let (_send, mut recv) = conn.accept_bi().await.unwrap();
-                assert!(matches!(
-                    control::recv_msg(&mut recv).await.unwrap(),
-                    control::ControlMsg::FileDeclined { .. }
-                ));
-                conn.close(VarInt::from_u32(0), b"lost connection");
-            }
-        );
+        let ((), ()) = tokio::join!(Arc::clone(&receiver).flush_outbox_for(id(&sender)), async {
+            let conn = sender
+                .transport
+                .endpoint
+                .accept()
+                .await
+                .unwrap()
+                .await
+                .unwrap();
+            let (_send, mut recv) = conn.accept_bi().await.unwrap();
+            assert!(matches!(
+                control::recv_msg(&mut recv).await.unwrap(),
+                control::ControlMsg::FileDeclined { .. }
+            ));
+            conn.close(VarInt::from_u32(0), b"lost connection");
+        });
         assert!(!receiver.declines.lock().unwrap()[0].delivered);
         assert!(!load_declines()[0].delivered);
         let ((), ()) = tokio::join!(
-            Arc::clone(&receiver).flush_outbox_for(sender_endpoint.id()),
-            async {
-                let conn = sender_endpoint.accept().await.unwrap().await.unwrap();
-                sender.accept_file_offer(conn).await;
-            }
+            Arc::clone(&receiver).flush_outbox_for(id(&sender)),
+            answer_next(&sender),
         );
         assert!(receiver.declines.lock().unwrap()[0].delivered);
-        let entries = sender.transfers.list();
-        let first = entries.iter().find(|entry| entry.id == first_id).unwrap();
-        let second = entries.iter().find(|entry| entry.id == second_id).unwrap();
+        let first = transfer(&sender, first_id);
+        let second = transfer(&sender, second_id);
         assert_eq!(first.state, transfers::TransferState::Offered);
         assert_eq!(second.state, transfers::TransferState::Failed);
         assert_eq!(second.error.as_deref(), Some("recipient declined the file"));
         sender
             .transfers
-            .provider_started(blake3::hash(b"payload").into(), receiver_endpoint.id());
+            .provider_started(blake3::hash(b"payload").into(), id(&receiver));
         assert_eq!(
-            sender
-                .transfers
-                .list()
-                .iter()
-                .find(|entry| entry.id == second_id)
-                .unwrap()
-                .state,
+            transfer(&sender, second_id).state,
             transfers::TransferState::Failed
         );
         assert_eq!(load_outbox().len(), 1);
@@ -2463,12 +2475,14 @@ mod tests {
     #[tokio::test]
     async fn a_completed_offer_is_acknowledged_without_being_queued_again() {
         let tmp = tempfile::tempdir().unwrap();
-        config::set_thread_config_dir(tmp.path().join("config"));
-        let endpoint = file_endpoint(iroh::address_lookup::memory::MemoryLookup::new()).await;
-        let service = file_service(endpoint.clone(), &tmp.path().join("receiver")).await;
+        let service = receiver_service(tmp.path()).await;
         let file = pending(1);
         service.record_decision(&file, true).unwrap();
-        let restarted = file_service(endpoint, &tmp.path().join("restarted")).await;
+        let restarted = file_service(
+            service.transport.endpoint.clone(),
+            &tmp.path().join("restarted"),
+        )
+        .await;
         let outcome = restarted.queue_incoming_offer(file.from, file).unwrap();
         assert!(matches!(outcome.reply, control::FileReply::Completed));
         assert!(outcome.auto_accept.is_none());
@@ -2499,11 +2513,7 @@ mod tests {
             }
         );
         assert!(sender.outbox.lock().unwrap().is_empty());
-        let transfers = sender.transfers.list();
-        let transfer = transfers
-            .iter()
-            .find(|entry| entry.id == transfer_id)
-            .unwrap();
+        let transfer = transfer(&sender, transfer_id);
         assert_eq!(transfer.state, transfers::TransferState::Failed);
         assert_eq!(
             transfer.error.as_deref(),
@@ -2514,9 +2524,7 @@ mod tests {
     #[tokio::test]
     async fn active_receive_survives_new_offers_retries_and_cancellation() {
         let tmp = tempfile::tempdir().unwrap();
-        config::set_thread_config_dir(tmp.path().join("config"));
-        let endpoint = file_endpoint(iroh::address_lookup::memory::MemoryLookup::new()).await;
-        let service = file_service(endpoint, &tmp.path().join("receiver")).await;
+        let service = receiver_service(tmp.path()).await;
         let first = pending(1);
         let from = first.from;
         service.queue_incoming_offer(from, first);
@@ -2545,44 +2553,21 @@ mod tests {
     #[tokio::test]
     async fn a_cached_receive_completes_the_sender_without_a_provider_event() {
         let tmp = tempfile::tempdir().unwrap();
-        config::set_thread_config_dir(tmp.path().join("config"));
-        let lookup = iroh::address_lookup::memory::MemoryLookup::new();
-        let sender_endpoint = file_endpoint(lookup.clone()).await;
-        let receiver_endpoint = file_endpoint(lookup.clone()).await;
-        lookup.add_endpoint_info(sender_endpoint.addr());
-        lookup.add_endpoint_info(receiver_endpoint.addr());
-        let sender = file_service(sender_endpoint.clone(), &tmp.path().join("sender")).await;
-        let receiver = file_service(receiver_endpoint.clone(), &tmp.path().join("receiver")).await;
-        let mut entry = outgoing(&sender, receiver_endpoint.id(), 1);
+        let (sender, receiver) = connected_pair(tmp.path()).await;
+        let mut entry = outgoing(&sender, id(&receiver), 1);
         entry.delivered = true;
         let transfer_id = entry.transfer_id;
         let mut file = pending(1);
-        file.from = sender_endpoint.id();
+        file.from = id(&sender);
         file.offer_id = entry.offer_id;
         file.filename = "file.bin".into();
         file.size = 7;
         sender.outbox.lock().unwrap().push(entry);
-        let source = tmp.path().join("cached.bin");
-        std::fs::write(&source, b"payload").unwrap();
-        let _tag = receiver
-            .transport
-            .blob_store
-            .blobs()
-            .add_path(&source)
-            .temp_tag()
-            .await
-            .unwrap();
-        receiver.queue_incoming_offer(sender_endpoint.id(), file);
+        cache_payload(&receiver, tmp.path()).await;
+        receiver.queue_incoming_offer(id(&sender), file);
         let (response, ()) = tokio::join!(
-            receiver.accept_file(
-                1,
-                Some(tmp.path().join("downloads").to_string_lossy().into_owned()),
-                None
-            ),
-            async {
-                let conn = sender_endpoint.accept().await.unwrap().await.unwrap();
-                sender.accept_file_offer(conn).await;
-            }
+            receiver.accept_file(1, path_arg(&tmp.path().join("downloads")), None),
+            answer_next(&sender),
         );
         assert!(response.is_ok());
         assert_eq!(
@@ -2591,13 +2576,7 @@ mod tests {
         );
         assert!(sender.outbox.lock().unwrap().is_empty());
         assert_eq!(
-            sender
-                .transfers
-                .list()
-                .iter()
-                .find(|entry| entry.id == transfer_id)
-                .unwrap()
-                .state,
+            transfer(&sender, transfer_id).state,
             transfers::TransferState::Done
         );
     }
@@ -2608,30 +2587,10 @@ mod tests {
     #[tokio::test]
     async fn failed_completion_persistence_keeps_the_file_and_does_not_requeue() {
         let tmp = tempfile::tempdir().unwrap();
-        config::set_thread_config_dir(tmp.path().join("config"));
-        let endpoint = file_endpoint(iroh::address_lookup::memory::MemoryLookup::new()).await;
-        let service = file_service(endpoint, &tmp.path().join("receiver")).await;
-        let mut file = pending(1);
-        file.filename = "file.bin".into();
-        file.size = 7;
-        let source = tmp.path().join("cached.bin");
-        std::fs::write(&source, b"payload").unwrap();
-        let _tag = service
-            .transport
-            .blob_store
-            .blobs()
-            .add_path(&source)
-            .temp_tag()
-            .await
-            .unwrap();
-        service.queue_incoming_offer(file.from, file);
+        let service = cached_offer(tmp.path()).await;
         std::fs::create_dir(state_path(DECISIONS_FILE).unwrap()).unwrap();
         let response = service
-            .accept_file(
-                1,
-                Some(tmp.path().join("downloads").to_string_lossy().into_owned()),
-                None,
-            )
+            .accept_file(1, path_arg(&tmp.path().join("downloads")), None)
             .await;
         let Err(error) = response else {
             panic!("confirmation failure must be reported")
@@ -2657,9 +2616,7 @@ mod tests {
     #[tokio::test]
     async fn provider_completion_keeps_modern_same_content_offers_until_exact_replies() {
         let tmp = tempfile::tempdir().unwrap();
-        config::set_thread_config_dir(tmp.path().join("config"));
-        let endpoint = file_endpoint(iroh::address_lookup::memory::MemoryLookup::new()).await;
-        let service = file_service(endpoint, &tmp.path().join("sender")).await;
+        let service = receiver_service(tmp.path()).await;
         let peer = SecretKey::generate().public();
         let mut first = outgoing(&service, peer, 1);
         let mut second = outgoing(&service, peer, 2);
@@ -2683,21 +2640,12 @@ mod tests {
             .record_remote_outcome(peer, second_offer, |t, id| t.finish(id, true))
             .unwrap();
         assert!(service.outbox.lock().unwrap().is_empty());
-        let entries = service.transfers.list();
         assert_eq!(
-            entries
-                .iter()
-                .find(|entry| entry.id == first_id)
-                .unwrap()
-                .state,
+            transfer(&service, first_id).state,
             transfers::TransferState::Failed
         );
         assert_eq!(
-            entries
-                .iter()
-                .find(|entry| entry.id == second_id)
-                .unwrap()
-                .state,
+            transfer(&service, second_id).state,
             transfers::TransferState::Done
         );
     }
@@ -2705,9 +2653,7 @@ mod tests {
     #[tokio::test]
     async fn an_offer_from_a_mismatched_sender_receives_an_explicit_decline() {
         let tmp = tempfile::tempdir().unwrap();
-        config::set_thread_config_dir(tmp.path().join("config"));
-        let endpoint = file_endpoint(iroh::address_lookup::memory::MemoryLookup::new()).await;
-        let service = file_service(endpoint, &tmp.path().join("receiver")).await;
+        let service = receiver_service(tmp.path()).await;
         let from = pending(1).from;
         assert!(matches!(
             service.queue_incoming_offer(from, pending(2)),
@@ -2746,12 +2692,6 @@ mod tests {
             Ok(())
         })
         .unwrap();
-    }
-
-    async fn receiver_service(tmp: &Path) -> Arc<FileService> {
-        config::set_thread_config_dir(tmp.join("config"));
-        let endpoint = file_endpoint(iroh::address_lookup::memory::MemoryLookup::new()).await;
-        file_service(endpoint, &tmp.join("receiver")).await
     }
 
     #[tokio::test]
@@ -2847,30 +2787,23 @@ mod tests {
     #[tokio::test]
     async fn an_offer_there_is_no_room_for_stays_in_the_senders_outbox() {
         let tmp = tempfile::tempdir().unwrap();
-        config::set_thread_config_dir(tmp.path().join("config"));
-        let lookup = iroh::address_lookup::memory::MemoryLookup::new();
-        let sender_endpoint = file_endpoint(lookup.clone()).await;
-        let receiver_endpoint = file_endpoint(lookup.clone()).await;
-        lookup.add_endpoint_info(sender_endpoint.addr());
-        lookup.add_endpoint_info(receiver_endpoint.addr());
-        let from = sender_endpoint.id();
-        let sender = file_service(sender_endpoint, &tmp.path().join("sender")).await;
-        let receiver = file_service(receiver_endpoint.clone(), &tmp.path().join("receiver")).await;
+        let (sender, receiver) = connected_pair(tmp.path()).await;
+        let from = id(&sender);
         for n in 0..MAX_PENDING_FILES_PER_SENDER as u16 {
             let mut file = offer_from(1, n);
             file.from = from;
             assert!(offer(&receiver, file));
         }
-        let peer = receiver_endpoint.id();
+        let peer = id(&receiver);
         sender
             .outbox
             .lock()
             .unwrap()
             .push(outgoing(&sender, peer, 200));
-        let ((), ()) = tokio::join!(Arc::clone(&sender).flush_outbox_for(peer), async {
-            let conn = receiver_endpoint.accept().await.unwrap().await.unwrap();
-            receiver.accept_file_offer(conn).await;
-        });
+        let ((), ()) = tokio::join!(
+            Arc::clone(&sender).flush_outbox_for(peer),
+            answer_next(&receiver)
+        );
         let outbox = sender.outbox.lock().unwrap();
         assert_eq!(outbox.len(), 1);
         assert!(!outbox[0].delivered);
@@ -2942,9 +2875,7 @@ mod tests {
     #[tokio::test]
     async fn an_offer_with_a_traversing_name_is_declined() {
         let tmp = tempfile::tempdir().unwrap();
-        config::set_thread_config_dir(tmp.path().join("config"));
-        let endpoint = file_endpoint(iroh::address_lookup::memory::MemoryLookup::new()).await;
-        let service = file_service(endpoint, &tmp.path().join("receiver")).await;
+        let service = receiver_service(tmp.path()).await;
         let mut file = pending(1);
         file.filename = "../../etc/cron.d/evil".into();
         let outcome = service.queue_incoming_offer(file.from, file).unwrap();
@@ -2956,30 +2887,15 @@ mod tests {
     #[tokio::test]
     async fn a_saved_offer_with_a_traversing_name_is_not_exported() {
         let tmp = tempfile::tempdir().unwrap();
-        config::set_thread_config_dir(tmp.path().join("config"));
-        let endpoint = file_endpoint(iroh::address_lookup::memory::MemoryLookup::new()).await;
-        let service = file_service(endpoint, &tmp.path().join("receiver")).await;
+        let service = receiver_service(tmp.path()).await;
         let mut file = pending(1);
         file.filename = "../escaped.bin".into();
         file.size = 7;
-        let source = tmp.path().join("cached.bin");
-        std::fs::write(&source, b"payload").unwrap();
-        let _tag = service
-            .transport
-            .blob_store
-            .blobs()
-            .add_path(&source)
-            .temp_tag()
-            .await
-            .unwrap();
+        cache_payload(&service, tmp.path()).await;
         // As if loaded from a queue an older daemon saved without validation.
         service.pending_files.lock().unwrap().push(file);
         let response = service
-            .accept_file(
-                1,
-                Some(tmp.path().join("downloads").to_string_lossy().into_owned()),
-                None,
-            )
+            .accept_file(1, path_arg(&tmp.path().join("downloads")), None)
             .await;
         assert!(response.is_err());
         assert!(!tmp.path().join("escaped.bin").exists());
@@ -3309,24 +3225,11 @@ mod tests {
     /// sender needed since the blob is already complete locally.
     #[cfg(unix)]
     async fn cached_offer(tmp: &Path) -> Arc<FileService> {
-        config::set_thread_config_dir(tmp.join("config"));
-        let endpoint = file_endpoint(iroh::address_lookup::memory::MemoryLookup::new()).await;
-        let service = file_service(endpoint, &tmp.join("receiver")).await;
+        let service = receiver_service(tmp).await;
         let mut file = pending(1);
         file.filename = "file.bin".into();
         file.size = 7;
-        let source = tmp.join("cached.bin");
-        std::fs::write(&source, b"payload").unwrap();
-        let tag = service
-            .transport
-            .blob_store
-            .blobs()
-            .add_path(&source)
-            .temp_tag()
-            .await
-            .unwrap();
-        // Keep the blob past this helper; the receive tags it itself.
-        std::mem::forget(tag);
+        cache_payload(&service, tmp).await;
         service.queue_incoming_offer(file.from, file);
         service
     }
@@ -3350,11 +3253,7 @@ mod tests {
         let downloads = tmp.path().join("downloads");
         std::fs::create_dir(&downloads).unwrap();
         let response = service
-            .accept_file(
-                1,
-                Some(downloads.join("sub").to_string_lossy().into_owned()),
-                Some(other),
-            )
+            .accept_file(1, path_arg(&downloads.join("sub")), Some(other))
             .await;
         let Err(error) = response else {
             panic!("a directory owned by someone else must be refused");
@@ -3372,14 +3271,12 @@ mod tests {
     #[tokio::test]
     async fn starting_an_accept_into_a_refused_directory_fails_at_once() {
         let tmp = tempfile::tempdir().unwrap();
-        config::set_thread_config_dir(tmp.path().join("config"));
-        let endpoint = file_endpoint(iroh::address_lookup::memory::MemoryLookup::new()).await;
-        let service = file_service(endpoint, &tmp.path().join("receiver")).await;
+        let service = receiver_service(tmp.path()).await;
         let file = pending(1);
         service.queue_incoming_offer(file.from, file);
         let (uid, gid) = current_cred();
         let other = (uid.wrapping_add(1).max(1), gid);
-        let output = Some(tmp.path().join("downloads").to_string_lossy().into_owned());
+        let output = path_arg(&tmp.path().join("downloads"));
         let Err(error) = service.start_accepting_file(1, output, Some(other)).await else {
             panic!("a directory owned by someone else must be refused before the download");
         };
@@ -3429,11 +3326,7 @@ mod tests {
         std::fs::create_dir(&downloads).unwrap();
         std::os::unix::fs::symlink(&victim, downloads.join("file.bin")).unwrap();
         let response = service
-            .accept_file(
-                1,
-                Some(downloads.to_string_lossy().into_owned()),
-                Some(current_cred()),
-            )
+            .accept_file(1, path_arg(&downloads), Some(current_cred()))
             .await;
         let Ok(Done(message)) = response else {
             panic!("the receive should land next to the link: {response:?}");
@@ -3465,11 +3358,7 @@ mod tests {
         let (uid, gid) = current_cred();
         let downloads = tmp.path().join("downloads");
         let response = service
-            .accept_file(
-                1,
-                Some(downloads.to_string_lossy().into_owned()),
-                Some((uid, gid)),
-            )
+            .accept_file(1, path_arg(&downloads), Some((uid, gid)))
             .await;
         assert!(response.is_ok(), "{response:?}");
         let saved = downloads.join("file.bin");
