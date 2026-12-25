@@ -1000,21 +1000,7 @@ mod pending_connect_cap_tests {
         use std::thread;
 
         let tmp = tempfile::tempdir().unwrap();
-        config::set_thread_config_dir(tmp.path().join("config"));
-        let endpoint = Endpoint::builder(iroh::endpoint::presets::Minimal)
-            .clear_ip_transports()
-            .bind_addr((Ipv4Addr::LOCALHOST, 0))
-            .unwrap()
-            .bind()
-            .await
-            .unwrap();
-        let store = FsStore::load(tmp.path().join("blobs")).await.unwrap();
-        let registry = crate::daemon::accept_handler_tests::sample_registry(
-            endpoint.clone(),
-            IrohIdentityProvider::new(endpoint.id()),
-            store,
-        );
-        let service = ConnectService::new(registry);
+        let (endpoint, service) = test_service(tmp.path()).await;
         let requester = eid(42);
         service
             .pending_connects
