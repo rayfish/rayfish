@@ -652,30 +652,7 @@ impl NetworkRegistry {
     /// network key we record it on our own roster entry and republish the signed
     /// blob directly. Otherwise we deliver [`ControlMsg::ExitNodeOffer`] to the
     /// coordinator set over each coordinator's **retained** mesh connection (the
-    /// daemon keeps a connection to every saved network for its lifetime). See
-    /// [`Self::deliver_self_flag`] for why the connection must be a retained one;
-    /// [`Self::sync_exit_offers`] retries a skipped coordinator.
-    async fn publish_exit_offer(&self, network: &str, enabled: bool, families: ExitFamilies) {
-        if self
-            .deliver_self_flag(
-                network,
-                &ControlMsg::ExitNodeOffer {
-                    enabled,
-                    exit_families: families,
-                },
-                "exit offer",
-            )
-            .await
-        {
-            self.record_exit_offer(network, self.transport.endpoint.id(), enabled, families)
-                .await;
-        }
-    }
-
-    /// Deliver a self-claimed roster flag to the network's coordinator set, over
-    /// each coordinator's **retained** mesh connection. Returns `true` when this
-    /// node holds the network key, meaning the caller should record the flag on
-    /// its own roster entry and republish instead of sending anything.
+    /// daemon keeps a connection to every saved network for its lifetime).
     ///
     /// The connection has to be one the [`ConnectionManager`] owns, not a
     /// locally-held dial: a control frame is written on a fresh bidirectional
@@ -684,28 +661,25 @@ impl NetworkRegistry {
     /// the bytes reach the coordinator (the sender sees a clean `Ok` while the
     /// coordinator never receives the frame, the bug this replaced). A coordinator
     /// with no live connection right now (an idle-closed on-demand link) is
-    /// skipped; the caller's sync pass retries on the backstop / group-poll
+    /// skipped; [`Self::sync_exit_offers`] retries on the backstop / group-poll
     /// cadence, and the reconnect loop re-establishes the link, so a later pass
     /// delivers.
-    pub(crate) async fn deliver_self_flag(
-        &self,
-        network: &str,
-        msg: &ControlMsg,
-        what: &str,
-    ) -> bool {
+    async fn publish_exit_offer(&self, network: &str, enabled: bool, families: ExitFamilies) {
         let self_id = self.transport.endpoint.id();
         let user_id = self.device_user_map.resolve(&self_id);
         let Some(h) = self.networks.get(network) else {
-            return false;
+            return;
         };
         let (net_pubkey, is_coordinator) = {
             let s = h.state.read().unwrap();
             (s.network_public_key, s.network_secret_key.is_some())
         };
         drop(h);
-        tracing::debug!(network = %network, is_coordinator, "advertising {what}");
+        tracing::debug!(network = %network, is_coordinator, "advertising exit offer");
         if is_coordinator {
-            return true;
+            self.record_exit_offer(network, self_id, enabled, families)
+                .await;
+            return;
         }
         let coordinators: Vec<Member> = self
             .roster(network)
@@ -713,9 +687,13 @@ impl NetworkRegistry {
             .filter(|m| m.is_coordinator && m.identity != self_id && m.identity != user_id)
             .collect();
         if coordinators.is_empty() {
-            tracing::debug!(network = %network, "no coordinator in roster to deliver {what} to; will retry");
-            return false;
+            tracing::debug!(network = %network, "no coordinator in roster to deliver exit offer to; will retry");
+            return;
         }
+        let msg = ControlMsg::ExitNodeOffer {
+            enabled,
+            exit_families: families,
+        };
         for m in coordinators {
             // Reuse the live, ConnectionManager-owned link. Never a connection we
             // dial and own here: it would be dropped before the frame flushes.
@@ -723,30 +701,29 @@ impl NetworkRegistry {
                 tracing::debug!(
                     network = %network,
                     coordinator = %m.identity.fmt_short(),
-                    "no live connection to coordinator to deliver {what}; will retry"
+                    "no live connection to coordinator to deliver exit offer; will retry"
                 );
                 continue;
             };
-            if let Err(e) = open_and_send(&conn, Some(net_pubkey), msg).await {
+            if let Err(e) = open_and_send(&conn, Some(net_pubkey), &msg).await {
                 tracing::warn!(
                     network = %network,
                     coordinator = %m.identity.fmt_short(),
                     error = %e,
-                    "failed to deliver {what} to coordinator; will retry"
+                    "failed to deliver exit offer to coordinator; will retry"
                 );
             } else {
                 tracing::debug!(
                     network = %network,
                     coordinator = %m.identity.fmt_short(),
-                    "delivered {what} to coordinator"
+                    "delivered exit offer to coordinator"
                 );
             }
         }
-        false
     }
 
     /// Coordinator side: record a member's exit-node offer on its signed roster
-    /// entry and republish. `sender` is the offering peer's transport id; it is
+    /// entry and republish if it changed. `sender` is the offering peer's transport id; it is
     /// normalized to the roster identity (device or paired user) before matching.
     /// No-op if we do not hold the network key or the sender is not a member.
     pub(crate) async fn record_exit_offer(
@@ -755,36 +732,6 @@ impl NetworkRegistry {
         sender: EndpointId,
         enabled: bool,
         families: ExitFamilies,
-    ) {
-        self.record_self_flag(network, sender, "exit offer", |m| {
-            // An offer from a build that predates `exit_families` arrives as
-            // `Unknown`. Recording that over a claim we already hold would erase
-            // what a newer run of the same peer told us, so silence never
-            // overwrites a statement: it only ever fills a gap.
-            let families = if families.is_unknown() {
-                m.exit_families
-            } else {
-                families
-            };
-            let changed = m.exit_node != enabled || m.exit_families != families;
-            m.exit_node = enabled;
-            m.exit_families = families;
-            changed
-        })
-        .await;
-    }
-
-    /// Coordinator side: apply a member's self-claimed flag to its signed roster
-    /// entry and republish if `set` actually changed it. `sender` is the claiming
-    /// peer's transport id; it is normalized to the roster identity (device or
-    /// paired user) before matching. No-op if we do not hold the network key or
-    /// the sender is not a member.
-    pub(crate) async fn record_self_flag(
-        &self,
-        network: &str,
-        sender: EndpointId,
-        what: &str,
-        set: impl Fn(&mut Member) -> bool,
     ) {
         let user_id = self.device_user_map.resolve(&sender);
         let (state, dht_notify) = match self.networks.get(network) {
@@ -796,7 +743,7 @@ impl NetworkRegistry {
         let changed = {
             let mut s = state.write().unwrap();
             if s.network_secret_key.is_none() {
-                tracing::debug!(network = %network, "{what} received but we hold no network key; ignoring");
+                tracing::debug!(network = %network, "exit offer received but we hold no network key; ignoring");
                 return;
             }
             // The roster keys a member by its own identity, which for a paired
@@ -809,12 +756,26 @@ impl NetworkRegistry {
                 tracing::warn!(
                     network = %network,
                     sender = %sender.fmt_short(),
-                    "{what} from a peer the roster does not list; ignoring"
+                    "exit offer from a peer the roster does not list; ignoring"
                 );
                 return;
             };
             match s.group.members.get_mut(&id) {
-                Some(member) => set(member),
+                Some(member) => {
+                    // An offer from a build that predates `exit_families` arrives as
+                    // `Unknown`. Recording that over a claim we already hold would erase
+                    // what a newer run of the same peer told us, so silence never
+                    // overwrites a statement: it only ever fills a gap.
+                    let families = if families.is_unknown() {
+                        member.exit_families
+                    } else {
+                        families
+                    };
+                    let changed = member.exit_node != enabled || member.exit_families != families;
+                    member.exit_node = enabled;
+                    member.exit_families = families;
+                    changed
+                }
                 None => false,
             }
         };
@@ -822,7 +783,7 @@ impl NetworkRegistry {
             network = %network,
             sender = %sender.fmt_short(),
             changed,
-            "{what} recorded"
+            "exit offer recorded"
         );
         if changed {
             commit_current_snapshot(&state, &self.transport.blob_store, &dht_notify).await;
