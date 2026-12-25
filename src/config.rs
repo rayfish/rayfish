@@ -1021,25 +1021,6 @@ fn clear_rename_intent_in(dir: &Path) -> Result<()> {
     }
 }
 
-/// Add or update a network in the config. If a network with the same name
-/// already exists, it is replaced.
-#[cfg(test)]
-pub fn upsert_network(config: &mut AppConfig, network: NetworkConfig) {
-    if let Some(existing) = config.networks.iter_mut().find(|n| n.name == network.name) {
-        *existing = network;
-    } else {
-        config.networks.push(network);
-    }
-}
-
-/// Remove a network by name. Returns true if it was found and removed.
-#[cfg(test)]
-pub fn remove_network(config: &mut AppConfig, name: &str) -> bool {
-    let before = config.networks.len();
-    config.networks.retain(|n| n.name != name);
-    config.networks.len() < before
-}
-
 /// Process-wide lock serializing tests that mutate `RAYFISH_CONFIG_DIR` (or any
 /// other env var read by [`config_dir`]), since lib tests share one process and
 /// run on parallel threads. Shared across test modules (`identity`, `daemon`)
