@@ -578,7 +578,7 @@ async fn a_warm_resume_records_an_incompatible_mesh_version() {
         Some(old),
         transport::MESH_PROTOCOL_VERSION
     ));
-    let record = dht::encode_foreign_network_record(
+    let record = dht::encode_network_record_at(
         &network_key,
         &saved.cached_hash.unwrap(),
         &[SecretKey::generate().public()],

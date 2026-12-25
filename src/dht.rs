@@ -165,19 +165,9 @@ pub fn encode_network_record(
     )
 }
 
-/// [`encode_network_record`], advertising `mesh_version` instead of ours, as a
-/// coordinator on another build publishes it.
-#[cfg(test)]
-pub(crate) fn encode_foreign_network_record(
-    key: &SecretKey,
-    blob_hash: &blake3::Hash,
-    seed_peers: &[EndpointId],
-    mesh_version: u32,
-) -> Result<SignedPacket> {
-    encode_network_record_at(key, blob_hash, seed_peers, mesh_version)
-}
-
-fn encode_network_record_at(
+/// [`encode_network_record`], advertising `mesh_version`. Tests pass another
+/// version than ours, as a coordinator on another build publishes it.
+pub(crate) fn encode_network_record_at(
     key: &SecretKey,
     blob_hash: &blake3::Hash,
     seed_peers: &[EndpointId],

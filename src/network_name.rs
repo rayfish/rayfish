@@ -103,17 +103,6 @@ pub fn generate_name() -> String {
 }
 
 #[cfg(test)]
-fn is_valid_name(name: &str) -> bool {
-    let parts: Vec<&str> = name.split('-').collect();
-    if parts.len() != 3 {
-        return false;
-    }
-    parts
-        .iter()
-        .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_lowercase()))
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -122,6 +111,12 @@ mod tests {
         let name = generate_name();
         let parts: Vec<&str> = name.split('-').collect();
         assert_eq!(parts.len(), 3, "name should have 3 parts: {name}");
+        assert!(
+            parts
+                .iter()
+                .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_lowercase())),
+            "name parts should be lowercase words: {name}"
+        );
     }
 
     #[test]
@@ -130,21 +125,6 @@ mod tests {
         let b = generate_name();
         // With ~1B combinations, collision on two calls is astronomically unlikely
         assert_ne!(a, b);
-    }
-
-    #[test]
-    fn is_valid_accepts_generated_names() {
-        let name = generate_name();
-        assert!(is_valid_name(&name));
-    }
-
-    #[test]
-    fn is_valid_rejects_bad_names() {
-        assert!(!is_valid_name(""));
-        assert!(!is_valid_name("single"));
-        assert!(!is_valid_name("only-two"));
-        assert!(!is_valid_name("too-many-words-here"));
-        assert!(!is_valid_name("UPPER-case-name"));
     }
 
     #[test]

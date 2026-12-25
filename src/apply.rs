@@ -325,19 +325,6 @@ networks:
         alice: [deploy]
 "#;
 
-/// Union of every concrete hostname mentioned in the spec, both subjects and
-/// peer hostnames in `allows`/`denies`. The `*` wildcard (subject or peer) is
-/// not a real host and is excluded. Test-only: apply diffs per network through
-/// [`expected_hosts_for_network`].
-#[cfg(test)]
-fn expected_hosts(spec: &DeploySpec) -> Vec<String> {
-    let mut set: BTreeSet<String> = BTreeSet::new();
-    for firewall in spec.networks.values() {
-        set.extend(expected_hosts_for_network(firewall));
-    }
-    set.into_iter().collect()
-}
-
 /// Concrete hostnames expected on one network. Wildcards are excluded; the
 /// apply reconciler expands them against the live roster before taking a diff.
 pub fn expected_hosts_for_network(firewall: &DeployNetwork) -> BTreeSet<String> {
@@ -1265,15 +1252,9 @@ networks:
             }
             .into(),
         );
-        let mut spec = DeploySpec {
-            networks: BTreeMap::new(),
-            ..Default::default()
-        };
-        spec.networks.insert("gaming".to_string(), fw);
-        let hosts = expected_hosts(&spec);
         assert_eq!(
-            hosts,
-            vec!["alice".to_string(), "bob".to_string(), "carol".to_string()]
+            expected_hosts_for_network(&fw),
+            ["alice", "bob", "carol"].map(String::from).into()
         );
     }
 
