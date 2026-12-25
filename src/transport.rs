@@ -38,8 +38,6 @@ use std::sync::Arc;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod dns;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-mod dns_socket;
 mod encrypted_first;
 
 /// ALPN for the file-transfer protocol. Version 3 adds offer identities,

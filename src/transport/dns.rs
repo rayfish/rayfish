@@ -18,11 +18,24 @@ use hickory_resolver::proto::rr::RData;
 use iroh::dns::{BoxIter, DnsError, DnsResolver, Resolver, TxtRecordData};
 use n0_error::AnyError;
 use socket2::{Domain, SockRef};
-use tokio::net::{TcpSocket, UdpSocket};
+use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio::time::timeout;
 
 use super::LoopPrevention;
-use super::dns_socket::{UnderlayTcp, UnderlayUdp};
+
+/// Lets the endpoint's own DNS reach `server` past the macOS exit filter. The
+/// first use of a server reloads pf, so it runs on the blocking pool.
+async fn allow(server: SocketAddr, tcp: bool) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    tokio::task::spawn_blocking(move || {
+        crate::exit_node::allow_control_dns(crate::exit_node::ControlDnsServer { server, tcp })
+            .map_err(io::Error::other)
+    })
+    .await??;
+    #[cfg(not(target_os = "macos"))]
+    let _ = (server, tcp);
+    Ok(())
+}
 
 #[derive(Clone, Default)]
 struct UnderlayRuntime(TokioRuntimeProvider);
@@ -30,8 +43,8 @@ struct UnderlayRuntime(TokioRuntimeProvider);
 impl RuntimeProvider for UnderlayRuntime {
     type Handle = <TokioRuntimeProvider as RuntimeProvider>::Handle;
     type Timer = <TokioRuntimeProvider as RuntimeProvider>::Timer;
-    type Udp = UnderlayUdp;
-    type Tcp = AsyncIoTokioAsStd<UnderlayTcp>;
+    type Udp = UdpSocket;
+    type Tcp = AsyncIoTokioAsStd<TcpStream>;
 
     fn create_handle(&self) -> Self::Handle {
         self.0.create_handle()
@@ -59,10 +72,10 @@ impl RuntimeProvider for UnderlayRuntime {
             });
             socket.bind(bind)?;
             socket.set_nodelay(true)?;
-            let stream = timeout(
-                wait.unwrap_or(Duration::from_secs(5)),
-                UnderlayTcp::connect(socket, server),
-            )
+            let stream = timeout(wait.unwrap_or(Duration::from_secs(5)), async {
+                allow(server, true).await?;
+                socket.connect(server).await
+            })
             .await??;
             Ok(AsyncIoTokioAsStd(stream))
         })
@@ -76,7 +89,8 @@ impl RuntimeProvider for UnderlayRuntime {
         Box::pin(async move {
             let socket = UdpSocket::bind(local).await?;
             LoopPrevention.configure(SockRef::from(&socket), Domain::for_address(local))?;
-            UnderlayUdp::new(socket, server).await
+            allow(server, false).await?;
+            Ok(socket)
         })
     }
 }
