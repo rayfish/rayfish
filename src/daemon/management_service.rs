@@ -1036,7 +1036,9 @@ impl ManagementService {
                             .any(|grant| grant.identity == remote)
                     });
                     let result = if authorized {
-                        self.apply_action(remote, action).await
+                        self.apply_action(remote, action)
+                            .await
+                            .unwrap_or_else(|message| ManagementResult::Error { message })
                     } else {
                         ManagementResult::Unauthorized
                     };
@@ -1167,48 +1169,36 @@ impl ManagementService {
         &self,
         controller: EndpointId,
         action: ManagementAction,
-    ) -> ManagementResult {
+    ) -> Result<ManagementResult, String> {
         match action {
             ManagementAction::ConfirmEnrollment { receipt } => {
                 // The caller holds controller_gate through this write and reply
                 // construction, so a concurrent revoke cannot recreate a grant.
-                let hostname = match self.local_hostname() {
-                    Ok(hostname) => hostname,
-                    Err(error) => {
-                        return ManagementResult::Error {
-                            message: error.to_string(),
-                        };
-                    }
-                };
-                match config::update_settings(|settings| {
+                let hostname = self.local_hostname().map_err(|error| error.to_string())?;
+                config::update_settings(|settings| {
                     confirm_controller_grant(
                         settings,
                         controller,
                         self.transport.endpoint.id(),
                         receipt,
                     )
-                }) {
-                    Ok(_) => {
-                        self.hello_notify.notify_one();
-                        ManagementResult::Status {
-                            hostname,
-                            networks: self.local_networks(),
-                        }
-                    }
-                    Err(error) => ManagementResult::Error {
-                        message: error.to_string(),
-                    },
-                }
-            }
-            ManagementAction::Status => match self.local_hostname() {
-                Ok(hostname) => ManagementResult::Status {
+                })
+                .map_err(|error| error.to_string())?;
+                self.hello_notify.notify_one();
+                Ok(ManagementResult::Status {
                     hostname,
                     networks: self.local_networks(),
-                },
-                Err(error) => ManagementResult::Error {
-                    message: format!("failed to read machine hostname: {error}"),
-                },
-            },
+                })
+            }
+            ManagementAction::Status => {
+                let hostname = self
+                    .local_hostname()
+                    .map_err(|error| format!("failed to read machine hostname: {error}"))?;
+                Ok(ManagementResult::Status {
+                    hostname,
+                    networks: self.local_networks(),
+                })
+            }
             ManagementAction::Join {
                 invite,
                 network_name,
@@ -1220,14 +1210,8 @@ impl ManagementService {
                     network_key,
                     coordinator,
                     secret,
-                } = match crate::invite::decode_invite_code(invite.expose()) {
-                    Ok(decoded) => decoded,
-                    Err(error) => {
-                        return ManagementResult::Error {
-                            message: error.to_string(),
-                        };
-                    }
-                };
+                } = crate::invite::decode_invite_code(invite.expose())
+                    .map_err(|error| error.to_string())?;
                 // `delegated_join` always mints the invite itself, so its
                 // coordinator field is the controller's own endpoint. Anything
                 // else would let a controller enroll this machine in a network
@@ -1236,11 +1220,9 @@ impl ManagementService {
                 // controller, and only if the signed roster names it a
                 // coordinator.
                 if coordinator != controller {
-                    return ManagementResult::Error {
-                        message: "invite was not issued by this controller; a controller can only join networks it coordinates".to_string(),
-                    };
+                    return Err("invite was not issued by this controller; a controller can only join networks it coordinates".to_string());
                 }
-                match self
+                let outcome = self
                     .registry
                     .join_network(
                         &network_key.to_string(),
@@ -1253,28 +1235,27 @@ impl ManagementService {
                         None,
                     )
                     .await
-                {
-                    Ok(JoinOutcome::Joined(joined)) => ManagementResult::Applied {
-                        message: format!("managed machine joined '{}'", joined.name),
-                    },
-                    Ok(JoinOutcome::Queued(Done(message))) => ManagementResult::Applied { message },
-                    Err(e) => ManagementResult::Error {
-                        message: e.to_string(),
-                    },
-                }
+                    .map_err(|error| error.to_string())?;
+                let message = match outcome {
+                    JoinOutcome::Joined(joined) => {
+                        format!("managed machine joined '{}'", joined.name)
+                    }
+                    JoinOutcome::Queued(Done(message)) => message,
+                };
+                Ok(ManagementResult::Applied { message })
             }
             ManagementAction::Leave { network_name } => {
                 if !self.coordinates(network_name.as_ref(), controller) {
-                    return ManagementResult::Error {
-                        message: format!("controller does not coordinate network '{network_name}'"),
-                    };
+                    return Err(format!(
+                        "controller does not coordinate network '{network_name}'"
+                    ));
                 }
-                match self.registry.leave_network(network_name.as_ref()).await {
-                    Ok(Done(message)) => ManagementResult::Applied { message },
-                    Err(e) => ManagementResult::Error {
-                        message: e.to_string(),
-                    },
-                }
+                let Done(message) = self
+                    .registry
+                    .leave_network(network_name.as_ref())
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok(ManagementResult::Applied { message })
             }
             ManagementAction::ApplySsh {
                 network_name,
@@ -1283,17 +1264,11 @@ impl ManagementService {
                 #[cfg(not(feature = "desktop"))]
                 {
                     let _ = (network_name, grants);
-                    ManagementResult::Error {
-                        message: "mesh SSH is unavailable on this machine".to_string(),
-                    }
+                    Err("mesh SSH is unavailable on this machine".to_string())
                 }
                 #[cfg(feature = "desktop")]
-                {
-                    match self.apply_ssh_grants(controller, network_name, grants) {
-                        Ok(message) => ManagementResult::Applied { message },
-                        Err(message) => ManagementResult::Error { message },
-                    }
-                }
+                self.apply_ssh_grants(controller, network_name, grants)
+                    .map(|message| ManagementResult::Applied { message })
             }
         }
     }
