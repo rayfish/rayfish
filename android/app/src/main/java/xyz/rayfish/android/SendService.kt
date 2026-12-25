@@ -9,6 +9,7 @@ import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
+import androidx.core.app.ServiceCompat
 import io.sentry.android.core.SentryLogcatAdapter as Log
 import kotlin.concurrent.thread
 import uniffi.ray_mobile.TransferState
@@ -113,13 +114,11 @@ class SendService : Service() {
     }
 
     /** Stop only with no batch running, and name the newest start: an older id
-     * would leave the service up for good. */
+     * would leave the service up for good. Call with [lifecycle] held. */
     private fun stopIfIdle() {
-        synchronized(lifecycle) {
-            if (activeBatches == 0) {
-                stopForegroundCompat()
-                stopSelf(lastStartId)
-            }
+        if (activeBatches == 0) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf(lastStartId)
         }
     }
 
@@ -296,7 +295,7 @@ class SendService : Service() {
      * system crashes the app. A running batch keeps going on its own thread. */
     override fun onTimeout(startId: Int, fgsType: Int) {
         Log.w(TAG, "foreground time limit reached, stopping")
-        stopForegroundCompat()
+        stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
@@ -316,11 +315,7 @@ class SendService : Service() {
     private fun postOngoing(count: Int, peerName: String, status: String?) {
         TransferNotifier.ensureChannel(this)
         val notification = buildOngoing(count, peerName, status)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(NOTIF_ONGOING, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(NOTIF_ONGOING, notification)
-        }
+        ServiceCompat.startForeground(this, NOTIF_ONGOING, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
     }
 
     /** `status` overrides the default item-count line (used for the wake step). */
@@ -353,10 +348,6 @@ class SendService : Service() {
         // item each, to different peers) must not overwrite each other's notification.
         getSystemService(NotificationManager::class.java)
             .notify(NOTIF_RESULT_BASE + failureNotifSeq.incrementAndGet(), notification)
-    }
-
-    private fun stopForegroundCompat() {
-        stopForeground(STOP_FOREGROUND_REMOVE)
     }
 
     companion object {

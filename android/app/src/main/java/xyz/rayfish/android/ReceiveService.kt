@@ -5,8 +5,8 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.os.Build
 import android.os.IBinder
+import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import io.sentry.android.core.SentryLogcatAdapter as Log
 import java.io.File
@@ -197,11 +197,7 @@ class ReceiveService : Service() {
             .setOngoing(true)
             .build()
         return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                startForeground(NOTIF_ONGOING, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-            } else {
-                startForeground(NOTIF_ONGOING, notification)
-            }
+            ServiceCompat.startForeground(this, NOTIF_ONGOING, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
             true
         } catch (e: IllegalStateException) {
             Log.w(TAG, "could not go foreground", e)
