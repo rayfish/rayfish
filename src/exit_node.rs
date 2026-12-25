@@ -1574,6 +1574,69 @@ unreachable default metric 4294967295 table 29793
         );
     }
 
+    /// The `ip` command that copies each foreign route, `table` ahead of the
+    /// nexthops, and nothing for the routes that must not be copied.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn foreign_routes_are_mirrored_into_our_table() {
+        let show = "\
+default via 192.0.2.1 dev eth0 proto dhcp metric 100
+192.0.2.0/24 dev eth0 proto kernel scope link src 192.0.2.10
+100.64.0.0/10 dev tailscale0 table 52
+10.20.0.0/16 via 10.9.0.1 dev wg0 table 77 proto static metric 50 onlink
+203.0.113.7 dev wg0 table vpn scope link
+198.51.100.0/24 table 77 proto static
+\tnexthop via 10.9.0.1 dev wg0 weight 2
+\tcached
+\tnexthop dev wg1 weight 1
+10.30.0.0/16 table 77
+\tnexthop via 10.9.0.1 dev wg0 weight 1
+\tnexthop dev tun-rayfish weight 1
+10.40.0.0/16 table 77 proto static
+default dev wg0 table 77
+10.50.0.0/16 dev tun-rayfish table 77
+10.60.0.0/16 dev wg0 table 29793
+10.70.0.0/16 dev wg0 table main
+local 192.0.2.10 dev eth0 table local proto kernel scope host src 192.0.2.10
+unreachable 10.80.0.0/16 dev lo table 77
+
+";
+        let commands: Vec<String> = parse_foreign_routes(show, "tun-rayfish")
+            .iter()
+            .map(|route| mirror_args("-4", route).join(" "))
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                "-4 route replace 100.64.0.0/10 table 29793 dev tailscale0",
+                "-4 route replace 10.20.0.0/16 table 29793 via 10.9.0.1 dev wg0 metric 50",
+                "-4 route replace 203.0.113.7 table 29793 dev wg0",
+                "-4 route replace 198.51.100.0/24 table 29793 \
+                 nexthop via 10.9.0.1 dev wg0 weight 2 nexthop dev wg1 weight 1",
+            ]
+        );
+    }
+
+    /// The stale-copy sweep reads destinations only: no nexthop lines, and not
+    /// our `unreachable default`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_tunnel_table_lists_its_destinations() {
+        let show = "\
+default dev tun-rayfish scope link src 10.64.0.2
+unreachable default metric 4294967295
+100.64.0.0/10 dev tailscale0
+198.51.100.0/24
+\tnexthop via 10.9.0.1 dev wg0 weight 2
+
+";
+        let dests: Vec<String> = parse_table_routes(show)
+            .into_iter()
+            .map(|route| route.dest)
+            .collect();
+        assert_eq!(dests, ["default", "100.64.0.0/10", "198.51.100.0/24"]);
+    }
+
     /// The TUN's IPv4 address must never get a "leave via main" source rule:
     /// tunnel traffic is sourced from it, so such a rule would send every exit
     /// flow straight out the physical uplink. It sits inside 10/8, which a host
