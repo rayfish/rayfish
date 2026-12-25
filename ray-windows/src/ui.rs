@@ -409,16 +409,7 @@ impl Dashboard {
                                             .sum();
                                         let count = snapshot.status.networks.len()
                                             + snapshot.status.inactive_networks.len();
-                                        ui.label(
-                                            mono(
-                                                format!(
-                                                    "{count} {}",
-                                                    if count == 1 { "network" } else { "networks" }
-                                                ),
-                                                12.0,
-                                            )
-                                            .color(MUTED),
-                                        );
+                                        ui.label(mono(network_count(count), 12.0).color(MUTED));
                                         ui.add_space(8.0);
                                         ui.label(mono(format!("{peers} peers"), 12.0).color(MUTED));
                                     });
@@ -811,11 +802,7 @@ impl Dashboard {
                                         );
                                     }
                                 });
-                                let domain = format!(
-                                    "{}.{}.ray",
-                                    network.my_hostname.as_deref().unwrap_or("hostname"),
-                                    network.name
-                                );
+                                let domain = network_domain(network);
                                 if ui
                                     .add(
                                         egui::Label::new(mono(&domain, 11.0).color(FAINT))
@@ -892,16 +879,7 @@ impl Dashboard {
                             });
                         });
                         if let Some(inactive) = restoring {
-                            ui.label(
-                                RichText::new(
-                                    inactive
-                                        .reason
-                                        .as_deref()
-                                        .unwrap_or("Syncing membership automatically."),
-                                )
-                                .small()
-                                .color(MUTED),
-                            );
+                            restoring_reason(ui, inactive);
                         }
                     });
                     if !collapsed {
@@ -987,35 +965,20 @@ impl Dashboard {
                                         self.collapsed_groups.insert(group_name.clone());
                                     }
                                 }
-                                let meta = if group_total_peers > 0 {
-                                    format!(
-                                        "{} {} · {active_peers} active / {group_total_peers} peers",
-                                        group_entries.len(),
-                                        if group_entries.len() == 1 {
-                                            "network"
-                                        } else {
-                                            "networks"
-                                        }
-                                    )
-                                } else {
-                                    format!(
-                                        "{} {}",
-                                        group_entries.len(),
-                                        if group_entries.len() == 1 {
-                                            "network"
-                                        } else {
-                                            "networks"
-                                        }
-                                    )
-                                };
+                                let mut meta = network_count(group_entries.len());
+                                if group_total_peers > 0 {
+                                    meta += &format!(
+                                        " · {active_peers} active / {group_total_peers} peers"
+                                    );
+                                }
                                 ui.label(mono(meta, 11.0).color(FAINT));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if button(ui, "Delete", Kind::Danger, !unavailable) {
                                         let count = group_entries.len();
                                         let msg = if count > 0 {
                                             format!(
-                                                "Its {count} {} will stay connected and move to Ungrouped.",
-                                                if count == 1 { "network" } else { "networks" }
+                                                "Its {} will stay connected and move to Ungrouped.",
+                                                network_count(count)
                                             )
                                         } else {
                                             "This empty group will be removed.".into()
@@ -1114,19 +1077,7 @@ impl Dashboard {
                                 }
                             }
                             ui.label(
-                                mono(
-                                    format!(
-                                        "{} {}",
-                                        ungrouped_entries.len(),
-                                        if ungrouped_entries.len() == 1 {
-                                            "network"
-                                        } else {
-                                            "networks"
-                                        }
-                                    ),
-                                    11.0,
-                                )
-                                .color(FAINT),
+                                mono(network_count(ungrouped_entries.len()), 11.0).color(FAINT),
                             );
                         });
                         if !is_collapsed {
@@ -1155,16 +1106,7 @@ impl Dashboard {
                         ui.spinner();
                     });
                 });
-                ui.label(
-                    RichText::new(
-                        inactive
-                            .reason
-                            .as_deref()
-                            .unwrap_or("Syncing membership automatically."),
-                    )
-                    .small()
-                    .color(MUTED),
-                );
+                restoring_reason(ui, inactive);
             });
         }
         for network in &snapshot.status.pending_networks {
@@ -2688,12 +2630,32 @@ fn empty(ui: &mut Ui, title: &str, detail: &str) {
         });
 }
 
-fn network_matches_filter(network: &NetworkStatus, query: &str) -> bool {
-    let domain = format!(
+fn network_count(count: usize) -> String {
+    format!(
+        "{count} {}",
+        if count == 1 { "network" } else { "networks" }
+    )
+}
+
+/// This PC's name on `network`.
+fn network_domain(network: &NetworkStatus) -> String {
+    format!(
         "{}.{}.ray",
         network.my_hostname.as_deref().unwrap_or("hostname"),
         network.name
-    );
+    )
+}
+
+fn restoring_reason(ui: &mut Ui, inactive: &InactiveNetwork) {
+    let reason = inactive
+        .reason
+        .as_deref()
+        .unwrap_or("Syncing membership automatically.");
+    ui.label(RichText::new(reason).small().color(MUTED));
+}
+
+fn network_matches_filter(network: &NetworkStatus, query: &str) -> bool {
+    let domain = network_domain(network);
     network.name.to_ascii_lowercase().contains(query)
         || domain.to_ascii_lowercase().contains(query)
         || network
