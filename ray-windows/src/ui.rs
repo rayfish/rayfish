@@ -4198,4 +4198,80 @@ mod tests {
         let labels = render(&mut app, &ctx);
         assert!(shows(&labels, "No matching devices."));
     }
+
+    #[test]
+    fn grouped_networks_render_collapse_and_filter_with_their_groups() {
+        let ctx = Context::default();
+        let mut app = Dashboard::new(&ctx).unwrap();
+        let mut snapshot = crate::preview::fixture(true);
+        let mut second = snapshot.status.networks[0].clone();
+        second.name = "second-example".into();
+        for (idx, peer) in second.peers.iter_mut().enumerate() {
+            peer.hostname = Some(format!("second-host-{}", idx + 1));
+        }
+        snapshot.status.networks[0].group = Some("Zebra".into());
+        snapshot.status.networks.push(second);
+        snapshot.status.network_groups = ["Zebra", "Quokka"]
+            .map(|name| ray_proto::ipc::NetworkGroup {
+                name: name.into(),
+                created_at: Default::default(),
+            })
+            .into();
+        app.snapshot = Some(Box::new(snapshot));
+        // Tall enough for every group, because egui does not paint clipped text.
+        let mut labels = |app: &mut Dashboard, filter: &str| {
+            app.network_filter = filter.into();
+            render_at(app, &ctx, Vec2::new(1000.0, 3000.0));
+            render_at(app, &ctx, Vec2::new(1000.0, 3000.0))
+        };
+        let no_match = "No matching groups, networks, or peers.";
+
+        let all = labels(&mut app, "");
+        for text in [
+            "v  Zebra",
+            "1 network · 0 active / 6 peers",
+            "workstation-1",
+            "v  Quokka",
+            "0 networks",
+            "No networks in this group yet.",
+            "v  Ungrouped",
+            "1 network",
+            "second-host-1",
+        ] {
+            assert!(shows(&all, text), "missing {text}");
+        }
+
+        let by_group = labels(&mut app, "zebra");
+        assert!(shows(&by_group, "workstation-1"));
+        assert!(shows(&by_group, "workstation-6"));
+        assert!(!shows(&by_group, "v  Quokka"));
+        assert!(!shows(&by_group, "v  Ungrouped"));
+
+        let by_peer = labels(&mut app, "second-host-2");
+        assert!(shows(&by_peer, "v  Ungrouped"));
+        assert!(shows(&by_peer, "second-host-2"));
+        assert!(!shows(&by_peer, "second-host-1"));
+        assert!(!shows(&by_peer, "v  Zebra"));
+
+        let empty_group = labels(&mut app, "quokka");
+        assert!(shows(&empty_group, "v  Quokka"));
+        assert!(!shows(&empty_group, "v  Zebra"));
+        assert!(!shows(&empty_group, no_match));
+
+        let nothing = labels(&mut app, "no-such-name");
+        assert!(shows(&nothing, no_match));
+        assert!(!shows(&nothing, "v  Quokka"));
+
+        app.network_filter.clear();
+        assert!(click(&mut app, &ctx, "v  Zebra").is_empty());
+        let collapsed = render_at(&mut app, &ctx, Vec2::new(1000.0, 3000.0));
+        assert!(shows(&collapsed, ">  Zebra"));
+        assert!(!shows(&collapsed, "workstation-1"));
+        assert!(shows(&collapsed, "second-host-1"));
+
+        app.network_filter = "zebra".into();
+        assert!(click(&mut app, &ctx, "Firewall rules").is_empty());
+        assert_eq!(app.page, Page::Firewall);
+        assert_eq!(app.firewall_scope, FirewallScope::Network("example".into()));
+    }
 }
