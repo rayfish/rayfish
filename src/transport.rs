@@ -775,9 +775,7 @@ fn quic_transport_config_with_window(
         "mesh QUIC transport config"
     );
     QuicTransportConfig::builder()
-        .congestion_controller_factory(Arc::new(
-            LossTolerantConfig::default().with_max_window(max_window),
-        ))
+        .congestion_controller_factory(Arc::new(LossTolerantConfig::new(max_window)))
         // Reliable transfers need enough credit to fill high-bandwidth,
         // high-latency paths without opening extra streams to gain credit.
         .stream_receive_window(STREAM_RECEIVE_WINDOW.into())

@@ -122,6 +122,9 @@ pub struct QuicWindowMiB(u16);
 pub struct InvalidQuicWindow;
 
 impl Default for QuicWindowMiB {
+    /// Roughly the bandwidth-delay product of 1 Gbit/s at 130 ms. It bounds the
+    /// queue one peer can build at a bottleneck when the inner traffic does not
+    /// back off on its own (UDP, or a misbehaving sender).
     fn default() -> Self {
         Self(16)
     }

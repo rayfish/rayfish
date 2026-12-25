@@ -112,11 +112,6 @@ use iroh::endpoint::{Controller, ControllerFactory, RttEstimator};
 /// 1200-byte datagrams) so a new path does not burst.
 const INITIAL_WINDOW: u64 = 14_720;
 
-/// Window ceiling: roughly the bandwidth-delay product of 1 Gbit/s at 130 ms.
-/// It bounds the queue one peer can build at a bottleneck when the inner
-/// traffic does not back off on its own (UDP, or a misbehaving sender).
-const MAX_WINDOW: u64 = 16 * 1024 * 1024;
-
 /// Queueing delay below which a path never counts as congested, so CPU and
 /// scheduling jitter on fast links does not cut the window.
 const DELAY_TARGET_FLOOR: Duration = Duration::from_millis(10);
@@ -143,23 +138,14 @@ const CAUTIOUS_GROWTH_DIVISOR: u64 = 8;
 /// Configuration for [`LossTolerant`].
 #[derive(Debug, Clone)]
 pub(crate) struct LossTolerantConfig {
-    initial_window: u64,
     max_window: u64,
 }
 
-impl Default for LossTolerantConfig {
-    fn default() -> Self {
-        Self {
-            initial_window: INITIAL_WINDOW,
-            max_window: MAX_WINDOW,
-        }
-    }
-}
-
 impl LossTolerantConfig {
-    pub(crate) fn with_max_window(mut self, max_window: u64) -> Self {
-        self.max_window = max_window.max(self.initial_window);
-        self
+    pub(crate) fn new(max_window: u64) -> Self {
+        Self {
+            max_window: max_window.max(INITIAL_WINDOW),
+        }
     }
 }
 
@@ -236,7 +222,7 @@ impl BaseRtt {
 impl LossTolerant {
     fn new(config: Arc<LossTolerantConfig>, current_mtu: u16) -> Self {
         Self {
-            window: config.initial_window,
+            window: INITIAL_WINDOW,
             current_mtu: u64::from(current_mtu),
             config,
             base_rtt: None,
@@ -373,7 +359,7 @@ impl Controller for LossTolerant {
     }
 
     fn initial_window(&self) -> u64 {
-        self.config.initial_window
+        INITIAL_WINDOW
     }
 
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
@@ -386,9 +372,10 @@ mod tests {
     use super::*;
 
     const MTU: u16 = 1200;
+    const MAX_WINDOW: u64 = 16 * 1024 * 1024;
 
     fn controller() -> LossTolerant {
-        LossTolerant::new(Arc::new(LossTolerantConfig::default()), MTU)
+        LossTolerant::new(Arc::new(LossTolerantConfig::new(MAX_WINDOW)), MTU)
     }
 
     fn congestion(cc: &mut LossTolerant, persistent: bool, ecn: bool) {
@@ -398,7 +385,7 @@ mod tests {
 
     #[test]
     fn configured_ceiling_limits_growth_without_changing_startup() {
-        let config = Arc::new(LossTolerantConfig::default().with_max_window(64 * 1024 * 1024));
+        let config = Arc::new(LossTolerantConfig::new(64 * 1024 * 1024));
         let mut cc = LossTolerant::new(config, MTU);
         assert_eq!(cc.window(), INITIAL_WINDOW);
         cc.grow(u64::MAX, false);
