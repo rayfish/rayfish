@@ -245,6 +245,15 @@ pub struct NetworkGroupInfo {
     pub created_at: u64,
 }
 
+impl From<config::NetworkGroup> for NetworkGroupInfo {
+    fn from(group: config::NetworkGroup) -> Self {
+        Self {
+            name: group.name,
+            created_at: group.created_at.as_secs(),
+        }
+    }
+}
+
 /// One network this node belongs to, with its peers.
 #[derive(uniffi::Record)]
 pub struct NetworkDetail {
@@ -604,6 +613,28 @@ fn peer_info(p: &ipc::PeerStatus) -> PeerInfo {
     }
 }
 
+/// One [`ipc::NetworkStatus`], live or saved, as the UI's [`NetworkDetail`].
+fn network_detail(
+    net: &ipc::NetworkStatus,
+    state: NetworkConnState,
+    reason: Option<String>,
+    auto_accept_firewall: bool,
+) -> NetworkDetail {
+    NetworkDetail {
+        name: net.name.clone(),
+        ipv6: net.my_ipv6.to_string(),
+        hostname: net.my_hostname.clone().unwrap_or_default(),
+        is_coordinator: net.role.is_coordinator(),
+        peers: net.peers.iter().map(peer_info).collect(),
+        state,
+        reason,
+        pending_suggestions: u32::try_from(net.pending_suggestions).unwrap_or(u32::MAX),
+        auto_accept_firewall,
+        group: net.group.clone(),
+        created_at: net.created_at.map(|ts| ts.as_secs()),
+    }
+}
+
 fn firewall_rule_info(v: ipc::FirewallRuleView) -> FirewallRuleInfo {
     FirewallRuleInfo {
         direction: v.direction.to_string(),
@@ -655,19 +686,7 @@ fn inactive_network_detail(
             created_at: None,
         };
     };
-    NetworkDetail {
-        name: saved.name.clone(),
-        ipv6: saved.my_ipv6.to_string(),
-        hostname: saved.my_hostname.clone().unwrap_or_default(),
-        is_coordinator: saved.role.is_coordinator(),
-        peers: saved.peers.iter().map(peer_info).collect(),
-        state,
-        reason: net.reason.clone(),
-        pending_suggestions: u32::try_from(saved.pending_suggestions).unwrap_or(u32::MAX),
-        auto_accept_firewall,
-        group: saved.group.clone(),
-        created_at: saved.created_at.map(|ts| ts.as_secs()),
-    }
+    network_detail(saved, state, net.reason.clone(), auto_accept_firewall)
 }
 
 /// Fold the daemon's unregistered networks in with the live ones and sort the
@@ -729,10 +748,7 @@ fn saved_networks_status() -> Status {
     };
     let network_groups = config::effective_network_groups(&cfg)
         .into_iter()
-        .map(|g| NetworkGroupInfo {
-            name: g.name,
-            created_at: g.created_at.as_secs(),
-        })
+        .map(Into::into)
         .collect();
     // Same stable creation-time order as the live snapshot below.
     let mut sorted = cfg.networks.clone();
@@ -1721,21 +1737,10 @@ impl Node {
         let mut detail = Vec::with_capacity(networks.len() + inactive_networks.len());
         let mut flat_peers = Vec::new();
         for n in &networks {
-            let peers: Vec<PeerInfo> = n.peers.iter().map(peer_info).collect();
-            flat_peers.extend(peers.iter().cloned());
-            detail.push(NetworkDetail {
-                name: n.name.clone(),
-                ipv6: n.my_ipv6.to_string(),
-                hostname: n.my_hostname.clone().unwrap_or_default(),
-                is_coordinator: n.role.is_coordinator(),
-                peers,
-                state: NetworkConnState::Connected,
-                reason: None,
-                pending_suggestions: u32::try_from(n.pending_suggestions).unwrap_or(u32::MAX),
-                auto_accept_firewall: network_auto_accept_firewall(settings.as_ref(), &n.name),
-                group: n.group.clone(),
-                created_at: n.created_at.map(|ts| ts.as_secs()),
-            });
+            let auto_accept = network_auto_accept_firewall(settings.as_ref(), &n.name);
+            let network = network_detail(n, NetworkConnState::Connected, None, auto_accept);
+            flat_peers.extend(network.peers.iter().cloned());
+            detail.push(network);
         }
         // The node's own mesh address derives from its identity, so it needs no
         // joined network to be known. It is what the tunnel binds.
@@ -1743,14 +1748,6 @@ impl Node {
         // `flat_peers` stays live-only on purpose: it is the set of peers we
         // hold connection state for, and an unregistered network has none.
         let detail = merge_networks(detail, &inactive_networks, &ipv6, settings.as_ref());
-        let network_groups = network_groups
-            .into_iter()
-            .map(|g| NetworkGroupInfo {
-                name: g.name,
-                created_at: g.created_at.as_secs(),
-            })
-            .collect();
-
         Status {
             running: active,
             node_id: endpoint_id.to_string(),
@@ -1759,7 +1756,7 @@ impl Node {
             networks: detail,
             pending_networks,
             identity: identity.map(|id| id.to_string()),
-            network_groups,
+            network_groups: network_groups.into_iter().map(Into::into).collect(),
         }
     }
 
