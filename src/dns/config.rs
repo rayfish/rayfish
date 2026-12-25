@@ -52,7 +52,7 @@ use crate::DNS_DOMAIN;
 /// AAAA records at all (see `macos::write_service_config`). The other backends
 /// have no use for it, and illumos has none for `tun_name` either.
 // The allows are for those platforms, and for one with no backend at all.
-#[allow(unreachable_code, unused_variables)]
+#[allow(unreachable_code, unused_variables, clippy::diverging_sub_expression)]
 pub async fn detect_and_configure(
     tun_name: &str,
     mesh_v6: Ipv6Addr,

@@ -660,9 +660,10 @@ pub struct HostInterfaces {
 /// Everything narrower than /128 is already covered by `self_addrs`, and
 /// everything the other bounds exclude is either refused by [`is_transitable`]
 /// anyway (link-local, ULA, loopback, the overlay) or is not a prefix a host is
-/// plausibly attached to. The lower bound matters most: a misparse that yielded a short prefix would refuse
-/// transit to most of the internet and break the exit node outright, so the
-/// failure mode of this parser is bounded on the side that keeps traffic flowing.
+/// plausibly attached to. The lower bound matters most: a misparse that yielded
+/// a short prefix would refuse transit to most of the internet and break the
+/// exit node outright, so the failure mode of this parser is bounded on the side
+/// that keeps traffic flowing.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd", test))]
 pub(crate) fn parse_host_interfaces(out: &str) -> HostInterfaces {
     let toks: Vec<&str> = out.split_whitespace().collect();
