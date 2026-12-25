@@ -11,7 +11,7 @@ use ray_proto::ipc::{
     PeerStatus,
 };
 use ray_proto::{Action, Direction, Protocol};
-use serde_json::{Map, json};
+use serde_json::json;
 
 use crate::model::{Firewall, Snapshot, SshRule, SshState};
 use crate::ui::{Dashboard, Page};
@@ -173,11 +173,13 @@ pub(crate) fn fixture(populated: bool) -> Snapshot {
     } else {
         Vec::new()
     };
-    let mut config = Map::new();
-    config.insert("dns".into(), json!("partial"));
-    config.insert("mdns".into(), json!(true));
-    config.insert("auto-update".into(), json!(true));
-    config.insert("ssh".into(), json!(true));
+    let config = [
+        ("dns", "partial"),
+        ("mdns", "on"),
+        ("auto-update", "on"),
+        ("ssh", "on"),
+    ]
+    .map(|(key, value)| (key.into(), value.into()));
     Snapshot {
         status: NodeStatus {
             endpoint_id: ENDPOINT_ID.parse().expect("The fabricated key is valid."),
@@ -200,7 +202,7 @@ pub(crate) fn fixture(populated: bool) -> Snapshot {
             network_groups: Vec::new(),
         },
         managed_machines: Vec::new(),
-        config: Ok(config),
+        config: Ok(config.into()),
         firewall: Ok(Firewall {
             default_inbound: Action::Deny,
             default_outbound: Action::Allow,

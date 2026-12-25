@@ -3,7 +3,6 @@ use std::collections::BTreeMap;
 use anyhow::{Result, bail};
 use ray_proto::ipc::{FirewallRuleView, IpcMessage, ManagedMachineInfo, NetworkStatus, NodeStatus};
 use ray_proto::{Action, NetworkKey};
-use serde_json::{Map, Value};
 
 pub(crate) fn status_from_response(response: IpcMessage) -> Result<NodeStatus> {
     match response {
@@ -81,13 +80,9 @@ pub(crate) fn pending_rules_from_response(response: IpcMessage) -> Result<Vec<Fi
 
 pub(crate) fn auto_accept_firewall_from_response(response: IpcMessage) -> Result<bool> {
     match response {
-        IpcMessage::ConfigValues { rows } => Ok(rows.iter().any(|(key, value)| {
-            (key == NetworkKey::AutoAcceptFirewall.name() || key == "auto-accept-firewall")
-                && matches!(
-                    value.trim().to_ascii_lowercase().as_str(),
-                    "on" | "true" | "yes" | "1"
-                )
-        })),
+        IpcMessage::ConfigValues { rows } => Ok(rows
+            .iter()
+            .any(|(key, value)| key == NetworkKey::AutoAcceptFirewall.name() && value == "on")),
         _ => bail!("The daemon returned an unexpected network settings response."),
     }
 }
@@ -132,12 +127,9 @@ impl SshState {
     }
 }
 
-pub(crate) fn config_from_response(response: IpcMessage) -> Result<Map<String, Value>> {
+pub(crate) fn config_from_response(response: IpcMessage) -> Result<BTreeMap<String, String>> {
     match response {
-        IpcMessage::ConfigValues { rows } => Ok(rows
-            .into_iter()
-            .map(|(key, value)| (key, Value::String(value)))
-            .collect()),
+        IpcMessage::ConfigValues { rows } => Ok(rows.into_iter().collect()),
         _ => bail!("The daemon returned an unexpected settings response."),
     }
 }
@@ -197,7 +189,7 @@ impl PendingItem {
 pub(crate) struct Snapshot {
     pub status: NodeStatus,
     pub managed_machines: Vec<ManagedMachineInfo>,
-    pub config: Result<Map<String, Value>, String>,
+    pub config: Result<BTreeMap<String, String>, String>,
     pub firewall: Result<Firewall, String>,
     pub ssh: Result<SshState, String>,
     pub pending: Vec<PendingItem>,
@@ -211,12 +203,7 @@ impl Snapshot {
             .as_ref()
             .ok()
             .and_then(|config| config.get(key))
-            .is_some_and(|value| {
-                value == true
-                    || value
-                        .as_str()
-                        .is_some_and(|v| matches!(v, "on" | "partial"))
-            })
+            .is_some_and(|value| matches!(value.as_str(), "on" | "partial"))
     }
 }
 
