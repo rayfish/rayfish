@@ -580,8 +580,7 @@ pub(crate) fn evict_oldest_file(pending: &mut Vec<PendingFile>, cap: usize) -> O
 /// Shared by accept and reject. Taking an offer prevents a second accept or
 /// reject from racing with its receive; a failed receive puts it back.
 pub(crate) fn take_pending(pending: &mut Vec<PendingFile>, id: u64) -> Option<PendingFile> {
-    let i = pending.iter().position(|f| f.id == id)?;
-    Some(pending.remove(i))
+    pending.extract_if(.., |f| f.id == id).next()
 }
 
 /// How long an open pairing session stays open.
@@ -1413,21 +1412,21 @@ impl FileService {
     ///
     /// Not called on an aborted pull: keep the bytes for the receiver's retry.
     pub(crate) fn note_send_completed(self: &Arc<Self>, hash: iroh_blobs::Hash, peer: EndpointId) {
-        let removed = {
-            let mut entries = self.outbox.lock().unwrap();
-            entries
-                .iter()
-                .position(|entry| {
-                    entry.blob_tag.is_none()
-                        && entry.peer == peer
-                        && iroh_blobs::Hash::from(entry.blob_hash) == hash
-                })
-                .map(|index| entries.remove(index))
-        };
+        let removed = self.take_send(|entry| {
+            entry.blob_tag.is_none()
+                && entry.peer == peer
+                && iroh_blobs::Hash::from(entry.blob_hash) == hash
+        });
         self.save_outbox();
         if let Some(entry) = removed {
             self.reclaim_send(&entry);
         }
+    }
+
+    /// Take the first send that `matches` out of the outbox.
+    fn take_send(&self, mut matches: impl FnMut(&OutboxEntry) -> bool) -> Option<OutboxEntry> {
+        let mut outbox = self.outbox.lock().unwrap();
+        outbox.extract_if(.., |entry| matches(entry)).next()
     }
 
     fn reclaim_send(&self, entry: &OutboxEntry) {
@@ -1459,13 +1458,7 @@ impl FileService {
         offer_id: control::FileOfferId,
         finish: impl FnOnce(&transfers::TransferRegistry, u64),
     ) -> Result<(), String> {
-        let removed = {
-            let mut entries = self.outbox.lock().unwrap();
-            entries
-                .iter()
-                .position(|entry| entry.peer == peer && entry.offer_id == offer_id)
-                .map(|index| entries.remove(index))
-        };
+        let removed = self.take_send(|entry| entry.peer == peer && entry.offer_id == offer_id);
         if let Some(entry) = removed {
             if let Err(error) = self.persist_outbox() {
                 self.outbox.lock().unwrap().push(entry);
@@ -1718,12 +1711,7 @@ impl FileService {
 
     /// `ray files cancel <id>`: drop a send that the peer has not confirmed.
     pub(crate) fn cancel_send(&self, id: u64) -> OpResult<Done> {
-        let removed = {
-            let mut outbox = self.outbox.lock().unwrap();
-            let i = outbox.iter().position(|e| e.id == id);
-            i.map(|i| outbox.remove(i))
-        };
-        match removed {
+        match self.take_send(|entry| entry.id == id) {
             Some(entry) => {
                 self.transfers.finish(entry.transfer_id, false);
                 self.save_outbox();
@@ -1758,13 +1746,7 @@ impl FileService {
         }
         match self.transfers.cancel(id) {
             Some((hash, peer)) => {
-                let removed = {
-                    let mut outbox = self.outbox.lock().unwrap();
-                    outbox
-                        .iter()
-                        .position(|entry| entry.transfer_id == id)
-                        .map(|index| outbox.remove(index))
-                };
+                let removed = self.take_send(|entry| entry.transfer_id == id);
                 self.save_outbox();
                 let mut note = "";
                 if let Some(entry) = removed {
