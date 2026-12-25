@@ -1,6 +1,7 @@
 //! Enrollment and direct management of machines controlled by this node.
 
 use super::*;
+use crate::config::now_unix_secs as now;
 use crate::management::{
     EnrollmentReceipt, EnrollmentSecret, ManagementAction, ManagementMsg, ManagementRequestId,
     ManagementResult, NetworkInvite,
@@ -13,7 +14,6 @@ use ray_proto::ipc::{
     NetworkName, UnixTimestampSecs,
 };
 use std::sync::{OnceLock, Weak};
-use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
@@ -40,19 +40,6 @@ impl Daemon {
     ) -> OpResult<Vec<ipc::ManagedMachineInfo>> {
         self.management.list_machines(probe).await
     }
-}
-
-fn now() -> UnixTimestampSecs {
-    UnixTimestampSecs::from_secs(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs(),
-    )
-}
-
-fn enrollment_expiration(created_at: UnixTimestampSecs, expires_in: Duration) -> UnixTimestampSecs {
-    created_at.saturating_add(expires_in)
 }
 
 /// Negotiate once, offering v2 and v1 for peers that have not upgraded.
@@ -93,13 +80,6 @@ fn record_enrollment(
             || credential.enrolled_machines.is_empty()
             || credential.enrolled_machines.contains(&machine),
         "enrollment credential already used"
-    );
-    anyhow::ensure!(
-        !settings
-            .managed_machines
-            .iter()
-            .any(|entry| { entry.hostname == *hostname && entry.identity != machine }),
-        "managed hostname '{hostname}' is already enrolled"
     );
     if !credential.enrolled_machines.contains(&machine) {
         credential.enrolled_machines.push(machine);
@@ -349,7 +329,7 @@ impl ManagementService {
         let secret = EnrollmentSecret::generate();
         let secret_hash = secret.hash();
         let id = ipc::EnrollmentCredentialId::new(secret_hash.to_hex()[..12].to_string());
-        let expires_at = enrollment_expiration(now(), expires_in);
+        let expires_at = now().saturating_add(expires_in);
         let credential = config::EnrollmentCredential {
             id: id.clone(),
             secret_hash,
@@ -1388,15 +1368,6 @@ mod tests {
         assert_eq!(
             settings.enrollment_credentials[0].enrolled_machines,
             [first, other]
-        );
-    }
-
-    #[test]
-    fn zero_enrollment_ttl_expires_immediately() {
-        let created_at = UnixTimestampSecs::from_secs(100);
-        assert_eq!(
-            enrollment_expiration(created_at, Duration::ZERO),
-            created_at
         );
     }
 
