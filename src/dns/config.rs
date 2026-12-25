@@ -365,50 +365,8 @@ pub fn restore_stale_backups() {
             }
         }
     }
-    // illumos: a hard kill leaves our resolv.conf in place with the backup
-    // beside it. Put the host's file back so the next start captures it.
     #[cfg(target_os = "illumos")]
-    {
-        let path = std::path::Path::new("/etc/resolv.conf");
-        let backup = std::path::Path::new("/etc/resolv.conf.before-rayfish");
-        if exists_no_follow(backup) {
-            match std::fs::read_to_string(path) {
-                Ok(current) => {
-                    if current.lines().any(|l| l.trim() == "# Managed by rayfish.") {
-                        tracing::info!("restoring stale DNS backup from previous crash");
-                        match restore_resolv_backup(backup, path) {
-                            Ok(()) => {
-                                let _ = std::fs::remove_file(backup);
-                            }
-                            Err(e) => {
-                                tracing::warn!(error = %e, "failed to restore DNS backup; keeping it");
-                            }
-                        }
-                    } else {
-                        // Something else rewrote the file (zone reboot, another
-                        // program): the backup is stale, leave the live file alone.
-                        let _ = std::fs::remove_file(backup);
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    // The live file is gone: the backup is all that is left.
-                    tracing::info!("resolv.conf is missing; restoring the DNS backup");
-                    match restore_resolv_backup(backup, path) {
-                        Ok(()) => {
-                            let _ = std::fs::remove_file(backup);
-                        }
-                        Err(e) => {
-                            tracing::warn!(error = %e, "failed to restore DNS backup; keeping it");
-                        }
-                    }
-                }
-                Err(e) => {
-                    // Unreadable is not evidence that it was replaced.
-                    tracing::warn!(error = %e, "cannot read /etc/resolv.conf; keeping the DNS backup");
-                }
-            }
-        }
-    }
+    illumos::restore_stale_backup();
 }
 
 /// What a stale direct-mode backup found at startup is for.
@@ -603,8 +561,6 @@ pub use linux_backend::{
 };
 #[cfg(target_os = "linux")]
 use resolv_file::{backup_resolv_file, exists_no_follow, restore_resolv_backup, write_resolv_file};
-#[cfg(target_os = "illumos")]
-use resolv_file::{exists_no_follow, restore_resolv_backup};
 
 /// No-op on non-Linux: only the direct `/etc/resolv.conf` takeover has artifacts
 /// to restore.

@@ -5,6 +5,7 @@
 //! our resolver first and the captured upstreams behind it, so the host keeps
 //! resolving if the daemon stops answering.
 
+use std::io::ErrorKind;
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Mutex;
@@ -98,6 +99,39 @@ fn merge_search(host: &[String], ours: &[SearchDomain]) -> Vec<String> {
     out
 }
 
+/// A hard kill leaves our resolv.conf in place with the backup beside it. Put
+/// the host's file back so the next start captures it.
+pub(super) fn restore_stale_backup() {
+    let path = Path::new(RESOLV_CONF);
+    let backup = Path::new(BACKUP);
+    if !exists_no_follow(backup) {
+        return;
+    }
+    match std::fs::read_to_string(path) {
+        Ok(current) if is_ours(&current) => {
+            tracing::info!("restoring stale DNS backup from previous crash");
+        }
+        Ok(_) => {
+            // Something else rewrote the file (zone reboot, another program):
+            // the backup is stale, leave the live file alone.
+            let _ = std::fs::remove_file(backup);
+            return;
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            // The live file is gone: the backup is all that is left.
+            tracing::info!("resolv.conf is missing; restoring the DNS backup");
+        }
+        Err(e) => {
+            // Unreadable is not evidence that it was replaced.
+            tracing::warn!(error = %e, "cannot read /etc/resolv.conf; keeping the DNS backup");
+            return;
+        }
+    }
+    if let Err(e) = restore_resolv_backup(backup, path) {
+        tracing::warn!(error = %e, "failed to restore DNS backup; keeping it");
+    }
+}
+
 pub(crate) struct IllumosResolvConf {
     captured_upstreams: Vec<IpAddr>,
     /// The host's own search domains, kept so a later join/leave re-merges
@@ -154,11 +188,7 @@ impl DnsConfigurator for IllumosResolvConf {
         let path = Path::new(RESOLV_CONF);
         let backup = Path::new(BACKUP);
         if exists_no_follow(backup) {
-            restore_resolv_backup(backup, path).context("restoring /etc/resolv.conf")?;
-            if exists_no_follow(backup) {
-                let _ = tokio::fs::remove_file(backup).await;
-            }
-            return Ok(());
+            return restore_resolv_backup(backup, path).context("restoring /etc/resolv.conf");
         }
         // No backup: strip our lines in place rather than deleting the file.
         if let Ok(current) = tokio::fs::read_to_string(path).await
