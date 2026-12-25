@@ -6,22 +6,14 @@ use super::FastDashMap;
 
 /// Maps device transport keys to user identities for paired devices.
 /// Used by the forwarding path to resolve ACL identities.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct DeviceUserMap {
     inner: Arc<FastDashMap<EndpointId, EndpointId>>,
 }
 
-impl Default for DeviceUserMap {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl DeviceUserMap {
     pub fn new() -> Self {
-        Self {
-            inner: Arc::new(FastDashMap::default()),
-        }
+        Self::default()
     }
 
     pub fn insert(&self, device_key: EndpointId, user_identity: EndpointId) {

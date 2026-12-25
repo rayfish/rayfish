@@ -913,20 +913,6 @@ impl PeerTable {
         Some(entry.active.conn)
     }
 
-    /// Drop the peer identified by its transport `peer_id` from `network`. Used by
-    /// the in-band `ControlMsg::LeaveNetwork` handler, which knows the connection's
-    /// authenticated remote id but not the sender's (possibly collision-suffixed)
-    /// roster IP. Same contract as [`remove_peer_from_network`]: returns the
-    /// connection iff this removed the peer's last shared network (so the caller can
-    /// close the now-unused link); `None` otherwise or if the id is unknown.
-    pub fn remove_peer_from_network_by_id(
-        &self,
-        peer_id: &EndpointId,
-        network: &str,
-    ) -> Option<Connection> {
-        self.remove_peer_from_network(&membership::derive_ipv6(peer_id), network)
-    }
-
     /// True if the stored connection for the peer at `ip` is the one identified
     /// by `stable_id`. Lets a disconnect consumer tell a live connection from a
     /// stale one before acting on a whole-peer removal.
@@ -992,14 +978,6 @@ impl PeerTable {
             .map(|e| (e.endpoint_id, *e.key(), e.active.conn.clone()))
             .collect()
     }
-
-    #[cfg(test)]
-    pub fn all_peer_ids(&self) -> Vec<(Ipv6Addr, EndpointId)> {
-        self.peers
-            .iter()
-            .map(|e| (*e.key(), e.endpoint_id))
-            .collect()
-    }
 }
 
 #[cfg(test)]
@@ -1014,12 +992,6 @@ mod tests {
                 .lookup_v6(&Ipv6Addr::new(0x0200, 0, 0, 0, 0, 0, 0, 1))
                 .is_none()
         );
-    }
-
-    #[test]
-    fn test_peer_table_empty_ids() {
-        let table = PeerTable::new();
-        assert!(table.all_peer_ids().is_empty());
     }
 
     // ---- RosterRouteMap --------------------------------------------------

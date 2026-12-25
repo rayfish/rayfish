@@ -244,7 +244,10 @@ impl NetworkRegistry {
         // Capture the leaver's mesh IP before removal (needed for the DNS prune);
         // the by-id lookup is gone once this was its last shared network.
         let leaver_ip = self.peers.ipv6_for_id(&peer_id);
-        if let Some(conn) = self.peers.remove_peer_from_network_by_id(&peer_id, network) {
+        if let Some(conn) = self
+            .peers
+            .remove_peer_from_network(&derive_ipv6(&peer_id), network)
+        {
             conn.close(VarInt::from_u32(forward::LEAVE_CODE), b"leave");
         }
 
