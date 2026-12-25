@@ -92,21 +92,12 @@ impl Verdict {
 }
 
 /// Whether the host firewall would drop inbound TCP to `port` arriving on `tun`.
+/// Runs the firewall CLIs read-only.
 ///
-/// `v6` selects the family the mesh SSH server listens on. The two rulesets are
-/// independent, and reading the wrong one is worse than reading none: an
-/// IPv6-only data plane behind a permissive `iptables` and a default-DROP
-/// `ip6tables` is exactly the silent hang this module exists to catch, and it
-/// would report [`Verdict::Clear`].
-///
-/// Runs the firewall CLIs read-only. Linux-only in substance: macOS ships pf
-/// disabled by default and BSD hosts do not run the mesh SSH NAT, so elsewhere
-/// this reports [`Verdict::Unknown`] rather than guessing.
-#[cfg(target_os = "linux")]
-pub fn check_inbound_tcp(tun: &str, port: u16) -> Verdict {
-    check_inbound_tcp_with(tun, port, &mut run)
-}
-
+/// The IPv4 and IPv6 rulesets are independent, and reading the wrong one is
+/// worse than reading none: an IPv6-only data plane behind a permissive
+/// `iptables` and a default-DROP `ip6tables` is exactly the silent hang this
+/// module exists to catch, and it would report [`Verdict::Clear`].
 #[cfg(target_os = "linux")]
 fn check_inbound_tcp_with(
     tun: &str,
@@ -133,8 +124,8 @@ fn check_inbound_tcp_with(
     let nft = run(&["nft", "list", "ruleset"])
         .and_then(|ruleset| nft_blocks_port(&native_v6_tables(&ruleset, ip6.is_some()), tun, port));
     match (ip6, nft) {
-        (Some(true), _) => verdict(true, manager.unwrap_or(Manager::Iptables), tun, port),
-        (_, Some(true)) => verdict(true, manager.unwrap_or(Manager::Nftables), tun, port),
+        (Some(true), _) => would_block(manager.unwrap_or(Manager::Iptables), tun, port),
+        (_, Some(true)) => would_block(manager.unwrap_or(Manager::Nftables), tun, port),
         (Some(false), _) | (_, Some(false)) => Verdict::Clear,
         (None, None) => Verdict::Unknown,
     }
@@ -167,13 +158,12 @@ fn native_v6_tables(ruleset: &str, skip_iptables_nft: bool) -> String {
     out
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn check_inbound_tcp(_tun: &str, _port: u16) -> Verdict {
-    Verdict::Unknown
-}
-
 /// Allow mesh SSH through active UFW or unmanaged ip6tables, then verify it.
 /// Other managers are read-only. Existing rules are never removed or replaced.
+///
+/// Linux-only in substance: macOS ships pf disabled by default and BSD hosts do
+/// not run the mesh SSH NAT, so elsewhere this reports [`Verdict::Unknown`]
+/// rather than guessing.
 pub fn ensure_inbound_tcp(tun: &str, port: u16) -> Verdict {
     #[cfg(target_os = "linux")]
     {
@@ -181,7 +171,8 @@ pub fn ensure_inbound_tcp(tun: &str, port: u16) -> Verdict {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        check_inbound_tcp(tun, port)
+        let _ = (tun, port);
+        Verdict::Unknown
     }
 }
 
@@ -250,14 +241,10 @@ fn ensure_inbound_tcp_with(
 }
 
 #[cfg(target_os = "linux")]
-fn verdict(blocked: bool, manager: Manager, tun: &str, port: u16) -> Verdict {
-    if blocked {
-        Verdict::WouldBlock {
-            manager,
-            fix: manager.fix_command(tun, port),
-        }
-    } else {
-        Verdict::Clear
+fn would_block(manager: Manager, tun: &str, port: u16) -> Verdict {
+    Verdict::WouldBlock {
+        manager,
+        fix: manager.fix_command(tun, port),
     }
 }
 
@@ -479,7 +466,7 @@ mod tests {
         for mut firewall in [failed, still_blocked, unreadable] {
             assert_eq!(
                 firewall.ensure(),
-                verdict(true, Manager::Ufw, "mesh-test", 4242)
+                would_block(Manager::Ufw, "mesh-test", 4242)
             );
             assert_eq!(firewall.writes, 1);
         }
@@ -528,7 +515,7 @@ mod tests {
         firewall.fail_write = true;
         assert_eq!(
             firewall.ensure(),
-            verdict(true, Manager::Iptables, "mesh-test", 4242)
+            would_block(Manager::Iptables, "mesh-test", 4242)
         );
         assert_eq!(firewall.writes, 1);
     }
@@ -557,12 +544,12 @@ table inet filter {
         firewall.nft = Some(NATIVE_INET_DROP);
         assert_eq!(
             check_inbound_tcp_with("mesh-test", 4242, &mut |a| firewall.run(a)),
-            verdict(true, Manager::Nftables, "mesh-test", 4242)
+            would_block(Manager::Nftables, "mesh-test", 4242)
         );
         // Nothing is written to a ruleset we do not manage, and the warning stays.
         assert_eq!(
             firewall.ensure(),
-            verdict(true, Manager::Nftables, "mesh-test", 4242)
+            would_block(Manager::Nftables, "mesh-test", 4242)
         );
         assert_eq!(firewall.writes, 0);
     }
@@ -574,7 +561,7 @@ table inet filter {
         firewall.nft = Some(NATIVE_INET_DROP);
         assert_eq!(
             firewall.ensure(),
-            verdict(true, Manager::Nftables, "mesh-test", 4242),
+            would_block(Manager::Nftables, "mesh-test", 4242),
             "the ip6tables rule went in but the native table still drops"
         );
         assert_eq!(firewall.writes, 1);
@@ -716,7 +703,7 @@ table inet filter {
 
     #[test]
     fn warning_names_the_port_mapping_and_the_fix() {
-        let v = verdict(true, Manager::Ufw, "tun0", 30022);
+        let v = would_block(Manager::Ufw, "tun0", 30022);
         let msg = v.warning(30022).expect("blocked verdict warns");
         assert!(msg.contains("ufw allow in on tun0 to any port 30022 proto tcp"));
         assert!(msg.contains("30022"));
