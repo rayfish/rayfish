@@ -154,109 +154,64 @@ pub fn describe_rule_cells(
 /// stays unambiguous.
 pub fn summarize_rules(rules: &[FirewallRuleView], peers: &[PeerDisplay]) -> Vec<StyledText> {
     struct PerPeer<'a> {
-        direction: Direction,
-        action: Action,
-        protocol: Protocol,
-        network: &'a str,
-        raw_peer: &'a str,
-        peer: PeerDisplay,
+        rule: &'a FirewallRuleView,
+        peer: &'a PeerDisplay,
+        /// Empty means any port.
         ports: Vec<&'a str>,
-        any_port: bool,
     }
 
+    let same_kind = |a: &FirewallRuleView, b: &FirewallRuleView| {
+        a.direction == b.direction
+            && a.action == b.action
+            && a.protocol == b.protocol
+            && a.network == b.network
+    };
+
     let mut per_peer: Vec<PerPeer<'_>> = Vec::new();
-    for (i, rule) in rules.iter().enumerate() {
-        let peer = peers
-            .get(i)
-            .cloned()
-            .unwrap_or_else(|| PeerDisplay::from_resolved(&rule.peer, None));
-        let wildcard = rule.protocol == Protocol::Icmp || is_any_port(&rule.port);
-        if let Some(entry) = per_peer.iter_mut().find(|e| {
-            e.direction == rule.direction
-                && e.action == rule.action
-                && e.protocol == rule.protocol
-                && e.network == rule.network
-                && e.raw_peer == rule.peer
-        }) {
-            if wildcard {
-                entry.any_port = true;
+    for (rule, peer) in rules.iter().zip(peers) {
+        let port = rule.port.as_str();
+        let any_port = rule.protocol == Protocol::Icmp || is_any_port(port);
+        if let Some(entry) = per_peer
+            .iter_mut()
+            .find(|e| same_kind(e.rule, rule) && e.rule.peer == rule.peer)
+        {
+            if any_port {
                 entry.ports.clear();
-            } else if !entry.any_port && !entry.ports.contains(&rule.port.as_str()) {
-                entry.ports.push(rule.port.as_str());
+            } else if !entry.ports.is_empty() && !entry.ports.contains(&port) {
+                entry.ports.push(port);
             }
         } else {
-            per_peer.push(PerPeer {
-                direction: rule.direction,
-                action: rule.action,
-                protocol: rule.protocol,
-                network: &rule.network,
-                raw_peer: &rule.peer,
-                peer,
-                ports: if wildcard {
-                    Vec::new()
-                } else {
-                    vec![rule.port.as_str()]
-                },
-                any_port: wildcard,
-            });
+            let ports = if any_port { Vec::new() } else { vec![port] };
+            per_peer.push(PerPeer { rule, peer, ports });
         }
     }
 
-    #[derive(PartialEq, Eq)]
-    enum PeerBucket {
-        All,
-        AllExcept(Vec<String>),
-        Concrete,
-    }
-
     struct Group<'a> {
-        direction: Direction,
-        action: Action,
-        protocol: Protocol,
-        network: &'a str,
+        rule: &'a FirewallRuleView,
         ports: Vec<&'a str>,
         port_key: BTreeSet<&'a str>,
-        any_port: bool,
-        bucket: PeerBucket,
+        /// The `All` or `AllExcept` selector, or `None` for concrete peers.
+        wildcard: Option<&'a PeerDisplay>,
         concrete_names: Vec<String>,
     }
 
     let mut groups: Vec<Group<'_>> = Vec::new();
-    for entry in per_peer {
-        let port_key: BTreeSet<&str> = if entry.any_port {
-            BTreeSet::new()
-        } else {
-            entry.ports.iter().copied().collect()
-        };
-        let bucket = match &entry.peer {
-            PeerDisplay::All => PeerBucket::All,
-            PeerDisplay::AllExcept(hosts) => PeerBucket::AllExcept(hosts.clone()),
-            PeerDisplay::Named { .. } | PeerDisplay::Unknown { .. } | PeerDisplay::Raw(_) => {
-                PeerBucket::Concrete
-            }
-        };
-        if let Some(group) = groups.iter_mut().find(|g| {
-            g.direction == entry.direction
-                && g.action == entry.action
-                && g.protocol == entry.protocol
-                && g.network == entry.network
-                && g.any_port == entry.any_port
-                && g.port_key == port_key
-                && g.bucket == bucket
-        }) {
-            push_summary_peer_names(&mut group.concrete_names, &entry.peer);
+    for PerPeer { rule, peer, ports } in per_peer {
+        let port_key: BTreeSet<&str> = ports.iter().copied().collect();
+        let wildcard = matches!(peer, PeerDisplay::All | PeerDisplay::AllExcept(_)).then_some(peer);
+        if let Some(group) = groups
+            .iter_mut()
+            .find(|g| same_kind(g.rule, rule) && g.port_key == port_key && g.wildcard == wildcard)
+        {
+            push_summary_peer_names(&mut group.concrete_names, peer);
         } else {
             let mut concrete_names = Vec::new();
-            push_summary_peer_names(&mut concrete_names, &entry.peer);
+            push_summary_peer_names(&mut concrete_names, peer);
             groups.push(Group {
-                direction: entry.direction,
-                action: entry.action,
-                protocol: entry.protocol,
-                network: entry.network,
-                ports: entry.ports,
+                rule,
+                ports,
                 port_key,
-                any_port: entry.any_port,
-                bucket,
+                wildcard,
                 concrete_names,
             });
         }
@@ -266,28 +221,22 @@ pub fn summarize_rules(rules: &[FirewallRuleView], peers: &[PeerDisplay]) -> Vec
         .into_iter()
         .map(|g| {
             let mut out = StyledText::default();
-            out.push_action(g.action);
+            out.push_action(g.rule.action);
             out.push_plain(" ");
-            if g.any_port {
-                push_traffic(&mut out, g.protocol, &["*"]);
+            push_traffic(&mut out, g.rule.protocol, &g.ports);
+            push_direction(&mut out, g.rule.direction);
+            if let Some(peer) = g.wildcard {
+                push_peer(&mut out, peer);
             } else {
-                push_traffic(&mut out, g.protocol, &g.ports);
-            }
-            push_direction(&mut out, g.direction);
-            match &g.bucket {
-                PeerBucket::All => out.push_bold("all peers"),
-                PeerBucket::AllExcept(hosts) => {
-                    out.push_bold("all peers");
-                    if !hosts.is_empty() {
-                        out.push_plain(" except ");
-                        push_name_list(&mut out, hosts, None);
-                    }
+                let mut names = g.concrete_names;
+                if names.len() > MAX_SUMMARY_PEERS {
+                    let rest = names.len() - (MAX_SUMMARY_PEERS - 1);
+                    names.truncate(MAX_SUMMARY_PEERS - 1);
+                    names.push(format!("{rest} others"));
                 }
-                PeerBucket::Concrete => {
-                    push_name_list(&mut out, &g.concrete_names, Some(MAX_SUMMARY_PEERS));
-                }
+                push_name_list(&mut out, &names);
             }
-            push_network(&mut out, g.network);
+            push_network(&mut out, &g.rule.network);
             out
         })
         .collect()
@@ -389,7 +338,7 @@ fn push_peer(out: &mut StyledText, peer: &PeerDisplay) {
             out.push_bold("all peers");
             if !hosts.is_empty() {
                 out.push_plain(" except ");
-                push_name_list(out, hosts, None);
+                push_name_list(out, hosts);
             }
         }
         PeerDisplay::Named { name, id } => {
@@ -420,26 +369,7 @@ fn push_network(out: &mut StyledText, network: &str) {
     push_network_phrase(out, network);
 }
 
-fn push_name_list(out: &mut StyledText, names: &[String], max_shown: Option<usize>) {
-    if names.is_empty() {
-        return;
-    }
-    if let Some(cap) = max_shown
-        && names.len() > cap
-        && cap >= 2
-    {
-        let shown = cap - 1;
-        let rest = names.len() - shown;
-        for (i, name) in names[..shown].iter().enumerate() {
-            if i > 0 {
-                out.push_plain(", ");
-            }
-            out.push_bold(name);
-        }
-        out.push_plain(" and ");
-        out.push_bold(&format!("{rest} others"));
-        return;
-    }
+fn push_name_list(out: &mut StyledText, names: &[String]) {
     for (i, name) in names.iter().enumerate() {
         if i > 0 {
             if i + 1 == names.len() {
