@@ -2269,7 +2269,7 @@ async fn auto_update_once(shutdown: &CancellationToken) -> Result<()> {
     // window so a bad build that keeps mis-reporting its version can't tight-loop
     // download + restart.
     let cfg = config::load()?;
-    let now = unix_now();
+    let now = crate::membership::now_secs() as i64;
     if !crate::update::should_attempt_target(
         &tag,
         cfg.auto_update_last_target.as_deref(),
@@ -2313,16 +2313,6 @@ async fn auto_update_once(shutdown: &CancellationToken) -> Result<()> {
         crate::update::trigger_detached_restart();
         Ok(())
     }
-}
-
-/// Current unix time in whole seconds (best-effort; 0 before the epoch, which
-/// never happens in practice).
-#[cfg(feature = "desktop")]
-fn unix_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]
