@@ -1386,14 +1386,11 @@ impl Dashboard {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if button(ui, "Add rule", Kind::Primary, enabled) {
-                    let mut created = form(FormKind::Firewall, None, "");
-                    if let (FirewallScope::Network(net), Dialog::Form { values, .. }) =
-                        (&self.firewall_scope, &mut created)
-                        && values.len() > 5
-                    {
-                        values[5] = net.clone();
-                    }
-                    self.dialog = Some(created);
+                    let network = match &self.firewall_scope {
+                        FirewallScope::Network(network) => network,
+                        _ => "",
+                    };
+                    self.dialog = Some(firewall_form("", network));
                     self.error = None;
                 }
             });
@@ -1564,18 +1561,16 @@ impl Dashboard {
                             "Pause firewall"
                         };
                         if button(ui, toggle_label, Kind::Secondary, enabled) {
-                            actions.push(Action::Run(IpcMessage::ConfigSet {
-                                key: NodeKey::Firewall(FirewallKey::Enabled),
-                                value: if firewall.disabled { "on" } else { "off" }.into(),
-                                replace: false,
-                            }));
+                            actions.push(Action::Run(set_config(
+                                NodeKey::Firewall(FirewallKey::Enabled),
+                                if firewall.disabled { "on" } else { "off" },
+                            )));
                         }
                         if button(ui, "Reject blocked traffic", Kind::selected(firewall.reject), enabled) {
-                            actions.push(Action::Run(IpcMessage::ConfigSet {
-                                key: NodeKey::Firewall(FirewallKey::Reject),
-                                value: if firewall.reject { "off" } else { "on" }.into(),
-                                replace: false,
-                            }));
+                            actions.push(Action::Run(set_config(
+                                NodeKey::Firewall(FirewallKey::Reject),
+                                if firewall.reject { "off" } else { "on" },
+                            )));
                         }
                     });
                 });
@@ -1598,9 +1593,7 @@ impl Dashboard {
                                 self.dialog = Some(Dialog::Confirm {
                                     title: format!("Change {} default?", title.to_lowercase()),
                                     message: format!("Set the default {} mesh policy to {next}. This applies when no rule matches.", title.to_lowercase()),
-                                    request: Some(Box::new(IpcMessage::ConfigSet {
-                                        key: NodeKey::Firewall(key), value: next.to_string(), replace: false,
-                                    })),
+                                    request: Some(Box::new(set_config(NodeKey::Firewall(key), &next.to_string()))),
                                 });
                             }
                         });
@@ -1805,20 +1798,12 @@ impl Dashboard {
                     &mut value,
                     !self.busy && self.status_error.is_none() && snapshot.config.is_ok(),
                 ) {
-                    actions.push(Action::Run(IpcMessage::ConfigSet {
-                        key: NodeKey::Global(key),
-                        value: if value {
-                            if key == GlobalKey::Dns {
-                                "partial"
-                            } else {
-                                "on"
-                            }
-                        } else {
-                            "off"
-                        }
-                        .into(),
-                        replace: false,
-                    }));
+                    let value = match (value, key) {
+                        (false, _) => "off",
+                        (true, GlobalKey::Dns) => "partial",
+                        (true, _) => "on",
+                    };
+                    actions.push(Action::Run(set_config(NodeKey::Global(key), value)));
                 }
             }
             if let Err(error) = &snapshot.config {
@@ -2201,11 +2186,7 @@ impl Dashboard {
                                             name: trimmed.clone(),
                                         }];
                                         for net_name in selected_networks.iter() {
-                                            batch.push(IpcMessage::NetConfigSet {
-                                                network: net_name.clone(),
-                                                key: ray_proto::NetworkKey::Group,
-                                                value: trimmed.clone(),
-                                            });
+                                            batch.push(set_group(net_name, &trimmed));
                                         }
                                         self.collapsed_groups.remove(&trimmed);
                                         actions.push(Action::RunBatch(batch));
@@ -2268,17 +2249,9 @@ impl Dashboard {
                                                 .is_some_and(|g| g.eq_ignore_ascii_case(group));
                                             let now_in = selected_networks.contains(&net.name);
                                             if now_in && !was_in {
-                                                batch.push(IpcMessage::NetConfigSet {
-                                                    network: net.name.clone(),
-                                                    key: ray_proto::NetworkKey::Group,
-                                                    value: group.clone(),
-                                                });
+                                                batch.push(set_group(&net.name, group));
                                             } else if !now_in && was_in {
-                                                batch.push(IpcMessage::NetConfigSet {
-                                                    network: net.name.clone(),
-                                                    key: ray_proto::NetworkKey::Group,
-                                                    value: String::new(),
-                                                });
+                                                batch.push(set_group(&net.name, ""));
                                             }
                                         }
                                         if !batch.is_empty() {
@@ -2314,11 +2287,7 @@ impl Dashboard {
                                 Kind::Secondary,
                                 !self.busy,
                             ) {
-                                actions.push(Action::Run(IpcMessage::NetConfigSet {
-                                    network: network.clone(),
-                                    key: ray_proto::NetworkKey::Group,
-                                    value: String::new(),
-                                }));
+                                actions.push(Action::Run(set_group(network, "")));
                                 close = true;
                             }
                             for grp in ordered_groups(&snap.status) {
@@ -2331,11 +2300,7 @@ impl Dashboard {
                                 };
                                 if button(ui, &label, Kind::Secondary, !self.busy) {
                                     self.collapsed_groups.remove(&grp);
-                                    actions.push(Action::Run(IpcMessage::NetConfigSet {
-                                        network: network.clone(),
-                                        key: ray_proto::NetworkKey::Group,
-                                        value: grp,
-                                    }));
+                                    actions.push(Action::Run(set_group(network, &grp)));
                                     close = true;
                                 }
                             }
@@ -2357,11 +2322,7 @@ impl Dashboard {
                                 !self.busy && !trimmed.is_empty(),
                             ) {
                                 self.collapsed_groups.remove(&trimmed);
-                                actions.push(Action::Run(IpcMessage::NetConfigSet {
-                                    network: network.clone(),
-                                    key: ray_proto::NetworkKey::Group,
-                                    value: trimmed,
-                                }));
+                                actions.push(Action::Run(set_group(network, &trimmed)));
                                 close = true;
                             }
                         });
@@ -2409,11 +2370,10 @@ impl Dashboard {
         let panel = card().show(ui, |ui| {
             let mut enabled = snapshot.ssh.as_ref().is_ok_and(|ssh| ssh.enabled);
             if setting(ui, "Mesh SSH", "Allow trusted Rayfish peers to sign in to this PC. Access is limited to the networks, peers, and local accounts below.", &mut enabled, ready) {
-                actions.push(Action::ShowResult { kind: OutputKind::SshAccess, request: IpcMessage::ConfigSet {
-                    key: NodeKey::Global(GlobalKey::Ssh),
-                    value: if enabled { "on" } else { "off" }.into(),
-                    replace: false,
-                }});
+                actions.push(Action::ShowResult {
+                    kind: OutputKind::SshAccess,
+                    request: set_config(NodeKey::Global(GlobalKey::Ssh), if enabled { "on" } else { "off" }),
+                });
             }
             if self.notice_in_ssh {
                 if let Some(notice) = &self.notice { ui.label(RichText::new(notice).color(BODY)); }
@@ -2497,6 +2457,22 @@ fn firewall_mutation(request: &IpcMessage) -> bool {
     )
 }
 
+fn set_config(key: NodeKey, value: &str) -> IpcMessage {
+    IpcMessage::ConfigSet {
+        key,
+        value: value.into(),
+        replace: false,
+    }
+}
+
+fn set_group(network: &str, group: &str) -> IpcMessage {
+    IpcMessage::NetConfigSet {
+        network: network.into(),
+        key: NetworkKey::Group,
+        value: group.into(),
+    }
+}
+
 fn scope_label(value: &str) -> &str {
     if value.is_empty() || matches!(value, "*" | "any") {
         "Any"
@@ -2513,6 +2489,18 @@ fn form(kind: FormKind, network: Option<String>, initial: &str) -> Dialog {
     Dialog::Form {
         kind,
         network,
+        values,
+        focus: true,
+    }
+}
+
+fn firewall_form(peer: &str, network: &str) -> Dialog {
+    let mut values = FormKind::Firewall.initial_values();
+    values[4] = peer.into();
+    values[5] = network.into();
+    Dialog::Form {
+        kind: FormKind::Firewall,
+        network: None,
         values,
         focus: true,
     }
@@ -2835,18 +2823,9 @@ fn peer_row(
         ui.label(mono(peer.ipv6.to_string(), 12.0).color(MUTED));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if compact_button(ui, "+ Rule", enabled) {
-                let mut values = FormKind::Firewall.initial_values();
-                values[4] = peer
-                    .hostname
-                    .clone()
-                    .unwrap_or_else(|| peer.endpoint_id.to_string());
-                values[5] = network.name.clone();
-                *dialog = Some(Dialog::Form {
-                    kind: FormKind::Firewall,
-                    network: Some(network.name.clone()),
-                    values,
-                    focus: true,
-                });
+                let identity = peer.endpoint_id.to_string();
+                let peer = peer.hostname.as_deref().unwrap_or(&identity);
+                *dialog = Some(firewall_form(peer, &network.name));
             }
             if let Some(latency) = peer
                 .connection
