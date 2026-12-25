@@ -168,6 +168,20 @@ fn confirm_controller_grant(
     Ok(())
 }
 
+/// The IPC reply for a remote action that answers `Applied` on success. `what`
+/// names the action when the machine answers with something else.
+fn applied_reply(result: Result<ManagementResult, String>, what: &str) -> IpcMessage {
+    match result {
+        Ok(ManagementResult::Applied { message }) => IpcMessage::Ok { message },
+        Ok(ManagementResult::Unauthorized) => {
+            ipc_err("managed machine has revoked this controller")
+        }
+        Ok(ManagementResult::Error { message }) => ipc_err(message),
+        Ok(other) => ipc_err(format!("unexpected {what} response: {other:?}")),
+        Err(error) => ipc_err(error),
+    }
+}
+
 /// Handles enrollment, controller authorization, and delegated network actions.
 pub(crate) struct ManagementService {
     transport: Arc<Transport>,
@@ -689,7 +703,7 @@ impl ManagementService {
             Ok(invite) => invite.code,
             Err(e) => return e.into(),
         };
-        match self
+        let result = self
             .send_request(
                 target.identity,
                 ManagementAction::Join {
@@ -700,16 +714,8 @@ impl ManagementService {
                     auto_accept_files,
                 },
             )
-            .await
-        {
-            Ok(ManagementResult::Applied { message }) => IpcMessage::Ok { message },
-            Ok(ManagementResult::Unauthorized) => {
-                ipc_err("managed machine has revoked this controller")
-            }
-            Ok(ManagementResult::Error { message }) => ipc_err(message),
-            Ok(other) => ipc_err(format!("unexpected delegated join response: {other:?}")),
-            Err(error) => ipc_err(error),
-        }
+            .await;
+        applied_reply(result, "delegated join")
     }
 
     /// Asks an enrolled machine to leave a network controlled by this node.
@@ -802,7 +808,7 @@ impl ManagementService {
         let Some(name) = self.registry.active_network_name(network.as_ref()) else {
             return ipc_err(format!("network '{network}' not active"));
         };
-        match self
+        let result = self
             .send_request(
                 machine,
                 ManagementAction::ApplySsh {
@@ -810,16 +816,8 @@ impl ManagementService {
                     grants,
                 },
             )
-            .await
-        {
-            Ok(ManagementResult::Applied { message }) => IpcMessage::Ok { message },
-            Ok(ManagementResult::Unauthorized) => {
-                ipc_err("managed machine has revoked this controller")
-            }
-            Ok(ManagementResult::Error { message }) => ipc_err(message),
-            Ok(other) => ipc_err(format!("unexpected SSH apply response: {other:?}")),
-            Err(error) => ipc_err(error),
-        }
+            .await;
+        applied_reply(result, "SSH apply")
     }
 
     /// Removes an enrolled machine from this controller's local inventory.
