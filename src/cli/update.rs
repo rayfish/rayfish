@@ -111,13 +111,9 @@ pub(crate) async fn print_pending_changelog(
     let api = format!("https://api.github.com/repos/{REPO_SLUG}/releases?per_page=100");
     // Bound the whole request so a slow/unreachable API can't freeze the update;
     // on timeout (or any error) we just skip the notes.
-    let req = authed(client.get(&api), token).timeout(Duration::from_secs(5));
-    let releases: Vec<GhRelease> = match req.send().await {
-        Ok(resp) => match resp.error_for_status() {
-            Ok(resp) => resp.json().await.unwrap_or_default(),
-            Err(_) => return,
-        },
-        Err(_) => return,
+    let request = gh_json::<Vec<GhRelease>>(client, token, &api);
+    let Ok(Ok(releases)) = tokio::time::timeout(Duration::from_secs(5), request).await else {
+        return;
     };
     let relevant: Vec<&GhRelease> = releases
         .iter()

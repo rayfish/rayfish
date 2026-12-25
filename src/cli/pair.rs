@@ -188,16 +188,10 @@ pub(crate) async fn cmd_pair_backup(
 
     if onepassword {
         onepassword::store(vault, item, &code, &public_key)?;
-        return printout(&BackupOutput {
-            code: None,
-            onepassword_item: Some(item),
-            public_key: &public_key,
-        });
     }
-
     printout(&BackupOutput {
-        code: Some(&code),
-        onepassword_item: None,
+        code: (!onepassword).then_some(code.as_str()),
+        onepassword_item: onepassword.then_some(item),
         public_key: &public_key,
     })
 }

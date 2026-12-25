@@ -50,11 +50,6 @@ impl<'a> ExitNodeOutput<'a> {
 }
 
 pub(crate) async fn ipc_exit_node(action: ExitNodeAction) -> Result<()> {
-    // `none`/`off`/`disable` with no network clears every network that has a
-    // selection, resolved client-side so the daemon keeps its per-network API.
-    if let ExitNodeAction::None { network: None } = &action {
-        return clear_all_exit_selections().await;
-    }
     let req = match action {
         ExitNodeAction::Allow { network, peer } => ipc::IpcMessage::ExitNodeAllow {
             network,
@@ -70,8 +65,13 @@ pub(crate) async fn ipc_exit_node(action: ExitNodeAction) -> Result<()> {
             network,
             peer: Some(peer),
         },
-        ExitNodeAction::None { network } => ipc::IpcMessage::ExitNodeUse {
-            network: network.expect("bare `none` handled above"),
+        // `none`/`off`/`disable` with no network clears every network that has a
+        // selection, resolved client-side so the daemon keeps its per-network API.
+        ExitNodeAction::None { network: None } => return clear_all_exit_selections().await,
+        ExitNodeAction::None {
+            network: Some(network),
+        } => ipc::IpcMessage::ExitNodeUse {
+            network,
             peer: None,
         },
         ExitNodeAction::Status { network } => ipc::IpcMessage::ExitNodeStatus { network },
@@ -112,22 +112,16 @@ async fn clear_all_exit_selections() -> Result<()> {
             peer: None,
         })
         .await?;
-        match reply {
-            ipc::IpcMessage::Ok { message } => cleared.push(message),
-            ipc::IpcMessage::Error { message } => {
-                print_error("exit-node", &format!("{network}: {message}"), None);
-                failed += 1;
+        let failure = match reply {
+            ipc::IpcMessage::Ok { message } => {
+                cleared.push(message);
+                continue;
             }
-            // Counted, not exited, for the same reason as the arm above.
-            other => {
-                print_error(
-                    "exit-node",
-                    &format!("{network}: {}", unexpected_detail(&other)),
-                    None,
-                );
-                failed += 1;
-            }
-        }
+            ipc::IpcMessage::Error { message } => message,
+            other => unexpected_detail(&other),
+        };
+        print_error("exit-node", &format!("{network}: {failure}"), None);
+        failed += 1;
     }
     if !cleared.is_empty() {
         print_message(&cleared.join("\n"))?;
