@@ -668,6 +668,14 @@ struct FileOfferOutcome {
 }
 
 impl FileOfferOutcome {
+    fn received(offer_id: control::FileOfferId, auto_accept: Option<u64>) -> Self {
+        Self {
+            offer_id,
+            reply: control::FileReply::Received,
+            auto_accept,
+        }
+    }
+
     fn declined(offer_id: control::FileOfferId, reason: impl Into<String>) -> Self {
         Self {
             offer_id,
@@ -811,6 +819,12 @@ impl FileService {
             conn.close(VarInt::from_u32(0), b"unknown file sender");
             return;
         }
+        let settled = |offer_id, what: &str, saved: Result<(), String>| match saved {
+            Ok(()) => FileOfferOutcome::received(offer_id, None),
+            Err(error) => {
+                FileOfferOutcome::declined(offer_id, format!("could not save file {what}: {error}"))
+            }
+        };
         let exchange = async {
             let (mut send, mut recv) = conn.accept_bi().await?;
             let outcome = match control::recv_msg(&mut recv).await? {
@@ -843,34 +857,15 @@ impl FileService {
                     }
                 },
                 control::ControlMsg::FileCompleted { offer_id } => {
-                    match self
-                        .record_remote_outcome(remote_id, offer_id, |t, id| t.finish(id, true))
-                    {
-                        Ok(()) => FileOfferOutcome {
-                            offer_id,
-                            reply: control::FileReply::Received,
-                            auto_accept: None,
-                        },
-                        Err(error) => FileOfferOutcome::declined(
-                            offer_id,
-                            format!("could not save file completion: {error}"),
-                        ),
-                    }
+                    let saved =
+                        self.record_remote_outcome(remote_id, offer_id, |t, id| t.finish(id, true));
+                    settled(offer_id, "completion", saved)
                 }
                 control::ControlMsg::FileDeclined { offer_id, reason } => {
-                    match self.record_remote_outcome(remote_id, offer_id, |t, id| {
+                    let saved = self.record_remote_outcome(remote_id, offer_id, |t, id| {
                         t.fail_receive(id, reason)
-                    }) {
-                        Ok(()) => FileOfferOutcome {
-                            offer_id,
-                            reply: control::FileReply::Received,
-                            auto_accept: None,
-                        },
-                        Err(error) => FileOfferOutcome::declined(
-                            offer_id,
-                            format!("could not save file decline: {error}"),
-                        ),
-                    }
+                    });
+                    settled(offer_id, "decline", saved)
                 }
                 _ => anyhow::bail!("unexpected file message"),
             };
@@ -942,22 +937,14 @@ impl FileService {
             .iter()
             .find(|entry| entry.from == remote && entry.offer_id == offer_id)
         {
-            return Some(FileOfferOutcome {
-                offer_id,
-                reply: control::FileReply::Received,
-                auto_accept: Some(existing.id),
-            });
+            return Some(FileOfferOutcome::received(offer_id, Some(existing.id)));
         }
         let active = self.active_files.lock().unwrap();
         if active
             .iter()
             .any(|entry| entry.from == remote && entry.offer_id == offer_id)
         {
-            return Some(FileOfferOutcome {
-                offer_id,
-                reply: control::FileReply::Received,
-                auto_accept: None,
-            });
+            return Some(FileOfferOutcome::received(offer_id, None));
         }
         let held = queue
             .iter()
@@ -996,11 +983,7 @@ impl FileService {
             self.reclaim_blob(blob_tags::recv(&entry.blob_hash, entry.id));
         }
         self.transfers.changed();
-        Some(FileOfferOutcome {
-            offer_id,
-            reply: control::FileReply::Received,
-            auto_accept: Some(id),
-        })
+        Some(FileOfferOutcome::received(offer_id, Some(id)))
     }
 
     /// Whether offers from `from` are protected when the queue is full: it
