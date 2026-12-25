@@ -93,16 +93,9 @@ pub trait TunRead: Send + 'static {
 /// (#237). That entire record is lost, potentially containing multiple IP
 /// packets. The next read starts clean; the forwarding loop counts one failed
 /// record and keeps reading.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("unreadable TUN packet: {0}")]
 pub struct UnreadablePacket(pub std::io::Error);
-
-impl std::fmt::Display for UnreadablePacket {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "unreadable TUN packet: {}", self.0)
-    }
-}
-
-impl std::error::Error for UnreadablePacket {}
 
 /// Write side of a packet interface. Writes one IP packet to the device.
 pub trait TunWrite: Send + 'static {
