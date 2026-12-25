@@ -28,7 +28,7 @@ use iroh::SecretKey;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{self, NetworkConfig};
-use crate::control::DeviceCert;
+use crate::membership::DeviceCert;
 
 const MAGIC_V1: [u8; 4] = *b"enc1";
 const MAGIC_V2: [u8; 4] = *b"enc2";
@@ -181,6 +181,13 @@ fn restored_payload(payload: BackupPayload) -> Result<RestoredBackup> {
     })
 }
 
+/// Encode a backup for 1Password, without encryption of its own.
+fn encode_onepassword(payload: &BackupPayload) -> Result<String> {
+    let mut blob = Vec::from(MAGIC_ONEPASSWORD);
+    blob.extend(rmp_serde::to_vec_named(payload).context("encode backup")?);
+    Ok(bs58::encode(blob).into_string())
+}
+
 /// Encrypt the identity currently on disk, returning the backup code and the
 /// public key it belongs to (so a caller can show the user which identity it
 /// just wrote out).
@@ -199,10 +206,8 @@ pub fn backup_current_identity(password: &str) -> Result<Backup> {
 pub fn backup_current_identity_for_onepassword() -> Result<Backup> {
     let payload = current_payload()?;
     let key = SecretKey::from_bytes(&payload.secret_key);
-    let mut blob = Vec::from(MAGIC_ONEPASSWORD);
-    blob.extend(rmp_serde::to_vec_named(&payload).context("encode backup")?);
     Ok(Backup {
-        code: bs58::encode(blob).into_string(),
+        code: encode_onepassword(&payload)?,
         public_key: key.public().to_string(),
     })
 }
@@ -246,22 +251,14 @@ fn check_restorable(backup: &RestoredBackup) -> Result<(Vec<&NetworkConfig>, Vec
 }
 
 /// Install a decrypted backup: the identity key first, unless it is the one in
-/// use, then [`restore_metadata`]. Returns the destroyed networks left out. A
-/// backup that cannot be restored changes nothing.
+/// use, then the saved pairing proof and networks. An identity replacement
+/// removes the old identity's networks; restoring the same key keeps newer local
+/// settings. Returns the destroyed networks left out. A backup that cannot be
+/// restored changes nothing.
 pub fn install(backup: &RestoredBackup, same_identity: bool) -> Result<Vec<String>> {
-    check_restorable(backup)?;
-    if !same_identity {
-        crate::identity::store_secret_key(&backup.secret_key)?;
-    }
-    restore_metadata(backup, same_identity)
-}
-
-/// Restore the saved pairing proof and networks. An identity replacement removes
-/// the old identity's networks; restoring the same key keeps newer local settings.
-/// Returns the destroyed networks left out.
-pub fn restore_metadata(backup: &RestoredBackup, same_identity: bool) -> Result<Vec<String>> {
     let (restorable, destroyed) = check_restorable(backup)?;
     if !same_identity {
+        crate::identity::store_secret_key(&backup.secret_key)?;
         for old in config::load()?.networks {
             config::delete_network(&old.name)?;
         }
@@ -325,7 +322,7 @@ pub struct Backup {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::CONFIG_ENV_LOCK;
+    use crate::config::TestConfigDir;
 
     /// A key-only `enc1` backup, the format older builds wrote.
     fn encrypt(key: &SecretKey, password: &str) -> Result<String> {
@@ -347,14 +344,7 @@ mod tests {
     #[test]
     fn onepassword_backup_round_trips_without_a_password() {
         let key = SecretKey::generate();
-        let payload = BackupPayload {
-            secret_key: key.to_bytes(),
-            device_cert: None,
-            networks: Vec::new(),
-        };
-        let mut blob = Vec::from(MAGIC_ONEPASSWORD);
-        blob.extend(rmp_serde::to_vec_named(&payload).unwrap());
-        let code = bs58::encode(blob).into_string();
+        let code = onepassword_code(&key, Vec::new());
 
         let restored = decrypt_onepassword_backup(&code).unwrap();
         assert_eq!(restored.secret_key.to_bytes(), key.to_bytes());
@@ -363,10 +353,7 @@ mod tests {
 
     #[test]
     fn paired_backup_restores_certificate_and_networks() {
-        let _env_lock = CONFIG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let temp = tempfile::tempdir().unwrap();
-        let previous = std::env::var_os("RAYFISH_CONFIG_DIR");
-        unsafe { std::env::set_var("RAYFISH_CONFIG_DIR", temp.path()) };
+        let _dir = TestConfigDir::new();
 
         let key = SecretKey::generate();
         let primary = SecretKey::generate();
@@ -391,7 +378,7 @@ mod tests {
             ..NetworkConfig::default()
         };
         config::save_network(&old).unwrap();
-        restore_metadata(&restored, false).unwrap();
+        install(&restored, false).unwrap();
         assert_eq!(crate::identity::load_device_cert().unwrap(), Some(cert));
         assert!(config::load_network("old").unwrap().is_none());
         assert_eq!(
@@ -401,22 +388,15 @@ mod tests {
                 .network_public_key,
             Some(network_key)
         );
-
-        match previous {
-            Some(path) => unsafe { std::env::set_var("RAYFISH_CONFIG_DIR", path) },
-            None => unsafe { std::env::remove_var("RAYFISH_CONFIG_DIR") },
-        }
     }
 
     fn onepassword_code(key: &SecretKey, networks: Vec<NetworkConfig>) -> String {
-        let payload = BackupPayload {
+        encode_onepassword(&BackupPayload {
             secret_key: key.to_bytes(),
             device_cert: None,
             networks,
-        };
-        let mut blob = Vec::from(MAGIC_ONEPASSWORD);
-        blob.extend(rmp_serde::to_vec_named(&payload).unwrap());
-        bs58::encode(blob).into_string()
+        })
+        .unwrap()
     }
 
     fn named_net(name: &str, key: &SecretKey) -> NetworkConfig {
