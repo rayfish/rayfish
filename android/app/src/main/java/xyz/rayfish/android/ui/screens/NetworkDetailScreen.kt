@@ -31,7 +31,6 @@ import xyz.rayfish.android.isActive
 import xyz.rayfish.android.ui.components.*
 import xyz.rayfish.android.ui.theme.*
 import xyz.rayfish.android.ui.ioCall
-import xyz.rayfish.android.ui.userMessage
 
 @Composable
 fun NetworkDetailScreen(
@@ -66,10 +65,7 @@ fun NetworkDetailScreen(
             Spacer(Modifier.weight(1f))
             OverflowMenu(listOfNotNull(
                 MenuItem(stringResource(R.string.menu_invite)) {
-                    scope.launch {
-                        try { inviteCode = withContext(Dispatchers.IO) { NodeHolder.get(context).invite(detail.name) } }
-                        catch (t: Throwable) { onToast(context.getString(R.string.error_invite_failed, t.userMessage)) }
-                    }
+                    scope.ioCall(context, onToast, R.string.error_invite_failed, call = { invite(detail.name) }) { inviteCode = it }
                 },
                 if (detail.isCoordinator) MenuItem(stringResource(R.string.menu_send_invite)) { sendingInvite = true } else null,
                 MenuItem(stringResource(R.string.menu_leave_network), destructive = true) { confirmLeave = true },
@@ -245,9 +241,9 @@ fun NetworkDetailScreen(
             confirmLabel = stringResource(R.string.action_leave),
             onConfirm = {
                 confirmLeave = false
-                scope.launch {
-                    try { withContext(Dispatchers.IO) { NodeHolder.get(context).leave(detail.name) }; onToast(context.getString(R.string.toast_left, detail.name)); onLeft() }
-                    catch (t: Throwable) { onToast(context.getString(R.string.error_leave_failed, t.userMessage)) }
+                scope.ioCall(context, onToast, R.string.error_leave_failed, call = { leave(detail.name) }) {
+                    onToast(context.getString(R.string.toast_left, detail.name))
+                    onLeft()
                 }
             },
             onDismiss = { confirmLeave = false },
@@ -308,18 +304,12 @@ fun NetworkDetailScreen(
             },
             onCreateAndMove = { newGroup ->
                 movingGroup = false
-                scope.launch {
-                    try {
-                        withContext(Dispatchers.IO) {
-                            val node = NodeHolder.get(context)
-                            node.createNetworkGroup(newGroup)
-                            node.setNetworkGroup(detail.name, newGroup)
-                        }
-                        onChanged()
-                        onToast(context.getString(R.string.toast_network_moved, detail.name, newGroup))
-                    } catch (t: Throwable) {
-                        onToast(context.getString(R.string.error_failed, t.userMessage))
-                    }
+                scope.ioCall(context, onToast, call = {
+                    createNetworkGroup(newGroup)
+                    setNetworkGroup(detail.name, newGroup)
+                }) {
+                    onChanged()
+                    onToast(context.getString(R.string.toast_network_moved, detail.name, newGroup))
                 }
             },
         )

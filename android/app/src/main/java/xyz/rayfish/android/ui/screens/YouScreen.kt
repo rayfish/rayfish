@@ -27,7 +27,6 @@ import xyz.rayfish.android.ui.components.*
 import xyz.rayfish.android.ui.qr.rememberQrScanner
 import xyz.rayfish.android.ui.theme.*
 import xyz.rayfish.android.ui.ioCall
-import xyz.rayfish.android.ui.userMessage
 
 @Composable
 fun YouScreen(
@@ -59,12 +58,9 @@ fun YouScreen(
     }
 
     val scan = rememberQrScanner { result ->
-        if (result != null) scope.launch {
-            try {
-                val action = withContext(Dispatchers.IO) { NodeHolder.get(context).submitCode(result.trim()) }
-                onToast(context.messageForLinkAction(action))
-                onChanged()
-            } catch (t: Throwable) { onToast(context.getString(R.string.error_failed, t.userMessage)) }
+        if (result != null) scope.ioCall(context, onToast, call = { submitCode(result.trim()) }) {
+            onToast(context.messageForLinkAction(it))
+            onChanged()
         }
     }
 
@@ -101,10 +97,7 @@ fun YouScreen(
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     PillButton(stringResource(R.string.pairing_show_code), onClick = {
-                        scope.launch {
-                            try { pairingTicket = withContext(Dispatchers.IO) { NodeHolder.get(context).startPairing() } }
-                            catch (t: Throwable) { onToast(context.getString(R.string.error_pairing_failed, t.userMessage)) }
-                        }
+                        scope.ioCall(context, onToast, R.string.error_pairing_failed, call = { startPairing() }) { pairingTicket = it }
                     }, modifier = Modifier.weight(1f))
                     OutlinePillButton(stringResource(R.string.pairing_scan_code), onClick = scan, modifier = Modifier.weight(1f))
                 }
@@ -238,16 +231,12 @@ fun YouScreen(
             onConfirm = {
                 val h = hostnameInput.trim()
                 val nets = status?.networks.orEmpty()
-                scope.launch {
-                    try {
-                        withContext(Dispatchers.IO) {
-                            val node = NodeHolder.get(context)
-                            node.setDefaultHostname(h)
-                            nets.forEach { node.setHostname(it.name, h) }
-                        }
-                        deviceName = h
-                        onToast(context.getString(R.string.toast_device_name_set)); onChanged(); editing = false
-                    } catch (t: Throwable) { onToast(context.getString(R.string.error_invalid_name, t.userMessage)) }
+                scope.ioCall(context, onToast, R.string.error_invalid_name, call = {
+                    setDefaultHostname(h)
+                    nets.forEach { setHostname(it.name, h) }
+                }) {
+                    deviceName = h
+                    onToast(context.getString(R.string.toast_device_name_set)); onChanged(); editing = false
                 }
             },
             onDismiss = { editing = false },

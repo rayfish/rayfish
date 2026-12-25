@@ -28,6 +28,7 @@ import kotlinx.coroutines.withContext
 import uniffi.ray_mobile.FirewallRuleInfo
 import uniffi.ray_mobile.FirewallStateInfo
 import uniffi.ray_mobile.NetworkDetail
+import uniffi.ray_mobile.Node
 import uniffi.ray_mobile.PeerInfo
 import uniffi.ray_mobile.Status
 import xyz.rayfish.android.NodeHolder
@@ -35,7 +36,6 @@ import xyz.rayfish.android.R
 import xyz.rayfish.android.ui.components.*
 import xyz.rayfish.android.ui.theme.*
 import xyz.rayfish.android.ui.ioCall
-import xyz.rayfish.android.ui.userMessage
 
 /** True when a firewall rule applies across all networks or to an inactive/removed network. */
 internal fun FirewallRuleInfo.isGeneralRule(knownNetworks: Set<String>): Boolean =
@@ -83,29 +83,23 @@ fun FirewallScreen(
     val knownNetworkNames = remember(nets) { nets.map { it.name }.toSet() }
     val allPeers = remember(nets) { nets.flatMap { it.peers }.distinctBy { it.nodeId } }
 
-    fun setInboundDefault(next: String) {
-        scope.ioCall(context, onToast, call = { firewallSetDefaultInbound(next) }) {
+    /** Run [call], show the state it left, then confirm with [toast]. */
+    fun change(toast: String?, errorRes: Int = R.string.error_failed, call: Node.() -> Unit) {
+        scope.ioCall(context, onToast, errorRes, call) {
             reloadFirewall()
             onChanged()
-            onToast(context.getString(R.string.toast_inbound_default, next))
+            if (toast != null) onToast(toast)
         }
     }
 
-    fun setOutboundDefault(next: String) {
-        scope.ioCall(context, onToast, call = { firewallSetDefaultOutbound(next) }) {
-            reloadFirewall()
-            onChanged()
-            onToast(context.getString(R.string.toast_outbound_default, next))
-        }
-    }
+    fun setInboundDefault(next: String) =
+        change(context.getString(R.string.toast_inbound_default, next)) { firewallSetDefaultInbound(next) }
 
-    fun setEnabled(enabled: Boolean) {
-        scope.ioCall(context, onToast, call = { firewallSetEnabled(enabled) }) {
-            reloadFirewall()
-            onChanged()
-            onToast(context.getString(if (enabled) R.string.toast_fw_enabled else R.string.toast_fw_paused))
-        }
-    }
+    fun setOutboundDefault(next: String) =
+        change(context.getString(R.string.toast_outbound_default, next)) { firewallSetDefaultOutbound(next) }
+
+    fun setEnabled(enabled: Boolean) =
+        change(context.getString(if (enabled) R.string.toast_fw_enabled else R.string.toast_fw_paused)) { firewallSetEnabled(enabled) }
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
@@ -232,12 +226,7 @@ fun FirewallScreen(
                     }
                     RayfishSwitch(
                         checked = fw.reject,
-                        onCheckedChange = { reject ->
-                            scope.ioCall(context, onToast, call = { firewallSetReject(reject) }) {
-                                reloadFirewall()
-                                onChanged()
-                            }
-                        },
+                        onCheckedChange = { change(toast = null) { firewallSetReject(it) } },
                     )
                 }
             }
@@ -263,10 +252,8 @@ fun FirewallScreen(
                         peers = allPeers,
                         networkBadge = netTag ?: stringResource(R.string.fw_all_networks),
                         onRemove = {
-                            scope.ioCall(context, onToast, R.string.error_remove_failed, call = { firewallRemove(globalIndex.toUInt()) }) {
-                                reloadFirewall()
-                                onChanged()
-                                onToast(context.getString(R.string.toast_rule_removed))
+                            change(context.getString(R.string.toast_rule_removed), R.string.error_remove_failed) {
+                                firewallRemove(globalIndex.toUInt())
                             }
                         },
                     )
@@ -286,18 +273,10 @@ fun FirewallScreen(
                         pendingCount = netFw.pendingRules.size.toUInt(),
                         peers = netPeers,
                         onAccept = {
-                            scope.ioCall(context, onToast, call = { firewallAcceptSuggestions(netFw.network) }) {
-                                reloadFirewall()
-                                onChanged()
-                                onToast(context.getString(R.string.toast_suggestions_accepted))
-                            }
+                            change(context.getString(R.string.toast_suggestions_accepted)) { firewallAcceptSuggestions(netFw.network) }
                         },
                         onDismiss = {
-                            scope.ioCall(context, onToast, call = { firewallDenySuggestions(netFw.network) }) {
-                                reloadFirewall()
-                                onChanged()
-                                onToast(context.getString(R.string.toast_suggestions_dismissed))
-                            }
+                            change(context.getString(R.string.toast_suggestions_dismissed)) { firewallDenySuggestions(netFw.network) }
                         },
                     )
                 }
@@ -562,18 +541,12 @@ fun AddFirewallRuleDialog(
             val peer = peerId
             val netArg = (lockedNetwork ?: networkScope).ifBlank { null }
             val portArg = if (showPort) port.ifBlank { null } else null
-            scope.launch {
-                try {
-                    withContext(Dispatchers.IO) {
-                        NodeHolder.get(context).firewallAdd(
-                            direction, action, proto, portArg, peer, netArg,
-                        )
-                    }
-                    onToast(context.getString(R.string.toast_rule_added))
-                    onAdded()
-                } catch (t: Throwable) {
-                    onToast(context.getString(R.string.error_add_failed, t.userMessage))
-                }
+            scope.ioCall(
+                context, onToast, R.string.error_add_failed,
+                call = { firewallAdd(direction, action, proto, portArg, peer, netArg) },
+            ) {
+                onToast(context.getString(R.string.toast_rule_added))
+                onAdded()
             }
         },
         onDismiss = onDismiss,

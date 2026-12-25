@@ -26,21 +26,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import uniffi.ray_mobile.NetworkConnState
 import uniffi.ray_mobile.NetworkDetail
+import uniffi.ray_mobile.Node
 import uniffi.ray_mobile.Status
-import xyz.rayfish.android.NodeHolder
 import xyz.rayfish.android.R
 import xyz.rayfish.android.isActive
 import xyz.rayfish.android.ui.components.*
 import xyz.rayfish.android.ui.qr.QrImage
 import xyz.rayfish.android.ui.qr.rememberQrScanner
 import xyz.rayfish.android.ui.theme.*
-import xyz.rayfish.android.ui.userMessage
+import xyz.rayfish.android.ui.ioCall
 
 internal fun orderedGroupNames(status: Status?): List<String> {
     if (status == null) return emptyList()
@@ -94,11 +91,8 @@ fun NetworksScreen(
     var movingNetworkName by rememberSaveable { mutableStateOf<String?>(null) }
     var collapsedGroups by remember { mutableStateOf(setOf<String>()) }
 
-    fun <T> run(block: suspend () -> T, ok: (T) -> Unit, errRes: Int) {
-        scope.launch {
-            try { val r = withContext(Dispatchers.IO) { block() }; ok(r); onChanged() }
-            catch (t: Throwable) { onToast(context.getString(errRes, t.userMessage)) }
-        }
+    fun <T> run(call: Node.() -> T, errorRes: Int = R.string.error_failed, onOk: (T) -> Unit) {
+        scope.ioCall(context, onToast, errorRes, call) { onOk(it); onChanged() }
     }
 
     val nets = status?.networks ?: emptyList()
@@ -121,7 +115,7 @@ fun NetworksScreen(
         running = running,
         onOpen = onOpen,
         onMoveToGroup = { movingNetworkName = net.name },
-        onInvite = { run({ NodeHolder.get(context).invite(net.name) }, { inviteCode = it }, R.string.error_invite_failed) },
+        onInvite = { run({ invite(net.name) }, R.string.error_invite_failed) { inviteCode = it } },
         onCopyAddress = { addr ->
             copyToClipboard(context, context.getString(R.string.clipboard_address), addr)
             onToast(context.getString(R.string.toast_address_copied))
@@ -316,18 +310,14 @@ fun NetworksScreen(
             onCreate = { name, group ->
                 showAdd = false
                 run({
-                    val created = NodeHolder.get(context).create(name)
-                    if (!group.isNullOrBlank()) {
-                        NodeHolder.get(context).setNetworkGroup(created.name, group)
-                    }
+                    val created = create(name)
+                    if (!group.isNullOrBlank()) setNetworkGroup(created.name, group)
                     created
-                }, { onToast(context.getString(R.string.toast_created, it.name)) }, R.string.error_create_failed)
+                }, R.string.error_create_failed) { onToast(context.getString(R.string.toast_created, it.name)) }
             },
             onSubmitCode = { code ->
                 showAdd = false
-                run({ NodeHolder.get(context).submitCode(code) }, { action ->
-                    onToast(context.messageForLinkAction(action))
-                }, R.string.error_failed)
+                run({ submitCode(code) }) { onToast(context.messageForLinkAction(it)) }
             },
             onToast = onToast,
         )
@@ -341,12 +331,9 @@ fun NetworksScreen(
             onSubmit = { name, selectedNetworks ->
                 showCreateGroup = false
                 run({
-                    val node = NodeHolder.get(context)
-                    node.createNetworkGroup(name)
-                    selectedNetworks.forEach { netName ->
-                        node.setNetworkGroup(netName, name)
-                    }
-                }, { onToast(context.getString(R.string.toast_group_created, name)) }, R.string.error_failed)
+                    createNetworkGroup(name)
+                    selectedNetworks.forEach { setNetworkGroup(it, name) }
+                }) { onToast(context.getString(R.string.toast_group_created, name)) }
             },
         )
     }
@@ -358,9 +345,9 @@ fun NetworksScreen(
             onDismiss = { renamingGroup = null },
             onSubmit = { newName, _ ->
                 renamingGroup = null
-                run({
-                    NodeHolder.get(context).renameNetworkGroup(currentName, newName)
-                }, { onToast(context.getString(R.string.toast_group_renamed, newName)) }, R.string.error_failed)
+                run({ renameNetworkGroup(currentName, newName) }) {
+                    onToast(context.getString(R.string.toast_group_renamed, newName))
+                }
             },
         )
     }
@@ -372,17 +359,12 @@ fun NetworksScreen(
             onSave = { selected ->
                 assigningGroup = null
                 run({
-                    val node = NodeHolder.get(context)
                     nets.forEach { net ->
                         val wasIn = sameGroupName(net.group, groupName)
                         val nowIn = net.name in selected
-                        if (!wasIn && nowIn) {
-                            node.setNetworkGroup(net.name, groupName)
-                        } else if (wasIn && !nowIn) {
-                            node.setNetworkGroup(net.name, null)
-                        }
+                        if (wasIn != nowIn) setNetworkGroup(net.name, if (nowIn) groupName else null)
                     }
-                }, { onToast(context.getString(R.string.toast_group_updated, groupName)) }, R.string.error_failed)
+                }) { onToast(context.getString(R.string.toast_group_updated, groupName)) }
             },
         )
     }
@@ -393,20 +375,17 @@ fun NetworksScreen(
             onDismiss = { movingNetworkName = null },
             onSelectGroup = { targetGroup ->
                 movingNetworkName = null
-                run({
-                    NodeHolder.get(context).setNetworkGroup(net.name, targetGroup)
-                }, {
+                run({ setNetworkGroup(net.name, targetGroup) }) {
                     if (targetGroup == null) onToast(context.getString(R.string.toast_network_ungrouped, net.name))
                     else onToast(context.getString(R.string.toast_network_moved, net.name, targetGroup))
-                }, R.string.error_failed)
+                }
             },
             onCreateAndMove = { newGroup ->
                 movingNetworkName = null
                 run({
-                    val node = NodeHolder.get(context)
-                    node.createNetworkGroup(newGroup)
-                    node.setNetworkGroup(net.name, newGroup)
-                }, { onToast(context.getString(R.string.toast_network_moved, net.name, newGroup)) }, R.string.error_failed)
+                    createNetworkGroup(newGroup)
+                    setNetworkGroup(net.name, newGroup)
+                }) { onToast(context.getString(R.string.toast_network_moved, net.name, newGroup)) }
             },
         )
     }
@@ -417,9 +396,7 @@ fun NetworksScreen(
             confirmLabel = stringResource(R.string.action_delete),
             onConfirm = {
                 deletingGroup = null
-                run({
-                    NodeHolder.get(context).deleteNetworkGroup(groupName)
-                }, { onToast(context.getString(R.string.toast_group_deleted, groupName)) }, R.string.error_failed)
+                run({ deleteNetworkGroup(groupName) }) { onToast(context.getString(R.string.toast_group_deleted, groupName)) }
             },
             onDismiss = { deletingGroup = null },
         ) {
