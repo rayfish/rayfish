@@ -106,16 +106,14 @@ impl Proxy {
         } else {
             None
         };
-        if password.is_some() {
-            tracing::info!(address = %socks.local_addr()?, "rootless SOCKS5 listening (authentication required)");
-            if let Some(http) = &http {
-                tracing::info!(address = %http.local_addr()?, "rootless HTTP proxy listening (authentication required)");
-            }
+        let access = if password.is_some() {
+            "authentication required"
         } else {
-            tracing::info!(address = %socks.local_addr()?, "rootless SOCKS5 listening (no authentication; accessible to other local users)");
-            if let Some(http) = &http {
-                tracing::info!(address = %http.local_addr()?, "rootless HTTP proxy listening (no authentication; accessible to other local users)");
-            }
+            "no authentication; accessible to other local users"
+        };
+        tracing::info!(address = %socks.local_addr()?, "rootless SOCKS5 listening ({access})");
+        if let Some(http) = &http {
+            tracing::info!(address = %http.local_addr()?, "rootless HTTP proxy listening ({access})");
         }
         for forward in &forwards {
             tracing::info!(address = %forward.listener.local_addr()?, target = %forward.target, "local TCP forward listening (accessible to other local users)");
@@ -137,35 +135,28 @@ impl Proxy {
                ray join <network-key>\n\
                ray status\n\n",
         );
-        if self.password.is_some() {
+        let user = if self.password.is_some() {
             text.push_str(&format!(
                 "Proxy username: ray\n\
                  Password file: {}\n\
-                 Read this file for the password when curl prompts.\n\n\
-                 SOCKS5 proxy: socks5h://{socks}\n\
-                   curl --proxy socks5h://{socks} --proxy-user ray http://peer.network.ray/\n",
+                 Read this file for the password when curl prompts.\n\n",
                 instance.directory.join("proxy-password").display()
             ));
+            " --proxy-user ray"
         } else {
-            text.push_str(&format!(
-                "Proxy authentication is disabled (other local users can connect).\n\n\
-                 SOCKS5 proxy: socks5h://{socks}\n\
-                   curl --proxy socks5h://{socks} http://peer.network.ray/\n"
-            ));
-        }
+            text.push_str("Proxy authentication is disabled (other local users can connect).\n\n");
+            ""
+        };
+        text.push_str(&format!(
+            "SOCKS5 proxy: socks5h://{socks}\n\
+               curl --proxy socks5h://{socks}{user} http://peer.network.ray/\n"
+        ));
         if let Some(http) = &self.http {
             let http = http.local_addr()?;
-            if self.password.is_some() {
-                text.push_str(&format!(
-                    "\nHTTP proxy: http://{http} (HTTPS uses CONNECT)\n\
-                       curl --proxy http://{http} --proxy-user ray http://peer.network.ray/\n"
-                ));
-            } else {
-                text.push_str(&format!(
-                    "\nHTTP proxy: http://{http} (HTTPS uses CONNECT)\n\
-                       curl --proxy http://{http} http://peer.network.ray/\n"
-                ));
-            }
+            text.push_str(&format!(
+                "\nHTTP proxy: http://{http} (HTTPS uses CONNECT)\n\
+                   curl --proxy http://{http}{user} http://peer.network.ray/\n"
+            ));
         } else {
             text.push_str("\nTo enable HTTP/HTTPS proxying, restart with --http 127.0.0.1:0.\n");
         }
