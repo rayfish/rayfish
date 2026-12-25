@@ -1978,11 +1978,8 @@ pub async fn connect_with_context(missing_context: impl FnOnce() -> String) -> R
     let stream = match UnixStream::connect(&path).await {
         Ok(stream) => stream,
         Err(error) => {
-            if error.kind() == std::io::ErrorKind::PermissionDenied {
-                let context = connect_error_context(&error);
-                return Err(error).context(context);
-            }
-            return Err(error).context(missing_context());
+            let context = connect_error_context(&error, missing_context);
+            return Err(error).context(context);
         }
     };
     Ok(Framed::new(stream, MsgpackCodec::new()))
@@ -1991,11 +1988,14 @@ pub async fn connect_with_context(missing_context: impl FnOnce() -> String) -> R
 /// What a failed socket connect means to the user. A refusal is a running
 /// daemon this user may not talk to, not a missing one.
 #[cfg(unix)]
-fn connect_error_context(error: &std::io::Error) -> &'static str {
+fn connect_error_context(
+    error: &std::io::Error,
+    missing_context: impl FnOnce() -> String,
+) -> String {
     if error.kind() == std::io::ErrorKind::PermissionDenied {
-        "not authorized to connect to the rayfish daemon"
+        "not authorized to connect to the rayfish daemon".to_string()
     } else {
-        "daemon not running; start it with: sudo ray up"
+        missing_context()
     }
 }
 
@@ -2352,11 +2352,11 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn connect_errors_name_the_ray_binary_and_tell_refusal_apart() {
+    fn connect_errors_tell_refusal_apart() {
         use std::io::{Error, ErrorKind};
-        let missing = connect_error_context(&Error::from(ErrorKind::NotFound));
-        assert!(missing.contains("sudo ray up"), "{missing}");
-        let refused = connect_error_context(&Error::from(ErrorKind::PermissionDenied));
+        let context = |kind| connect_error_context(&Error::from(kind), || "missing".to_string());
+        assert_eq!(context(ErrorKind::NotFound), "missing");
+        let refused = context(ErrorKind::PermissionDenied);
         assert!(refused.contains("not authorized"), "{refused}");
     }
 
