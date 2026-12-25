@@ -1869,6 +1869,7 @@ fn create_named_pipe(name: &str, first: bool) -> Result<NamedPipeServer> {
     let mut attributes = descriptor.attributes();
     let mut options = ServerOptions::new();
     options.first_pipe_instance(first);
+    let _priv_guard = crate::windows_security::RestorePrivilegeGuard::acquire().ok();
     unsafe {
         options.create_with_security_attributes_raw(
             name,

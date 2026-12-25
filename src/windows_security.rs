@@ -625,6 +625,96 @@ fn validate_config_file_attributes(attributes: u32, path: &Path) -> Result<()> {
     Ok(())
 }
 
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+use windows_sys::Win32::Security::{
+    AdjustTokenPrivileges, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES,
+    TOKEN_PRIVILEGES, TOKEN_QUERY,
+};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+pub(crate) struct RestorePrivilegeGuard {
+    token: HANDLE,
+    previous: TOKEN_PRIVILEGES,
+    should_restore: bool,
+}
+
+impl RestorePrivilegeGuard {
+    pub(crate) fn acquire() -> Result<Self> {
+        let mut token: HANDLE = std::ptr::null_mut();
+        let ok = unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                &mut token,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error()).context("OpenProcessToken");
+        }
+
+        let name = wide(OsStr::new("SeRestorePrivilege"));
+        let mut luid = LUID {
+            LowPart: 0,
+            HighPart: 0,
+        };
+        let ok = unsafe { LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut luid) };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe { CloseHandle(token) };
+            return Err(err).context("LookupPrivilegeValueW(SeRestorePrivilege)");
+        }
+
+        let mut new_state: TOKEN_PRIVILEGES = unsafe { std::mem::zeroed() };
+        new_state.PrivilegeCount = 1;
+        new_state.Privileges[0].Luid = luid;
+        new_state.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+
+        let mut previous: TOKEN_PRIVILEGES = unsafe { std::mem::zeroed() };
+        let mut return_len: u32 = 0;
+
+        let ok = unsafe {
+            AdjustTokenPrivileges(
+                token,
+                0,
+                &new_state,
+                std::mem::size_of::<TOKEN_PRIVILEGES>() as u32,
+                &mut previous,
+                &mut return_len,
+            )
+        };
+        let last_err = unsafe { GetLastError() };
+        if ok == 0 || last_err != 0 {
+            unsafe { CloseHandle(token) };
+            return Err(std::io::Error::from_raw_os_error(last_err as i32))
+                .context("AdjustTokenPrivileges(SeRestorePrivilege)");
+        }
+
+        Ok(Self {
+            token,
+            previous,
+            should_restore: previous.PrivilegeCount > 0,
+        })
+    }
+}
+
+impl Drop for RestorePrivilegeGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if self.should_restore {
+                AdjustTokenPrivileges(
+                    self.token,
+                    0,
+                    &self.previous,
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+            }
+            CloseHandle(self.token);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
