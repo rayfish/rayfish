@@ -162,7 +162,7 @@ pub(crate) fn build_tcp_rst(packet: &[u8], info: &PacketInfo) -> Option<Bytes> {
     // Reply src is the original destination, dst the original source.
     match (info.dst_ip, info.src_ip) {
         (IpAddr::V4(src), IpAddr::V4(dst)) => {
-            let csum = tcp_checksum_v4(&src, &dst, &seg);
+            let csum = pseudo_checksum(&src.octets(), &dst.octets(), PROTO_TCP, &seg);
             seg[16..18].copy_from_slice(&csum.to_be_bytes());
             Some(wrap_ipv4(src, dst, PROTO_TCP, &seg))
         }
@@ -278,16 +278,12 @@ pub(crate) fn wrap_ipv6(src: Ipv6Addr, dst: Ipv6Addr, next_header: u8, payload: 
 
 /// Sum 16-bit big-endian words (with odd-byte padding) into a 32-bit accumulator.
 fn checksum_words(bytes: &[u8]) -> u32 {
-    let mut sum: u32 = 0;
-    let mut i = 0;
-    while i + 1 < bytes.len() {
-        sum += u16::from_be_bytes([bytes[i], bytes[i + 1]]) as u32;
-        i += 2;
-    }
-    if i < bytes.len() {
-        sum += (bytes[i] as u32) << 8;
-    }
-    sum
+    let (words, odd) = bytes.as_chunks::<2>();
+    let sum: u32 = words
+        .iter()
+        .map(|w| u32::from(u16::from_be_bytes(*w)))
+        .sum();
+    sum + odd.first().map_or(0, |&b| u32::from(b) << 8)
 }
 
 /// Fold a checksum accumulator to its one's-complement 16-bit result.
@@ -302,27 +298,21 @@ pub(crate) fn icmpv4_checksum(msg: &[u8]) -> u16 {
     fold(checksum_words(msg))
 }
 
-fn tcp_checksum_v4(src: &Ipv4Addr, dst: &Ipv4Addr, seg: &[u8]) -> u16 {
-    let mut sum = checksum_words(&src.octets()) + checksum_words(&dst.octets());
-    sum += PROTO_TCP as u32;
-    sum += seg.len() as u32;
-    sum += checksum_words(seg);
-    fold(sum)
+/// Pseudo-header checksum for either family: src, dst, upper-layer length,
+/// protocol, then the payload.
+fn pseudo_checksum(src: &[u8], dst: &[u8], proto: u8, payload: &[u8]) -> u16 {
+    let addresses = checksum_words(src) + checksum_words(dst);
+    fold(addresses + payload.len() as u32 + u32::from(proto) + checksum_words(payload))
 }
 
-/// IPv6 pseudo-header checksum (shared by TCP, UDP and ICMPv6): src, dst,
-/// upper-layer length, next header, then the payload.
+/// [`pseudo_checksum`] over IPv6, shared by TCP, UDP and ICMPv6.
 pub(crate) fn ipv6_checksum(
     src: &Ipv6Addr,
     dst: &Ipv6Addr,
     next_header: u8,
     payload: &[u8],
 ) -> u16 {
-    let mut sum = checksum_words(&src.octets()) + checksum_words(&dst.octets());
-    sum += payload.len() as u32;
-    sum += next_header as u32;
-    sum += checksum_words(payload);
-    fold(sum)
+    pseudo_checksum(&src.octets(), &dst.octets(), next_header, payload)
 }
 
 #[cfg(test)]
