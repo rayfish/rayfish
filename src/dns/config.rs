@@ -627,8 +627,8 @@ mod tests {
         foreign_mesh_resolver, join_domains, merge_search_domains, nm_dns_none_dropin,
         nm_quiet_outcome, other_overlay_resolver, parse_resolv_nameservers, parse_resolv_search,
         parse_scutil_dns_upstreams, reassert_decision, render_direct_resolv_conf,
-        render_direct_resolv_conf_with, resolv_conf_is_ours, resolvectl_domain_args,
-        resolved_link_domains, search_domains_for, stale_backup_action, strip_our_resolv_entries,
+        resolv_conf_is_ours, resolvectl_domain_args, resolved_link_domains, search_domains_for,
+        stale_backup_action, strip_our_resolv_entries,
     };
 
     #[test]
@@ -1106,11 +1106,8 @@ resolver #2
     /// our reply on the way back in.
     #[test]
     fn render_direct_resolv_conf_can_point_at_the_v6_magic_ip() {
-        let out = render_direct_resolv_conf_with(
-            std::net::IpAddr::V6(crate::dns::MAGIC_DNS_V6),
-            &search_domains_for(&[]),
-            &["1.1.1.1".parse().unwrap()],
-        );
+        let out =
+            render_direct_resolv_conf(&search_domains_for(&[]), &["1.1.1.1".parse().unwrap()]);
         assert!(out.contains("nameserver 200::53"));
         assert!(!out.contains("100.100.100.53"));
         // The upstream fallback is still IPv4: it is a real resolver reached

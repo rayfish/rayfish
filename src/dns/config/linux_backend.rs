@@ -760,19 +760,8 @@ pub(super) const MAX_NAMESERVERS: usize = 3;
 /// second and third are what the stub tries next.
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn render_direct_resolv_conf(search: &[SearchDomain], fallbacks: &[IpAddr]) -> String {
-    render_direct_resolv_conf_with(resolver_addr(), search, fallbacks)
-}
-
-/// The body of [`render_direct_resolv_conf`], with the resolver address passed
-/// in so the rendering is testable without the process-wide mode.
-#[cfg(any(target_os = "linux", test))]
-pub(super) fn render_direct_resolv_conf_with(
-    resolver: IpAddr,
-    search: &[SearchDomain],
-    fallbacks: &[IpAddr],
-) -> String {
     let mut s = String::from(HEADER_COMMENT);
-    s.push_str(&format!("nameserver {resolver}\n"));
+    s.push_str(&format!("nameserver {}\n", resolver_addr()));
     for ip in fallbacks.iter().take(MAX_NAMESERVERS - 1) {
         s.push_str(&format!("nameserver {ip}\n"));
     }

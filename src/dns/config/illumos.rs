@@ -49,32 +49,23 @@ fn is_ours(contents: &str) -> bool {
     contents.lines().any(|l| l.trim() == MARKER)
 }
 
-/// Renders the file with the live resolver address.
 fn render(search: &[String], fallbacks: &[IpAddr]) -> String {
-    render_with(resolver_addr(), search, fallbacks)
-}
-
-fn render_with(resolver: IpAddr, search: &[String], fallbacks: &[IpAddr]) -> String {
     let mut out = format!("{MARKER}\n");
     if !search.is_empty() {
         out.push_str(&format!("search {}\n", search.join(" ")));
     }
-    out.push_str(&format!("nameserver {resolver}\n"));
+    out.push_str(&format!("nameserver {}\n", resolver_addr()));
     for ip in fallbacks {
         out.push_str(&format!("nameserver {ip}\n"));
     }
     out
 }
 
-/// See [`strip_ours_with`]; uses the live resolver address.
-fn strip_ours(contents: &str, host_search: &[String]) -> String {
-    strip_ours_with(resolver_addr(), contents, host_search)
-}
-
 /// The file without the lines we wrote: marker and our nameserver. The search
 /// line is rebuilt from the host's own domains, since ours share it; with no
 /// host domains known it is left out rather than guessed.
-fn strip_ours_with(ours: IpAddr, contents: &str, host_search: &[String]) -> String {
+fn strip_ours(contents: &str, host_search: &[String]) -> String {
+    let ours = resolver_addr();
     let mut out: String = contents
         .lines()
         .filter(|l| {
@@ -258,8 +249,7 @@ mod tests {
 
     #[test]
     fn render_puts_marker_search_ours_then_fallbacks() {
-        let out = render_with(
-            ip("200::53"),
+        let out = render(
             &strs(&["east.ray", "ray"]),
             &[ip("10.0.0.2"), ip("10.0.0.1")],
         );
@@ -275,14 +265,14 @@ mod tests {
 
     #[test]
     fn render_omits_an_empty_search_line() {
-        let out = render_with(ip("200::53"), &[], &[ip("10.0.0.2")]);
+        let out = render(&[], &[ip("10.0.0.2")]);
         assert!(!out.contains("search"));
         assert!(out.starts_with("# Managed by rayfish.\n"));
     }
 
     #[test]
     fn rendered_file_is_recognised_as_ours_and_reparses() {
-        let out = render_with(ip("200::53"), &strs(&["a", "b"]), &[ip("10.0.0.2")]);
+        let out = render(&strs(&["a", "b"]), &[ip("10.0.0.2")]);
         assert!(is_ours(&out));
         assert_eq!(parse_nameservers(&out), vec![ip("200::53"), ip("10.0.0.2")]);
         assert_eq!(parse_search(&out), strs(&["a", "b"]));
@@ -290,9 +280,8 @@ mod tests {
 
     #[test]
     fn strip_ours_removes_marker_and_our_nameserver_keeps_the_rest() {
-        let ours = ip("200::53");
-        let file = render_with(ours, &strs(&["east.ray", "ray"]), &[ip("10.0.0.2")]);
-        let out = strip_ours_with(ours, &file, &[]);
+        let file = render(&strs(&["east.ray", "ray"]), &[ip("10.0.0.2")]);
+        let out = strip_ours(&file, &[]);
         assert!(!is_ours(&out));
         assert_eq!(parse_nameservers(&out), vec![ip("10.0.0.2")]);
         assert!(parse_search(&out).is_empty());
@@ -302,13 +291,12 @@ mod tests {
     // the revert must not drop the host's.
     #[test]
     fn strip_ours_keeps_the_host_search_domains() {
-        let ours = ip("200::53");
         let host = strs(&["corp.example"]);
         let merged = merge_search(&host, &[sd("east.ray"), sd("ray")]);
-        let file = render_with(ours, &merged, &[ip("10.0.0.2")]);
+        let file = render(&merged, &[ip("10.0.0.2")]);
         assert!(parse_search(&file).contains(&"corp.example".to_string()));
 
-        let out = strip_ours_with(ours, &file, &host);
+        let out = strip_ours(&file, &host);
         assert_eq!(parse_search(&out), host);
         assert_eq!(parse_nameservers(&out), vec![ip("10.0.0.2")]);
         assert!(!is_ours(&out));
@@ -316,10 +304,9 @@ mod tests {
 
     #[test]
     fn strip_ours_leaves_other_resolvers_alone() {
-        let ours = ip("200::53");
         let file =
             "# Managed by rayfish.\nnameserver 200::53\nnameserver 200::54\nnameserver 10.0.0.2\n";
-        let out = strip_ours_with(ours, file, &[]);
+        let out = strip_ours(file, &[]);
         assert_eq!(parse_nameservers(&out), vec![ip("200::54"), ip("10.0.0.2")]);
     }
 
