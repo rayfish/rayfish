@@ -60,8 +60,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use super::dest_name::{
-    MAX_NAME_ATTEMPTS, TempName, fitted_name, missing_names, numbered_name, root_len,
-    windows_file_name,
+    TempName, commit_name, deepest_existing, fitted_name, missing_names, root_len,
+    windows_file_name, with_path,
 };
 use super::{Recipient, WindowsCaller};
 use crate::windows_identity::ClientToken;
@@ -83,37 +83,25 @@ impl Staged {
     /// Rename the written file to its name, or the first free `name (n).ext`,
     /// never replacing an existing file. Returns the name it got.
     /// `before_rename` is told each name just before the file is moved to it.
-    pub(super) fn commit(mut self, mut before_rename: impl FnMut(&str)) -> io::Result<OsString> {
-        for attempt in 0..MAX_NAME_ATTEMPTS {
-            let name = numbered_name(&self.wanted, attempt);
-            let to = self.dir.join(&name);
-            // Known to be taken: not worth telling `before_rename` about. The
-            // rename still refuses a name taken since.
-            match to.symlink_metadata() {
-                Ok(_) => continue,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
-            before_rename(&name);
-            match rename_by_handle(&self.file, &to) {
-                Ok(()) => {
-                    self.committed = true;
-                    // Flushing the handle also writes out the file's own
-                    // record, which holds its new name. Logged rather than
-                    // returned: the file already has that name.
-                    if let Err(e) = self.file.sync_all() {
-                        tracing::debug!("flush {name:?} after rename: {e}");
-                    }
-                    return Ok(OsString::from(name));
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            }
+    pub(super) fn commit(mut self, before_rename: impl FnMut(&str)) -> io::Result<OsString> {
+        let name = commit_name(
+            &self.wanted,
+            before_rename,
+            |name| match self.dir.join(name).symlink_metadata() {
+                Ok(_) => Ok(true),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e),
+            },
+            |name| rename_by_handle(&self.file, &self.dir.join(name)),
+        )?;
+        self.committed = true;
+        // Flushing the handle also writes out the file's own record, which
+        // holds its new name. Logged rather than returned: the file already
+        // has that name.
+        if let Err(e) = self.file.sync_all() {
+            tracing::debug!("flush {name:?} after rename: {e}");
         }
-        Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("'{}' and its numbered alternatives all exist", self.wanted),
-        ))
+        Ok(OsString::from(name))
     }
 }
 
@@ -269,23 +257,8 @@ fn open_dir(path: &Path, check: &DirCheck<'_>) -> io::Result<OpenDir> {
 fn find_existing(path: &Path, check: &DirCheck<'_>) -> io::Result<(OpenDir, usize)> {
     match check {
         DirCheck::Configured => walk_without_links(path),
-        DirCheck::Trusted | DirCheck::Caller(_) => deepest_existing(path),
-    }
-}
-
-/// The deepest existing prefix of `path`, opened through any links in it,
-/// and how many components it has.
-fn deepest_existing(path: &Path) -> io::Result<(OpenDir, usize)> {
-    let components: Vec<Component<'_>> = path.components().collect();
-    let mut existing = components.len();
-    loop {
-        let prefix: PathBuf = components[..existing].iter().collect();
-        match open_dir_handle(&prefix, false) {
-            Ok(dir) => return Ok((dir, existing)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound && existing > root_len(path) => {
-                existing -= 1
-            }
-            Err(e) => return Err(with_path(e, path)),
+        DirCheck::Trusted | DirCheck::Caller(_) => {
+            deepest_existing(path, |prefix| open_dir_handle(prefix, false))
         }
     }
 }
@@ -624,10 +597,6 @@ fn win32_error(code: u32) -> io::Error {
         Ok(code) => io::Error::from_raw_os_error(code),
         Err(_) => io::Error::other(format!("Win32 error {code}")),
     }
-}
-
-fn with_path(e: io::Error, path: &Path) -> io::Error {
-    io::Error::new(e.kind(), format!("'{}': {e}", path.display()))
 }
 
 #[cfg(test)]

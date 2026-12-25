@@ -31,7 +31,7 @@ use std::path::{Component, Path, PathBuf, absolute};
 
 use super::Recipient;
 use super::dest_name::{
-    MAX_NAME_ATTEMPTS, TempName, fitted_name, missing_names, numbered_name, root_len,
+    TempName, commit_name, deepest_existing, fitted_name, missing_names, root_len, with_path,
 };
 
 /// A received file being written under a temporary name in its directory.
@@ -48,31 +48,17 @@ impl Staged {
     /// Move the written file to its name, or the first free `name (n).ext`,
     /// never replacing an existing entry. Returns the name it got.
     /// `before_rename` is told each name just before the file is moved to it.
-    pub(super) fn commit(mut self, mut before_rename: impl FnMut(&str)) -> io::Result<OsString> {
+    pub(super) fn commit(mut self, before_rename: impl FnMut(&str)) -> io::Result<OsString> {
         let temp = c_name(&self.temp)?;
-        for attempt in 0..MAX_NAME_ATTEMPTS {
-            let name = numbered_name(&self.wanted, attempt);
-            let to = c_name(OsStr::new(&name))?;
-            // Known to be taken: not worth telling `before_rename` about. The
-            // rename still refuses a name taken since.
-            if exists_at(&self.dir, &to)? {
-                continue;
-            }
-            before_rename(&name);
-            match rename_no_replace(&self.dir, &temp, &to) {
-                Ok(()) => {
-                    self.committed = true;
-                    sync_dir(&self.dir);
-                    return Ok(OsString::from(name));
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("'{}' and its numbered alternatives all exist", self.wanted),
-        ))
+        let name = commit_name(
+            &self.wanted,
+            before_rename,
+            |name| exists_at(&self.dir, &c_name(OsStr::new(name))?),
+            |name| rename_no_replace(&self.dir, &temp, &c_name(OsStr::new(name))?),
+        )?;
+        self.committed = true;
+        sync_dir(&self.dir);
+        Ok(OsString::from(name))
     }
 }
 
@@ -176,7 +162,8 @@ fn find_existing(path: &Path, trust: DirTrust) -> io::Result<Existing> {
             link_free: true,
         });
     }
-    let (dir, existing) = deepest_existing(path)?;
+    let (dir, existing) =
+        deepest_existing(path, |prefix| open_dir_at(None, prefix.as_os_str(), false))?;
     Ok(Existing {
         dir,
         existing,
@@ -205,23 +192,6 @@ fn open_dir(path: &Path, recipient: &Recipient) -> io::Result<File> {
         check_dir(&dir, trust, link_free, path)?;
     }
     Ok(dir)
-}
-
-/// The deepest existing prefix of `path`, opened through any links in it,
-/// and how many components it has.
-fn deepest_existing(path: &Path) -> io::Result<(File, usize)> {
-    let components: Vec<Component<'_>> = path.components().collect();
-    let mut existing = components.len();
-    loop {
-        let prefix: PathBuf = components[..existing].iter().collect();
-        match open_dir_at(None, prefix.as_os_str(), false) {
-            Ok(fd) => return Ok((fd, existing)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound && existing > root_len(path) => {
-                existing -= 1
-            }
-            Err(e) => return Err(with_path(e, path)),
-        }
-    }
 }
 
 /// Like [`deepest_existing`], but one component at a time from the root,
@@ -640,10 +610,6 @@ fn unlink_at(dir: &File, name: &CStr) -> io::Result<()> {
 fn c_name(name: &OsStr) -> io::Result<CString> {
     CString::new(name.to_os_string().into_vec())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))
-}
-
-fn with_path(e: io::Error, path: &Path) -> io::Error {
-    io::Error::new(e.kind(), format!("'{}': {e}", path.display()))
 }
 
 #[cfg(test)]

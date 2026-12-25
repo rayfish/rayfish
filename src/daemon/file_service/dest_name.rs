@@ -4,14 +4,14 @@
 
 use std::ffi::OsStr;
 use std::io;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use iroh::EndpointId;
 
 use crate::control;
 
 /// How many `name (n).ext` alternatives to try before giving up on a name.
-pub(super) const MAX_NAME_ATTEMPTS: u32 = 1000;
+const MAX_NAME_ATTEMPTS: u32 = 1000;
 
 /// Longest name, in bytes, a received file is saved under before a number
 /// is added. One directory entry holds 255 bytes on Linux and macOS and 255
@@ -42,7 +42,7 @@ pub(super) fn fitted_name(file_name: &str) -> String {
 
 /// `report.pdf`, then `report (1).pdf`, `report (2).pdf`, ... A leading dot
 /// is part of the stem, so `.profile` becomes `.profile (1)`.
-pub(super) fn numbered_name(file_name: &str, attempt: u32) -> String {
+fn numbered_name(file_name: &str, attempt: u32) -> String {
     if attempt == 0 {
         return file_name.to_string();
     }
@@ -53,6 +53,36 @@ pub(super) fn numbered_name(file_name: &str, attempt: u32) -> String {
         }
         _ => format!("{file_name} ({attempt})"),
     }
+}
+
+/// Move a received file to `wanted`, or the first free `name (n).ext`, and
+/// return the name it got. `taken` looks a name up and `rename` moves the file
+/// to it, failing with `AlreadyExists` rather than replacing an entry.
+/// `before_rename` is told each name just before the file is moved to it.
+pub(super) fn commit_name(
+    wanted: &str,
+    mut before_rename: impl FnMut(&str),
+    taken: impl Fn(&str) -> io::Result<bool>,
+    rename: impl Fn(&str) -> io::Result<()>,
+) -> io::Result<String> {
+    for attempt in 0..MAX_NAME_ATTEMPTS {
+        let name = numbered_name(wanted, attempt);
+        // Known to be taken: not worth telling `before_rename` about. The
+        // rename still refuses a name taken since.
+        if taken(&name)? {
+            continue;
+        }
+        before_rename(&name);
+        match rename(&name) {
+            Ok(()) => return Ok(name),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("'{wanted}' and its numbered alternatives all exist"),
+    ))
 }
 
 /// The name a file being received has until it is complete, one per offer.
@@ -87,6 +117,30 @@ pub(super) fn root_len(path: &Path) -> usize {
         .take_while(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
         .count()
         .max(1)
+}
+
+/// The deepest existing prefix of `path`, opened with `open` through any links
+/// in it, and how many components it has.
+pub(super) fn deepest_existing<D>(
+    path: &Path,
+    open: impl Fn(&Path) -> io::Result<D>,
+) -> io::Result<(D, usize)> {
+    let components: Vec<Component<'_>> = path.components().collect();
+    let mut existing = components.len();
+    loop {
+        let prefix: PathBuf = components[..existing].iter().collect();
+        match open(&prefix) {
+            Ok(dir) => return Ok((dir, existing)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && existing > root_len(path) => {
+                existing -= 1
+            }
+            Err(e) => return Err(with_path(e, path)),
+        }
+    }
+}
+
+pub(super) fn with_path(e: io::Error, path: &Path) -> io::Error {
+    io::Error::new(e.kind(), format!("'{}': {e}", path.display()))
 }
 
 /// The components of `path` past its first `existing`, which are the
