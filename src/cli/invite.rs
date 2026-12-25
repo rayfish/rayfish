@@ -241,22 +241,6 @@ pub(crate) async fn ipc_requests(network: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn ipc_accept_request(network: &str, id: &str) -> Result<()> {
-    ipc_mutate(ipc::IpcMessage::AcceptRequest {
-        network: network.to_string(),
-        id: id.to_string(),
-    })
-    .await
-}
-
-pub(crate) async fn ipc_deny_request(network: &str, id: &str) -> Result<()> {
-    ipc_mutate(ipc::IpcMessage::DenyRequest {
-        network: network.to_string(),
-        id: id.to_string(),
-    })
-    .await
-}
-
 #[derive(serde::Serialize)]
 #[serde(transparent)]
 struct InvitationsOutput(Vec<ipc::InvitationInfo>);

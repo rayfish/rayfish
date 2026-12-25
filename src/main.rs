@@ -247,7 +247,7 @@ async fn run() -> Result<()> {
                 println!("{}", style::printable_lines(&message));
                 Ok(())
             }
-            None => ipc_leave(&name).await,
+            None => ipc_mutate(ipc::IpcMessage::Leave { name }).await,
         },
         Command::Create {
             open,
@@ -304,7 +304,7 @@ async fn run() -> Result<()> {
                 .await
             }
         },
-        Command::Nuke { name, force } => ipc_nuke(&name, force).await,
+        Command::Nuke { name, force } => ipc_mutate(ipc::IpcMessage::Nuke { name, force }).await,
         Command::Kick { network, peer, yes } => ipc_kick(&network, &peer, yes).await,
         Command::Ephemeral { network, arg } => ipc_ephemeral(&network, &arg).await,
         Command::Status {
@@ -357,7 +357,7 @@ async fn run() -> Result<()> {
             settings,
             controllers,
         } => cmd_up(hostname, controllers, enable_ssh, settings).await,
-        Command::Down => ipc_down().await,
+        Command::Down => ipc_mutate(ipc::IpcMessage::Down).await,
         Command::Stop => cmd_stop().await,
         Command::Start => cmd_start().await,
         Command::Uninstall => cmd_uninstall_service(),
@@ -374,15 +374,21 @@ async fn run() -> Result<()> {
         Command::Invitations { action, json: _ } => ipc_invitations(action).await,
         Command::Requests {
             network,
-            action,
+            action: None,
             json: _,
-        } => match action {
-            None => ipc_requests(&network).await,
-            Some(RequestsAction::Accept { id }) => ipc_accept_request(&network, &id).await,
-            Some(RequestsAction::Deny { id }) => ipc_deny_request(&network, &id).await,
-        },
-        Command::Accept { network, id } => ipc_accept_request(&network, &id).await,
-        Command::Deny { network, id } => ipc_deny_request(&network, &id).await,
+        } => ipc_requests(&network).await,
+        Command::Accept { network, id }
+        | Command::Requests {
+            network,
+            action: Some(RequestsAction::Accept { id }),
+            json: _,
+        } => ipc_mutate(ipc::IpcMessage::AcceptRequest { network, id }).await,
+        Command::Deny { network, id }
+        | Command::Requests {
+            network,
+            action: Some(RequestsAction::Deny { id }),
+            json: _,
+        } => ipc_mutate(ipc::IpcMessage::DenyRequest { network, id }).await,
         // An action is a request-queue verb, a bare identity dials that peer,
         // and with neither, show the queue, the same as `ray connections` did.
         // The two together parse (the positional fills, then the subcommand
@@ -428,8 +434,16 @@ async fn run() -> Result<()> {
             invite_missing,
             example,
         } => ipc_apply(spec, prune, dry_run, invite_missing, example).await,
-        Command::Hostname { network, name } => ipc_set_hostname(&network, &name).await,
-        Command::Rename { network, new_name } => ipc_rename(&network, &new_name).await,
+        Command::Hostname { network, name } => {
+            ipc_mutate(ipc::IpcMessage::SetHostname {
+                network,
+                hostname: name,
+            })
+            .await
+        }
+        Command::Rename { network, new_name } => {
+            ipc_mutate(ipc::IpcMessage::RenameNetwork { network, new_name }).await
+        }
         Command::Identityof { peer, hostname, .. } => {
             cmd_identityof(&peer, hostname.as_deref()).await
         }
@@ -450,7 +464,7 @@ async fn run() -> Result<()> {
             ticket,
             json: _,
         } => cmd_pair(action, ticket).await,
-        Command::Unpair { device } => ipc_unpair(&device).await,
+        Command::Unpair { device } => ipc_mutate(ipc::IpcMessage::Unpair { device }).await,
         Command::Machines { action, json: _ } => ipc_machines(action).await,
         Command::Controller { action, json: _ } => ipc_controller(action).await,
         Command::Open { uri } => cmd_open(&uri).await,

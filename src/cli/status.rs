@@ -1,5 +1,5 @@
 //! CLI status & diagnostics output plus shared presentation helpers
-//! (`table`, `print_error`, …): status, down, report, set-hostname.
+//! (`table`, `print_error`, …): status, report.
 
 use std::collections::HashMap;
 
@@ -1338,13 +1338,6 @@ fn print_pending_summary(
     print!("{}", indent(&layout::columns(&rows, 3), 4));
 }
 
-/// `ray down`: put the daemon on standby (tear down the TUN, revert DNS, drop
-/// connections) while leaving the daemon process running so `ray up` can
-/// reactivate it without root.
-pub(crate) async fn ipc_down() -> Result<()> {
-    ipc_mutate(ipc::IpcMessage::Down).await
-}
-
 /// Base repository for `ray report`. Swap this for a managed upload endpoint
 /// once the diagnostics service exists; the rest of the flow stays the same.
 pub(crate) const REPORT_REPO_URL: &str = "https://github.com/rayfish/rayfish";
@@ -1400,14 +1393,6 @@ pub(crate) fn open_url(url: &str) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
-}
-
-pub(crate) async fn ipc_set_hostname(network: &str, hostname: &str) -> Result<()> {
-    ipc_mutate(ipc::IpcMessage::SetHostname {
-        network: network.to_string(),
-        hostname: hostname.to_string(),
-    })
-    .await
 }
 
 #[cfg(test)]

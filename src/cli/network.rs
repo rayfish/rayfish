@@ -146,14 +146,6 @@ pub(crate) async fn ipc_join(
     Ok(())
 }
 
-pub(crate) async fn ipc_nuke(name: &str, force: bool) -> Result<()> {
-    ipc_mutate(ipc::IpcMessage::Nuke {
-        name: name.to_string(),
-        force,
-    })
-    .await
-}
-
 /// `ray kick`: remove a member, asking first when the argument names someone
 /// who holds more than one device.
 ///
@@ -258,21 +250,6 @@ fn prompt_yes(question: &str) -> Result<bool> {
         answer.trim().to_ascii_lowercase().as_str(),
         "y" | "yes"
     ))
-}
-
-pub(crate) async fn ipc_leave(name: &str) -> Result<()> {
-    ipc_mutate(ipc::IpcMessage::Leave {
-        name: name.to_string(),
-    })
-    .await
-}
-
-pub(crate) async fn ipc_rename(network: &str, new_name: &str) -> Result<()> {
-    ipc_mutate(ipc::IpcMessage::RenameNetwork {
-        network: network.to_string(),
-        new_name: new_name.to_string(),
-    })
-    .await
 }
 
 /// Render a TTL in seconds back to the largest whole `Nw`/`Nd`/`Nh` unit

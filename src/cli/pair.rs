@@ -154,13 +154,6 @@ pub(crate) async fn ipc_pair_list() -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn ipc_unpair(device: &str) -> Result<()> {
-    ipc_mutate(ipc::IpcMessage::Unpair {
-        device: device.to_string(),
-    })
-    .await
-}
-
 /// Produce the encrypted `enc1…` backup blob for the local identity, prompting
 /// for (and confirming) a backup password. The blob format lives in
 /// [`keybackup`]; this only handles the terminal side of it.
