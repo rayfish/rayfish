@@ -846,7 +846,7 @@ impl Daemon {
         };
         let (saved_rule, managed_overlap) = if network == "*" {
             let cfg = match config::update_settings(|cfg| {
-                apply_ssh_rule_list(&mut cfg.ssh_allow, &entry, users, true);
+                apply_ssh_rule_list(&mut cfg.ssh_allow, &entry, users);
                 Ok(())
             }) {
                 Ok(cfg) => cfg,
@@ -854,14 +854,13 @@ impl Daemon {
             };
             (cfg.ssh_allow.into_iter().find(|r| r.peer == entry), false)
         } else {
-            let net = match config::update_network(network, |net| {
-                apply_ssh_rule(net, &entry, users, true)
-            }) {
-                Ok(Some(net)) => net,
-                Ok(None) => return op_err(format!("no such network: {network}")),
-                Err(error) if error.is::<ManagedSshRule>() => return op_err(error.to_string()),
-                Err(e) => return op_err(format!("failed to persist network config: {e}")),
-            };
+            let net =
+                match config::update_network(network, |net| apply_ssh_rule(net, &entry, users)) {
+                    Ok(Some(net)) => net,
+                    Ok(None) => return op_err(format!("no such network: {network}")),
+                    Err(error) if error.is::<ManagedSshRule>() => return op_err(error.to_string()),
+                    Err(e) => return op_err(format!("failed to persist network config: {e}")),
+                };
             let managed_overlap = net.managed_ssh_allow.iter().any(|rule| rule.peer == entry);
             (
                 net.ssh_allow.into_iter().find(|r| r.peer == entry),
@@ -1047,37 +1046,24 @@ fn normalize_ssh_users(mut users: Vec<String>) -> Vec<String> {
 #[error("This SSH access rule is managed by a controller. Change it in the controller's policy.")]
 struct ManagedSshRule;
 
-fn apply_ssh_rule_list(
-    rules: &mut Vec<config::SshRule>,
-    peer: &str,
-    users: Vec<String>,
-    allow: bool,
-) {
-    if allow {
-        let users = normalize_ssh_users(users);
-        match rules.iter_mut().find(|rule| rule.peer == peer) {
-            Some(rule) => rule.users = users,
-            None => rules.push(config::SshRule {
-                peer: peer.into(),
-                users,
-            }),
-        }
-    } else {
-        rules.retain(|rule| rule.peer != peer);
+/// Allow `peer` to log in as `users`, replacing its earlier rule.
+fn apply_ssh_rule_list(rules: &mut Vec<config::SshRule>, peer: &str, users: Vec<String>) {
+    let users = normalize_ssh_users(users);
+    match rules.iter_mut().find(|rule| rule.peer == peer) {
+        Some(rule) => rule.users = users,
+        None => rules.push(config::SshRule {
+            peer: peer.into(),
+            users,
+        }),
     }
 }
 
-fn apply_ssh_rule(
-    net: &mut config::NetworkConfig,
-    peer: &str,
-    users: Vec<String>,
-    allow: bool,
-) -> Result<()> {
+fn apply_ssh_rule(net: &mut config::NetworkConfig, peer: &str, users: Vec<String>) -> Result<()> {
     let local = net.ssh_allow.iter().any(|rule| rule.peer == peer);
     if !local && net.managed_ssh_allow.iter().any(|rule| rule.peer == peer) {
         return Err(ManagedSshRule.into());
     }
-    apply_ssh_rule_list(&mut net.ssh_allow, peer, users, allow);
+    apply_ssh_rule_list(&mut net.ssh_allow, peer, users);
     Ok(())
 }
 
@@ -1155,8 +1141,6 @@ mod firewall_message_tests {
 
 #[cfg(test)]
 mod ssh_user_tests {
-    use std::slice;
-
     use super::*;
 
     fn v(users: &[&str]) -> Vec<String> {
@@ -1208,27 +1192,21 @@ mod ssh_user_tests {
     }
 
     #[test]
-    fn managed_only_ssh_grants_cannot_be_edited_or_revoked_locally() {
+    fn managed_only_ssh_grants_cannot_be_edited_locally() {
         let mut network = config::empty_network_config("example");
         let managed = config::SshRule {
             peer: "example-peer".into(),
             users: v(&["example-user"]),
         };
         network.managed_ssh_allow.push(managed.clone());
-        for allow in [true, false] {
-            let error = apply_ssh_rule(&mut network, "example-peer", v(&["another-user"]), allow)
-                .unwrap_err();
-            assert!(error.is::<ManagedSshRule>());
-            assert!(network.ssh_allow.is_empty());
-            assert_eq!(
-                network.managed_ssh_allow.as_slice(),
-                slice::from_ref(&managed)
-            );
-        }
+        let error = apply_ssh_rule(&mut network, "example-peer", v(&["another-user"])).unwrap_err();
+        assert!(error.is::<ManagedSshRule>());
+        assert!(network.ssh_allow.is_empty());
+        assert_eq!(network.managed_ssh_allow, [managed]);
     }
 
     #[test]
-    fn editing_or_removing_local_ssh_grants_preserves_controller_policy() {
+    fn editing_local_ssh_grants_preserves_controller_policy() {
         let mut network = config::empty_network_config("example");
         let managed = config::SshRule {
             peer: "example-peer".into(),
@@ -1239,10 +1217,8 @@ mod ssh_user_tests {
             peer: "example-peer".into(),
             users: v(&["local-user"]),
         });
-        apply_ssh_rule(&mut network, "example-peer", v(&["another-user"]), true).unwrap();
+        apply_ssh_rule(&mut network, "example-peer", v(&["another-user"])).unwrap();
         assert_eq!(network.ssh_allow[0].users, v(&["another-user"]));
-        apply_ssh_rule(&mut network, "example-peer", Vec::new(), false).unwrap();
-        assert!(network.ssh_allow.is_empty());
         assert_eq!(network.managed_ssh_allow, [managed]);
     }
 }
