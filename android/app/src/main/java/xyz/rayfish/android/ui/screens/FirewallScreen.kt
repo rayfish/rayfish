@@ -146,27 +146,12 @@ fun FirewallScreen(
 
             SectionCard {
                 SectionLabel(stringResource(R.string.fw_section_posture))
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(Modifier.weight(1f).padding(end = 12.dp)) {
-                        Text(
-                            stringResource(R.string.fw_enforce_title),
-                            fontFamily = Chakra, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = Rf.Heading,
-                        )
-                        Text(
-                            stringResource(R.string.fw_enforce_subtitle),
-                            fontFamily = PlexMono, fontSize = 12.sp, color = Rf.Muted,
-                            modifier = Modifier.padding(top = 2.dp),
-                        )
-                    }
-                    RayfishSwitch(
-                        checked = !fw.disabled,
-                        onCheckedChange = { setEnabled(it) },
-                    )
-                }
+                SwitchRow(
+                    title = stringResource(R.string.fw_enforce_title),
+                    subtitle = stringResource(R.string.fw_enforce_subtitle),
+                    checked = !fw.disabled,
+                    onCheckedChange = { setEnabled(it) },
+                )
 
                 Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(stringResource(R.string.label_inbound_default), fontFamily = Chakra, fontSize = 14.sp, color = Rf.Muted)
@@ -208,27 +193,13 @@ fun FirewallScreen(
                     }
                 }
 
-                Row(
-                    Modifier.fillMaxWidth().padding(top = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(Modifier.weight(1f).padding(end = 12.dp)) {
-                        Text(
-                            stringResource(R.string.fw_reject_title),
-                            fontFamily = Chakra, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = Rf.Heading,
-                        )
-                        Text(
-                            stringResource(R.string.fw_reject_subtitle),
-                            fontFamily = PlexMono, fontSize = 12.sp, color = Rf.Muted,
-                            modifier = Modifier.padding(top = 2.dp),
-                        )
-                    }
-                    RayfishSwitch(
-                        checked = fw.reject,
-                        onCheckedChange = { change(toast = null) { firewallSetReject(it) } },
-                    )
-                }
+                SwitchRow(
+                    title = stringResource(R.string.fw_reject_title),
+                    subtitle = stringResource(R.string.fw_reject_subtitle),
+                    checked = fw.reject,
+                    onCheckedChange = { change(toast = null) { firewallSetReject(it) } },
+                    topPadding = 8.dp,
+                )
             }
 
             SectionCard {

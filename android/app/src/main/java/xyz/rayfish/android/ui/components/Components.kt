@@ -24,6 +24,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import xyz.rayfish.android.ui.theme.Chakra
@@ -234,21 +236,29 @@ fun RayfishDialog(
 }
 
 @Composable
-fun ToggleCard(title: String, subtitle: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
-    SectionCard {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-            // weight(1f) lets a long subtitle wrap within the available space
-            // instead of pushing the Switch off the card's right edge; the
-            // end padding keeps the wrapped text off the Switch.
-            Column(Modifier.weight(1f).padding(end = 12.dp)) {
-                Text(title, fontFamily = Chakra, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = Rf.Heading)
-                Text(subtitle, fontFamily = PlexMono, fontSize = 12.sp, color = Rf.Muted, modifier = Modifier.padding(top = 3.dp))
-            }
-            RayfishSwitch(
-                checked = checked, onCheckedChange = onCheckedChange,
-            )
+fun SwitchRow(
+    title: String, subtitle: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit,
+    topPadding: Dp = 0.dp, titleSize: TextUnit = 14.sp, subtitleSize: TextUnit = 12.sp, gap: Dp = 2.dp,
+) {
+    Row(
+        Modifier.fillMaxWidth().padding(top = topPadding),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        // weight(1f) lets a long subtitle wrap within the available space
+        // instead of pushing the Switch off the card's right edge; the
+        // end padding keeps the wrapped text off the Switch.
+        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(title, fontFamily = Chakra, fontWeight = FontWeight.SemiBold, fontSize = titleSize, color = Rf.Heading)
+            Text(subtitle, fontFamily = PlexMono, fontSize = subtitleSize, color = Rf.Muted, modifier = Modifier.padding(top = gap))
         }
+        RayfishSwitch(checked = checked, onCheckedChange = onCheckedChange)
     }
+}
+
+@Composable
+fun ToggleCard(title: String, subtitle: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    SectionCard { SwitchRow(title, subtitle, checked, onCheckedChange, gap = 3.dp) }
 }
 
 data class MenuItem(val label: String, val destructive: Boolean = false, val onClick: () -> Unit)

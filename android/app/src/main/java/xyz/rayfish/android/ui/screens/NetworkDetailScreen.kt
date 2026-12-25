@@ -188,32 +188,18 @@ fun NetworkDetailScreen(
                 TextButton(onClick = { addRulePeerId = null; showAddRule = true }) {
                     Text(stringResource(R.string.allow_inbound_add), fontFamily = PlexMono, fontSize = 14.sp, color = Rf.Rose400)
                 }
-                Row(
-                    Modifier.fillMaxWidth().padding(top = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(Modifier.weight(1f).padding(end = 12.dp)) {
-                        Text(
-                            stringResource(R.string.fw_auto_accept_title),
-                            fontFamily = Chakra, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = Rf.Heading,
-                        )
-                        Text(
-                            stringResource(R.string.fw_auto_accept_subtitle),
-                            fontFamily = PlexMono, fontSize = 11.sp, color = Rf.Muted,
-                            modifier = Modifier.padding(top = 2.dp),
-                        )
-                    }
-                    RayfishSwitch(
-                        checked = autoAccept,
-                        onCheckedChange = { enabled ->
-                            scope.ioCall(context, onToast, call = { setNetworkFirewallAutoAccept(detail.name, enabled) }) {
-                                reloadFirewall()
-                                onChanged()
-                            }
-                        },
-                    )
-                }
+                SwitchRow(
+                    title = stringResource(R.string.fw_auto_accept_title),
+                    subtitle = stringResource(R.string.fw_auto_accept_subtitle),
+                    checked = autoAccept,
+                    onCheckedChange = { enabled ->
+                        scope.ioCall(context, onToast, call = { setNetworkFirewallAutoAccept(detail.name, enabled) }) {
+                            reloadFirewall()
+                            onChanged()
+                        }
+                    },
+                    topPadding = 6.dp, titleSize = 13.sp, subtitleSize = 11.sp,
+                )
                 Row(
                     Modifier.fillMaxWidth().padding(top = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
