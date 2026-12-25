@@ -777,21 +777,16 @@ impl Dashboard {
                 inactive.saved.as_ref().map(|saved| (saved, Some(inactive)))
             }))
             .collect();
-        let status_error_present = self.status_error.is_some();
         let mut shown_networks = 0usize;
         let mut shown_groups = 0usize;
 
-        let render_card = |ui: &mut Ui,
-                           network: &NetworkStatus,
-                           restoring: Option<&InactiveNetwork>,
-                           peers_to_show: Vec<&PeerStatus>,
-                           collapsed_networks: &mut BTreeSet<String>,
-                           firewall_scope: &mut FirewallScope,
-                           page: &mut Page,
-                           notice: &mut Option<String>,
-                           actions: &mut Vec<Action>,
-                           dialog: &mut Option<Dialog>| {
-            let collapsed = filter_query.is_empty() && collapsed_networks.contains(&network.name);
+        let mut render_card = |ui: &mut Ui,
+                               network: &NetworkStatus,
+                               restoring: Option<&InactiveNetwork>,
+                               peers_to_show: Vec<&PeerStatus>,
+                               dialog: &mut Option<Dialog>| {
+            let collapsed =
+                filter_query.is_empty() && self.collapsed_networks.contains(&network.name);
             ui.push_id(&network.name, |ui| {
                 card().inner_margin(0).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
@@ -887,9 +882,10 @@ impl Dashboard {
                                     });
                                 }
                                 if button(ui, "Firewall rules", Kind::Secondary, !unavailable) {
-                                    *firewall_scope = FirewallScope::Network(network.name.clone());
-                                    *page = Page::Firewall;
-                                    *notice = None;
+                                    self.firewall_scope =
+                                        FirewallScope::Network(network.name.clone());
+                                    self.page = Page::Firewall;
+                                    self.notice = None;
                                 }
                                 if (visible_networks_count >= 2 || collapsed)
                                     && button(
@@ -900,9 +896,9 @@ impl Dashboard {
                                     )
                                 {
                                     if collapsed {
-                                        collapsed_networks.remove(&network.name);
+                                        self.collapsed_networks.remove(&network.name);
                                     } else {
-                                        collapsed_networks.insert(network.name.clone());
+                                        self.collapsed_networks.insert(network.name.clone());
                                     }
                                 }
                             });
@@ -927,7 +923,7 @@ impl Dashboard {
                                 ui,
                                 peer,
                                 network,
-                                restoring.is_some() || status_error_present,
+                                restoring.is_some() || self.status_error.is_some(),
                                 dialog,
                                 !unavailable,
                             );
@@ -952,18 +948,7 @@ impl Dashboard {
                     continue;
                 };
                 shown_networks += 1;
-                render_card(
-                    ui,
-                    network,
-                    *restoring,
-                    peers_to_show,
-                    &mut self.collapsed_networks,
-                    &mut self.firewall_scope,
-                    &mut self.page,
-                    &mut self.notice,
-                    actions,
-                    &mut dialog,
-                );
+                render_card(ui, network, *restoring, peers_to_show, &mut dialog);
             }
         } else {
             for group_name in &ordered_groups {
@@ -1117,11 +1102,6 @@ impl Dashboard {
                                             net,
                                             restoring,
                                             peers_to_show,
-                                            &mut self.collapsed_networks,
-                                            &mut self.firewall_scope,
-                                            &mut self.page,
-                                            &mut self.notice,
-                                            actions,
                                             &mut dialog,
                                         );
                                     }
@@ -1197,18 +1177,7 @@ impl Dashboard {
                         if !is_collapsed {
                             ui.add_space(6.0);
                             for (net, restoring, peers_to_show) in visible_ungrouped {
-                                render_card(
-                                    ui,
-                                    net,
-                                    restoring,
-                                    peers_to_show,
-                                    &mut self.collapsed_networks,
-                                    &mut self.firewall_scope,
-                                    &mut self.page,
-                                    &mut self.notice,
-                                    actions,
-                                    &mut dialog,
-                                );
+                                render_card(ui, net, restoring, peers_to_show, &mut dialog);
                             }
                         }
                     });
