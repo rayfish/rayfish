@@ -338,9 +338,6 @@ impl NetworkRegistry {
         })?;
         anyhow::ensure!(updated.is_some(), "network is no longer saved");
         let state = Arc::new(RwLock::new(net_state));
-        let restored_record = self
-            .publish_group_hash(name, &net_secret_key, last_group_hash, &state)
-            .await;
 
         // Never replace a handle another path registered meanwhile: the old
         // handle's tasks would keep running on a second state for the same
@@ -359,7 +356,10 @@ impl NetworkRegistry {
                 incompatible: None,
                 authority: Some(RecordAuthority {
                     key: net_secret_key,
-                    initially_published: restored_record.map(|_| last_group_hash),
+                    // The publisher renews the record in the background. Waiting
+                    // for discovery here kept the network inactive for seconds
+                    // after a restart, and members that dialed in were refused.
+                    initially_published: None,
                 }),
                 reconverge_worker: None,
                 my_hostname: None,

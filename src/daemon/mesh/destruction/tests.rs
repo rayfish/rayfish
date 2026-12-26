@@ -1,6 +1,7 @@
 use iroh::{RelayMode, endpoint::presets};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use url::Url;
 
 use super::*;
@@ -50,6 +51,8 @@ pub(in crate::daemon::mesh) struct Relay {
     pub(in crate::daemon::mesh) url: Url,
     records: Arc<RwLock<HashMap<String, Vec<u8>>>>,
     pub(in crate::daemon::mesh) fail: Arc<AtomicBool>,
+    /// While true, a publish is received but gets no answer.
+    pub(in crate::daemon::mesh) hold_publishes: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
 
@@ -65,6 +68,7 @@ impl Relay {
         let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
         let records = Arc::new(RwLock::new(HashMap::new()));
         let fail = Arc::new(AtomicBool::new(false));
+        let (hold_publishes, held) = watch::channel(false);
         let task = {
             let records = Arc::clone(&records);
             let fail = Arc::clone(&fail);
@@ -73,7 +77,9 @@ impl Relay {
                     let (stream, _) = listener.accept().await.unwrap();
                     let records = Arc::clone(&records);
                     let fail = Arc::clone(&fail);
-                    tokio::spawn(async move { serve(stream, records, fail).await.unwrap() });
+                    let held = held.clone();
+                    // A client can give up on a held publish and hang up.
+                    tokio::spawn(async move { drop(serve(stream, records, fail, held).await) });
                 }
             })
         };
@@ -81,6 +87,7 @@ impl Relay {
             url,
             records,
             fail,
+            hold_publishes,
             task,
         }
     }
@@ -109,6 +116,7 @@ async fn serve(
     mut stream: TcpStream,
     records: Arc<RwLock<HashMap<String, Vec<u8>>>>,
     fail: Arc<AtomicBool>,
+    mut held: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut request = Vec::new();
     let end = loop {
@@ -139,6 +147,9 @@ async fn serve(
         let present = request.len();
         request.resize(end + length, 0);
         stream.read_exact(&mut request[present..]).await?;
+    }
+    if method == "PUT" {
+        held.wait_for(|held| !held).await?;
     }
     let mut status = "200 OK";
     let mut body = Vec::new();
@@ -913,4 +924,37 @@ async fn leave_dials_a_coordinator_with_no_live_link() {
     assert!(config::load_network("home").unwrap().is_none());
     coordinator.close().await;
     daemon.shutdown_and_close().await;
+}
+
+/// A restarted coordinator serves its network before its record is published
+/// again. Publishing can take seconds, and until the network is live every
+/// member that dials in is told that it is not active.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)]
+async fn a_restarted_coordinator_is_live_before_its_record_is_published() {
+    let _env = config::TestConfigDir::new();
+    let relay = Relay::start().await;
+    relay.configure();
+    let daemon = build_headless(false).await.unwrap();
+    let key = create(&daemon, "home").await.network_secret_key.unwrap();
+    daemon.shutdown_and_close().await;
+
+    let record = format!("/{}", key.public().to_z32());
+    relay.records.write().unwrap().remove(&record);
+    relay.hold_publishes.send_replace(true);
+    let restarted = tokio::time::timeout(Duration::from_secs(10), build_headless(false))
+        .await
+        .expect("the restore must not wait for the publish")
+        .unwrap();
+    assert!(restarted.registry.networks.contains_key("home"));
+
+    relay.hold_publishes.send_replace(false);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !relay.records.read().unwrap().contains_key(&record) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the network's publisher publishes the record");
+    restarted.shutdown_and_close().await;
 }
