@@ -112,13 +112,21 @@ pub struct PeerEntry {
     active: ActiveConnection,
 }
 
+/// How long after a connection is registered another one can still be its
+/// duplicate, from both ends dialing at the same time. A dial takes at most
+/// this long, and a node with a live connection does not dial again.
+const DUPLICATE_DIAL_WINDOW: Duration = crate::daemon::MESH_DIAL_TIMEOUT;
+
 struct ActiveConnection {
     conn: Connection,
     send_queue: SendQueue,
     /// Identical at both ends of this TLS session, unlike `stable_id()` which
-    /// only identifies a local connection object. Both peers keep the connection
-    /// with the lowest ID, regardless of initiator or registration order.
+    /// only identifies a local connection object. Of two concurrent dials both
+    /// peers keep the connection with the lowest ID, regardless of initiator or
+    /// registration order.
     selection_id: [u8; 32],
+    /// When this connection became the peer's current one.
+    installed: Instant,
     /// Inbound decode table: handle → network, taken from the peer's announced
     /// `NetworkHandles`. Used to resolve which network an inbound datagram from
     /// this peer belongs to.
@@ -166,6 +174,7 @@ impl ActiveConnection {
                 ))),
             },
             selection_id: connection_selection_id(&conn),
+            installed: Instant::now(),
             conn,
             in_handles: HashMap::new(),
             last_active: Arc::new(AtomicU64::new(now_ms())),
@@ -294,15 +303,23 @@ impl PeerEntry {
     /// Install `conn` if it differs from the current connection. Connection-level
     /// state is created and replaced as one value so none survives a reconnect.
     ///
-    /// The lowest TLS session ID wins. Both ends rank every physical connection
-    /// identically even when concurrent handshakes register in opposite orders.
-    /// A closed connection never wins over a live replacement.
+    /// Between duplicates from concurrent dials the lowest TLS session ID wins:
+    /// both ends rank every physical connection identically even when the
+    /// handshakes register in opposite orders. A closed connection never wins
+    /// over a live replacement.
+    ///
+    /// Past [`DUPLICATE_DIAL_WINDOW`] the new connection wins. The peer dials
+    /// only when it has no live connection, so it lost the current one, usually
+    /// because its process died without closing it. QUIC reports that only after
+    /// the idle timeout, and ranking by ID until then turned away most dials of
+    /// the restarted peer.
     fn install_connection(&mut self, conn: &Connection, engine: QuicEngine) -> bool {
         if self.active.matches(conn) {
             self.active.last_active.store(now_ms(), Ordering::Relaxed);
             return false;
         }
         if self.active.conn.close_reason().is_none()
+            && self.active.installed.elapsed() < DUPLICATE_DIAL_WINDOW
             && self.active.selection_id <= connection_selection_id(conn)
         {
             conn.close(
@@ -481,10 +498,11 @@ impl PeerTable {
     /// Registers the peer's shared connection and records that we share
     /// `network` with it. The connection is per-identity: if the peer already
     /// has an entry, `network` is unioned into its set and the stored connection
-    /// is selected by the shared TLS session ID (lowest wins). A dead connection
-    /// is always replaced; re-adding the selected connection is a no-op. Replacing a connection
-    /// closes the old one so its task exits and cannot reclaim the route with a
-    /// late control frame. Assigns an outbound handle for `network` if one isn't
+    /// is selected by the shared TLS session ID (lowest wins) when both come from
+    /// concurrent dials, else the new one wins. A dead connection is always
+    /// replaced; re-adding the selected connection is a no-op. Replacing a
+    /// connection closes the old one so its task exits and cannot reclaim the
+    /// route with a late control frame. Assigns an outbound handle for `network` if one isn't
     /// already held.
     ///
     /// Returns `true` if `conn` is genuinely new to the peer (first shared
@@ -1380,6 +1398,38 @@ mod tests {
                 a_selected.close(VarInt::from_u32(0), b"test done");
                 b_selected.close(VarInt::from_u32(0), b"test done");
             }
+        }
+    }
+
+    /// A process that dies cannot close its connection, so its peer still counts
+    /// the connection as live when the next process dials in. The dead one must
+    /// not win on its session ID, and both ends must agree on the new one.
+    #[tokio::test]
+    async fn a_new_connection_replaces_an_established_one_at_both_ends() {
+        let (server, client, s1, c1) = connected_pair().await;
+        let (s2, c2) = dial(&server, &client).await;
+        // Only a new connection that loses on the ID shows the difference.
+        let ((old_server, old_client), (new_server, new_client)) =
+            if connection_selection_id(&s1) < connection_selection_id(&s2) {
+                ((s1, c1), (s2, c2))
+            } else {
+                ((s2, c2), (s1, c1))
+            };
+        for (peer, old, new) in [
+            (client.id(), old_server, new_server),
+            (server.id(), old_client, new_client),
+        ] {
+            let ip = membership::derive_ipv6(&peer);
+            let table = PeerTable::new();
+            assert!(table.add(ip, old.clone(), peer, "net"));
+            table.peers.get_mut(&ip).unwrap().active.installed -= DUPLICATE_DIAL_WINDOW;
+            assert!(
+                table.add(ip, new.clone(), peer, "net"),
+                "the new connection must take over"
+            );
+            assert!(table.conn_is_current(&ip, new.stable_id()));
+            assert!(new.close_reason().is_none());
+            assert!(old.close_reason().is_some());
         }
     }
 

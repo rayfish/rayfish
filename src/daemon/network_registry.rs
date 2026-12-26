@@ -674,8 +674,9 @@ impl NetworkRegistry {
         // later idle teardown can re-dial it on demand (reconverge covers the
         // roster-wide sync + removals; this is the incremental add).
         self.route_map.sync_add(network, ipv6, peer_id);
-        // The peer table selects the lowest shared TLS session ID, so both ends
-        // keep the same physical connection regardless of who initiated it.
+        // The peer table picks between concurrent dials by the shared TLS session
+        // ID, so both ends keep the same physical connection regardless of who
+        // initiated it.
         let added = self.peers.add(ipv6, conn.clone(), peer_id, network);
         if self.pending_admin_peers.contains(&peer_id) {
             self.admin_grant_nudge.notify_one();
