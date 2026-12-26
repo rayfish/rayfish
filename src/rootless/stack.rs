@@ -37,6 +37,9 @@ const MAX_FLOWS: usize = 128;
 const MAX_SOCKETS: usize = 4 * MAX_FLOWS;
 const BUFFER: usize = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Source ports for outgoing connections run from here to `u16::MAX`.
+const FIRST_EPHEMERAL_PORT: u16 = 49152;
+const EPHEMERAL_PORTS: u16 = u16::MAX - FIRST_EPHEMERAL_PORT + 1;
 
 #[derive(Clone)]
 pub(crate) struct Stack {
@@ -289,7 +292,9 @@ pub(crate) fn new(ip: Ipv6Addr, ports: &[u16], active: Arc<AtomicBool>) -> Resul
             wake,
             start: Instant::now(),
             timer: Box::pin(sleep(Duration::ZERO)),
-            next_port: 49152,
+            // Peers can still hold connections of the previous process. Dialing from
+            // the same port again gets no answer, so do not start at a fixed one.
+            next_port: FIRST_EPHEMERAL_PORT + rand::random::<u16>() % EPHEMERAL_PORTS,
             active,
         },
         listeners: bound,
@@ -322,9 +327,12 @@ impl Driver {
             return;
         }
         let mut tcp = socket();
-        let port = (0..16384).find_map(|_| {
+        let port = (0..EPHEMERAL_PORTS).find_map(|_| {
             let port = self.next_port;
-            self.next_port = self.next_port.checked_add(1).unwrap_or(49152);
+            self.next_port = self
+                .next_port
+                .checked_add(1)
+                .unwrap_or(FIRST_EPHEMERAL_PORT);
             let busy = self.sockets.iter().any(|(_, s)| match s {
                 smoltcp::socket::Socket::Tcp(tcp) => {
                     tcp.local_endpoint().is_some_and(|e| e.port == port)
@@ -961,6 +969,84 @@ mod tests {
             );
             drop(remote);
         }
+    }
+
+    /// Dials the server's port 80 and carries packets both ways for up to five
+    /// simulated seconds. `clock` keeps the server's time monotonic across dials.
+    fn dial(
+        client: &mut NetworkStack,
+        server: &mut NetworkStack,
+        clock: &mut Duration,
+    ) -> Option<DuplexStream> {
+        let (reply, mut connected) = oneshot::channel();
+        client.driver.open(Open {
+            remote: "[200::2]:80".parse().unwrap(),
+            reply,
+        });
+        let waker = futures::task::noop_waker();
+        let mut context = Context::from_waker(&waker);
+        for _ in 0..500 {
+            *clock += Duration::from_millis(10);
+            for network in [&mut *client, &mut *server] {
+                network.driver.start = Instant::now() - *clock;
+                assert!(network.driver.poll(&mut context).is_pending());
+            }
+            while let Ok(packet) = client.reader.packets.try_recv() {
+                server.writer.0.try_send(packet).unwrap();
+            }
+            while let Ok(packet) = server.reader.packets.try_recv() {
+                client.writer.0.try_send(packet).unwrap();
+            }
+            if let Ok(result) = connected.try_recv() {
+                return result.ok();
+            }
+        }
+        None
+    }
+
+    /// A process that dies leaves its connections established on the peer. The
+    /// next process must not dial from the same source ports.
+    #[tokio::test]
+    async fn a_restarted_stack_connects_past_stale_connections() {
+        let mut server = active_stack("200::2".parse().unwrap(), &[80]);
+        let mut clock = Duration::ZERO;
+        let mut client = active_stack("200::1".parse().unwrap(), &[]);
+        let stream = dial(&mut client, &mut server, &mut clock);
+        assert!(stream.is_some(), "the first process must connect");
+        // Nothing polls the stack again, so the server gets no FIN or RST.
+        drop(client);
+
+        // One restart can pick the stale port by chance (1 in 16384), three in
+        // a row cannot in practice. The total stays below the 30 s keep-alive
+        // that makes the server discover the stale connection by itself.
+        let connected = (0..3).any(|_| {
+            let mut restarted = active_stack("200::1".parse().unwrap(), &[]);
+            dial(&mut restarted, &mut server, &mut clock).is_some()
+        });
+        assert!(
+            connected,
+            "a restarted process must reach the same listener"
+        );
+    }
+
+    #[tokio::test]
+    async fn source_ports_wrap_to_the_first_free_ephemeral_port() {
+        let mut network = active_stack("200::1".parse().unwrap(), &[]);
+        let mut open_from = |next_port| {
+            network.driver.next_port = next_port;
+            let (reply, _connected) = oneshot::channel();
+            network.driver.open(Open {
+                remote: "[200::2]:80".parse().unwrap(),
+                reply,
+            });
+            let handle = network.driver.flows.last().unwrap().handle;
+            let tcp = network.driver.sockets.get::<Socket>(handle);
+            tcp.local_endpoint().unwrap().port
+        };
+        assert_eq!(open_from(FIRST_EPHEMERAL_PORT), FIRST_EPHEMERAL_PORT);
+        assert_eq!(open_from(u16::MAX), u16::MAX);
+        // The last and the first port are both busy now.
+        assert_eq!(open_from(u16::MAX), FIRST_EPHEMERAL_PORT + 1);
     }
 
     #[tokio::test]
