@@ -9,7 +9,8 @@
 #   B shares its identity  ->  A `ray connect <identity>`  ->  B sees + approves
 #   ->  a 2-peer `[direct]` network forms  ->  A<->B reach each other (ping +
 #   ray send) and the network is tagged direct with its room id hidden.
-# Plus a negative case: connecting to an identity nobody runs fails cleanly.
+# Plus a negative case: a request to an identity nobody runs is kept for retry
+# until it is cancelled.
 #
 # Reads tests/e2e/connect/.servers (written by provision.sh). Does NOT modify
 # infra. Re-runnable (resets rayfish state on each run unless KEEP_STATE=1).
@@ -26,19 +27,35 @@ SR_PREFIX=/tmp/c   # temp-file prefix for send_recv
 UNKNOWN_PEER=5866666666666666666666666666666666666666666666666666666666666666
 
 # check_unknown_peer <from> <identity> : prove that connecting to an identity
-# no node answers for fails with the dial error within a deadline.
+# no node answers for returns within a deadline, says the peer is unreachable,
+# and keeps the request until `ray connect cancel` drops it.
 check_unknown_peer(){
   local from="$1" peer="$2"
-  local out rc=0
+  local out listed rc=0
   out="$(on "$from" "timeout --kill-after=5s 30s ray connect $peer" 2>&1 | strip)" || rc=$?
   printf '%s\n' "$out" | sed 's/^/   a| /'
-  # The CLI exits 1 for this daemon error. Timeout, SSH/IPC errors, and a
-  # successful command must fail even if their output mentions the dial error.
-  if [[ "$rc" == 1 ]] && printf '%s\n' "$out" \
-      | grep -qE '^[[:space:]]*failed to reach peer: '; then
-    pass "connect to an unknown identity errors cleanly"
+  # An unreachable peer is not an error: the daemon saves the request and
+  # retries it. Timeout, SSH and IPC errors must fail whatever they print.
+  if [[ "$rc" == 0 ]] && printf '%s\n' "$out" \
+      | grep -qE '^[[:space:]]*could not reach peer: .*retrying until they answer'; then
+    pass "connect to an unknown identity reports the dial error and retries"
   else
-    fail "connect to an unknown identity did not return the dial error (exit=$rc)"
+    fail "connect to an unknown identity did not report a retried dial error (exit=$rc)"
+    return 1
+  fi
+
+  if listed="$(on "$from" 'ray connect list' 2>&1 | strip)" && grep -q "${peer:0:10}" <<<"$listed"; then
+    pass "the unanswered request is listed"
+  else
+    fail "the unanswered request is not listed"
+    return 1
+  fi
+  if on "$from" "ray connect cancel $peer" >/dev/null 2>&1 \
+      && listed="$(on "$from" 'ray connect list' 2>&1 | strip)" \
+      && ! grep -q "${peer:0:10}" <<<"$listed"; then
+    pass "cancel drops the unanswered request"
+  else
+    fail "the unanswered request survived cancel"
     return 1
   fi
 }
@@ -217,7 +234,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-step "9. negative: connecting to an unknown identity fails cleanly"
+step "9. negative: a request to an unknown identity is retried until cancelled"
 check_unknown_peer "$A" "$UNKNOWN_PEER"
 
 # ---------------------------------------------------------------------------

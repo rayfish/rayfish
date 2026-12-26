@@ -21,7 +21,8 @@ srv-b  identity V   recipient   (ray connect approve <id>)
 6. `ray send` / `ray files accept` round-trips a file both ways (sha256 verified).
 7. The **per-device firewall is enforced and network-scoped** on the direct net:
    a `--network <net> in deny icmp` rule breaks ping (100% loss), removing it recovers it.
-8. Negative: connecting to an identity nobody runs errors cleanly (no hang).
+8. Negative: connecting to an identity nobody runs reports the dial error without a
+   hang, and the request stays listed for retry until `ray connect cancel`.
 
 ## Usage
 
