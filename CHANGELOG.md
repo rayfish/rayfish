@@ -4,6 +4,121 @@ All notable changes to Rayfish are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.24] - 2026-12-26
+
+### Added
+
+- `ray connect cancel <peer>` stops retrying a connect request you sent.
+- `ray rootless --no-proxy-auth` to disable username/password authentication on the rootless SOCKS5 and HTTP proxies.
+- Environment variable configuration for `ray rootless` (`RAYFISH_SOCKS5`, `RAYFISH_HTTP`, `RAYFISH_NO_PROXY_AUTH`, `RAYFISH_FORWARD`, `RAYFISH_EXPOSE`).
+
+### Changed
+
+- `ray connect` no longer gives up after an hour. It keeps retrying every 30 minutes until the peer approves or denies the request, also when the peer is offline when you ask, and across daemon restarts. `ray connect list` shows the requests you sent and what their last attempt ran into.
+- `ray up --controller` and `ray controller add` now accept multiple enrollment tickets (repeatable or comma-separated) to enroll a machine with several controllers in one command.
+
+### Fixed
+
+- Android 10 and later: with the VPN on, the phone no longer treats every connection as metered. On Wi-Fi it counts as unmetered again, so app updates, backups and other Wi-Fi-only downloads run. Mobile data still counts as metered.
+- macOS: the app no longer crashes when two connection requests have the same short ID.
+- macOS: removing a firewall rule no longer removes a different rule when the list changes during the confirmation.
+- macOS: an error message no longer disappears at the next status update.
+- iOS: a file offer no longer disappears when the folder for it cannot be created.
+- macOS: installing the shell command keeps a symlinked configuration file and no longer removes lines after an incomplete block.
+- macOS and iOS: turning the VPN off while it starts no longer leaves the node running.
+- Android: Rayfish now restarts after an identity restore is cancelled or replaces an identity.
+- Android: an identity backup that cannot be written is now reported and no longer leaves an empty file.
+- Android: a second share no longer stops the background send of the first one.
+- Android: an always-on VPN now comes back after the system restarts the app.
+- Android: the share sheet and the quick settings tile no longer create an identity before you can restore a backup.
+- The console in `ray gui` no longer waits for input on the terminal. A `kick` that needs a confirmation is cancelled at once, and `pair backup` and `pair restore` are refused unless they use 1Password.
+- `ray gui` shows why it refused a command, and large or non-ASCII output no longer breaks a request.
+- `ray join --group` now says that it did not assign the group when the join waits for approval.
+- The expiry of a new invite is shown in full, for example `36h` and not `1d`.
+- `--json` now prints JSON for `connect`, `invitations accept`, `exit-node none` and `pair backup`.
+- Windows app: a click on a peer without a hostname copies its address, not a domain that does not exist.
+- Windows app: the tray state stays current while the window is closed.
+- The Devices tab of `ray gui` lists your managed machines.
+- `ray gui` checks that the rule did not move before it removes a firewall rule.
+- The command suggestions in `ray gui` and the QR code hint of `ray invite` are commands that work.
+- Windows app: Decline on a connection request no longer blocks the peer.
+- Linux hosts where rayfish writes `/etc/resolv.conf` pick up the DNS servers of a new network, also with NetworkManager, and `ray down` restores them.
+- Repeated lookups of one name no longer fail when the only DNS upstream is on the loopback address, as on Android.
+- A hostname that two of your networks hold now goes to the network you joined first, every time.
+- `ray update` and auto-update run the new binary once before they replace the old one, and refuse an update that does not start.
+- The Windows install script keeps `%SystemRoot%` and other variables in the system PATH.
+- Android and iOS: a DNS lookup no longer wakes idle mesh links.
+- `ray firewall add --proto icmp --port N` is now an error. Before, it added a rule that never matched.
+- An idle TCP connection now receives data for 2 hours 4 minutes after traffic went in both directions. Before, the data was dropped after 5 minutes.
+- An exit node client now receives ICMP errors about its own connections, so traceroute, closed UDP ports and path MTU discovery work.
+- A Linux exit node no longer restores forwarding settings that it saved before a reboot, for example after a power loss.
+- `ray leave` on a paired device now removes that device from the network, not your primary device.
+- Devices that join at the same moment with the same name now get different hostnames.
+- `ray down` or a service stop during a slow `ray up` now waits for it, so DNS and listeners do not stay configured on standby.
+- `ray admin <network> list` now works without root or operator rights.
+- A managed machine whose hostname looks like the start of another machine's id is no longer reported as ambiguous.
+- The daemon no longer spins on the CPU and floods its log when it cannot accept a local client, for example when it runs out of file descriptors.
+- Mesh SSH commands keep `$` characters unchanged on hosts with systemd 258 or later.
+- A mesh SSH command without a terminal runs in its own process group. `kill 0` in it no longer signals rayfish or other sessions, and a signal or disconnect reaches the whole command.
+- Forwarded connections through mesh SSH (`-L`, `-D`, `-R`, unix sockets, agent) end when the SSH connection ends.
+- Mesh SSH listeners and forwards no longer use a full CPU core when a connection cannot be accepted.
+- On Windows, a client that resets its connection early no longer stops the SSH server or a reverse forward.
+- On Windows, a mesh SSH command that does not read all of its input reports its own exit status instead of failing.
+- Rootless mode no longer reports "userspace connection limit reached" after many short connections.
+- Fixed intermittent early disconnects when forwarding Unix sockets over SSH on macOS.
+- A coordinator that was offline for a long time publishes its network again when it is back online. Before, it stopped after 12 failed attempts until a restart or a roster change.
+- Fixed new mesh TCP connections timing out for up to a few attempts after `ray rootless` restarts. Outgoing connections now start from a random source port, so they do not collide with connections that the other machine still holds from the previous process.
+- Fixed peers being unreachable for up to half a minute after a node crashed or was killed and came back. The other machine kept the dead connection and turned away most new ones until it expired. It now accepts the new connection. Update the machines that stay up, not only the one that restarts.
+- A restarted coordinator now brings its networks up at once instead of waiting until their discovery record is published again.
+- Fixed the Linux and FreeBSD daemon's IPC directory (`/var/run/rayfish`) staying `0700` when the service runs under a hardened `UMask=0077`, which locked unprivileged `ray` commands and the configured operator out of the socket. The system directory is now always set to `0755` on start (and by `ray daemon --cleanup`); reachability is not an access-control layer, so restrict access with the operator grant instead.
+- Fixed Magic DNS timeouts and lost peer traffic on Linux kernels built without IPv6 multiple routing tables.
+
+### Security
+
+- macOS: a local user can no longer use the incoming files directory to take ownership of a system file.
+- Android: a `rayfish://` link now asks you to confirm before it pairs this device or joins a network.
+- Android: another app can no longer make Rayfish send its own private files to a peer.
+- Android: crash reporting no longer sends file names or peer names with its log lines.
+- iOS: a `rayfish://` link now asks you to confirm before it pairs this device or joins a network.
+- Tab completion no longer offers a peer name that the shell could run as a command. It offers the short id of the peer instead.
+- `ray gui` no longer puts its access token on the browser command line, where other local users could read it.
+- The `kick` confirmation and `admin list` escape control characters in peer names.
+- `ray status` escapes control characters in the reason a peer gives to deny a connection.
+- A network named like a top-level domain can no longer take over public names with `dns=on`. A public name now wins over a `<host>.<network>` peer name.
+- A local user can no longer exhaust the daemon's file descriptors by attaching too many of them to a request.
+- A connect request with an unusual hostname can no longer stop the daemon when you approve it. Invalid hostnames in requests are now ignored.
+- One sender can no longer block incoming file offers for everybody else. A sender has a limit of waiting offers, unknown senders make way when the list is full, and a sender retries an offer that found no room.
+- Long names and types in file offers are cut, so that they cannot break `ray files`.
+- A canceled file send is no longer offered to the peer by a delivery that was already running. When the offer is on its way at that moment, the reply says so.
+- A local user can no longer get ownership of another file by replacing a directory while a received file is saved.
+- Auto-accept without `download-user` no longer follows a link in the download directory path into another user's directory. Links that only root can create still work. So do a user's links to their own directories, unless they are in a directory that others can write to.
+- Sending a file that changes while it is read, such as a log, no longer offers a size that the receiver then refuses.
+- A send that the peer received but never confirmed is now listed in `ray files`, and `ray files cancel` removes it.
+- `ray pair` no longer waits forever for a primary device that does not answer, and a silent pairing connection is dropped.
+- Restoring an identity no longer stops halfway when the backup holds a destroyed network or an invalid entry. Destroyed networks are skipped and named, and a refused backup changes nothing.
+- `ray apply` keeps the root SSH grant of a peer that also has a grant for any non-root account.
+- `ray firewall accept` keeps the suggested rules that you accepted before. It no longer removes them, deny rules included.
+- Inbound firewall rules now match paired devices. A rule that names a device or its user applies to that device, and an exclusion of either one excludes it.
+- Suggested rules now apply in a useful order. A rule that names a peer comes before a rule for any peer, a rule for fewer ports comes before a rule for more, and otherwise a deny comes before an allow. A deny for one peer is no longer hidden by an allow for everyone.
+- `ray exit-node disallow` and `ray firewall ssh deny` now remove a paired device that is offline. They report an error if no entry matched, and no longer report success while the access stays.
+- When a network withdraws a suggested allow rule, the rule is now removed also on nodes that accept rules by hand. A peer that the rule excludes is now excluded when it joins. Deny rules stay until you remove them.
+- When you leave a network, or it is destroyed, its suggested rules are now removed. A later network with the same name does not get them. Your own rules stay.
+- A suggested rule such as `any:443` or `icmp:8` no longer drops the port and opens everything. `ray firewall suggest` and `ray apply` now reject it.
+- A macOS or FreeBSD exit node now notices new addresses and local networks within 30 seconds after a network change. Before, a client could reach them.
+- A Linux exit node now also refuses traffic to local IPv6 networks that it knows only from a route, for example with DHCPv6.
+- A kicked member no longer gets its link back from a reconnect that was already pending.
+- `ray invite revoke` on a single-use invite now also stops the other online coordinators from accepting the code.
+- An invite bound to a hostname (`ray invite --hostname`) can now only be redeemed on the coordinator that created it, so another coordinator cannot admit its holder under a different name.
+- A stranger asking to join can no longer use its name to be approved in place of another device, or write terminal control codes into `ray requests` and `ray connect` lists.
+- `ray admin add` now refuses a name that is one member's hostname and also another member's alias or id, so a renamed member cannot receive the network key in its place.
+- A paired device can no longer claim its owner's identity in a mesh hello and receive traffic sent to the owner's address.
+- `ray controller revoke` now removes the SSH access that controller granted. Grants applied before this version are removed once no controller remains.
+- `ray report` and the logs in its bundle now show network keys in short form, so attaching it to a public issue does not hand out a way to join.
+- A mesh SSH grant for a hostname no longer matches a peer whose identity only starts with that name. A rule written by hand with a short identity must now use the full identity.
+- A peer that accepts a request for the member list and never answers can no longer stop other members from applying a roster change, such as a kick.
+- A coordinator that restarts no longer restores a member list older than the last one it published, which could bring back removed members.
+- A peer can no longer break `ray files` with a very long reason for a declined file.
+
 ## [0.5.23] - 2026-12-18
 
 ### Changed
@@ -3512,6 +3627,7 @@ First public release.
 - **Optional transports / export**: `--features tor` (Tor transport) and
   `--features otel` (OTLP span export).
 
+[0.5.24]: https://github.com/rayfish/rayfish/releases/tag/v0.5.24
 [0.5.23]: https://github.com/rayfish/rayfish/releases/tag/v0.5.23
 [0.5.22]: https://github.com/rayfish/rayfish/releases/tag/v0.5.22
 [0.5.21]: https://github.com/rayfish/rayfish/releases/tag/v0.5.21
