@@ -50,8 +50,10 @@ ident(){ status_json "$1" | jq -r '.identity // empty'; }
 # A refused dialer is closed at once; the timeout only guards a hang.
 try_connect(){ on "$1" "timeout 40 ray connect $2" 2>&1 | strip; }
 
-# sees_request <ip> <prefix> : exit 0 iff <ip>'s pending connect list names <prefix>.
-sees_request(){ on "$1" 'ray connect' 2>/dev/null | strip | grep -q "$2"; }
+# sees_request <ip> <prefix> : exit 0 iff <ip> has an incoming connect request
+# from <prefix>. The JSON form holds incoming requests only; the plain list also
+# names the peers <ip> itself is still trying to reach.
+sees_request(){ on "$1" 'ray connect list --json' 2>/dev/null | grep -q "$2"; }
 
 # pending_invitation <ip> <net> : the id of a pending invitation to <net>, or empty.
 pending_invitation(){
