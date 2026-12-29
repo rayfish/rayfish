@@ -369,19 +369,14 @@ impl Daemon {
         let hostname_snapshot = self.registry.dns.hostname_table.try_read().ok();
         let my_id = self.transport.endpoint.id();
         let saved = config::load().unwrap_or_default();
-        // Direct-connection networks are flagged in config; collect their names
-        // so each NetworkStatus can be tagged `[direct]` in the CLI.
-        let direct_names: HashSet<String> = saved
-            .networks
-            .iter()
-            .filter(|n| n.direct)
-            .map(|n| n.name.clone())
-            .collect();
         let mut statuses: Vec<NetworkStatus> = self
             .registry
             .networks
             .iter()
-            .map(|h| self.network_status(&h, my_id, hostname_snapshot.as_deref(), &direct_names))
+            .map(|h| {
+                let net_cfg = saved.networks.iter().find(|n| n.name == h.name);
+                self.network_status(&h, my_id, hostname_snapshot.as_deref(), net_cfg)
+            })
             .collect();
         if let Ok(mut history) = self.connection_history.lock() {
             // A peer can belong to several networks. One status request still
@@ -523,24 +518,19 @@ impl Daemon {
         h: &NetworkHandle,
         my_id: EndpointId,
         hostname_snapshot: Option<&HashMap<String, HashMap<String, dns::HostnameEntry>>>,
-        direct_names: &HashSet<String>,
+        net_cfg: Option<&config::NetworkConfig>,
     ) -> NetworkStatus {
         // Direct-connection networks are tagged `[direct]` regardless of role.
-        let role = if direct_names.contains(&h.name) {
+        let role = if net_cfg.is_some_and(|n| n.direct) {
             NetworkRole::Direct
         } else {
             h.role.clone()
         };
-        // Node-local aliases (display-only) come straight from config; status is
-        // not a hot path, so a per-network read is fine.
-        let net_cfg = config::load_network(&h.name).ok().flatten();
-        let aliases = net_cfg
-            .as_ref()
-            .map(|n| n.aliases.clone())
-            .unwrap_or_default();
-        let ephemeral_ttl_secs = net_cfg.as_ref().and_then(|n| n.ephemeral_ttl_secs);
-        let group = net_cfg.as_ref().and_then(|n| n.group.clone());
-        let created_at = net_cfg.as_ref().and_then(|n| n.created_at);
+        // Node-local aliases are display-only.
+        let aliases = net_cfg.map(|n| n.aliases.clone()).unwrap_or_default();
+        let ephemeral_ttl_secs = net_cfg.and_then(|n| n.ephemeral_ttl_secs);
+        let group = net_cfg.and_then(|n| n.group.clone());
+        let created_at = net_cfg.and_then(|n| n.created_at);
         // Resolve a mesh address back to its `.ray` hostname via the DNS snapshot,
         // matching on the address derived from the member's identity.
         let lookup_hostname = |id: EndpointId| {
@@ -563,7 +553,6 @@ impl Daemon {
                         name: h.name.clone(),
                         role,
                         mode: net_cfg
-                            .as_ref()
                             .and_then(|n| n.network_secret_key.as_ref().map(|_| n.group_mode)),
                         my_ipv6: derive_ipv6(&my_id),
                         my_hostname: None,
@@ -607,7 +596,6 @@ impl Daemon {
         // matched the way the roster keys members: by device id, or by the user
         // identity a paired multi-device peer is stored under.
         let exit_id = net_cfg
-            .as_ref()
             .and_then(|n| n.exit_node_use.as_ref())
             .and_then(|stored| stored.parse::<EndpointId>().ok());
         let is_my_exit = |m: &Member| exit_id.is_some_and(|id| m.matches_identity(id));
@@ -661,16 +649,16 @@ impl Daemon {
         // The same peer as a display string for the network header: its hostname if
         // the roster knows it, else a short id, else the raw stored value (which is
         // all we have if it names nobody in the roster).
-        let my_exit_node = net_cfg
-            .as_ref()
-            .and_then(|n| n.exit_node_use.clone())
-            .map(|stored| match members.iter().find(|m| is_my_exit(m)) {
-                Some(m) => m
-                    .hostname
-                    .clone()
-                    .or_else(|| lookup_hostname(m.identity))
-                    .unwrap_or_else(|| m.identity.fmt_short().to_string()),
-                None => stored,
+        let my_exit_node =
+            net_cfg.and_then(|n| n.exit_node_use.clone()).map(|stored| {
+                match members.iter().find(|m| is_my_exit(m)) {
+                    Some(m) => m
+                        .hostname
+                        .clone()
+                        .or_else(|| lookup_hostname(m.identity))
+                        .unwrap_or_else(|| m.identity.fmt_short().to_string()),
+                    None => stored,
+                }
             });
         NetworkStatus {
             name: h.name.clone(),
@@ -687,7 +675,7 @@ impl Daemon {
             ephemeral_ttl_secs,
             my_exit_node,
             // A non-empty allow-list is exactly what makes this node an exit node.
-            exit_offering: net_cfg.as_ref().is_some_and(|n| !n.exit_allow.is_empty()),
+            exit_offering: net_cfg.is_some_and(|n| !n.exit_allow.is_empty()),
             // Registered from the signed blob alone because the network's record
             // advertises a mesh version this build does not speak. Every dial on
             // it fails the ALPN gate, so the network is present but carries no
