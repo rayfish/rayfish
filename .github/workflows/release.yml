@@ -92,107 +92,14 @@ jobs:
           prerelease: ${{ contains(steps.extract_version.outputs.tag, '-') }}
           make_latest: false
 
-  build:
+  binaries:
     needs: create-release
     permissions:
       contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-22.04
-            name: ray-linux-x86_64
-          - target: aarch64-unknown-linux-gnu
-            runner: ubuntu-22.04-arm
-            name: ray-linux-aarch64
-          # Static builds: one binary that runs on any Linux regardless of glibc
-          # version. Deps are musl-clean (ring + hickory, no C/dlopen deps).
-          - target: x86_64-unknown-linux-musl
-            runner: ubuntu-22.04
-            name: ray-linux-x86_64-musl
-          - target: aarch64-unknown-linux-musl
-            runner: ubuntu-22.04-arm
-            name: ray-linux-aarch64-musl
-          - target: aarch64-apple-darwin
-            runner: macos-latest
-            name: ray-macos-aarch64
-          - target: x86_64-apple-darwin
-            runner: macos-latest
-            name: ray-macos-x86_64
-
-    # Keep the Ubuntu 22.04 glibc floor for Linux GNU binaries.
-    runs-on: >-
-      ${{ (vars.BOAT_BUILDS_ENABLED == 'true' && matrix.target == 'x86_64-unknown-linux-musl' && 'boat-large')
-        || (vars.WARPBUILD_MACOS_ENABLED == 'true' && endsWith(matrix.target, '-apple-darwin') && 'warp-macos-26-arm64-6x')
-        || matrix.runner }}
-
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      # musl-gcc, needed for ring's C stubs when linking the static musl target.
-      - name: Install musl tools
-        if: contains(matrix.target, 'musl')
-        run: sudo apt-get -o Acquire::Retries=5 update && sudo apt-get -o Acquire::Retries=5 install -y musl-tools
-
-      # Per-target key: the two macOS targets share a runner, so a single
-      # shared-key would make them overwrite each other's target dir cache.
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: "release-${{ matrix.target }}"
-          cache-on-failure: true
-
-      - name: Build binary
-        run: cargo build --release --locked --target ${{ matrix.target }}
-
-      - name: Package for release
-        run: |
-          BINARY=target/${{ matrix.target }}/release/ray
-          cp "$BINARY" ${{ matrix.name }}
-          if command -v sha256sum &>/dev/null; then
-            sha256sum ${{ matrix.name }} > ${{ matrix.name }}.sha256
-          else
-            shasum -a 256 ${{ matrix.name }} > ${{ matrix.name }}.sha256
-          fi
-
-      - name: Upload release assets
-        uses: softprops/action-gh-release@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tag_name: ${{ needs.create-release.outputs.tag }}
-          make_latest: false
-          files: |
-            ${{ matrix.name }}
-            ${{ matrix.name }}.sha256
-
-      # The .deb and .rpm wrap the static musl binary, so one package runs on
-      # every glibc, old RHEL and Debian included.
-      - name: Build Linux packages
-        if: contains(matrix.target, 'musl')
-        env:
-          RELEASE_TAG: ${{ needs.create-release.outputs.tag }}
-          TARGET: ${{ matrix.target }}
-        run: |
-          bash scripts/install-nfpm.sh
-          PATH="$HOME/.local/bin:$PATH" scripts/build-linux-packages.sh \
-            "target/$TARGET/release/ray" "$RELEASE_TAG" "${TARGET%%-*}" linux-packages
-
-      - name: Upload Linux packages
-        if: contains(matrix.target, 'musl')
-        uses: softprops/action-gh-release@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tag_name: ${{ needs.create-release.outputs.tag }}
-          make_latest: false
-          files: linux-packages/*
+    uses: ./.github/workflows/release-binaries.yml
+    with:
+      tag: ${{ needs.create-release.outputs.tag }}
+      linux_packages: true
 
   macos-app:
     needs: create-release
@@ -300,53 +207,6 @@ jobs:
             ${{ runner.temp }}/ray-windows-x86_64.msi.sha256
             ${{ runner.temp }}/ray-windows-x86_64.msi.version
 
-  # No MSI and no signing on this leg. build-windows-msi.ps1 is x86_64 only (it
-  # pins the amd64 Wintun), and the SignPath artifact configuration describes an
-  # MSI, so ARM64 ships the bare exe the way the Linux and macOS binaries do.
-  # install.ps1 fetches the matching Wintun DLL to sit beside it.
-  windows-arm64:
-    needs: create-release
-    runs-on: windows-11-arm
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-pc-windows-msvc
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: "release-aarch64-pc-windows-msvc"
-          cache-on-failure: true
-
-      - name: Build binary
-        run: cargo build --release --locked --target aarch64-pc-windows-msvc
-
-      # `<digest>  <name>`, matching what sha256sum writes on the other legs;
-      # the updater reads the first whitespace-separated field.
-      - name: Package for release
-        shell: pwsh
-        run: |
-          $asset = 'ray-windows-aarch64.exe'
-          Copy-Item target/aarch64-pc-windows-msvc/release/ray.exe $asset
-          $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $asset" | Out-File -FilePath "$asset.sha256" -Encoding ascii
-
-      - name: Upload Windows ARM64 release assets
-        uses: softprops/action-gh-release@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tag_name: ${{ needs.create-release.outputs.tag }}
-          make_latest: false
-          files: |
-            ray-windows-aarch64.exe
-            ray-windows-aarch64.exe.sha256
-
   android:
     needs: create-release
     # Output is Android-target (bionic .so + APK), so the host glibc never
@@ -431,7 +291,7 @@ jobs:
             rayfish-android.apk.sha256
 
   publish-release:
-    needs: [create-release, build, macos-app, windows, windows-arm64, android]
+    needs: [create-release, binaries, macos-app, windows, android]
     if: ${{ !contains(needs.create-release.outputs.tag, '-') }}
     runs-on: ubuntu-24.04
     permissions:
