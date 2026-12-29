@@ -7,9 +7,9 @@
 //! build. Never-panic properties cover the decoders, which run on strings a
 //! user pasted or bytes a peer sent, neither of which is trustworthy.
 
-mod common;
+mod generators;
 
-use common::id_from_seed;
+use generators::id_from_seed;
 use proptest::prelude::*;
 use rayfish::control::{
     ControlFrame, ControlMsg, decode_pairing_ticket, encode_msg, encode_pairing_ticket,

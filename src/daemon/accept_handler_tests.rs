@@ -1406,7 +1406,7 @@ async fn sweep_never_mints() {
     // Nothing queued: the sweep step has nothing to send.
     assert_eq!(
         connect
-            .deliver_locked("sample-net", recipient, invite_delivery::Mint::Never)
+            .deliver_locked("sample-net", recipient, invitations::delivery::Mint::Never)
             .await
             .unwrap()
             .into_message(),
@@ -1428,7 +1428,7 @@ async fn sweep_never_mints() {
         .unwrap();
     assert_eq!(
         connect
-            .deliver_locked("sample-net", recipient, invite_delivery::Mint::Never)
+            .deliver_locked("sample-net", recipient, invitations::delivery::Mint::Never)
             .await
             .unwrap()
             .into_message(),

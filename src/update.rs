@@ -17,7 +17,7 @@ use std::process::Command;
 use std::process::Stdio;
 
 #[cfg(target_os = "linux")]
-use crate::init_system::InitSystem;
+use crate::service::linux::InitSystem;
 use anyhow::{Context, Error, Result};
 use reqwest::{Client, RequestBuilder};
 use semver::Version;
@@ -772,7 +772,7 @@ pub async fn run_msi_update_helper(
     parent_pid: u32,
 ) -> Result<()> {
     anyhow::ensure!(
-        crate::windows_identity::is_current_process_elevated_admin(),
+        crate::windows_security::identity::is_current_process_elevated_admin(),
         "Windows update helper requires an elevated Administrator token"
     );
     let helper = std::env::current_exe().context("locate updater helper executable")?;
@@ -806,7 +806,7 @@ pub async fn run_msi_update_helper(
             return Ok(());
         }
         clear_pending_reboot_state()?;
-        crate::windows_service::start()
+        crate::service::windows::start()
             .context("restart rayfish Windows service after MSI update")?;
         wait_for_daemon_ipc_ready().await
             .context("wait for Rayfish service IPC after MSI update")?;

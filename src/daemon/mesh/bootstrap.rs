@@ -37,7 +37,7 @@ use super::diagnostics::Hangup;
 #[cfg(unix)]
 use crate::listener::AcceptBackoff;
 #[cfg(windows)]
-use crate::windows_identity;
+use crate::windows_security::identity as windows_identity;
 
 /// How often the blob store sweeps untagged blobs. This is reclaim latency, not
 /// correctness: a finished transfer's bytes linger at most this long after its
@@ -144,7 +144,7 @@ pub async fn run_rootless(
     let instance = user_instance().context("rootless instance was not selected")?;
     ensure_private_dir(&instance.directory, instance.owner_uid)?;
     ensure_private_dir(&instance.runtime, instance.owner_uid)?;
-    ensure_private_dir(&crate::logdir::log_dir(), instance.owner_uid)?;
+    ensure_private_dir(&crate::logs::directory::log_dir(), instance.owner_uid)?;
     let socket = bind_ipc_socket(&ipc::socket_path()).await?;
     let proxy = Proxy::bind(options, instance).await?;
     let daemon = build_daemon(token.clone(), Arc::new(ForwardMetrics::default()), None).await?;
@@ -1742,7 +1742,7 @@ async fn handle_ipc_client(
             .await;
         }
         return super::diagnostics::stream_logs(
-            &crate::logdir::log_dir(),
+            &crate::logs::directory::log_dir(),
             &mut framed,
             since,
             follow,
@@ -2038,7 +2038,7 @@ async fn handle_ipc_client(
             return Ok(());
         };
         return super::diagnostics::stream_logs(
-            &crate::logdir::log_dir(),
+            &crate::logs::directory::log_dir(),
             &mut framed,
             since,
             follow,

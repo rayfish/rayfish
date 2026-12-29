@@ -7,11 +7,11 @@
 pub mod firewall;
 pub mod invite;
 pub mod ipc;
+mod network_mode;
 pub mod policy;
 pub mod settings;
-mod types;
 
 pub use firewall::{Action, Direction, Protocol};
+pub use network_mode::{GroupMode, TransportMode};
 pub use policy::{HostSuggestions, SuggestedFirewall};
 pub use settings::{FirewallKey, GlobalKey, NetworkKey, NodeKey};
-pub use types::{GroupMode, TransportMode};

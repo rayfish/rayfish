@@ -53,7 +53,7 @@ fn save_in(dir: &Path, packet: &SignedPacket, key: Option<&SecretKey>) -> Result
     )?;
     // The first proof also creates DIRECTORY. Persist that directory entry
     // before the caller removes membership and its network key.
-    super::write::sync_dir(parent)
+    super::durable_file::sync_dir(parent)
 }
 
 pub(crate) fn all() -> Result<Vec<SignedPacket>> {

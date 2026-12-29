@@ -21,15 +21,10 @@ use tokio::sync::Semaphore;
 #[cfg(unix)]
 use tokio_util::io::ReaderStream;
 
-mod dest_name;
-mod receive;
+mod destination;
+mod receiver;
 #[cfg(unix)]
-mod receive_dest;
-#[cfg(unix)]
-pub(crate) use receive_dest::configured_dir_owner;
-#[cfg(windows)]
-#[path = "receive_dest_windows.rs"]
-mod receive_dest;
+pub(crate) use destination::configured_dir_owner;
 
 /// Who an accepted file is for, and how far the directory it lands in is
 /// trusted.
@@ -63,7 +58,7 @@ pub(crate) enum WindowsCaller {
     /// LocalSystem, the daemon's own account: it could write there anyway.
     System,
     /// A user whose token decides, through the directory's ACL.
-    User(Arc<crate::windows_identity::ClientToken>),
+    User(Arc<crate::windows_security::identity::ClientToken>),
     /// Nothing identified the caller. A directory they chose is refused.
     #[default]
     Unknown,
@@ -455,7 +450,7 @@ impl PendingFile {
     /// Cut the peer's strings to a bounded length. All offers are listed in one
     /// IPC frame, which long ones would overflow.
     fn fit_strings(&mut self) {
-        self.filename = dest_name::fitted_name(&self.filename);
+        self.filename = destination::name::fitted_name(&self.filename);
         let end = self.mime_type.floor_char_boundary(MAX_OFFER_MIME_BYTES);
         self.mime_type.truncate(end);
     }
@@ -710,7 +705,7 @@ pub(crate) struct FileService {
     /// Bounds how many receives fetch at once.
     receive_slots: Semaphore,
     /// Timing for retrying an interrupted receive.
-    resume: receive::ResumePolicy,
+    resume: receiver::ResumePolicy,
 }
 
 impl FileService {
@@ -767,8 +762,8 @@ impl FileService {
             flushing: Arc::new(DashMap::new()),
             declines: Mutex::new(declines),
             receives: Mutex::default(),
-            receive_slots: Semaphore::new(receive::MAX_CONCURRENT_RECEIVES),
-            resume: receive::ResumePolicy::default(),
+            receive_slots: Semaphore::new(receiver::MAX_CONCURRENT_RECEIVES),
+            resume: receiver::ResumePolicy::default(),
         }
     }
 
@@ -1010,7 +1005,7 @@ impl FileService {
         let output = Some(dir.to_string_lossy().into_owned());
         // Root set both the directory and its user (`check_authorized`), so the
         // directory is trusted as configured. Its user may still own part of
-        // the path, so a link in it is not (see `receive_dest`).
+        // the path, so a link in it is not (see `destination`).
         let recipient = Recipient {
             owner: cred,
             caller_chose_dir: false,
@@ -1040,7 +1035,7 @@ impl FileService {
     ///
     /// Its caller (the Android app) blocks until the receive ends, so it stops
     /// retrying much sooner than a receive nobody waits on
-    /// ([`receive::ResumePolicy::for_blocking_call`]). An accept that gives up keeps
+    /// ([`receiver::ResumePolicy::for_blocking_call`]). An accept that gives up keeps
     /// what arrived, and accepting again continues from there.
     pub(crate) async fn accept_file(
         self: &Arc<Self>,
@@ -1097,7 +1092,7 @@ impl FileService {
         id: u64,
         output: Option<String>,
         recipient: Recipient,
-        policy: receive::ResumePolicy,
+        policy: receiver::ResumePolicy,
     ) -> OpResult<Done> {
         let outcome = self.begin_receive(id, output, recipient, policy).await?;
         outcome

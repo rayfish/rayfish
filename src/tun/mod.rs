@@ -10,11 +10,9 @@ mod apple;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "windows")]
-mod windows_firewall;
+mod windows;
 #[cfg(target_os = "windows")]
-mod windows_routes;
-#[cfg(target_os = "windows")]
-pub(crate) use windows_firewall::ensure_echo_request_access;
+pub(crate) use windows::ensure_echo_request_access;
 
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{overlay_route_warnings, spawn_repair_watcher};
@@ -863,7 +861,7 @@ pub async fn route_peer_range(tun_name: &str) -> Result<()> {
 
 #[cfg(target_os = "windows")]
 pub async fn route_peer_range(tun_name: &str) -> Result<()> {
-    windows_routes::ensure(tun_name, WINDOWS_PEER_PREFIX, WINDOWS_PEER_PREFIX_LEN).await
+    windows::ensure_route(tun_name, WINDOWS_PEER_PREFIX, WINDOWS_PEER_PREFIX_LEN).await
 }
 
 /// The full-tunnel default as two half-space routes per family: `0.0.0.0/1` +
@@ -1033,7 +1031,7 @@ async fn set_link_state(tun_name: &str, up: bool) -> Result<()> {
         let Some(args) = windows_link_args(tun_name, up) else {
             return Ok(());
         };
-        let output = crate::windows_process::WindowsProcessRunner::default()
+        let output = crate::child::WindowsProcessRunner::default()
             .output("netsh.exe", args)
             .await
             .context("run netsh interface set interface")?;

@@ -6,8 +6,8 @@
 //! - [`spawn_tun_writer`]: single task, writes incoming packets to the TUN device
 
 pub(crate) mod fq_codel;
-mod frag_verdicts;
 mod fragment;
+mod fragment_verdicts;
 mod lazy_dial;
 #[cfg(test)]
 mod mock_tun_tests;
@@ -35,7 +35,7 @@ use crate::firewall::{self, Direction, SharedFirewall};
 use crate::membership::{derive_ipv6, is_overlay_ip};
 use crate::peers::{DeviceUserMap, PeerRoute, PeerTable, RouteTarget, SendQueue};
 use crate::stats::{DropReason, ForwardMetrics};
-use frag_verdicts::FragmentVerdicts;
+use fragment_verdicts::FragmentVerdicts;
 use lazy_dial::{LazyDialBuffers, MAX_IN_FLIGHT as LAZY_DIAL_MAX_IN_FLIGHT};
 #[cfg(test)]
 use lazy_dial::{
@@ -262,7 +262,7 @@ struct InboundPeer<'a> {
 ///
 /// An IPv6 fragment is classified by its first fragment: that one meets every
 /// check a whole packet does, and the later ones of the same packet pass the
-/// firewall only if it did (see [`frag_verdicts`]). The address checks still
+/// firewall only if it did (see [`fragment_verdicts`]). The address checks still
 /// run on every fragment.
 fn evaluate_inbound(
     packet: &[u8],
@@ -945,7 +945,7 @@ async fn flush_or_drop(
 }
 
 /// Sends one outbound IPv6 fragment. The first is judged like a whole packet
-/// and decides for the rest of its packet (see [`frag_verdicts`]). Fragments
+/// and decides for the rest of its packet (see [`fragment_verdicts`]). Fragments
 /// need a live route: they are not buffered behind an on-demand dial, since
 /// the first packets of a flow are not fragments in practice.
 async fn send_fragment(

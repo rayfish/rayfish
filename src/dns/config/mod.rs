@@ -12,7 +12,7 @@ mod freebsd;
 #[cfg(target_os = "illumos")]
 mod illumos;
 #[cfg(target_os = "linux")]
-mod linux_backend;
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(any(target_os = "linux", test))]
@@ -34,9 +34,9 @@ use anyhow::Result;
 pub use backend::SearchDomains;
 pub use backend::{DnsConfigurator, SearchDomain, resolver_addr, search_domains_for};
 #[cfg(target_os = "linux")]
-pub(crate) use linux_backend::nm_quiet_remove;
+pub(crate) use linux::nm_quiet_remove;
 #[cfg(target_os = "linux")]
-pub use linux_backend::{
+pub use linux::{
     Recapture, emergency_restore_resolv_conf, emergency_withdraw_resolvconf, run_resolv_reassert,
 };
 #[cfg(target_os = "macos")]
@@ -68,7 +68,7 @@ pub async fn detect_and_configure(
         }
         #[cfg(target_os = "linux")]
         {
-            linux_backend::detect(tun_name).await
+            linux::detect(tun_name).await
         }
         #[cfg(windows)]
         {
@@ -117,7 +117,7 @@ pub fn restore_stale_backups() {
     }
 
     #[cfg(target_os = "linux")]
-    linux_backend::restore_stale_backups();
+    linux::restore_stale_backups();
     #[cfg(target_os = "illumos")]
     illumos::restore_stale_backup();
 }
@@ -144,7 +144,7 @@ pub async fn clear_search_domains(tun_name: &str) {
     // is what "no domains" means to resolved, and it is a no-op on a host where
     // resolved never held it.
     #[cfg(target_os = "linux")]
-    linux_backend::revert_resolved_link(tun_name).await;
+    linux::revert_resolved_link(tun_name).await;
     // Windows likewise: its set path always routes `.ray` too.
     #[cfg(windows)]
     if let Err(e) = windows::clear_search_domains_windows().await {
@@ -167,7 +167,7 @@ pub(crate) async fn set_manager_search_domains(
     }
     #[cfg(target_os = "linux")]
     {
-        linux_backend::set_search_domains_linux(rayfish_domains, tun_name).await
+        linux::set_search_domains_linux(rayfish_domains, tun_name).await
     }
     #[cfg(windows)]
     {

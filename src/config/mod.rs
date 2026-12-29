@@ -31,10 +31,10 @@ use crate::membership::{DeviceCert, GroupMode};
 pub use ray_proto::TransportMode;
 
 pub(crate) mod destruction;
-mod write;
+mod durable_file;
 
-pub use write::{restrict_perms, write_file};
-use write::{sync_dir, sync_file_and_parent};
+pub use durable_file::{restrict_perms, write_file};
+use durable_file::{sync_dir, sync_file_and_parent};
 
 pub mod settings;
 

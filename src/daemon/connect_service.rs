@@ -911,10 +911,10 @@ impl ConnectService {
                         .await
                     {
                         Ok(()) => control::ConnectMsg::Pending,
-                        Err(super::invite_inbox::OfferRefusal::Later(reason)) => {
+                        Err(super::invitations::inbox::OfferRefusal::Later(reason)) => {
                             control::ConnectMsg::Deferred { reason }
                         }
-                        Err(super::invite_inbox::OfferRefusal::Denied(reason)) => {
+                        Err(super::invitations::inbox::OfferRefusal::Denied(reason)) => {
                             control::ConnectMsg::Denied { reason }
                         }
                     };
@@ -1149,7 +1149,7 @@ mod pending_connect_cap_tests {
     /// A finished delivery does not leave its recipient's lock behind.
     #[tokio::test]
     async fn invite_delivery_locks_are_dropped_when_idle() {
-        use crate::daemon::invite_delivery::Mint;
+        use crate::daemon::invitations::delivery::Mint;
 
         let tmp = tempfile::tempdir().unwrap();
         let (endpoint, service) = test_service(tmp.path()).await;

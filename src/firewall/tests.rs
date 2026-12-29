@@ -170,7 +170,7 @@ fn a_tlv_links_length_is_read_and_not_assumed() {
 /// stop. The first one could be classified, but on its own it only buys
 /// permission to forward one fragment of a datagram whose siblings are
 /// dropped. Fragments take their own path instead (`parse_ipv6_fragment`,
-/// then `forward::frag_verdicts`), where the first decides for the rest.
+/// then `forward::fragment_verdicts`), where the first decides for the rest.
 #[test]
 fn every_fragment_of_a_datagram_is_refused() {
     // Fragment header (8 octets), then TCP at 48. Offset 0, more-fragments

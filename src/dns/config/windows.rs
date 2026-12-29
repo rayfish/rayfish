@@ -314,7 +314,7 @@ async fn rollback_on_error(
 }
 
 async fn powershell_text(script: &str) -> Result<String> {
-    crate::windows_process::WindowsProcessRunner::default()
+    crate::child::WindowsProcessRunner::default()
         .powershell(script, "run DNS PowerShell")
         .await
 }

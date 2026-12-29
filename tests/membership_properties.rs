@@ -7,12 +7,12 @@
 //! that roster happened to be assembled. Those are properties over whole input
 //! spaces, not over examples, which is what this file covers.
 
-mod common;
+mod generators;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
-use common::id_from_seed;
+use generators::id_from_seed;
 use proptest::prelude::*;
 use rayfish::hostname::{admission_hostname, is_valid_hostname, resolve_collision};
 use rayfish::membership::{

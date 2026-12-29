@@ -22,14 +22,14 @@ pub(crate) enum ReportRequester {
     Windows { sid: String },
 }
 
-/// Read the most recent rolling log files from [`crate::logdir::log_dir`],
+/// Read the most recent rolling log files from [`crate::logs::directory::log_dir`],
 /// newest first, capped at 3 MB total so report bundles stay small. Returns
 /// `(archive_name, bytes)` entries placed under `logs/` in the tarball.
 /// Blocking file I/O: call it off the async workers.
 pub(super) fn collect_recent_logs() -> Vec<(String, Vec<u8>)> {
     const MAX_TOTAL: u64 = 3 * 1024 * 1024;
 
-    collect_recent_logs_in(&crate::logdir::log_dir(), MAX_TOTAL)
+    collect_recent_logs_in(&crate::logs::directory::log_dir(), MAX_TOTAL)
 }
 
 /// [`collect_recent_logs`] over `dir`, reading at most `max_total` bytes. A
@@ -368,7 +368,7 @@ mod report_tests {
     #[cfg(windows)]
     pub(super) fn current_requester() -> ReportRequester {
         ReportRequester::Windows {
-            sid: crate::windows_identity::current_user_sid()
+            sid: crate::windows_security::identity::current_user_sid()
                 .expect("a running process always has a user SID"),
         }
     }

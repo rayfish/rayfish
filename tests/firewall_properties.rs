@@ -11,11 +11,11 @@
 //! Kept out of `src/` so the proptest dependency and the slower runtime stay
 //! isolated from `cargo test --lib`.
 
-mod common;
+mod generators;
 
 use std::net::{IpAddr, Ipv4Addr};
 
-use common::{assert_info_eq, packet_spec};
+use generators::{assert_info_eq, packet_spec};
 use proptest::prelude::*;
 use rayfish::firewall::{
     Action, DecidedBy, Direction, FirewallConfig, FirewallRule, PacketInfo, PeerFilter, PortRange,
@@ -25,7 +25,7 @@ use rayfish::firewall::{
 use iroh::EndpointId;
 
 fn test_id(seed: u8) -> EndpointId {
-    common::id_from_seed(u32::from(seed))
+    generators::id_from_seed(u32::from(seed))
 }
 
 // ---------------------------------------------------------------------------
@@ -59,7 +59,7 @@ proptest! {
     #[test]
     fn an_extension_header_chain_is_transparent(
         spec in packet_spec(),
-        links in common::ext_chain_strategy(),
+        links in generators::ext_chain_strategy(),
     ) {
         let Some(pkt) = spec.encode_behind(&links) else {
             return Ok(()); // IPv4 has no chain to walk
@@ -79,13 +79,13 @@ proptest! {
     #[test]
     fn a_fragmented_packet_is_refused(
         spec in packet_spec(),
-        links in common::ext_chain_strategy(),
+        links in generators::ext_chain_strategy(),
         at in 0usize..4,
         offset in 0u16..8192,
     ) {
         let mut chain = links;
         let at = at.min(chain.len());
-        chain.insert(at, common::IPV6_FRAGMENT);
+        chain.insert(at, generators::IPV6_FRAGMENT);
         let Some(mut pkt) = spec.encode_behind(&chain) else {
             return Ok(());
         };

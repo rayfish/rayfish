@@ -1009,7 +1009,7 @@ fn snapshot_path() -> Option<PathBuf> {
 
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-mod forward_fw;
+mod gateway_firewall;
 #[cfg(all(test, not(target_os = "linux")))]
 const SERVER_TABLE: &str = "rayfish_exit";
 #[cfg(target_os = "linux")]

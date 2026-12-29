@@ -110,7 +110,7 @@ pub(crate) enum PeerIdentity {
         /// The caller's token, for asking Windows what they may write.
         /// `None` when only the SID is known, which refuses a destination
         /// directory the caller chose.
-        token: Option<Arc<crate::windows_identity::ClientToken>>,
+        token: Option<Arc<crate::windows_security::identity::ClientToken>>,
     },
 }
 
@@ -165,8 +165,8 @@ impl PeerIdentity {
 // with the `use crate::{firewall, dns, …}` aliases above.
 mod ipc_dispatch;
 mod mesh;
-mod op;
-pub use op::*;
+mod operation_result;
+pub use operation_result::*;
 mod report;
 use report::*;
 
@@ -219,17 +219,13 @@ pub type DaemonState = Daemon;
 mod foundation;
 pub(crate) use foundation::{Transport, TransportBootstrap};
 
-// The per-peer mesh connection driver (one connection per peer, frame demux).
-mod connection_manager;
-pub(crate) use connection_manager::{ConnectionManager, MeshDispatch};
-
-// One live mesh connection + its control-plane demux loop, built by the manager.
-mod mesh_connection;
-pub(crate) use mesh_connection::MeshConnection;
-
-// Shared outbound mesh dials, one in flight per peer.
-mod mesh_dialer;
-pub(crate) use mesh_dialer::{DialClaim, DialedPeer, MESH_DIAL_TIMEOUT, MeshDialer};
+// The per-peer mesh connections: shared dials, the frame demux, and one driver
+// per live connection.
+mod connection;
+pub(crate) use connection::{
+    ConnectionManager, DialClaim, DialedPeer, MESH_DIAL_TIMEOUT, MeshConnection, MeshDialer,
+    MeshDispatch,
+};
 
 // The service that owns the set of active networks (M5 migration seam).
 mod network_registry;
@@ -254,17 +250,15 @@ pub mod transfers;
 
 mod connect_service;
 mod inbound;
-mod invite_delivery;
-mod invite_inbox;
+mod invitations;
 pub(crate) use connect_service::ConnectService;
 mod management_service;
 pub(crate) use management_service::ManagementService;
 
 // Nodes seen on the local network over mDNS (`ray mdns scan`).
-mod lan_discovery;
-pub(crate) use lan_discovery::LanPeers;
-mod mdns;
-use mdns::MdnsDiscovery;
+mod lan;
+pub(crate) use lan::LanPeers;
+use lan::MdnsDiscovery;
 
 const BACKOFF_INITIAL: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);

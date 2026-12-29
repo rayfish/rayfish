@@ -11,11 +11,11 @@
 //! accepts, then checks the reply back through that same parser: whatever the
 //! data path would do with it, these tests do too.
 
-mod common;
+mod generators;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use common::{
+use generators::{
     PROTO_ICMPV4, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP, PacketSpec, checksum_valid, packet_spec,
     pseudo_checksum_valid,
 };

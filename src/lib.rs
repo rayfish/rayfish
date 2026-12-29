@@ -77,7 +77,6 @@ pub const DEFAULT_LOG_FILTER: &str = concat!("info,rayfish=debug,", quiet_hot_pa
 pub mod apply;
 pub mod audit;
 // Only Linux calls all of it.
-#[cfg(any(unix, test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod child;
 pub mod config;
@@ -93,30 +92,19 @@ pub mod forward;
 pub mod hostfw;
 pub mod hostname;
 pub mod identity;
-// Linux init-system abstraction (systemd / OpenRC / SysV) behind the service
-// management commands. Desktop-only: Android has no `ray` service to install.
-#[cfg(all(feature = "desktop", target_os = "linux"))]
-pub mod init_system;
 pub mod instance;
 pub mod invite;
 pub mod ipc;
 pub mod keybackup;
 #[cfg(all(target_os = "linux", feature = "desktop"))]
 pub mod rootless;
-// Kernel notification of listen()/close on the host's TCP sockets, which is
-// what keeps `v4bridge` off a poll. Internal to that one caller, and desktop
-// for the same reason it is.
-#[cfg(feature = "desktop")]
-mod listen_events;
 // Shared by `ssh` and `v4bridge`, so it cannot live in `ssh`: that module is
 // Unix-only and `v4bridge` is not. Both are `desktop`-only, so a build without
 // that feature (Android) binds no listener, but its Unix IPC loop still backs
 // off on a failed accept.
 #[cfg(any(unix, feature = "desktop"))]
 mod listener;
-pub mod logdir;
-#[cfg(target_os = "macos")]
-pub mod macos_logs;
+pub mod logs;
 pub mod management;
 pub mod membership;
 pub mod network_name;
@@ -127,12 +115,9 @@ pub mod ratelimit;
 pub mod reject;
 #[cfg(target_os = "linux")]
 pub mod rlimit;
+pub mod service;
 pub mod shutdown;
-#[cfg(feature = "desktop")]
-#[cfg(unix)]
-pub mod ssh;
-#[cfg(all(feature = "desktop", windows))]
-#[path = "ssh_windows.rs"]
+#[cfg(all(feature = "desktop", any(unix, windows)))]
 pub mod ssh;
 pub mod stats;
 #[cfg(target_os = "linux")]
@@ -141,13 +126,7 @@ pub mod term;
 pub mod transport;
 pub mod tun;
 #[cfg(windows)]
-pub mod windows_identity;
-#[cfg(windows)]
-pub(crate) mod windows_process;
-#[cfg(windows)]
 pub(crate) mod windows_security;
-#[cfg(windows)]
-pub mod windows_service;
 // Self-replacing binary update relies on `self-replace` (a desktop-only dep) and
 // only ever runs from the desktop daemon/CLI; it is not part of the Android lib.
 #[cfg(feature = "desktop")]
@@ -156,3 +135,14 @@ pub mod update;
 // enumerate those listeners, which is per-OS and has no answer on Android.
 #[cfg(feature = "desktop")]
 pub mod v4bridge;
+
+// The paths these modules had before they moved into their concern's folder.
+pub use logs::directory as logdir;
+#[cfg(target_os = "macos")]
+pub use logs::macos as macos_logs;
+#[cfg(all(feature = "desktop", target_os = "linux"))]
+pub use service::linux as init_system;
+#[cfg(windows)]
+pub use service::windows as windows_service;
+#[cfg(windows)]
+pub use windows_security::identity as windows_identity;

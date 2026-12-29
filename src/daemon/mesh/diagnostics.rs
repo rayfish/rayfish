@@ -1108,7 +1108,7 @@ pub(crate) async fn stream_app_logs<S: Hangup>(
     follow: bool,
     token: &CancellationToken,
 ) -> Result<()> {
-    use crate::macos_logs::LogReader;
+    use crate::logs::macos::LogReader;
 
     let mut reader = match LogReader::start(since, follow) {
         Ok(reader) => reader,

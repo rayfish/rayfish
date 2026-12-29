@@ -46,7 +46,7 @@ use crate::hostfw;
 ///
 /// A host firewall that drops forwarding (ufw, firewalld, Docker's ip6tables
 /// policy) cannot be overridden from our own table (an `accept` ends only the chain
-/// it is in, never another chain's drop), so [`forward_fw::allow`] puts two accepts
+/// it is in, never another chain's drop), so [`gateway_firewall::allow`] puts two accepts
 /// for the TUN at the top of the chain that drops, the way Tailscale does. Where
 /// that fails the warning names the command for the firewall in charge.
 ///
@@ -121,7 +121,7 @@ pub(super) fn enable(tun_name: &str, v4_uplink: bool) -> Result<bool> {
     snap.set_v4_forwarding(&path, v4_pool)?;
     write_sysctl(V6_FORWARD, "1")?;
     nft_load(&server_nft_ruleset(tun_name))?;
-    let report = forward_fw::allow(tun_name);
+    let report = gateway_firewall::allow(tun_name);
     if let Some(fix) = &report.manual_fix {
         tracing::warn!(
             tun = tun_name,
@@ -142,8 +142,8 @@ pub(super) fn enable(tun_name: &str, v4_uplink: bool) -> Result<bool> {
 /// the periodic kernel check once [`check_kernel_state`] said they need it. Only
 /// a debug line when they cannot be added: [`enable`] already warned with the fix.
 pub fn reassert_forward_firewall(tun_name: &str) {
-    let dumps = forward_fw::ForwardDumps::read(hostfw::run(&forward_fw::NFT_RULESET));
-    if let Some(fix) = forward_fw::reassert(tun_name, &dumps) {
+    let dumps = gateway_firewall::ForwardDumps::read(hostfw::run(&gateway_firewall::NFT_RULESET));
+    if let Some(fix) = gateway_firewall::reassert(tun_name, &dumps) {
         tracing::debug!(fix, "host firewall still drops exit-node forwarding");
     }
 }
@@ -177,7 +177,7 @@ impl KernelCheck {
 /// need from the kernel, changing nothing. One `nft list ruleset` answers for
 /// both tables and the forwarding exceptions.
 pub fn check_kernel_state(serving: bool, using: bool, tun_name: &str) -> KernelCheck {
-    let ruleset = hostfw::run(&forward_fw::NFT_RULESET);
+    let ruleset = hostfw::run(&gateway_firewall::NFT_RULESET);
     let mut check = KernelCheck::default();
     if using {
         check.client = !client_state_intact(ruleset.as_deref());
@@ -185,7 +185,10 @@ pub fn check_kernel_state(serving: bool, using: bool, tun_name: &str) -> KernelC
     if serving {
         check.gateway = !server_state_intact(ruleset.as_deref());
         check.forward_firewall = !check.gateway
-            && forward_fw::needs_reassert(tun_name, &forward_fw::ForwardDumps::read(ruleset));
+            && gateway_firewall::needs_reassert(
+                tun_name,
+                &gateway_firewall::ForwardDumps::read(ruleset),
+            );
     }
     check
 }
@@ -359,7 +362,7 @@ pub(super) fn nft_table_exists_with(
     listed: impl FnOnce() -> bool,
 ) -> bool {
     ruleset
-        .and_then(|json| forward_fw::nft_has_table(json, "inet", table))
+        .and_then(|json| gateway_firewall::nft_has_table(json, "inet", table))
         .unwrap_or_else(listed)
 }
 
@@ -449,7 +452,7 @@ pub fn disable() {
         }
         snap.restore_sysctls();
     }
-    forward_fw::remove();
+    gateway_firewall::remove();
     let _ = fs::remove_file(&path);
     tracing::info!("exit node forwarding + NAT disabled");
 }
