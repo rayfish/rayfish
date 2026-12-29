@@ -1,3 +1,6 @@
+//! A network is live under at most one local name, because every create, join
+//! and restore first claims its network key.
+//!
 //! `NetworkRegistry`: the service that owns the set of active networks.
 //!
 //! It owns the per-network runtime handles keyed by name. Its methods (create /
@@ -8,18 +11,20 @@
 //! here so leaf tasks and other services can call them directly instead of
 //! signalling the daemon through a channel.
 
-use super::*;
+use std::hash::Hash;
+use std::net::IpAddr;
+use std::sync::{OnceLock, Weak};
+use std::time::Duration;
+
 use arc_swap::{ArcSwap, ArcSwapOption};
 use futures::future::BoxFuture;
 use iroh::TransportAddr;
 use iroh::endpoint::PathEvent;
 use iroh_dns::pkarr::SignedPacket;
-use std::hash::Hash;
-use std::net::IpAddr;
-use std::sync::{OnceLock, Weak};
-use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::{Instant as TokioInstant, MissedTickBehavior, interval_at};
+
+use super::*;
 
 /// Upper bound on a single on-demand dial. The first packets of a flow wait at
 /// most this long for the connection; past it the buffered packets are dropped and
@@ -1259,10 +1264,13 @@ impl NetworkRegistry {
     /// unlike `existing_direct_network_with` this looks at every network, not
     /// just the direct ones.
     pub(crate) fn network_shared_with(&self, peer: &EndpointId) -> Option<String> {
-        self.networks.iter().find_map(|h| {
-            let s = h.state.read().ok()?;
-            s.group.members.is_member(peer).then(|| h.key().clone())
-        })
+        self.networks
+            .iter()
+            .filter_map(|h| {
+                let s = h.state.read().ok()?;
+                s.group.members.is_member(peer).then(|| h.key().clone())
+            })
+            .min()
     }
 
     /// The name of an existing direct (`ray connect`) network already linking us
@@ -1278,14 +1286,17 @@ impl NetworkRegistry {
                     .collect()
             })
             .unwrap_or_default();
-        self.networks.iter().find_map(|h| {
-            if !direct.contains(h.key()) {
-                return None;
-            }
-            let s = h.state.read().ok()?;
-            let has = s.group.members.is_member(peer) || s.group.approved.is_approved(peer);
-            has.then(|| h.key().clone())
-        })
+        self.networks
+            .iter()
+            .filter_map(|h| {
+                if !direct.contains(h.key()) {
+                    return None;
+                }
+                let s = h.state.read().ok()?;
+                let has = s.group.members.is_member(peer) || s.group.approved.is_approved(peer);
+                has.then(|| h.key().clone())
+            })
+            .min()
     }
 
     /// Pick a collision-free `<me>-<peer>` name for a direct network.
@@ -1297,11 +1308,7 @@ impl NetworkRegistry {
         let peer = peer_hostname.unwrap_or("peer");
         let mut base = format!("{my_host}-{peer}");
         if base.len() > 63 {
-            let mut end = 63;
-            while !base.is_char_boundary(end) {
-                end -= 1;
-            }
-            base.truncate(end);
+            base.truncate(base.floor_char_boundary(63));
             base = base.trim_end_matches('-').to_string();
         }
         if !crate::hostname::is_valid_hostname(&base) {
@@ -1682,7 +1689,7 @@ impl NetworkRegistry {
         Some(CurrentSignedNetworkState {
             hash,
             packet: packet.as_bytes().to_vec(),
-            published: net.last_group_hash == Some(hash) && net.last_group_hash_published,
+            published: net.last_group_hash_published,
             members: state.roster(),
             approved: state.approved_snapshot(),
             key: state.network_secret_key.clone()?,
@@ -1887,8 +1894,6 @@ impl NetworkRegistry {
     /// Register (or replace) `network`'s accept handler with a
     /// [`CoordinatorAcceptState`], so any node holding the network key admits
     /// fresh joiners instead of dropping their `JoinRequest`s.
-    /// Also flips the stored role so `ray status` reports Coordinator at once.
-    #[allow(clippy::too_many_arguments)] // the params are the handler's own fields
     pub(crate) fn register_coordinator_handler(
         self: &Arc<Self>,
         network: &str,
@@ -1907,9 +1912,6 @@ impl NetworkRegistry {
                 invite_lock,
             })),
         );
-        if let Some(mut handle) = self.networks.get_mut(network) {
-            handle.role = NetworkRole::Coordinator;
-        }
     }
 
     /// Swap a live member to a coordinator accept handler after it is granted the
@@ -2090,7 +2092,6 @@ fn record_is_published(network: &str) -> bool {
 /// ephemeral stale-member pruner. Shared
 /// by every path that makes a network coordinated, promotion included, so none
 /// of them ends up with only part of the set.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn coordinator_tasks(
     registry: &Arc<NetworkRegistry>,
     name: &str,
@@ -2280,5 +2281,181 @@ mod tests {
             suffixed_name(&hyphen_at_cut, 1),
             format!("{}-1", "a".repeat(60))
         );
+    }
+
+    mod identity_lookup {
+        use super::super::*;
+        use crate::config::TestConfigDir;
+        use crate::daemon::testing::{
+            hold_network, make_network_state, sample_registry, sample_test_endpoint, seated,
+            test_registry,
+        };
+
+        #[cfg(feature = "desktop")]
+        #[tokio::test]
+        async fn authorization_uses_identity_memberships_not_connection_handles() {
+            let tmp = tempfile::tempdir().unwrap();
+            let endpoint = sample_test_endpoint().await;
+            let registry = sample_registry(
+                endpoint.clone(),
+                IrohIdentityProvider::new(endpoint.id()),
+                FsStore::load(tmp.path()).await.unwrap(),
+            );
+            let user = SecretKey::from_bytes(&[41; 32]).public();
+            let device = SecretKey::from_bytes(&[42; 32]).public();
+            let stranger = SecretKey::from_bytes(&[43; 32]).public();
+            registry.device_user_map.insert(device, user);
+            let box_state = make_network_state();
+            let field_state = make_network_state();
+            for (name, state) in [("box", &box_state), ("field", &field_state)] {
+                state.write().unwrap().group.members.add(seated(user));
+                registry.networks.insert(
+                    name.into(),
+                    NetworkHandle {
+                        name: name.into(),
+                        network_key: state.read().unwrap().network_public_key,
+                        role: NetworkRole::Coordinator,
+                        state: Arc::clone(state),
+                        dht_notify: None,
+                        cancel: CancellationToken::new(),
+                        tasks: Vec::new(),
+                        invite_lock: Arc::new(AsyncMutex::new(())),
+                        incompatible: None,
+                    },
+                );
+            }
+            // No transport handles are needed to decide this identity's scope.
+            let networks = || {
+                let mut names = registry.authorization_networks(device);
+                names.sort();
+                names
+            };
+            assert_eq!(networks(), ["box", "field"]);
+            assert!(registry.authorization_networks(stranger).is_empty());
+
+            // An immediate prune overrides even a roster not yet republished.
+            registry.pruned_peers.insert(("box".into(), device));
+            assert_eq!(networks(), ["field"]);
+            registry.pruned_peers.remove(&("box".into(), device));
+
+            // A revoked device cannot inherit its still-authorized user's grant.
+            box_state.write().unwrap().group.nullifiers.insert(device);
+            assert_eq!(networks(), ["field"]);
+            box_state.write().unwrap().group.nullifiers.remove(&device);
+            assert_eq!(networks(), ["box", "field"]);
+
+            box_state.write().unwrap().group.members = MemberList::new();
+            assert_eq!(networks(), ["field"]);
+            registry.networks.remove("field");
+            assert!(networks().is_empty());
+            endpoint.close().await;
+        }
+
+        // The env lock only serializes whole tests; nothing it guards changes across
+        // the awaits.
+        #[tokio::test]
+        async fn own_identity_is_the_cert_user_or_this_endpoint() {
+            let env = TestConfigDir::new();
+            let (endpoint, registry) = test_registry(env.dir.path()).await;
+            let me = endpoint.id();
+            assert_eq!(registry.own_identity(), me);
+            let user = SecretKey::from_bytes(&[9u8; 32]);
+            crate::identity::store_device_cert(&control::DeviceCert::create(&user, &me, 0))
+                .unwrap();
+            assert_eq!(registry.own_identity(), user.public());
+            endpoint.close().await;
+        }
+
+        /// A short id resolves only when it names one peer. Empty and ambiguous
+        /// prefixes resolve to nothing, while a peer seen on two networks is still
+        /// one peer.
+        #[tokio::test]
+        async fn short_id_resolution_rejects_empty_and_ambiguous_prefixes() {
+            let env = TestConfigDir::new();
+            let (endpoint, registry) = test_registry(env.dir.path()).await;
+            // Two peers whose ids share a first character, and one that does not.
+            let ids: Vec<EndpointId> = (1..=u8::MAX)
+                .map(|seed| SecretKey::from_bytes(&[seed; 32]).public())
+                .collect();
+            let first = |id: &EndpointId| id.to_string().chars().next().unwrap();
+            let alice = ids[0];
+            let bob = *ids[1..]
+                .iter()
+                .find(|id| first(id) == first(&alice))
+                .unwrap();
+            let carol = *ids.iter().find(|id| first(id) != first(&alice)).unwrap();
+            hold_network(
+                &registry,
+                "home",
+                NetworkRole::Member,
+                vec![seated(alice), seated(bob), seated(carol)],
+                Vec::new(),
+            );
+            hold_network(
+                &registry,
+                "work",
+                NetworkRole::Member,
+                vec![seated(carol)],
+                Vec::new(),
+            );
+            let shared = first(&alice).to_string();
+            assert_eq!(registry.resolve_short_id_any_network(&shared), None);
+            assert_eq!(registry.resolve_short_id_any_network(""), None);
+            assert_eq!(
+                registry.resolve_short_id_any_network(&alice.to_string()),
+                Some(alice)
+            );
+            assert_eq!(
+                registry.resolve_short_id_any_network(&first(&carol).to_string()),
+                Some(carol)
+            );
+            endpoint.close().await;
+        }
+
+        #[tokio::test]
+        async fn authorized_rejoin_clears_reconnect_suppression() {
+            let alpn = transport::mesh_alpn();
+            let local = Endpoint::builder(iroh::endpoint::presets::N0)
+                .alpns(vec![alpn.clone()])
+                .relay_mode(iroh::RelayMode::Disabled)
+                .bind()
+                .await
+                .unwrap();
+            let remote = Endpoint::builder(iroh::endpoint::presets::N0)
+                .alpns(vec![alpn.clone()])
+                .relay_mode(iroh::RelayMode::Disabled)
+                .bind()
+                .await
+                .unwrap();
+            let accept = {
+                let remote = remote.clone();
+                tokio::spawn(async move { remote.accept().await.unwrap().await.unwrap() })
+            };
+            let conn = local.connect(remote.addr(), &alpn).await.unwrap();
+            let remote_conn = accept.await.unwrap();
+            let tmp = tempfile::tempdir().unwrap();
+            let store = FsStore::load(tmp.path()).await.unwrap();
+            let registry = sample_registry(
+                local.clone(),
+                IrohIdentityProvider::new(local.id()),
+                store.clone(),
+            );
+            let peer_id = conn.remote_id();
+            registry
+                .pruned_peers
+                .insert(("test-network".to_string(), peer_id));
+
+            registry.register_peer_conn(&conn, peer_id, "test-network");
+
+            assert!(
+                !registry
+                    .pruned_peers
+                    .contains(&("test-network".to_string(), peer_id))
+            );
+            conn.close(VarInt::from_u32(0), b"test done");
+            remote_conn.close(VarInt::from_u32(0), b"test done");
+            local.close().await;
+            remote.close().await;
+        }
     }
 }

@@ -1,3 +1,6 @@
+//! A mesh peer is refused unless a rule for a network it shares with this node
+//! grants it, and a rule that names no account never grants root.
+//!
 //! Mesh SSH authorization snapshots and login policy resolution.
 
 use std::collections::{HashMap, HashSet};
@@ -170,7 +173,11 @@ fn resolve_user_policy_with_hostnames(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ssh::new_authz;
     use iroh::SecretKey;
+    use smol_str::SmolStr;
+    use std::collections::HashMap;
+    use std::sync::Arc;
 
     #[test]
     fn local_login_is_limited_to_the_socket_owner() {
@@ -210,10 +217,9 @@ mod tests {
     /// A hostname grant is for the member with that hostname. A member whose
     /// id only starts with the name must not get it.
     #[cfg(unix)]
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn hostname_grant_never_matches_an_identity_prefix() {
-        use crate::daemon::accept_handler_tests::{hold_network, test_registry};
+        use crate::daemon::testing::{hold_network, test_registry};
         use crate::membership::{ExitFamilies, Member};
         use ray_proto::ipc::NetworkRole;
 
@@ -312,5 +318,126 @@ mod tests {
             (host == "laptop").then_some(peer)
         });
         assert!(!policy.authorized());
+    }
+
+    #[cfg(unix)]
+    mod user_policy {
+        use super::*;
+        use crate::ssh::unix::testing::id;
+
+        #[test]
+        fn banner_tells_an_unauthorized_peer_why_and_how_to_fix_it() {
+            // The whole point: without this the client only sees a password prompt
+            // from the system sshd and reads the refusal as a network problem.
+            let peer = id(7);
+            let nets = [SmolStr::new("trade"), SmolStr::new("homelab")];
+            let banner = auth_banner(&UserPolicy::default(), &peer, &nets)
+                .expect("an unauthorized peer must be told");
+            assert!(banner.contains("not authorized"));
+            assert!(banner.contains(&peer.fmt_short().to_string()));
+            assert!(banner.contains("ray firewall ssh allow homelab"));
+            assert!(banner.contains("system sshd"));
+        }
+
+        #[test]
+        fn no_banner_for_authorized_peers() {
+            let peer = id(8);
+            let mut policy = UserPolicy::default();
+            policy.add(&[]);
+            assert_eq!(auth_banner(&policy, &peer, &[SmolStr::new("trade")]), None);
+
+            let mut named = UserPolicy::default();
+            named.add(&["deploy".to_string(), "ci".to_string()]);
+            assert_eq!(auth_banner(&named, &peer, &[SmolStr::new("trade")]), None);
+
+            let mut any = UserPolicy::default();
+            any.add(&["*".to_string()]);
+            assert_eq!(auth_banner(&any, &peer, &[SmolStr::new("trade")]), None);
+        }
+
+        fn rule(peer: &str, users: &[&str]) -> crate::config::SshRule {
+            crate::config::SshRule {
+                peer: peer.to_string(),
+                users: users.iter().map(|u| u.to_string()).collect(),
+            }
+        }
+
+        #[test]
+        fn authz_matches_identity_and_wildcard_per_network() {
+            let alice = id(1);
+            let bob = id(2);
+            let authz = new_authz();
+            let mut map = HashMap::new();
+            // `net1` authorizes alice explicitly; `net2` authorizes any peer.
+            map.insert("net1".to_string(), vec![rule(&alice.to_string(), &[])]);
+            map.insert("net2".to_string(), vec![rule("*", &[])]);
+            authz.store(Arc::new(map));
+
+            let authorized = |u, nets: &[&str]| {
+                let nets: Vec<SmolStr> = nets.iter().map(SmolStr::new).collect();
+                resolve_user_policy(&authz, u, &nets).authorized()
+            };
+            // alice on net1 → allowed; bob on net1 → denied.
+            assert!(authorized(&alice, &["net1"]));
+            assert!(!authorized(&bob, &["net1"]));
+            // wildcard on net2 → anyone allowed.
+            assert!(authorized(&bob, &["net2"]));
+            // a network with no allow list → denied.
+            assert!(!authorized(&alice, &["net3"]));
+            // union across shared networks: alice shares net3 (no rule) + net2 (*).
+            assert!(authorized(&alice, &["net3", "net2"]));
+        }
+
+        #[test]
+        fn user_policy_default_is_nonroot() {
+            // An allow rule with no explicit users grants any non-root user but not
+            // root, enforced by uid (so a uid-0 account under any name is blocked).
+            let alice = id(1);
+            let authz = new_authz();
+            authz.store(Arc::new(HashMap::from([(
+                "net".to_string(),
+                vec![rule(&alice.to_string(), &[])],
+            )])));
+            let p = resolve_user_policy(&authz, &alice, &[SmolStr::new("net")]);
+            assert!(p.permits("deploy", 1000), "non-root user allowed");
+            assert!(!p.permits("root", 0), "root (uid 0) blocked by default");
+            assert!(
+                !p.permits("toor", 0),
+                "any uid-0 account blocked, not just 'root'"
+            );
+        }
+
+        #[test]
+        fn user_policy_explicit_and_wildcard() {
+            let alice = id(1);
+            let authz = new_authz();
+            // net1: alice may only be `deploy`; net2: alice may be any user (`*`).
+            authz.store(Arc::new(HashMap::from([
+                (
+                    "net1".to_string(),
+                    vec![rule(&alice.to_string(), &["deploy"])],
+                ),
+                ("net2".to_string(), vec![rule(&alice.to_string(), &["*"])]),
+            ])));
+
+            // Only net1 shared → just `deploy`, root and others denied.
+            let p = resolve_user_policy(&authz, &alice, &[SmolStr::new("net1")]);
+            assert!(p.permits("deploy", 1000));
+            assert!(!p.permits("ci", 1001));
+            assert!(!p.permits("root", 0));
+
+            // net2 shared → `*` wins, even root.
+            let p = resolve_user_policy(&authz, &alice, &[SmolStr::new("net2")]);
+            assert!(p.permits("root", 0));
+
+            // Union: explicit `deploy` (net1) + `*` (net2) → `*` dominates.
+            let p = resolve_user_policy(
+                &authz,
+                &alice,
+                &[SmolStr::new("net1"), SmolStr::new("net2")],
+            );
+            assert!(p.permits("root", 0));
+            assert!(p.permits("anyone", 1234));
+        }
     }
 }

@@ -18,7 +18,7 @@ anyhow = "1"
 bytes = "1"
 blake3 = "1"
 bs58 = "0.5.1"
-derive_more = { version = "2", features = ["is_variant", "display"] }
+derive_more = { version = "2", features = ["is_variant"] }
 futures = "0.3"
 iroh = { version = "1.6" }
 iroh-tickets = "1"

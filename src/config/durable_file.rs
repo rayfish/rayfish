@@ -1,10 +1,14 @@
+//! A reader sees either the old config file or the new one, never a
+//! half-written one.
+//!
 //! Durable, atomic writes for configuration files.
 
 #[cfg(not(windows))]
 use std::fs::File;
+use std::fs::OpenOptions;
+use std::path::Path;
 #[cfg(not(windows))]
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::{fs::OpenOptions, path::Path};
 
 use anyhow::{Context, Result};
 
@@ -158,8 +162,7 @@ pub fn restrict_perms(path: &Path, secret: bool) {
         use std::fs::Permissions;
         use std::os::unix::fs::PermissionsExt;
 
-        let mode = if secret { 0o600 } else { 0o640 };
-        let _ = std::fs::set_permissions(path, Permissions::from_mode(mode));
+        let _ = std::fs::set_permissions(path, Permissions::from_mode(stage_mode(secret)));
     }
     #[cfg(target_os = "linux")]
     super::set_owner(path, secret);
@@ -168,6 +171,14 @@ pub fn restrict_perms(path: &Path, secret: bool) {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::config::durable_file::write_file;
+    #[cfg(windows)]
+    use crate::config::operator::*;
+
+    #[cfg(windows)]
+    use crate::config::paths::*;
+    #[cfg(windows)]
+    use crate::config::schema::*;
     use std::fs::Permissions;
     use std::os::unix::fs::PermissionsExt;
 
@@ -200,5 +211,39 @@ mod tests {
         stage_temp(&tmp, b"fresh", true).expect("stage over a leftover succeeds");
         assert_eq!(mode(&tmp), 0o600);
         assert_eq!(std::fs::read(&tmp).expect("readable"), b"fresh");
+    }
+
+    /// The temp file was named `.{fname}.tmp.{pid}`: one path per file per
+    /// process, so two threads writing the same config opened the same temp
+    /// file and one could rename a file the other was still filling. The
+    /// survivor's content was then whatever the two writers had interleaved.
+    #[test]
+    fn concurrent_writes_to_one_path_never_mix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("settings.toml");
+        let candidates = ["a".repeat(4096), "b".repeat(16384), "c".repeat(65536)];
+
+        for _ in 0..25 {
+            std::thread::scope(|s| {
+                for c in &candidates {
+                    s.spawn(|| write_file(&path, c.as_bytes(), false).unwrap());
+                }
+            });
+            let got = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                candidates.contains(&got),
+                "torn file: {} bytes, starts {:?}",
+                got.len(),
+                &got[..got.len().min(8)]
+            );
+        }
+
+        let left: Vec<String> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp."))
+            .collect();
+        assert!(left.is_empty(), "temp files left behind: {left:?}");
     }
 }

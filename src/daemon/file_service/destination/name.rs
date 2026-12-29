@@ -1,3 +1,6 @@
+//! A received file's saved name always fits one directory entry, and `..` is
+//! refused in the part of a path still to be created.
+//!
 //! Name and path decisions for a received file's destination. Free of
 //! platform calls, so the rules both platform writers follow are tested on
 //! every host.
@@ -210,9 +213,9 @@ pub(in crate::daemon::file_service) fn windows_file_name(name: &str) -> Option<S
 
 #[cfg(test)]
 mod tests {
-    use proptest::prelude::*;
-
     use super::*;
+    use crate::daemon::file_service::saved_offers::is_safe_file_name;
+    use proptest::prelude::*;
 
     #[test]
     fn numbered_names_keep_the_extension() {
@@ -354,7 +357,7 @@ mod tests {
         /// numbered, and every numbered name fits one directory entry.
         #[test]
         fn saved_names_stay_one_entry(name in offered_name()) {
-            prop_assume!(crate::daemon::file_service::is_safe_file_name(&name));
+            prop_assume!(is_safe_file_name(&name));
             let fitted = fitted_name(&name);
             prop_assert!(fitted.len() <= MAX_SAVED_NAME);
             if name.len() <= MAX_SAVED_NAME {
@@ -362,7 +365,7 @@ mod tests {
             }
             for attempt in ATTEMPTS {
                 let numbered = numbered_name(&fitted, attempt);
-                prop_assert!(crate::daemon::file_service::is_safe_file_name(&numbered), "{numbered:?}");
+                prop_assert!(is_safe_file_name(&numbered), "{numbered:?}");
                 prop_assert!(numbered.len() <= 255, "{} bytes", numbered.len());
             }
         }
@@ -372,7 +375,7 @@ mod tests {
         /// and fits 255 UTF-16 units.
         #[test]
         fn windows_names_stay_plain_files(name in offered_name()) {
-            prop_assume!(crate::daemon::file_service::is_safe_file_name(&name));
+            prop_assume!(is_safe_file_name(&name));
             let Some(cleaned) = windows_file_name(&fitted_name(&name)) else {
                 return Ok(());
             };

@@ -1,3 +1,6 @@
+//! When a member's connection drops, the frames already queued on it run first,
+//! then the drop is reported once.
+//!
 //! `MeshConnection`: one live mesh connection, driven for its whole lifetime.
 //!
 //! Built by [`ConnectionManager::drive_mesh_connection`] on both the accept and
@@ -851,5 +854,180 @@ mod tests {
             close_reason(&ConnectionError::TimedOut),
             forward::CloseReason::Transient
         ));
+    }
+
+    mod control_stream {
+        use super::super::*;
+        use crate::config::TestConfigDir;
+        use crate::daemon::testing::{
+            ServedNetwork, loopback_endpoint_on, make_network_state, sample_registry, seated,
+            serve_coordinator,
+        };
+
+        /// Pairing sends one join per shared network over a single connection to
+        /// the primary. A frame that is slow on one network (here: waiting on that
+        /// network's snapshot commit) must not hold up another network's frame on
+        /// the same connection, and the slow one still completes afterwards.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn demux_handles_frames_for_different_networks_side_by_side() {
+            use iroh::address_lookup::memory::MemoryLookup;
+
+            let env = TestConfigDir::new();
+            let alpn = transport::mesh_alpn();
+            let coord_ep = loopback_endpoint_on(MemoryLookup::new(), vec![alpn.clone()]).await;
+            let member_ep = loopback_endpoint_on(MemoryLookup::new(), vec![alpn.clone()]).await;
+            let member_id = member_ep.id();
+            let coord_id = coord_ep.id();
+            let blob_store = FsStore::load(env.dir.path().join("blobs")).await.unwrap();
+            let registry = sample_registry(
+                coord_ep.clone(),
+                IrohIdentityProvider::new(coord_id),
+                blob_store.clone(),
+            );
+
+            // Network A seats the member, so its MeshHello is a reconnect that takes
+            // A's snapshot commit lock. On network B the member is a stranger, so its
+            // JoinRequest is queued for approval and answered with JoinPending.
+            let state_a = make_network_state();
+            let net_a = state_a.read().unwrap().network_public_key;
+            state_a
+                .write()
+                .unwrap()
+                .group
+                .members
+                .add(seated(member_id));
+            let state_b = make_network_state();
+            let net_b = SecretKey::from_bytes(&[3u8; 32]).public();
+            {
+                let mut s = state_b.write().unwrap();
+                s.network_public_key = net_b;
+                s.network_name = "net-b".to_string();
+            }
+
+            let accept = serve_coordinator(
+                &coord_ep,
+                &registry,
+                vec![
+                    ServedNetwork {
+                        key: net_a,
+                        name: "net-a",
+                        state: Arc::clone(&state_a),
+                    },
+                    ServedNetwork {
+                        key: net_b,
+                        name: "net-b",
+                        state: Arc::clone(&state_b),
+                    },
+                ],
+            );
+            let conn = member_ep
+                .connect(coord_ep.addr(), &alpn)
+                .await
+                .expect("member dials coordinator");
+
+            // Stall network A behind its commit lock, then send A's frame first.
+            let commit_a = Arc::clone(&state_a.read().unwrap().snapshot_commit);
+            let commit_guard = commit_a.lock().await;
+            let (mut send_a, mut recv_a) = conn.open_bi().await.unwrap();
+            control::send_msg(
+                &mut send_a,
+                Some(net_a),
+                &ControlMsg::MeshHello {
+                    identity: member_id,
+                    hostname: None,
+                    device_cert: None,
+                },
+            )
+            .await
+            .unwrap();
+            let (mut send_b, mut recv_b) = conn.open_bi().await.unwrap();
+            control::send_msg(
+                &mut send_b,
+                Some(net_b),
+                &ControlMsg::JoinRequest {
+                    invite_secret: None,
+                    hostname: None,
+                    device_cert: None,
+                },
+            )
+            .await
+            .unwrap();
+
+            let reply_b =
+                tokio::time::timeout(Duration::from_secs(5), control::recv_msg(&mut recv_b))
+                    .await
+                    .expect("network B must be answered while network A is still busy")
+                    .unwrap();
+            assert!(matches!(reply_b, ControlMsg::JoinPending), "{reply_b:?}");
+
+            drop(commit_guard);
+            let reply_a =
+                tokio::time::timeout(Duration::from_secs(5), control::recv_msg(&mut recv_a))
+                    .await
+                    .expect("network A completes once its commit lock is free")
+                    .unwrap();
+            assert!(matches!(reply_a, ControlMsg::Welcome { .. }), "{reply_a:?}");
+            drop(recv_a);
+
+            accept.abort();
+            coord_ep.close().await;
+            member_ep.close().await;
+            blob_store.shutdown().await.unwrap();
+        }
+
+        /// A peer that opens a control stream and never finishes its frame must not
+        /// hold the connection's demux loop: shutdown still ends it.
+        #[tokio::test]
+        async fn stalled_control_stream_does_not_block_shutdown() {
+            use iroh::address_lookup::memory::MemoryLookup;
+
+            let env = TestConfigDir::new();
+            let alpn = transport::mesh_alpn();
+            let server = loopback_endpoint_on(MemoryLookup::new(), vec![alpn.clone()]).await;
+            let client = loopback_endpoint_on(MemoryLookup::new(), vec![alpn.clone()]).await;
+            let store = FsStore::load(env.dir.path().join("blobs")).await.unwrap();
+            let registry = sample_registry(
+                server.clone(),
+                IrohIdentityProvider::new(server.id()),
+                store.clone(),
+            );
+            let token = CancellationToken::new();
+            let manager = Arc::new(ConnectionManager::new());
+            manager.set_mesh_dispatch(MeshDispatch {
+                registry: Arc::downgrade(&registry),
+                token: token.clone(),
+                on_peer_connected: Arc::new(|_| {}),
+            });
+            let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+            let driving = {
+                let server = server.clone();
+                tokio::spawn(async move {
+                    let conn = server.accept().await.unwrap().await.unwrap();
+                    let _ = accepted_tx.send(conn.clone());
+                    manager.drive_mesh_connection(conn, false).await;
+                })
+            };
+            let connection = client.connect(server.addr(), &alpn).await.unwrap();
+            let server_conn = accepted_rx.await.unwrap();
+            // Half a length prefix: the stream reaches the server, the frame never does.
+            let (mut send, _recv) = connection.open_bi().await.unwrap();
+            send.write_all(&[0, 0]).await.unwrap();
+            // Wait until the server has the stream, so the demux loop is reading it.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while server_conn.stats().frame_rx.stream < 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("server received the stalled stream");
+            token.cancel();
+            tokio::time::timeout(Duration::from_secs(5), driving)
+                .await
+                .expect("the demux loop sees shutdown while a stream stalls")
+                .unwrap();
+            client.close().await;
+            server.close().await;
+            store.shutdown().await.unwrap();
+        }
     }
 }

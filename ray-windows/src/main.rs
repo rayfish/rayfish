@@ -1,4 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
+//! The Rayfish desktop app for Windows; on other systems the binary only
+//! renders preview screenshots.
 
 #[cfg(windows)]
 mod app;

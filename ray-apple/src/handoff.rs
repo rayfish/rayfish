@@ -1,3 +1,6 @@
+//! Received files go under a directory that only their user can open, and a
+//! link the user plants there cannot make root give away another file.
+//!
 //! Where the macOS network extension saves received files.
 //!
 //! The extension runs as root, but macOS privacy controls still refuse it the

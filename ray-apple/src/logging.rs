@@ -1,3 +1,6 @@
+//! Log setup runs at most once per process, however many nodes start, and a
+//! failure is printed, not fatal.
+//!
 //! Keep Rust diagnostics beside the Swift app and tunnel logs in Console.
 
 use std::sync::Once;

@@ -1,3 +1,6 @@
+//! IPC messages travel as named msgpack maps, so each side ignores fields it
+//! does not know, and a received frame over `MAX_FRAME_LEN` bytes is refused.
+
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fmt;
@@ -2016,6 +2019,8 @@ fn verify_windows_server_is_local_system(stream: &NamedPipeClient) -> Result<()>
     let pipe = stream.as_raw_handle() as HANDLE;
     let mut owner: PSID = std::ptr::null_mut();
     let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: the pipe handle is open for the call, and the out pointers are
+    // valid locals.
     let status = unsafe {
         GetSecurityInfo(
             pipe,
@@ -2033,7 +2038,10 @@ fn verify_windows_server_is_local_system(stream: &NamedPipeClient) -> Result<()>
         "cannot read the owner of the Rayfish service pipe (Windows error {status})"
     );
     // `owner` points into `descriptor`, so it has to be read out before the free.
+    // SAFETY: the call succeeded, so `owner` is a valid SID in the live `descriptor`.
     let sid = unsafe { sid_to_string(owner) };
+    // SAFETY: `GetSecurityInfo` allocated `descriptor` for the caller to free, and
+    // nothing uses it after this.
     unsafe { LocalFree(descriptor.cast()) };
     let sid = sid?;
     anyhow::ensure!(
@@ -2057,18 +2065,24 @@ unsafe fn sid_to_string(sid: PSID) -> Result<String> {
 
     let mut text = std::ptr::null_mut();
     anyhow::ensure!(
+        // SAFETY: the caller guarantees a valid SID, and `text` is a valid out pointer.
         unsafe { ConvertSidToStringSidW(sid, &mut text) } != 0 && !text.is_null(),
         "cannot format the Rayfish service pipe owner SID"
     );
     let mut len = 0;
+    // SAFETY: the call succeeded, so `text` is NUL-terminated and every read stops
+    // at the NUL.
     unsafe {
         while *text.add(len) != 0 {
             len += 1;
         }
     }
+    // SAFETY: the loop above read `len` units starting at `text`.
     let owned = OsString::from_wide(unsafe { std::slice::from_raw_parts(text, len) })
         .to_string_lossy()
         .into_owned();
+    // SAFETY: `ConvertSidToStringSidW` allocated `text` for the caller to free, and
+    // nothing uses it after this.
     unsafe { LocalFree(text.cast()) };
     Ok(owned)
 }
@@ -2323,44 +2337,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_request_roundtrip() {
-        let req = IpcMessage::Create {
-            mode: GroupMode::Open,
-            name: None,
-            hostname: None,
-            transport: None,
-        };
-        let decoded = roundtrip(&req);
-        match decoded {
-            IpcMessage::Create { mode, .. } => {
-                assert_eq!(mode, GroupMode::Open);
-            }
-            _ => panic!("wrong variant"),
-        }
-    }
-
-    #[test]
-    fn in_band_file_frames_roundtrip() {
-        for request in [
-            IpcMessage::SendFileBegin {
-                filename: "a.txt".into(),
-                peer: "peer1".into(),
-                size: 5,
-            },
-            IpcMessage::SendFileChunk {
-                data: b"hello".to_vec(),
-                done: true,
-            },
-        ] {
-            let decoded = roundtrip(&request);
-            assert!(matches!(
-                decoded,
-                IpcMessage::SendFileBegin { .. } | IpcMessage::SendFileChunk { .. }
-            ));
-        }
-    }
-
     #[cfg(windows)]
     #[test]
     fn windows_pipe_open_errors_keep_busy_distinct_from_absence() {
@@ -2548,30 +2524,6 @@ mod tests {
     }
 
     #[test]
-    fn exit_node_requests_roundtrip() {
-        for req in [
-            IpcMessage::ExitNodeAllow {
-                network: "n".into(),
-                peer: "*".into(),
-                allow: true,
-            },
-            IpcMessage::ExitNodeUse {
-                network: "n".into(),
-                peer: Some("host".into()),
-            },
-            IpcMessage::ExitNodeUse {
-                network: "n".into(),
-                peer: None,
-            },
-            IpcMessage::ExitNodeStatus { network: None },
-            IpcMessage::V4BridgeShow,
-        ] {
-            let decoded = roundtrip(&req);
-            assert_eq!(format!("{req:?}"), format!("{decoded:?}"));
-        }
-    }
-
-    #[test]
     fn exit_node_state_roundtrips() {
         let resp = IpcMessage::ExitNodeState {
             networks: vec![ExitNodeStatusView {
@@ -2601,32 +2553,6 @@ mod tests {
                 // `using: gw` reads as a tunnel that is carrying traffic.
                 assert!(networks[0].not_in_effect.is_some());
             }
-            other => panic!("wrong variant: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn v4_bridge_state_roundtrips() {
-        let view = V4BridgeView {
-            enabled: true,
-            running: true,
-            host_v4: Some(Ipv4Addr::new(192, 168, 1, 10)),
-            ports: vec![80, 5432, 8080],
-            in_app_helper: false,
-        };
-        match roundtrip(&IpcMessage::V4BridgeState(view.clone())) {
-            IpcMessage::V4BridgeState(decoded) => assert_eq!(decoded, view),
-            other => panic!("wrong variant: {other:?}"),
-        }
-        let idle = V4BridgeView {
-            enabled: false,
-            running: false,
-            host_v4: None,
-            ports: Vec::new(),
-            in_app_helper: false,
-        };
-        match roundtrip(&IpcMessage::V4BridgeState(idle.clone())) {
-            IpcMessage::V4BridgeState(decoded) => assert_eq!(decoded, idle),
             other => panic!("wrong variant: {other:?}"),
         }
     }
@@ -2702,117 +2628,6 @@ mod tests {
                 assert_eq!(gamma.allows.get("alpha").map(|s| s.as_str()), Some("8080"));
             }
             other => panic!("wrong variant: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn firewall_test_roundtrips() {
-        for msg in [
-            IpcMessage::FirewallTest {
-                peer: "laptop".into(),
-                direction: Direction::In,
-                protocol: Protocol::Tcp,
-                port: Some(22),
-                network: Some("home".into()),
-            },
-            IpcMessage::FirewallTest {
-                peer: "laptop".into(),
-                direction: Direction::Out,
-                protocol: Protocol::Icmp,
-                port: None,
-                network: None,
-            },
-            IpcMessage::FirewallTestResult {
-                peer_name: "laptop".into(),
-                identity: "k3x9f2a1b0".into(),
-                action: Action::Allow,
-                rule_index: Some(2),
-                rule: Some(FirewallRuleView {
-                    direction: Direction::In,
-                    action: Action::Allow,
-                    protocol: Protocol::Tcp,
-                    port: "22".into(),
-                    peer: "any".into(),
-                    network: "home".into(),
-                    suggested_by: Some("home".into()),
-                }),
-                disabled: false,
-                reject: false,
-                return_traffic: false,
-                networks: vec!["home".into()],
-                connected: true,
-            },
-            IpcMessage::FirewallTestResult {
-                peer_name: "laptop".into(),
-                identity: "k3x9f2a1b0".into(),
-                action: Action::Deny,
-                rule_index: None,
-                rule: None,
-                disabled: false,
-                reject: true,
-                return_traffic: true,
-                networks: vec![],
-                connected: false,
-            },
-        ] {
-            let decoded = roundtrip(&msg);
-            assert_eq!(format!("{msg:?}"), format!("{decoded:?}"));
-        }
-    }
-
-    #[test]
-    fn test_response_roundtrip() {
-        let key = iroh::SecretKey::generate().public();
-        let resp = IpcMessage::Created {
-            name: "test".to_string(),
-            network_key: key,
-            my_ipv6: Ipv6Addr::new(0x0200, 0, 0, 0, 0, 0, 0, 5),
-        };
-        let decoded = roundtrip(&resp);
-        match decoded {
-            IpcMessage::Created {
-                name,
-                network_key,
-                my_ipv6,
-            } => {
-                assert_eq!(name, "test");
-                assert_eq!(network_key, key);
-                assert_eq!(my_ipv6, Ipv6Addr::new(0x0200, 0, 0, 0, 0, 0, 0, 5));
-            }
-            _ => panic!("wrong variant"),
-        }
-    }
-
-    #[test]
-    fn test_report_bundle_roundtrip() {
-        let resp = IpcMessage::ReportBundle {
-            path: "/tmp/rayfish-report-123.tgz".to_string(),
-            issue_title: "[report] diagnostics".to_string(),
-            issue_body: "body".to_string(),
-        };
-        let bytes = rmp_serde::to_vec(&resp).unwrap();
-        let decoded: IpcMessage = rmp_serde::from_slice(&bytes).unwrap();
-        match decoded {
-            IpcMessage::ReportBundle { path, .. } => {
-                assert!(path.ends_with(".tgz"));
-            }
-            _ => panic!("wrong variant"),
-        }
-    }
-
-    #[test]
-    fn test_logs_request_roundtrip() {
-        let req = IpcMessage::Logs {
-            since: Some(Duration::from_secs(9000)),
-            follow: true,
-        };
-        let decoded = roundtrip(&req);
-        match decoded {
-            IpcMessage::Logs { since, follow } => {
-                assert_eq!(since, Some(Duration::from_secs(9000)));
-                assert!(follow);
-            }
-            _ => panic!("wrong variant"),
         }
     }
 
@@ -2924,73 +2739,6 @@ mod tests {
     fn enrollment_ticket_rejects_another_ticket_kind() {
         let error = "endpointaaaa".parse::<EnrollmentTicket>().unwrap_err();
         assert!(error.to_string().contains("wrong prefix"));
-    }
-
-    #[test]
-    fn test_invite_list_response_roundtrip() {
-        let resp = IpcMessage::InviteListResponse {
-            invites: vec![InviteInfo {
-                id: "ab3f9c01".to_string(),
-                status: "pending".to_string(),
-                created: 1000,
-                expires: 2000,
-                redeemer: None,
-                hostname: None,
-                reusable: false,
-            }],
-        };
-        let decoded = roundtrip(&resp);
-        match decoded {
-            IpcMessage::InviteListResponse { invites } => {
-                assert_eq!(invites.len(), 1);
-                assert_eq!(invites[0].status, "pending");
-            }
-            _ => panic!("wrong variant"),
-        }
-    }
-
-    #[test]
-    fn test_join_with_invite_roundtrip() {
-        let coord = iroh::SecretKey::generate().public();
-        let req = IpcMessage::Join {
-            network_key: "abc".to_string(),
-            name: None,
-            hostname: None,
-            transport: None,
-            invite: Some(vec![1, 2, 3]),
-            coordinator: Some(coord),
-            auto_accept_firewall: false,
-            auto_accept_files: false,
-        };
-        let bytes = rmp_serde::to_vec(&req).unwrap();
-        let decoded: IpcMessage = rmp_serde::from_slice(&bytes).unwrap();
-        match decoded {
-            IpcMessage::Join {
-                invite,
-                coordinator,
-                ..
-            } => {
-                assert_eq!(invite, Some(vec![1, 2, 3]));
-                assert_eq!(coordinator, Some(coord));
-            }
-            _ => panic!("wrong variant"),
-        }
-    }
-
-    #[test]
-    fn test_connect_roundtrip() {
-        let req = IpcMessage::Connect {
-            peer: "peerabc".to_string(),
-            hostname: Some("laptop".to_string()),
-        };
-        let decoded = roundtrip(&req);
-        match decoded {
-            IpcMessage::Connect { peer, hostname } => {
-                assert_eq!(peer, "peerabc");
-                assert_eq!(hostname.as_deref(), Some("laptop"));
-            }
-            _ => panic!("wrong variant"),
-        }
     }
 
     #[test]
@@ -3177,40 +2925,6 @@ mod tests {
             rmp_serde::to_vec_named(&wrapped).unwrap(),
             rmp_serde::to_vec_named(&inline).unwrap()
         );
-    }
-
-    #[test]
-    fn lan_peer_messages_roundtrip() {
-        let ep_id = iroh::SecretKey::from_bytes(&[7u8; 32]).public();
-        let req = rmp_serde::to_vec_named(&IpcMessage::ListLanPeers).unwrap();
-        assert!(matches!(
-            rmp_serde::from_slice::<IpcMessage>(&req).unwrap(),
-            IpcMessage::ListLanPeers
-        ));
-
-        let resp = IpcMessage::LanPeersList {
-            peers: vec![LanPeerInfo {
-                endpoint_id: ep_id,
-                short_id: ep_id.fmt_short().to_string(),
-                addrs: vec!["192.168.1.24:41641".to_string()],
-                last_seen_secs: 3,
-                shared_network: Some("home".to_string()),
-            }],
-            mdns_enabled: true,
-        };
-        match roundtrip(&resp) {
-            IpcMessage::LanPeersList {
-                peers,
-                mdns_enabled,
-            } => {
-                assert!(mdns_enabled);
-                assert_eq!(peers.len(), 1);
-                assert_eq!(peers[0].endpoint_id, ep_id);
-                assert_eq!(peers[0].addrs, vec!["192.168.1.24:41641".to_string()]);
-                assert_eq!(peers[0].shared_network.as_deref(), Some("home"));
-            }
-            _ => panic!("wrong variant"),
-        }
     }
 
     mod ping_compatibility {

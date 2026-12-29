@@ -1,3 +1,6 @@
+//! A failed receive does not lose the offer: it goes back to the queue with the
+//! data already downloaded.
+//!
 //! Running an accepted receive, and resuming it when the connection drops.
 //!
 //! An accepted file is fetched by a task the service owns, not by the request
@@ -35,16 +38,24 @@
 //! instead of returning it to the queue. Only a failure or a cancel turns it
 //! back into a plain offer.
 
-use super::*;
+use std::path::{Path, PathBuf};
 
-use std::path::Path;
-
-use futures::Stream;
+use futures::{Stream, StreamExt};
 use iroh::endpoint::{ReadError, WriteError};
 use iroh_blobs::api::proto::Bitfield;
+use iroh_blobs::api::remote::GetProgressItem;
 use iroh_blobs::get::GetError;
 use iroh_blobs::get::fsm::{AtBlobHeaderNextError, ConnectedNextError, DecodeError};
 use tokio::sync::oneshot;
+
+use super::recipient::Recipient;
+use super::saved_offers::{
+    AcceptedReceive, PendingFile, ReceiveOfferGuard, is_safe_file_name, save_pending_files,
+    take_pending,
+};
+use super::service::{FileService, OFFER_CONNECT_TIMEOUT};
+use super::{blob_tags, destination};
+use crate::daemon::{transfers, *};
 
 /// Receives fetching at once. Auto-accept can start a whole queue together;
 /// the rest wait their turn while showing as in progress.
@@ -843,15 +854,16 @@ fn stream_refusal(error: &GetError) -> Option<VarInt> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::daemon::file_service::saved_offers::load_pending_files;
+    #[cfg(not(windows))]
+    use crate::daemon::file_service::testing::{file_endpoint, file_service, path_arg};
     #[cfg(not(windows))]
     use iroh::address_lookup::memory::MemoryLookup;
     #[cfg(not(windows))]
     use iroh::protocol::Router;
     #[cfg(not(windows))]
     use iroh_blobs::provider::events::{EventMask, EventSender, ProviderMessage, ThrottleMode};
-
-    #[cfg(not(windows))]
-    use crate::daemon::file_service::tests::{file_endpoint, file_service, path_arg};
 
     #[cfg(not(windows))]
     /// Chunks the first sender lets through before it holds the transfer.

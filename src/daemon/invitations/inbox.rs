@@ -1,3 +1,6 @@
+//! A full inbox evicts only offers from strangers, so a flood never pushes out
+//! an invitation from a known peer.
+//!
 //! Private invitations this node has received (`ray invitations`).
 //!
 //! An offer arrives on the connect channel from a network's coordinator and is
@@ -12,13 +15,13 @@
 
 use std::io::ErrorKind;
 
+use ray_proto::ipc::{InvitationInfo, InvitationStatus, MachineHostname, NetworkName};
 use serde::{Deserialize, Serialize};
 
 use super::super::*;
 use crate::daemon::inbound::Inbound;
 use crate::invite::InviteCode;
 use crate::membership::now_secs;
-use ray_proto::ipc::{InvitationInfo, InvitationStatus, MachineHostname, NetworkName};
 
 /// An entry ages out this long after it arrived, answered or not: as long as
 /// a delivered invite lives.
@@ -597,5 +600,188 @@ mod tests {
         assert!(inbox.drop_from(|remote| remote == id(1)));
         assert_eq!(inbox.invitations.len(), 1);
         assert_eq!(inbox.invitations[0].status, InvitationStatus::Declined);
+    }
+
+    mod received_offer {
+        use super::super::*;
+        use crate::config::TestConfigDir;
+        use crate::daemon::testing::{invitations_of, invite_from, sample_net, test_registry};
+
+        /// A connect service whose pkarr relay refuses connections, so a join fails
+        /// fast instead of reaching the public DHT.
+        async fn offline_connect_service(dir: &std::path::Path) -> (Endpoint, ConnectService) {
+            let (endpoint, mut registry) = test_registry(dir).await;
+            let mut transport = (*registry.transport).clone();
+            transport.set_pkarr_relay("http://127.0.0.1:1/pkarr".parse().unwrap());
+            Arc::get_mut(&mut registry).unwrap().transport = Arc::new(transport);
+            let connect = ConnectService::new(registry);
+            (endpoint, connect)
+        }
+
+        #[tokio::test]
+        async fn offer_from_another_coordinator_is_refused() {
+            let env = TestConfigDir::new();
+            let (endpoint, connect) = offline_connect_service(env.dir.path()).await;
+            let sender = SecretKey::from_bytes(&[31u8; 32]).public();
+            let real_coordinator = SecretKey::from_bytes(&[32u8; 32]).public();
+            let label = ipc::NetworkName::new("sample-net".into());
+            assert!(
+                !connect
+                    .receive_offer(
+                        sender,
+                        inbound::Inbound::Known,
+                        label.clone(),
+                        invite_from(real_coordinator)
+                    )
+                    .await
+            );
+            assert!(
+                connect
+                    .receive_offer(sender, inbound::Inbound::Known, label, invite_from(sender))
+                    .await
+            );
+            let invitations = invitations_of(&connect).await;
+            assert_eq!(invitations.len(), 1);
+            assert_eq!(invitations[0].coordinator, sender);
+            endpoint.close().await;
+        }
+
+        #[tokio::test]
+        async fn malformed_offer_is_refused_without_echo() {
+            let env = TestConfigDir::new();
+            let (endpoint, connect) = offline_connect_service(env.dir.path()).await;
+            let sender = SecretKey::from_bytes(&[33u8; 32]).public();
+            let garbage: crate::invite::InviteCode =
+                serde_json::from_str("\"secret-looking-garbage\"").unwrap();
+            let stored = connect
+                .receive_offer(
+                    sender,
+                    inbound::Inbound::Stranger,
+                    ipc::NetworkName::new("sample-net".into()),
+                    garbage,
+                )
+                .await;
+            assert!(!stored);
+            assert!(!env.dir.path().join("invitations.toml").exists());
+            endpoint.close().await;
+        }
+
+        #[tokio::test]
+        async fn decline_marks_and_blocks_the_sender() {
+            let env = TestConfigDir::new();
+            let (endpoint, connect) = offline_connect_service(env.dir.path()).await;
+            let sender = SecretKey::from_bytes(&[34u8; 32]).public();
+            assert!(
+                connect
+                    .receive_offer(
+                        sender,
+                        inbound::Inbound::Known,
+                        sample_net(),
+                        invite_from(sender)
+                    )
+                    .await
+            );
+            let invitations = invitations_of(&connect).await;
+            let id = invitations[0].id.clone();
+            assert!(connect.decline_invitation(&id).await.is_ok());
+            assert_eq!(config::load().unwrap().blocked, vec![sender]);
+            let invitations = invitations_of(&connect).await;
+            assert_eq!(invitations[0].status, ipc::InvitationStatus::Declined);
+            assert!(connect.accept_invitation(&id, None).await.is_err());
+            endpoint.close().await;
+        }
+
+        #[tokio::test]
+        async fn failed_join_leaves_the_invitation_pending() {
+            let env = TestConfigDir::new();
+            let (endpoint, connect) = offline_connect_service(env.dir.path()).await;
+            let sender = SecretKey::from_bytes(&[35u8; 32]).public();
+            assert!(
+                connect
+                    .receive_offer(
+                        sender,
+                        inbound::Inbound::Known,
+                        sample_net(),
+                        invite_from(sender)
+                    )
+                    .await
+            );
+            let invitations = invitations_of(&connect).await;
+            let reply = connect.accept_invitation(&invitations[0].id, None).await;
+            assert!(reply.is_err(), "{reply:?}");
+            let invitations = invitations_of(&connect).await;
+            assert_eq!(invitations[0].status, ipc::InvitationStatus::Pending);
+            endpoint.close().await;
+        }
+
+        #[tokio::test]
+        async fn a_repeated_offer_does_not_rewrite_the_inbox() {
+            let env = TestConfigDir::new();
+            let (endpoint, connect) = offline_connect_service(env.dir.path()).await;
+            let sender = SecretKey::from_bytes(&[46u8; 32]).public();
+            let code = invite_from(sender);
+            let offer = || {
+                connect.receive_offer(
+                    sender,
+                    inbound::Inbound::Stranger,
+                    sample_net(),
+                    code.clone(),
+                )
+            };
+            assert!(offer().await);
+            let path = config::config_dir().unwrap().join("invitations.toml");
+            let modified = || path.metadata().unwrap().modified().unwrap();
+            let written = modified();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(offer().await);
+            assert_eq!(modified(), written);
+            assert_eq!(invitations_of(&connect).await.len(), 1);
+            endpoint.close().await;
+        }
+
+        /// A coordinator that refuses the code (revoked, used, expired) ends the
+        /// invitation; any other failed join leaves it to retry.
+        #[tokio::test]
+        async fn a_rejected_invite_leaves_the_inbox() {
+            let env = TestConfigDir::new();
+            let (endpoint, connect) = offline_connect_service(env.dir.path()).await;
+            let sender = SecretKey::from_bytes(&[45u8; 32]).public();
+            assert!(
+                connect
+                    .receive_offer(
+                        sender,
+                        inbound::Inbound::Known,
+                        sample_net(),
+                        invite_from(sender)
+                    )
+                    .await
+            );
+            let id = invitations_of(&connect).await[0].id.clone();
+            let entry = connect.invitation_entry(&id).await;
+            // Unreachable, or refused by a co-coordinator that never saw it: the
+            // invite may still be good.
+            for kept in [
+                "failed to reach the coordinator".to_string(),
+                format!(
+                    "join denied: {}: invalid invite",
+                    crate::invite::INVITE_REJECTED
+                ),
+            ] {
+                let reply = connect.settle_accept(&entry, Err(OpError::msg(kept))).await;
+                assert!(reply.is_err(), "{reply:?}");
+                assert_eq!(invitations_of(&connect).await.len(), 1);
+            }
+            let revoked = Err(OpError::msg(format!(
+                "join denied: {}: invite revoked",
+                crate::invite::INVITE_REJECTED
+            )));
+            let reply = connect.settle_accept(&entry, revoked).await;
+            assert!(
+                matches!(&reply, Err(e) if e.message().contains("revoked or has expired")),
+                "{reply:?}"
+            );
+            assert!(invitations_of(&connect).await.is_empty());
+            endpoint.close().await;
+        }
     }
 }

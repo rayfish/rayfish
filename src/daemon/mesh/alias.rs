@@ -1,7 +1,10 @@
+//! A local alias is saved in one network's config on this node and is never
+//! published in the signed `GroupBlob`.
+//!
 //! Local alias handlers for `Daemon`: `set_alias` / `remove_alias` /
 //! `list_aliases`. Aliases are a node-local, per-network convenience (`alias
 //! name -> identity string`) that show inline in `ray status` and seed `ray
-//! apply`'s `aliases:` map. They are never published in the signed GroupBlob.
+//! apply`'s `aliases:` map.
 
 use super::super::*;
 

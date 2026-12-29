@@ -1,3 +1,6 @@
+//! An ambiguous id prefix resolves to no LAN peer, so a caller never dials the
+//! wrong neighbour.
+//!
 //! The set of rayfish nodes seen on the local network over mDNS.
 //!
 //! The mDNS discovery windows in `daemon::mdns` feed this map; it is the only

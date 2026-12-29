@@ -1,6 +1,5 @@
-//! Where an accepted file lands. A receive never writes through a link, never
-//! into a directory its recipient could not write themselves, and never over an
-//! existing file.
+//! A file is never written through a link at its name, and a directory a local
+//! user names must be one they could write to.
 
 pub(super) mod name;
 #[cfg(unix)]

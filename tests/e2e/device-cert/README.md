@@ -85,7 +85,7 @@ can also invoke `tests/e2e/device-cert/run.sh` directly once `.servers` exists.
 
 ## Findings (from the first runs)
 
-- **Fixed — fresh-daemon ALPN gap (`src/daemon.rs`):** at startup the endpoint
+- **Fixed — fresh-daemon ALPN gap (`src/daemon/`):** at startup the endpoint
   only advertised the per-network + blobs ALPNs; `PAIR_ALPN`/`FILES_ALPN` were
   added later by `refresh_alpns()` (on create/join). So a freshly-started daemon
   with no network rejected `ray pair`/`ray send` with "peer doesn't support any

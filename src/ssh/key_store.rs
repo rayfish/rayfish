@@ -1,3 +1,6 @@
+//! A generated host key is saved and reused, so clients keep seeing the same
+//! key across restarts.
+//!
 //! Persistent host key for installations without a system SSH host key.
 
 use anyhow::{Context, Result};

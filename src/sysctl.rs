@@ -1,3 +1,6 @@
+//! A sysctl that cannot be read gives an empty string, which callers take as
+//! unknown and do not restore.
+//!
 //! Reading and writing Linux sysctls through `/proc/sys`. Blocking: async
 //! callers run these on a blocking thread.
 

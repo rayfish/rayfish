@@ -1,3 +1,6 @@
+//! A grouped help page lists every visible command exactly once, and the tests
+//! fail when one is missing.
+//!
 //! Grouped `-h` output, for the root and for any subcommand long enough to need
 //! it.
 //!

@@ -1,6 +1,5 @@
-//! Hostname-rename delivery: whether the signed blob has caught up to a pending
-//! rename, reading the durable pending intent from config, and the post-reconverge
-//! drain that re-sends `MeshHello` to coordinators until the rename lands.
+//! A requested rename stays saved as pending and is sent to the coordinators
+//! again after a reconverge until the signed blob carries it.
 
 use super::super::*;
 
@@ -124,5 +123,25 @@ pub(crate) async fn drain_pending_rename(
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn rename_satisfied_exact_and_collision_forms() {
+        // Exact match confirms the rename.
+        assert!(super::rename_satisfied("scw-iroh", Some("scw-iroh")));
+        // Coordinator-assigned collision suffix still confirms it.
+        assert!(super::rename_satisfied("alice", Some("alice-1")));
+        assert!(super::rename_satisfied("alice", Some("alice-42")));
+        // A different name (still the old one, or someone else's) does not.
+        assert!(!super::rename_satisfied("scw-iroh", Some("bell")));
+        // A look-alike that isn't `name-<digits>` does not.
+        assert!(!super::rename_satisfied("alice", Some("alice-bob")));
+        assert!(!super::rename_satisfied("alice", Some("alicex")));
+        assert!(!super::rename_satisfied("alice", Some("alice-")));
+        // No blob entry yet: not satisfied.
+        assert!(!super::rename_satisfied("alice", None));
     }
 }

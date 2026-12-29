@@ -1,3 +1,6 @@
+//! Each direction, protocol and action has one lowercase name, the same in
+//! serde, `Display` and parsing.
+//!
 //! Firewall enums shared across the IPC boundary.
 //!
 //! These live here (rather than in `ray`'s `firewall` module) so the protocol

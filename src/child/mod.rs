@@ -1,13 +1,14 @@
-//! A child process started here is always waited on with a time limit, so a
-//! host tool that hangs cannot hang the daemon. One runner per platform family.
+//! Host tools run through one module for each platform family; `wait_bounded`
+//! and the Windows runner put a time limit on the wait.
 
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 mod unix;
 #[cfg(windows)]
 mod windows;
 
-#[cfg(any(unix, test))]
-#[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
-pub(crate) use unix::{stdout_of, wait_bounded};
+#[cfg(any(target_os = "linux", all(unix, feature = "desktop")))]
+pub(crate) use unix::wait_bounded;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+pub(crate) use unix::{run_with_stdin, stdout_of};
 #[cfg(windows)]
 pub(crate) use windows::{WindowsProcessRunner, kill_on_close_job};

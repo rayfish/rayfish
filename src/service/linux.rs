@@ -1,3 +1,6 @@
+//! A unit file installed by a .deb or .rpm package is never written or deleted
+//! here.
+//!
 //! Linux init-system abstraction for service management.
 //!
 //! rayfish runs as a system service, but not every Linux host runs systemd:
@@ -79,8 +82,7 @@ impl InitSystem {
         )
     }
 
-    /// The init a rayfish service is *already* installed under, if any. Falls
-    /// back to the detected init so a fresh host still reports a target.
+    /// The init a rayfish service is *already* installed under, if any.
     ///
     /// This matters when a host is switched between inits (or when a unit was
     /// left behind by a previous install): teardown has to act on the file that

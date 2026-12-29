@@ -9,6 +9,7 @@
 //! It also sets the Windows main-thread stack reserve; see [`STACK_RESERVE`].
 
 use std::env;
+use std::path::Path;
 use std::process::Command;
 
 /// Stack reserved for the main thread of `ray.exe`, matching the 8 MiB Linux
@@ -23,24 +24,34 @@ use std::process::Command;
 /// stack grows), so the headroom costs no memory.
 const STACK_RESERVE: usize = 8 * 1024 * 1024;
 
-fn main() {
-    let sha = Command::new("git")
-        .args(["rev-parse", "--short=8", "HEAD"])
+/// The output of `git rev-parse <args>`, or `None` without git or a repository.
+fn git_rev_parse(args: &[&str]) -> Option<String> {
+    let output = Command::new("git")
+        .arg("rev-parse")
+        .args(args)
         .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".to_string());
+        .ok()?;
+    let text = String::from_utf8(output.stdout).ok()?.trim().to_string();
+    (output.status.success() && !text.is_empty()).then_some(text)
+}
+
+fn main() {
+    let sha = git_rev_parse(&["--short=8", "HEAD"]).unwrap_or_else(|| "unknown".to_string());
 
     println!("cargo:rustc-env=RAY_GIT_SHA={sha}");
 
-    // Rebuild when HEAD moves so the stamp stays current. `.git/HEAD` covers
-    // commits/checkouts; the packed-refs/refs paths cover branch updates.
-    println!("cargo:rerun-if-changed=.git/HEAD");
-    println!("cargo:rerun-if-changed=.git/refs");
-    println!("cargo:rerun-if-changed=.git/packed-refs");
+    // Rebuild when HEAD moves so the stamp stays current. `HEAD` covers
+    // checkouts; the refs and packed-refs paths cover branch updates. Git names
+    // the paths because a worktree keeps them outside `.git`, and cargo counts a
+    // missing file as changed, which would rebuild the crate every time.
+    println!("cargo:rerun-if-changed=build.rs");
+    for name in ["HEAD", "refs", "packed-refs"] {
+        if let Some(path) = git_rev_parse(&["--git-path", name])
+            && Path::new(&path).exists()
+        {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
 
     // `embedded_tun`: the platform (Android `VpnService`, iOS NetworkExtension)
     // owns the packet interface, its routes and DNS, and hands the daemon a

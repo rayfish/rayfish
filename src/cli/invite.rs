@@ -1,3 +1,6 @@
+//! An invite duration that does not parse or overflows is refused before the
+//! daemon is asked for an invite.
+//!
 //! CLI invite + join-request handlers: mint/list/revoke, requests/accept/deny.
 
 use crate::*;
@@ -211,7 +214,7 @@ impl DisplayOut for InviteCreatedOutput<'_> {
     }
 }
 
-/// Render the invite ledger as JSON (when `--json`) or an aligned table.
+/// List the peers waiting to join `network`.
 pub(crate) async fn ipc_requests(network: &str) -> Result<()> {
     match ipc_request(ipc::IpcMessage::Requests {
         network: network.to_string(),

@@ -1,3 +1,6 @@
+//! Every reply built here fits the IPv6 minimum MTU of 1280 bytes, so it fits
+//! any TUN.
+//!
 //! Synthesis of DNS and echo replies injected back into the TUN, so the in-daemon
 //! Magic DNS resolver can answer queries addressed to the magic IP without a
 //! host socket. IPv6 only: the resolver is reached at [`crate::dns::MAGIC_DNS_V6`]

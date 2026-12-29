@@ -1,3 +1,6 @@
+//! Each result type here converts into exactly one IPC reply, so the CLI and
+//! the embedders report the same outcome.
+//!
 //! Typed results of the daemon's operations. An operation returns
 //! [`OpResult`]; only the IPC edge turns that into an [`IpcMessage`], so the
 //! embedders (`ray-mobile`, `ray-apple`) read fields instead of re-matching

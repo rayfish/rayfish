@@ -1,5 +1,5 @@
-//! Firewall IPC handlers for [`Daemon`]: per-device firewall rules and
-//! coordinator-suggested rules. Split out of `daemon/mod.rs`.
+//! A firewall edit applies to live traffic at once, and a failed save is logged
+//! without undoing the edit.
 
 use super::super::ipc_dispatch::save_global;
 use super::super::*;
@@ -223,11 +223,12 @@ impl NetworkRegistry {
 
         // Collected before filtering: `shares` reads `self.networks`, and holding
         // an iterator into a DashMap while reading it again can deadlock.
-        let names: Vec<String> = self
+        let mut names: Vec<String> = self
             .networks
             .iter()
             .map(|entry| entry.key().clone())
             .collect();
+        names.sort();
         let networks = names.into_iter().filter(|net| shares(net)).collect();
         let peer_name = self
             .networks
@@ -499,10 +500,6 @@ impl NetworkRegistry {
             .map(|k| (k.name().to_string(), settings::render_firewall(&config, k)))
             .collect()
     }
-
-    // -----------------------------------------------------------------------
-    // Mesh SSH (`ray firewall ssh ...`)
-    // -----------------------------------------------------------------------
 }
 
 impl Daemon {
@@ -823,25 +820,10 @@ impl Daemon {
             // Stored selectors stay recognizable while a peer is offline,
             // including controller-owned grants that must report their owner.
             peer.to_string()
-        } else if network == "*" {
-            let resolved = match peer.parse::<EndpointId>() {
-                Ok(id) => Some(id),
-                Err(_) => self.registry.resolve_peer_flexible(peer).await,
-            };
-            match resolved {
+        } else {
+            match self.resolve_ssh_peer(network, peer).await {
                 Some(id) => self.registry.device_user_map.resolve(&id).to_string(),
                 None => return op_err(format!("could not resolve peer: {peer}")),
-            }
-        } else {
-            match self
-                .registry
-                .resolve_peer_in_network(network, peer)
-                .or_else(|| peer.parse::<EndpointId>().ok())
-            {
-                Some(id) => self.registry.device_user_map.resolve(&id).to_string(),
-                None => {
-                    return op_err(format!("could not resolve peer: {peer}"));
-                }
             }
         };
         let (saved_rule, managed_overlap) = if network == "*" {
@@ -893,19 +875,27 @@ impl Daemon {
         Ok(Done(detail))
     }
 
+    /// The device an SSH rule names. A full id works before the peer has joined.
+    async fn resolve_ssh_peer(&self, network: &str, peer: &str) -> Option<EndpointId> {
+        if network == "*" {
+            match peer.parse() {
+                Ok(id) => Some(id),
+                Err(_) => self.registry.resolve_peer_flexible(peer).await,
+            }
+        } else {
+            self.registry
+                .resolve_peer_in_network(network, peer)
+                .or_else(|| peer.parse().ok())
+        }
+    }
+
     /// Remove the local SSH grants of `peer`, in every form they can be stored.
     async fn firewall_ssh_deny(&self, network: &str, peer: &str) -> OpResult<Done> {
         let scope = (network != "*").then_some(network);
-        let id = match scope {
-            _ if peer == "*" => None,
-            Some(net) => self
-                .registry
-                .resolve_peer_in_network(net, peer)
-                .or_else(|| peer.parse().ok()),
-            None => match peer.parse() {
-                Ok(id) => Some(id),
-                Err(_) => self.registry.resolve_peer_flexible(peer).await,
-            },
+        let id = if peer == "*" {
+            None
+        } else {
+            self.resolve_ssh_peer(network, peer).await
         };
         let forms = self.registry.allow_entry_forms(scope, peer, id);
         let mut removed = false;
@@ -1226,14 +1216,11 @@ mod tests {
 
     #[cfg(all(windows, feature = "desktop"))]
     mod windows_ssh_config {
-        use std::ffi::OsString;
-        use std::fs;
-        use std::path::Path;
-        use std::slice;
-
-        use tokio::time::timeout;
-
         use super::super::*;
+        use std::ffi::OsString;
+        use std::path::Path;
+        use std::{fs, slice};
+        use tokio::time::timeout;
 
         struct ConfigEnvironment {
             previous: Option<OsString>,
@@ -1264,8 +1251,8 @@ mod tests {
             }
         }
 
-        #[tokio::test]
         #[allow(clippy::await_holding_lock)]
+        #[tokio::test]
         async fn windows_ssh_config_dispatch_enables_and_disables() -> Result<()> {
             // The lock coordinates the temporary process-wide config override; it
             // protects no daemon I/O and is never acquired by its background tasks.
@@ -1339,7 +1326,6 @@ mod tests {
         /// they run. The bound used to be checked before the edit, so two removals
         /// of the last rule both passed it and the second panicked.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        #[allow(clippy::await_holding_lock)]
         async fn concurrent_removals_check_the_index_they_remove() {
             const RULES: usize = 4;
             const REMOVALS: usize = 16;
@@ -1392,7 +1378,6 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        #[allow(clippy::await_holding_lock)]
         async fn accept_keeps_the_rules_accepted_before() {
             let fx = MemberFixture::start().await;
             let registry = fx.registry();
@@ -1452,7 +1437,6 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        #[allow(clippy::await_holding_lock)]
         async fn a_withdrawn_allow_is_removed_and_a_deny_stays() {
             use firewall::Action::{Allow, Deny};
             let fx = MemberFixture::start().await;
@@ -1483,7 +1467,6 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        #[allow(clippy::await_holding_lock)]
         async fn an_excluded_peer_that_joins_is_denied_without_an_accept() {
             let fx = MemberFixture::start().await;
             let registry = fx.registry();
@@ -1536,7 +1519,6 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        #[allow(clippy::await_holding_lock)]
         async fn exit_disallow_removes_an_offline_paired_device() {
             let fx = MemberFixture::start().await;
             let registry = fx.registry();
@@ -1547,18 +1529,17 @@ mod tests {
             })
             .unwrap();
 
-            let reply = registry.exit_node_allow(NETWORK, "phone", false).await;
+            let reply = registry.exit_node_allow(NETWORK, "phone", false);
 
             assert!(matches!(reply, IpcMessage::Ok { .. }), "{reply:?}");
             let saved = config::load_network(NETWORK).unwrap().unwrap();
             assert!(saved.exit_allow.is_empty());
-            let again = registry.exit_node_allow(NETWORK, "phone", false).await;
+            let again = registry.exit_node_allow(NETWORK, "phone", false);
             assert!(matches!(again, IpcMessage::Error { .. }), "{again:?}");
             fx.finish().await;
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        #[allow(clippy::await_holding_lock)]
         async fn ssh_deny_removes_an_offline_paired_device() {
             let fx = MemberFixture::start().await;
             let user = add_offline_phone(&fx);
@@ -1589,7 +1570,6 @@ mod tests {
         use crate::daemon::mesh::reconvergence::tests::apply::{MemberFixture, NETWORK};
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        #[allow(clippy::await_holding_lock)]
         async fn leaving_removes_the_suggested_rules_and_keeps_local_ones() {
             let fx = MemberFixture::start().await;
             let registry = fx.registry();
@@ -1618,7 +1598,6 @@ mod tests {
         use crate::daemon::mesh::reconvergence::tests::apply::MemberFixture;
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        #[allow(clippy::await_holding_lock)]
         async fn a_port_with_icmp_is_refused() {
             let fx = MemberFixture::start().await;
             let registry = fx.registry();
@@ -1638,6 +1617,122 @@ mod tests {
             assert!(added.is_err());
             assert_eq!(registry.firewall.get_config().rules, before);
             fx.finish().await;
+        }
+    }
+
+    mod packet_verdict {
+        use super::super::*;
+        use crate::daemon::testing::{
+            make_network_state, sample_registry, sample_test_endpoint, seated,
+        };
+
+        /// `ray firewall test` matches the identity the data path would: a paired
+        /// device's user inbound, the device itself outbound. The device is offline,
+        /// so the network-scoped rule matching at all shows that its roster stands
+        /// in for the live connection.
+        #[tokio::test]
+        async fn firewall_test_matches_the_identity_the_data_path_sees() {
+            use firewall::{Action, Direction, PeerFilter, PortRange, Protocol, RuleOrigin};
+
+            let tmp = tempfile::tempdir().unwrap();
+            let endpoint = sample_test_endpoint().await;
+            let registry = sample_registry(
+                endpoint.clone(),
+                IrohIdentityProvider::new(endpoint.id()),
+                FsStore::load(tmp.path()).await.unwrap(),
+            );
+            let user = SecretKey::from_bytes(&[51; 32]).public();
+            let device = SecretKey::from_bytes(&[52; 32]).public();
+            registry.device_user_map.insert(device, user);
+            let state = make_network_state();
+            state.write().unwrap().group.members.add(Member {
+                hostname: Some("phone".into()),
+                user_identity: Some(user),
+                ..seated(device)
+            });
+            registry.networks.insert(
+                "home".into(),
+                NetworkHandle {
+                    name: "home".into(),
+                    network_key: state.read().unwrap().network_public_key,
+                    role: NetworkRole::Coordinator,
+                    state: Arc::clone(&state),
+                    dht_notify: None,
+                    cancel: CancellationToken::new(),
+                    tasks: Vec::new(),
+                    invite_lock: Arc::new(AsyncMutex::new(())),
+                    incompatible: None,
+                },
+            );
+            let ssh_rule =
+                |direction, action, peer, network: Option<&str>| firewall::FirewallRule {
+                    direction,
+                    action,
+                    protocol: Protocol::Tcp,
+                    port: Some(PortRange { start: 22, end: 22 }),
+                    peer: PeerFilter::Identity(peer),
+                    network: network.map(str::to_string),
+                    origin: RuleOrigin::Local,
+                };
+            registry.firewall.update(firewall::FirewallConfig {
+                rules: vec![
+                    ssh_rule(Direction::In, Action::Allow, user, Some("home")),
+                    ssh_rule(Direction::Out, Action::Deny, device, None),
+                ],
+                ..firewall::FirewallConfig::default()
+            });
+            let test = |peer: String, direction, network: Option<&'static str>| {
+                let registry = Arc::clone(&registry);
+                async move {
+                    registry
+                        .firewall_test(&peer, direction, Protocol::Tcp, Some(22), network)
+                        .await
+                }
+            };
+
+            match test(device.to_string(), Direction::In, None).await {
+                IpcMessage::FirewallTestResult {
+                    peer_name,
+                    identity,
+                    action,
+                    rule_index,
+                    networks,
+                    connected,
+                    ..
+                } => {
+                    assert_eq!(peer_name, "phone");
+                    assert_eq!(identity, user.fmt_short().to_string());
+                    assert_eq!((action, rule_index), (Action::Allow, Some(0)));
+                    assert_eq!(networks, ["home"]);
+                    assert!(!connected);
+                }
+                other => panic!("expected a result, got {other:?}"),
+            }
+            // By hostname, scoped to the network that names it.
+            match test("phone".into(), Direction::Out, Some("home")).await {
+                IpcMessage::FirewallTestResult {
+                    identity,
+                    action,
+                    rule_index,
+                    ..
+                } => {
+                    assert_eq!(identity, device.fmt_short().to_string());
+                    assert_eq!((action, rule_index), (Action::Deny, Some(1)));
+                }
+                other => panic!("expected a result, got {other:?}"),
+            }
+
+            for (peer, network) in [
+                ("phone".to_string(), Some("work")),
+                ("nobody".to_string(), None),
+                ("self".to_string(), None),
+            ] {
+                assert!(matches!(
+                    test(peer, Direction::In, network).await,
+                    IpcMessage::Error { .. }
+                ));
+            }
+            endpoint.close().await;
         }
     }
 }

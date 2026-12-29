@@ -1,16 +1,17 @@
-//! Diagnostics for `Daemon`: `status`, `build_report`, `ping`,
-//! `netcheck`, and connection-info helpers. Split out of `daemon/mod.rs`.
+//! Diagnostics never change the saved config, a roster or the firewall, but a
+//! ping or a wake can dial a peer.
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::io::SeekFrom;
 use std::net::IpAddr;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use super::super::*;
-use crate::ipc::{LOG_CHUNK_BYTES, MsgpackCodec};
-use std::future::Future;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::Framed;
+
+use super::super::*;
+use crate::ipc::{LOG_CHUNK_BYTES, MsgpackCodec};
 
 /// The daemon's end of one IPC connection, framed.
 ///
@@ -1850,13 +1851,11 @@ mod tests {
     }
 
     mod report_redaction {
-        use std::io::{Read, Write};
-        use std::sync::{Arc, Mutex};
-
-        use tracing_subscriber::fmt::format::FmtSpan;
-
         use super::super::*;
         use crate::daemon::mesh::destruction::tests::{Relay, create};
+        use std::io::{Read, Write};
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::fmt::format::FmtSpan;
 
         /// The `status.txt` of a freshly written report bundle.
         async fn status_txt(daemon: &Daemon) -> String {
@@ -1879,7 +1878,6 @@ mod tests {
         /// A network key is enough to join an open network, and the bundle is meant
         /// for a public issue.
         #[tokio::test]
-        #[allow(clippy::await_holding_lock)]
         async fn status_in_the_report_holds_no_full_network_key() {
             let _env = config::TestConfigDir::new();
             let relay = Relay::start().await;
@@ -1919,7 +1917,6 @@ mod tests {
 
         /// The daemon's log files go into the same bundle.
         #[tokio::test]
-        #[allow(clippy::await_holding_lock)]
         async fn join_span_holds_no_full_network_key() {
             let _env = config::TestConfigDir::new();
             let daemon = build_headless(false).await.unwrap();
@@ -1952,6 +1949,61 @@ mod tests {
             let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
             assert!(log.contains("join_network"), "{log}");
             assert!(!log.contains(&key.to_string()), "{log}");
+            daemon.shutdown_and_close().await;
+        }
+    }
+
+    mod pending_request_count {
+        use super::super::*;
+        use crate::config::TestConfigDir;
+        use crate::daemon::testing::make_network_state;
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn status_counts_only_join_requests_waiting_for_approval() {
+            let _env = TestConfigDir::new();
+            let daemon = build_headless(false).await.unwrap();
+            let state = make_network_state();
+            let network_key = state.read().unwrap().network_public_key;
+            for seed in [2, 3] {
+                state.write().unwrap().pending.insert(
+                    SecretKey::from_bytes(&[seed; 32]).public(),
+                    PendingJoin {
+                        denied: false,
+                        hostname: Some(format!("joining-peer-{seed}")),
+                        device_cert: None,
+                        requested_at: Instant::now(),
+                    },
+                );
+            }
+            daemon.registry.networks.insert(
+                "test-net".into(),
+                NetworkHandle {
+                    name: "test-net".into(),
+                    network_key,
+                    role: NetworkRole::Coordinator,
+                    state,
+                    dht_notify: None,
+                    cancel: CancellationToken::new(),
+                    tasks: Vec::new(),
+                    invite_lock: Arc::new(AsyncMutex::new(())),
+                    incompatible: None,
+                },
+            );
+            for expected in [2, 1, 0] {
+                let requests = daemon.registry.list_requests("test-net").unwrap();
+                assert_eq!(requests.len(), expected);
+                let networks = daemon.status().networks;
+                let network = networks.iter().find(|net| net.name == "test-net").unwrap();
+                assert_eq!(network.pending_requests, expected);
+                if expected > 0 {
+                    assert!(
+                        daemon
+                            .registry
+                            .deny_request("test-net", &requests[0].short_id)
+                            .is_ok()
+                    );
+                }
+            }
             daemon.shutdown_and_close().await;
         }
     }

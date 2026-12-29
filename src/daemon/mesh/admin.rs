@@ -1,6 +1,5 @@
-//! Admin (co-coordinator) handlers for `Daemon`: `admin_add`, `admin_cancel`,
-//! `admin_list`, and the background delivery loop for queued grants.
-//! Split out of `daemon/mod.rs`.
+//! A queued admin grant stays in the saved config until the peer holds the
+//! network key, the grant is cancelled, or the peer leaves the network.
 
 use super::super::network_registry::Claim;
 use super::super::*;
@@ -573,13 +572,6 @@ impl NetworkRegistry {
                 }
             };
 
-            let live_conns: HashMap<EndpointId, Connection> = self
-                .peers
-                .peers_for_network_with_conn(&network)
-                .into_iter()
-                .map(|(id, _, conn)| (id, conn))
-                .collect();
-
             for identity in pending_ids {
                 let Some(member) = roster.get(&identity) else {
                     // Peer is no longer a member (kicked or left): drop the
@@ -614,7 +606,7 @@ impl NetworkRegistry {
                     net_pubkey,
                     net_secret_key: net_secret_key.clone(),
                 };
-                grants.push((grant, live_conns.get(&identity).cloned()));
+                grants.push((grant, self.live_conn_on(&network, identity)));
             }
         }
 
@@ -887,7 +879,6 @@ mod tests {
     /// A grant the peer saved is recorded even when the snapshot cannot be
     /// saved. The admin list used to skip it while the peer held the key.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::await_holding_lock)]
     async fn a_grant_is_recorded_when_the_snapshot_cannot_be_saved() {
         use crate::daemon::mesh::destruction::tests::{Relay, create};
 
@@ -914,7 +905,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn admin_grant_waits_for_the_signed_roster_to_publish() {
         use crate::daemon::mesh::destruction::tests::{Relay, create};
 
@@ -1000,7 +990,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::await_holding_lock)]
     async fn admin_add_queues_offline_peer_by_alias_and_delivers_on_connect() {
         use crate::daemon::mesh::destruction::tests::{Relay, create};
 
@@ -1212,7 +1201,6 @@ mod tests {
     /// Members pick their hostnames, so one could otherwise receive the key
     /// meant for another's short id or alias.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::await_holding_lock)]
     async fn admin_add_rejects_a_hostname_that_names_another_member() {
         use crate::daemon::mesh::destruction::tests::{Relay, create};
 
@@ -1262,7 +1250,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::await_holding_lock)]
     async fn admin_add_rejects_ambiguous_multi_device_alias_and_cancel_works() {
         use crate::daemon::mesh::destruction::tests::{Relay, create};
 

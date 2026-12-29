@@ -1,3 +1,6 @@
+//! Each Mainline DHT lookup and publication ends within a fixed timeout, so an
+//! unreachable DHT cannot stall a join.
+//!
 //! Pkarr over the BitTorrent Mainline DHT (unsalted BEP 44 mutable items).
 
 use std::{sync::Mutex, time::Duration};

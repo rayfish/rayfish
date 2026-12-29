@@ -427,7 +427,6 @@ pub(super) mod tests {
     /// config and the firewall rules that name it (#36). Its links close with the
     /// idle code: on the leave code a coordinator would prune us.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::await_holding_lock)]
     async fn rename_restarts_a_live_network_under_its_new_name() {
         let _env = config::TestConfigDir::new();
         let _dir = &_env.dir;
@@ -532,7 +531,6 @@ pub(super) mod tests {
     /// allow-lists, the peers pruned from the network, and its invite ledger, so an
     /// invite handed out before the rename is still redeemed after it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::await_holding_lock)]
     async fn rename_moves_live_state_filed_under_the_name() {
         let _env = config::TestConfigDir::new();
         let _dir = &_env.dir;
@@ -632,7 +630,6 @@ pub(super) mod tests {
     /// finishes the rename from its saved intent before restoring anything, firewall
     /// rules included.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::await_holding_lock)]
     async fn a_restart_finishes_an_interrupted_rename() {
         let _env = config::TestConfigDir::new();
         let dir = &_env.dir;
@@ -699,7 +696,6 @@ pub(super) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::await_holding_lock)]
     async fn last_coordinator_nuke_delivers_proof_and_preserves_shared_links() {
         let mut env = config::TestConfigDir::new();
         let _dir = &env.dir;
@@ -803,7 +799,6 @@ pub(super) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::await_holding_lock)]
     async fn nuke_leaves_network_to_remaining_coordinator_even_when_offline() {
         let _env = config::TestConfigDir::new();
         let _dir = &_env.dir;
@@ -933,7 +928,6 @@ pub(super) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::await_holding_lock)]
     async fn both_roles_accept_network_signed_proof_with_stale_roster() {
         let _env = config::TestConfigDir::new();
         let _dir = &_env.dir;
@@ -1052,7 +1046,6 @@ pub(super) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::await_holding_lock)]
     async fn member_poller_learns_destruction_without_a_broadcast() {
         let _env = config::TestConfigDir::new();
         let _dir = &_env.dir;
@@ -1097,7 +1090,6 @@ pub(super) mod tests {
     /// there (#129). The coordinator is dialed even though the last dial to it
     /// failed, and has the message before the member tears the network down.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::await_holding_lock)]
     async fn leave_dials_a_coordinator_with_no_live_link() {
         let _env = config::TestConfigDir::new();
         let _dir = &_env.dir;
@@ -1167,7 +1159,6 @@ pub(super) mod tests {
     /// again. Publishing can take seconds, and until the network is live every
     /// member that dials in is told that it is not active.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::await_holding_lock)]
     async fn a_restarted_coordinator_is_live_before_its_record_is_published() {
         let _env = config::TestConfigDir::new();
         let relay = Relay::start().await;

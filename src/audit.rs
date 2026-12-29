@@ -1,3 +1,6 @@
+//! Each peer connect and disconnect is appended to `audit.log` as one
+//! tab-separated line, and a failed write never stops the daemon.
+
 use std::net::Ipv6Addr;
 use std::path::PathBuf;
 use std::sync::Mutex;

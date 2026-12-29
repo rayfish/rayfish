@@ -1,3 +1,6 @@
+//! A logon succeeds only for a normal local user account, and only when the
+//! caller is LocalSystem.
+//!
 //! Local-account S4U logon for sessions authorized by the mesh SSH policy.
 
 use std::ffi::{OsString, c_void};

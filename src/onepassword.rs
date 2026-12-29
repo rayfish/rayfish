@@ -1,3 +1,6 @@
+//! Storing a backup again updates the same item and keeps the fields that
+//! rayfish does not own.
+//!
 //! Thin wrapper over the 1Password CLI (`op`) for storing/reading an identity
 //! backup in a Secure Note.
 //!

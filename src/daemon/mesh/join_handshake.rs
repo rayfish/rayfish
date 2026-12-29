@@ -1,10 +1,5 @@
-//! Mesh join handshake and reconnect loop. Moved out of `daemon/mod.rs` to keep
-//! the core module focused on type definitions and process wiring.
-//!
-//! `join_mesh_shared` runs one coordinator handshake (fresh join sends
-//! `JoinRequest` first; reconnect/restore lets the coordinator speak first) and,
-//! on admission, registers the peer and starts its data-plane reader.
-//! `spawn_reconnect_loop` keeps a member's connection alive with backoff.
+//! A join adopts a network key only when the key matches the network and
+//! arrives with a record signed by that network.
 
 use super::super::*;
 
@@ -136,7 +131,6 @@ pub(crate) struct JoinParams {
     pub(crate) dial_claim: Option<DialClaim>,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn join_mesh_shared(
     initial_conn: Connection,
     network_name: &str,
@@ -151,46 +145,37 @@ pub(crate) async fn join_mesh_shared(
     // per-connection demux dispatches control frames (incl. ping/pong).
     protocol_router: Arc<ProtocolRouter>,
 ) -> Result<JoinResult> {
+    let my_identity = registry.transport.identity.local_identity();
+    let join_certificate_issuer = if params.initial
+        && params.invite_secret.is_none()
+        && !params.group_blob.members.is_member(&my_identity)
+    {
+        params.device_cert.as_ref().map(|cert| cert.user_identity)
+    } else {
+        None
+    };
+
+    let (mut admitted_blob, direct, mut record_ts) =
+        match perform_join_handshake(&initial_conn, &registry, network_name, my_identity, &params)
+            .await?
+        {
+            HandshakeOutcome::Admitted {
+                blob,
+                direct,
+                record_ts,
+            } => (*blob, direct, record_ts),
+            HandshakeOutcome::Pending => return Ok(JoinResult::Pending),
+        };
     let JoinParams {
         my_hostname,
         net_pubkey,
         device_cert,
-        invite_secret,
-        group_blob,
         auto_accept_firewall,
         auto_accept_files,
         initial,
         dial_claim,
+        ..
     } = params;
-    let my_identity = registry.transport.identity.local_identity();
-    let join_certificate_issuer =
-        if initial && invite_secret.is_none() && !group_blob.members.is_member(&my_identity) {
-            device_cert.as_ref().map(|cert| cert.user_identity)
-        } else {
-            None
-        };
-
-    let (mut admitted_blob, direct, mut record_ts) = match perform_join_handshake(
-        &initial_conn,
-        &registry,
-        network_name,
-        net_pubkey,
-        my_identity,
-        initial,
-        invite_secret,
-        &my_hostname,
-        &device_cert,
-        &group_blob,
-    )
-    .await?
-    {
-        HandshakeOutcome::Admitted {
-            blob,
-            direct,
-            record_ts,
-        } => (*blob, direct, record_ts),
-        HandshakeOutcome::Pending => return Ok(JoinResult::Pending),
-    };
 
     // Fetch the exact signed admission rather than racing a fresh DHT resolve
     // that could return its pre-admission predecessor. Only a validated key
@@ -274,7 +259,7 @@ pub(crate) async fn join_mesh_shared(
 
     // Register the coordinator connection + drive its control demux, then dial the
     // rest of the roster the same way (one connection per peer identity).
-    crate::spawn_path_logger(initial_conn.clone(), remote_id.fmt_short().to_string());
+    crate::transport::spawn_path_logger(initial_conn.clone(), remote_id.fmt_short().to_string());
     register_dialed_peer(
         &registry,
         &protocol_router,
@@ -288,7 +273,6 @@ pub(crate) async fn join_mesh_shared(
         &members,
         network_name,
         net_pubkey,
-        my_identity,
         remote_id,
         &device_cert,
         &registry,
@@ -487,17 +471,16 @@ pub(crate) async fn send_mesh_hello(
 /// coordinator), send each a `MeshHello` over the single mesh ALPN, and register
 /// it as a peer (route + data reader + control demux). A member that's offline is
 /// logged and skipped, as is a peer whose hello exchange fails.
-#[allow(clippy::too_many_arguments)]
 async fn connect_to_roster_peers(
     members: &MemberList,
     network_name: &str,
     net_pubkey: EndpointId,
-    my_identity: EndpointId,
     skip_id: EndpointId,
     device_cert: &Option<control::DeviceCert>,
     registry: &Arc<NetworkRegistry>,
     router: &Arc<ProtocolRouter>,
 ) {
+    let my_identity = registry.transport.identity.local_identity();
     for member in members {
         if member.identity == my_identity || member.identity == skip_id {
             continue;
@@ -559,20 +542,16 @@ fn refusal(network_name: &str, msg: ControlMsg, unexpected: &str) -> anyhow::Err
 /// network-key-signed pkarr record, falling back to the already-verified complete
 /// blob supplied by the restore path. Returns the admitted roster, or `Pending`
 /// on a closed network.
-#[allow(clippy::too_many_arguments)]
 async fn perform_join_handshake(
     initial_conn: &Connection,
     registry: &NetworkRegistry,
     network_name: &str,
-    net_pubkey: EndpointId,
     my_identity: EndpointId,
-    initial: bool,
-    invite_secret: Option<Vec<u8>>,
-    my_hostname: &Option<String>,
-    device_cert: &Option<control::DeviceCert>,
-    fallback_blob: &crate::membership::GroupBlob,
+    params: &JoinParams,
 ) -> Result<HandshakeOutcome> {
-    if initial {
+    let net_pubkey = params.net_pubkey;
+    let fallback_blob = &params.group_blob;
+    if params.initial {
         let (mut send, mut recv) = initial_conn
             .open_bi()
             .await
@@ -581,9 +560,9 @@ async fn perform_join_handshake(
             &mut send,
             Some(net_pubkey),
             &ControlMsg::JoinRequest {
-                invite_secret,
-                hostname: my_hostname.clone(),
-                device_cert: device_cert.clone(),
+                invite_secret: params.invite_secret.clone(),
+                hostname: params.my_hostname.clone(),
+                device_cert: params.device_cert.clone(),
             },
         )
         .await
@@ -638,7 +617,7 @@ async fn perform_join_handshake(
             &ControlMsg::MeshHello {
                 identity: my_identity,
                 hostname: outgoing_hostname(network_name),
-                device_cert: device_cert.clone(),
+                device_cert: params.device_cert.clone(),
             },
         )
         .await
@@ -813,7 +792,6 @@ mod tests {
             signed_member_welcome_preserves_membership(false).await;
         }
 
-        #[allow(clippy::await_holding_lock)] // serializes the process-wide config override
         async fn signed_member_welcome_preserves_membership(initial: bool) {
             let _env = config::TestConfigDir::new();
             let _directory = &_env.dir;
@@ -1180,8 +1158,7 @@ mod tests {
     mod persist_config {
         use super::super::*;
         use crate::config::{self, MemberEntry, NetworkConfig};
-        use crate::membership::Member;
-        use crate::membership::test_id as id;
+        use crate::membership::{Member, test_id as id};
         use iroh::SecretKey;
 
         fn member(seed: u8, coordinator: bool) -> Member {

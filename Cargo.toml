@@ -82,12 +82,11 @@ ray-proto = { path = "ray-proto", version = "0.1.22" }
 base64 = { version = "0.23", optional = true }
 anyhow = "1"
 thiserror = "2"
-hickory-resolver = { version = "0.26.1", features = ["https-ring", "webpki-roots"] }
 n0-error = "1"
 blake3 = { version = "1", features = ["serde"] }
 bytes = "1"
 # `unstable-ext` is what `#[arg(add = ...)]` goes through, and is how the
-# completers in src/cli/complete.rs get attached to the arguments they answer for.
+# completers in src/cli/completions.rs get attached to the arguments they answer for.
 clap = { version = "4.6.6", features = ["derive", "env", "unstable-ext", "wrap_help"] }
 ahash = "0.8"
 # `unstable-dynamic` moves completion from a generated script to the binary
@@ -125,7 +124,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter", "registry"] }
 tracing-appender = "0.2"
 opentelemetry = { version = "0.33", optional = true }
-opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"], optional = true }
+opentelemetry_sdk = { version = "0.33", optional = true }
 opentelemetry-otlp = { version = "0.33", default-features = false, features = [
     "trace",
     "http-proto",
@@ -160,7 +159,6 @@ bytesize = "2.4.0"
 # system dep. We install ring as the process-default CryptoProvider in cmd_update.
 reqwest = { version = "0.13", default-features = false, features = [
     "json",
-    "stream",
     "rustls-no-provider",
 ] }
 # Direct handle on rustls so we can install the ring crypto provider as the
@@ -189,10 +187,14 @@ proptest = "1"
 # The `tun` crate wraps the OS TUN device and is inherently desktop: on Android
 # the packet interface is a `VpnService` fd handed in from Kotlin, not an OS
 # device. Gating it out of the Android build keeps the library free of a
-# dependency that can't cross-compile there. The desktop TUN code in `src/tun.rs`
+# dependency that can't cross-compile there. The desktop TUN code in `src/tun/`
 # is likewise `#[cfg(not(target_os = "android"))]`.
 [target.'cfg(not(target_os = "android"))'.dependencies]
 tun-rs = { version = "2.8.18", features = ["async", "async_framed"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+# The endpoint's own DNS, sent from sockets kept off the exit tunnel.
+hickory-resolver = { version = "0.26.1", features = ["https-ring", "webpki-roots"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 hyper = { version = "1", features = ["client", "server", "http1"], optional = true }
@@ -235,7 +237,6 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_Environment",
     "Win32_System_IO",
     "Win32_System_JobObjects",
-    "Win32_System_Memory",
     "Win32_System_Pipes",
     "Win32_System_Registry",
     "Win32_System_Threading",

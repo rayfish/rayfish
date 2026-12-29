@@ -1,3 +1,6 @@
+//! Accept rules go only into a host firewall chain that would drop exit
+//! traffic, and each one can be found and removed by its comment.
+//!
 //! Host-firewall exceptions for the exit-node gateway's forwarded traffic.
 //!
 //! A host firewall that drops forwarding swallows every exit-node packet: Docker

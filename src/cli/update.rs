@@ -1,15 +1,13 @@
+//! An update replaces nothing until the download matches the published
+//! checksum.
+//!
 //! CLI self-update: presentation + release-selection wrapper over the shared
 //! [`rayfish::update`] engine, plus small process helpers. The pure GitHub-release
 //! plumbing (asset naming, version compare, checksum fetch, download + swap)
 //! lives in the library so the daemon's auto-updater can reuse it; this file
 //! adds spinners, changelog printing, root checks, and the service restart.
 
-#[cfg(any(
-    target_os = "linux",
-    target_os = "macos",
-    target_os = "freebsd",
-    target_os = "illumos"
-))]
+#[cfg(unix)]
 use std::path::Path;
 #[cfg(unix)]
 use std::process::Command;
@@ -486,10 +484,8 @@ pub(crate) async fn daemon_version() -> Option<String> {
 
 /// How long to wait for a freshly (re)started daemon to accept IPC before
 /// declaring it unreachable. Must comfortably exceed the service manager's
-/// stop-then-relaunch latency (SIGTERM → exit → respawn); the old 8s value was
-/// shorter than an ungraceful shutdown could take, so a healthy daemon was
-/// reported as "never became reachable" and a re-run would kill the one that
-/// had just come up.
+/// stop-then-relaunch latency (SIGTERM to exit to respawn), or a healthy daemon
+/// is reported as unreachable.
 pub(crate) const DAEMON_REACHABLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Poll the IPC socket until the daemon answers or the deadline passes.
@@ -587,7 +583,7 @@ pub(crate) fn cmd_uninstall_service() -> Result<()> {
             }
             None => println!("Service not installed."),
         }
-        return Ok(());
+        Ok(())
     }
 
     #[cfg(windows)]
@@ -598,7 +594,7 @@ pub(crate) fn cmd_uninstall_service() -> Result<()> {
         } else {
             println!("Service not installed.");
         }
-        return Ok(());
+        Ok(())
     }
 
     #[cfg(target_os = "macos")]
@@ -611,10 +607,10 @@ pub(crate) fn cmd_uninstall_service() -> Result<()> {
         } else {
             println!("Service not installed.");
         }
-        return Ok(());
+        Ok(())
     }
 
-    #[allow(unreachable_code)]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         anyhow::bail!("service uninstallation not supported on this platform");
     }

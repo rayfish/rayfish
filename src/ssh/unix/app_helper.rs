@@ -1,3 +1,6 @@
+//! The helper serves an SSH connection only after the packet tunnel has granted
+//! it.
+//!
 //! Host TCP services for the macOS app, outside NetworkExtension's socket policy.
 //!
 //! launchd owns a root-only Unix socket and starts the bundled CLI helper. The
@@ -29,7 +32,9 @@ use iroh::EndpointId;
 use russh::keys::PrivateKey;
 #[cfg(target_os = "macos")]
 use russh::keys::ssh_key::LineEnding;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use russh::server::Config;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 #[cfg(target_os = "macos")]
 use tokio::net::UnixListener;
@@ -38,16 +43,20 @@ use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
-use crate::listener::AcceptBackoff;
-
-use super::{
-    Config, LOGIN_GRACE, Origin, SSH_LISTEN_PORT, SshHandler, UserPolicy, disable_nagle, local,
-    serve, server_config,
-};
+use super::handler::SshHandler;
 #[cfg(target_os = "macos")]
-use super::{SshAuthz, load_host_key, peer_policy};
+use super::host_keys::load_host_key;
+use super::local;
+use super::server::{LOGIN_GRACE, disable_nagle, serve};
+use super::session::Origin;
 #[cfg(target_os = "macos")]
 use crate::daemon::NetworkRegistry;
+use crate::listener::AcceptBackoff;
+use crate::ssh::SSH_LISTEN_PORT;
+use crate::ssh::authz::UserPolicy;
+#[cfg(target_os = "macos")]
+use crate::ssh::authz::{SshAuthz, peer_policy};
+use crate::ssh::protocol::server_config;
 
 #[cfg(target_os = "macos")]
 const SOCKET: &str = "/var/run/com.rayfish.app.ssh.sock";
@@ -175,7 +184,8 @@ async fn authorize_connections(
     let mut control = connect_service(
         address,
         Service::Ssh {
-            host_key: load_host_key()?
+            host_key: load_host_key()
+                .await?
                 .to_openssh(LineEnding::LF)?
                 .as_bytes()
                 .to_vec(),
@@ -280,7 +290,7 @@ fn grant_for(
 #[cfg(target_os = "macos")]
 pub async fn run() -> Result<()> {
     ensure!(
-        unsafe { libc::geteuid() } == 0,
+        uzers::get_effective_uid() == 0,
         "SSH helper must run as root through launchd"
     );
     let listener = activated_listener()?;
@@ -370,8 +380,10 @@ async fn run_listener(
     .await??;
     let mut sessions = JoinSet::new();
     // The total is `MAX_SESSIONS` on accept; this is the per-source share.
-    let slots =
-        crate::ssh::slots::ConnectionSlots::new(MAX_SESSIONS, super::MAX_CONNECTIONS_PER_SOURCE);
+    let slots = crate::ssh::slots::ConnectionSlots::new(
+        MAX_SESSIONS,
+        super::server::MAX_CONNECTIONS_PER_SOURCE,
+    );
     let mut backoff = AcceptBackoff::new();
     loop {
         let mut unexpected = [0];
@@ -456,16 +468,18 @@ fn activated_listener() -> Result<UnixListener> {
     }
     let mut fds = std::ptr::null_mut();
     let mut count = 0;
+    // SAFETY: the name is NUL-terminated and both out pointers are writable.
     let result = unsafe { launch_activate_socket(c"Control".as_ptr(), &mut fds, &mut count) };
     ensure!(
         result == 0,
         "SSH helper requires its launchd Control socket (error {result})"
     );
     if fds.is_null() || count == 0 {
+        // SAFETY: free accepts null, and launchd allocated any other value.
         unsafe { libc::free(fds.cast()) };
         bail!("launchd supplied no SSH helper Control socket");
     }
-    // launch_activate_socket transfers the descriptors and a malloc'd array.
+    // SAFETY: launch_activate_socket transfers the descriptors and a malloc'd array.
     let sockets: Vec<OwnedFd> = unsafe {
         let sockets = std::slice::from_raw_parts(fds, count)
             .iter()
@@ -474,13 +488,10 @@ fn activated_listener() -> Result<UnixListener> {
         libc::free(fds.cast());
         sockets
     };
-    ensure!(sockets.len() == 1, "expected one SSH helper Control socket");
-    let socket = StdUnixListener::from(
-        sockets
-            .into_iter()
-            .next()
-            .context("missing Control socket")?,
-    );
+    let [socket] = <[OwnedFd; 1]>::try_from(sockets)
+        .ok()
+        .context("expected one SSH helper Control socket")?;
+    let socket = StdUnixListener::from(socket);
     socket.set_nonblocking(true)?;
     Ok(UnixListener::from_std(socket)?)
 }
@@ -488,8 +499,11 @@ fn activated_listener() -> Result<UnixListener> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::forward::SSH_PORT;
+    use crate::ssh::unix::testing::{connect_to_test_server, run};
     use russh::client;
     use russh::keys::{Algorithm, PublicKeyOrCertificate};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
     use tokio::sync::mpsc::unbounded_channel;
     use tokio::time::Instant;
@@ -648,7 +662,7 @@ mod tests {
         let (control, _other) = UnixStream::pair()?;
         assert_eq!(
             require_root_peer(&control).is_ok(),
-            unsafe { libc::geteuid() } == 0
+            uzers::get_effective_uid() == 0
         );
         Ok(())
     }
@@ -729,13 +743,13 @@ mod tests {
         let _: Ready = receive(&mut provider).await?;
         let peer = iroh::SecretKey::generate().public();
         let mut clients = Vec::new();
-        for n in 0..=super::super::MAX_CONNECTIONS_PER_SOURCE {
+        for n in 0..=crate::ssh::unix::server::MAX_CONNECTIONS_PER_SOURCE {
             let mut client = TcpStream::connect(address).await?;
             let _: Authorize = receive(&mut provider).await?;
             send(&mut provider, &Some(nonroot_grant(peer))).await?;
             let mut banner = [0; 128];
             let read = timeout(CONTROL_TIMEOUT, client.read(&mut banner)).await??;
-            if n < super::super::MAX_CONNECTIONS_PER_SOURCE {
+            if n < crate::ssh::unix::server::MAX_CONNECTIONS_PER_SOURCE {
                 assert!(
                     banner[..read].starts_with(b"SSH-2.0-"),
                     "session {n} refused"
@@ -789,5 +803,58 @@ mod tests {
         drop(provider);
         assert!(timeout(CONTROL_TIMEOUT, server).await??.is_err());
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn every_channel_on_one_connection_runs_its_command() {
+        // The `ssh -M` / ControlMaster case, and what Zed remote development
+        // does: several commands in a row, each its own session channel on one
+        // connection. Run beyond the former limit, including finished commands.
+        let handle = connect_to_test_server().await;
+        for n in 1..=12 {
+            let (out, code) = run(&handle, &format!("echo ran-{n}")).await;
+            assert!(
+                out.contains(&format!("ran-{n}")),
+                "channel {n} output: {out}"
+            );
+            assert_eq!(code, Some(0), "channel {n} exit status");
+        }
+    }
+
+    /// A command without a PTY leads its own process group, so `kill 0` in it
+    /// cannot reach the daemon or another session.
+    #[tokio::test]
+    async fn a_pipe_session_has_its_own_process_group() {
+        let handle = connect_to_test_server().await;
+        let (output, status) = run(&handle, "ps -o pgid= -p $$").await;
+        assert_eq!(status, Some(0));
+        let group: libc::pid_t = output.trim().parse().expect("a process group id");
+        // SAFETY: getpgrp takes no arguments and cannot fail.
+        assert_ne!(group, unsafe { libc::getpgrp() });
+    }
+
+    #[tokio::test]
+    async fn a_session_knows_it_is_remote() {
+        // Prompts, `screen`, and any script that asks "am I over ssh" read
+        // these. A session without them looks local.
+        let handle = connect_to_test_server().await;
+        let (out, code) = run(&handle, "echo conn:$SSH_CONNECTION client:$SSH_CLIENT").await;
+        assert_eq!(code, Some(0));
+        // "<client ip> <client port> <server ip> <server port>", and the server
+        // port is the 22 the client dialled, not the internal listen port.
+        let conn = out
+            .split_whitespace()
+            .find(|w| w.starts_with("conn:"))
+            .map(|w| w.trim_start_matches("conn:").to_string())
+            .expect("SSH_CONNECTION is set");
+        assert_eq!(
+            conn, "127.0.0.1",
+            "SSH_CONNECTION starts at the client: {out}"
+        );
+        assert!(
+            out.contains(&format!(" {SSH_PORT} ")) || out.ends_with(&format!(" {SSH_PORT}")),
+            "the server port is the one the client dialled: {out}"
+        );
+        assert!(out.contains("client:127.0.0.1"), "SSH_CLIENT is set: {out}");
     }
 }

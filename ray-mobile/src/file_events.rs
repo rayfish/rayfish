@@ -1,7 +1,10 @@
+//! A listener gets one call at the start and then at most one every 250 ms,
+//! however fast the file state changes.
+//!
 //! Coalesced file-state invalidations for embedders. No idle polling timer and
 //! no queue of per-packet progress events; consumers reconcile current state.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -16,7 +19,7 @@ pub trait FileChangeListener: Send + Sync {
 /// reference, so a forgotten subscription cannot keep the node alive.
 #[derive(uniffi::Object)]
 pub struct FileWatch {
-    task: Mutex<Option<JoinHandle<()>>>,
+    task: JoinHandle<()>,
 }
 
 impl FileWatch {
@@ -26,7 +29,7 @@ impl FileWatch {
         listener: Box<dyn FileChangeListener>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            task: Mutex::new(Some(runtime.spawn(deliver(changes, listener)))),
+            task: runtime.spawn(deliver(changes, listener)),
         })
     }
 }
@@ -36,9 +39,7 @@ impl FileWatch {
     /// Idempotent. A callback already executing can finish; the platform must
     /// also discard queued work after closing its observer.
     pub fn cancel(&self) {
-        if let Some(task) = self.task.lock().unwrap().take() {
-            task.abort();
-        }
+        self.task.abort();
     }
 }
 
@@ -76,7 +77,7 @@ mod tests {
         let (tx, rx) = watch::channel(());
         let (calls, mut received) = tokio::sync::mpsc::unbounded_channel();
         let watch = FileWatch {
-            task: Mutex::new(Some(tokio::spawn(deliver(rx, Box::new(Listener(calls)))))),
+            task: tokio::spawn(deliver(rx, Box::new(Listener(calls)))),
         };
         received.recv().await.unwrap();
         tx.send_replace(());

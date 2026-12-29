@@ -1,7 +1,22 @@
+//! Readers and writers resolve the same config directory, and
+//! `config_dir_for_read` never creates it.
+//!
 //! Where the config tree lives on each platform, the overrides that move it,
 //! and the one-time migration of the blob store out of it on Linux.
 
-use super::*;
+use std::ffi::OsString;
+#[cfg(target_os = "linux")]
+use std::fs::Permissions;
+#[cfg(any(target_os = "linux", all(test, unix)))]
+use std::fs::{self, File};
+#[cfg(any(target_os = "linux", all(test, unix)))]
+use std::io::{self, ErrorKind};
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
+
+use anyhow::{Context, Result};
 
 /// Look up the `rayfish` group's gid (Linux), if the group exists.
 #[cfg(target_os = "linux")]
@@ -17,8 +32,11 @@ pub(super) fn rayfish_gid() -> Option<u32> {
     let mut buf_len = 4096;
     loop {
         let mut buf = vec![0u8; buf_len];
+        // SAFETY: `group` is a plain C struct for which all-zero is a valid value.
         let mut grbuf: libc::group = unsafe { zeroed() };
         let mut result: *mut libc::group = null_mut();
+        // SAFETY: every pointer is live for the call, and `buf.len()` is the
+        // buffer's true length.
         let rc = unsafe {
             libc::getgrnam_r(
                 name.as_ptr(),
@@ -35,6 +53,8 @@ pub(super) fn rayfish_gid() -> Option<u32> {
         if rc != 0 || result.is_null() {
             return None;
         }
+        // SAFETY: the call succeeded and `result` is not null, so it points at
+        // `grbuf`.
         return Some(unsafe { (*result).gr_gid });
     }
 }
@@ -103,14 +123,11 @@ pub(super) fn config_dir_override(raw: Option<OsString>) -> Option<PathBuf> {
 
 /// Config directory published by an embedder rather than by the environment.
 ///
-/// `ray-mobile`'s `Node::new` passes Android's `Context.getFilesDir()` here. It
-/// used to write that path into `RAYFISH_CONFIG_DIR` instead, which is a
-/// mutation of the process environment: undefined behaviour once any other
-/// thread is running, and in the lib tests it redirected a concurrent test's
-/// config reads between its own write and read. The directory is fixed for the
-/// life of the process, so a process-wide cell holds it without threading a
-/// handle through every [`config_dir`] caller (as `dht::PKARR_OVERRIDE` does
-/// for the discovery server).
+/// `ray-mobile`'s `Node::new` passes Android's `Context.getFilesDir()` here,
+/// because changing the process environment is undefined behaviour once another
+/// thread runs. The directory is fixed for the life of the process, so a
+/// process-wide cell holds it without threading a handle through every
+/// [`config_dir`] caller.
 pub(super) static CONFIG_DIR_OVERRIDE: RwLock<Option<PathBuf>> = RwLock::new(None);
 
 /// Point every config read at `dir`, ahead of `RAYFISH_CONFIG_DIR`.
@@ -448,5 +465,145 @@ pub fn config_dir_for_read() -> Result<PathBuf> {
     match effective_override() {
         Some(dir) => Ok(dir),
         None => platform_config_dir(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    #[cfg(unix)]
+    #[test]
+    fn blob_store_moves_to_the_state_directory_once() {
+        let root = tempfile::tempdir().expect("tempdir is creatable in tests");
+        let old = root.path().join("etc-blobs");
+        let new = root.path().join("var-blobs");
+        std::fs::create_dir(&old).expect("create old store");
+        std::fs::write(old.join("blobs.db"), b"db").expect("seed old store");
+
+        assert_eq!(migrate_blobs(&old, &new), new);
+        assert!(!old.exists());
+        assert_eq!(std::fs::read(new.join("blobs.db")).expect("moved"), b"db");
+        // Second start: nothing left to move.
+        assert_eq!(migrate_blobs(&old, &new), new);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blob_store_migration_never_overwrites_the_new_location() {
+        let root = tempfile::tempdir().expect("tempdir is creatable in tests");
+        let old = root.path().join("etc-blobs");
+        let new = root.path().join("var-blobs");
+        std::fs::create_dir(&old).expect("create old store");
+        std::fs::create_dir(&new).expect("create new store");
+        assert_eq!(migrate_blobs(&old, &new), new);
+        assert!(old.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blob_store_copy_matches_and_replaces_nothing_on_failure() {
+        let root = tempfile::tempdir().expect("tempdir is creatable in tests");
+        let old = root.path().join("etc-blobs");
+        std::fs::create_dir_all(old.join("data").join("ab")).expect("create old store");
+        std::fs::write(old.join("blobs.db"), b"db").expect("seed old store");
+        std::fs::write(old.join("data").join("ab").join("blob"), vec![7u8; 70_000])
+            .expect("seed old store");
+        let new = root.path().join("var-blobs");
+
+        copy_blob_store(&old, &new).expect("copy succeeds");
+        assert_eq!(std::fs::read(new.join("blobs.db")).expect("copied"), b"db");
+        assert_eq!(
+            std::fs::metadata(new.join("data").join("ab").join("blob"))
+                .expect("copied")
+                .len(),
+            70_000
+        );
+        assert!(
+            old.join("blobs.db").exists(),
+            "the original is left for the caller"
+        );
+        assert!(!root.path().join(".blobs.migrating").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&new)
+                .expect("copied")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+
+        // Copying onto an existing store fails at the rename and leaves it be.
+        std::fs::write(new.join("blobs.db"), b"newer").expect("touch new store");
+        std::fs::write(new.join("extra"), b"x").expect("touch new store");
+        assert!(copy_blob_store(&old, &new).is_err());
+        assert_eq!(std::fs::read(new.join("blobs.db")).expect("kept"), b"newer");
+        assert!(!root.path().join(".blobs.migrating").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blob_store_stays_put_when_it_cannot_move() {
+        let root = tempfile::tempdir().expect("tempdir is creatable in tests");
+        let old = root.path().join("etc-blobs");
+        std::fs::create_dir(&old).expect("create old store");
+        let new = root.path().join("missing-parent").join("blobs");
+        assert_eq!(migrate_blobs(&old, &new), old);
+        assert!(old.exists());
+    }
+
+    /// `ray-mobile` used to publish its config directory by writing
+    /// `RAYFISH_CONFIG_DIR`, which mutates the process environment and so is
+    /// undefined behaviour once other threads run. The embedder override
+    /// replaces that write, so it has to win over the variable the way the
+    /// overwrite did. `ray-mobile`'s own tests cover the wiring end to end;
+    /// this is the precedence on its own, with nothing global touched.
+    #[test]
+    fn the_embedder_override_beats_the_env_var() {
+        let from_env = OsString::from("/srv/rayfish-from-env");
+        let from_code = PathBuf::from("/srv/rayfish-from-code");
+
+        assert_eq!(
+            resolve_override(None, Some(from_env.clone())),
+            Some(PathBuf::from("/srv/rayfish-from-env"))
+        );
+        assert_eq!(
+            resolve_override(Some(from_code.clone()), Some(from_env)),
+            Some(from_code.clone())
+        );
+        // Still in effect with no variable at all: the platform default is what
+        // the override exists to displace on Android.
+        assert_eq!(
+            resolve_override(Some(from_code.clone()), None),
+            Some(from_code)
+        );
+        assert_eq!(resolve_override(None, None), None);
+    }
+
+    /// An embedder handing over an empty path is the same accident the env var
+    /// already guards against, and must not resolve config to the process's
+    /// current directory. It falls through to the variable, then the default.
+    #[test]
+    fn an_empty_embedder_override_is_no_override() {
+        assert_eq!(resolve_override(Some(PathBuf::new()), None), None);
+        assert_eq!(
+            resolve_override(Some(PathBuf::new()), Some(OsString::from("/srv/rayfish"))),
+            Some(PathBuf::from("/srv/rayfish"))
+        );
+    }
+
+    #[test]
+    fn config_dir_override_ignores_unset_and_empty() {
+        assert_eq!(config_dir_override(None), None);
+        // An exported-but-empty var must not resolve the tree to `""` (which
+        // `create_dir_all` would reject) or to the process's cwd.
+        assert_eq!(config_dir_override(Some(OsString::new())), None);
+        assert_eq!(
+            config_dir_override(Some(OsString::from("/srv/rayfish"))),
+            Some(PathBuf::from("/srv/rayfish"))
+        );
     }
 }

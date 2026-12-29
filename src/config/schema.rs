@@ -1,8 +1,25 @@
+//! Config files written by older versions still load, because the fields added
+//! since then have defaults.
+//!
 //! The shape of the persisted config: per-network and global entries, the
 //! enums they hold, and the helpers that resolve their relay, discovery and
 //! DNS overrides.
 
-use super::*;
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use iroh::{EndpointId, SecretKey};
+use ray_proto::TransportMode;
+use ray_proto::ipc::{MachineHostname, UnixTimestampSecs};
+use serde::{Deserialize, Deserializer, Serialize};
+
+use super::settings;
+use crate::endpoint_hints::{self, EndpointHint};
+use crate::management::EnrollmentReceipt;
+use crate::membership::{DeviceCert, GroupMode};
+
 pub use ray_proto::ipc::NetworkGroup;
 
 /// How Rayfish integrates its resolver with the host.
@@ -426,6 +443,14 @@ impl NetworkConfig {
         self.network_public_key
             .or_else(|| self.network_secret_key.as_ref().map(SecretKey::public))
     }
+
+    /// Whether this network is in the local group `name`. Group names ignore
+    /// ASCII case.
+    pub(super) fn in_group(&self, name: &str) -> bool {
+        self.group
+            .as_deref()
+            .is_some_and(|group| group.eq_ignore_ascii_case(name))
+    }
 }
 
 /// One mesh-SSH authorization entry: a peer and the local unix users it may log
@@ -450,11 +475,6 @@ pub(crate) const fn default_ssh_port() -> u16 {
     22
 }
 
-/// In-memory aggregate of the on-disk config. Reads assemble this from
-/// `settings.toml` (globals) + one `networks/<name>.toml` per network; writes
-/// are targeted (`update_settings` / `save_network` / `delete_network`) so a
-/// write to one network can never clobber another. See the storage section
-/// below.
 /// A global server override (relay / discovery-DNS / DNS-upstreams). `servers`
 /// holds preset keywords (`rayfish`, `n0`) or literal URLs/IPs as the user typed
 /// them; an empty list means unset (use the iroh n0 defaults). `replace` swaps
@@ -560,12 +580,9 @@ pub(super) fn prefer_tailscale_dns(mut upstreams: Vec<IpAddr>) -> Vec<IpAddr> {
 /// Whether `o` contributes anything to [`resolve_upstreams`], i.e. names at least
 /// one server the captured-upstream path can actually use.
 ///
-/// Beside `resolve_upstreams` because it has to narrow the same way: this is what
-/// lets an operator's setting waive the refusal to take over `/etc/resolv.conf`
-/// with no verified upstream (`DnsConfigurator::operator_upstreams`), and waiving
-/// it on entries that then get filtered out would take the host's DNS down
-/// instead of saving it. A bare `!servers.is_empty()` was exactly that bug once
-/// `dns_upstreams` started accepting IPv6.
+/// This is what lets an operator's setting waive the refusal to take over
+/// `/etc/resolv.conf` with no verified upstream. Waiving it on entries that
+/// `resolve_upstreams` then filters out would take the host's DNS down.
 pub fn has_usable_upstream(o: &ServerOverride) -> bool {
     o.servers.iter().any(|s| s.parse::<IpAddr>().is_ok())
 }
@@ -737,6 +754,10 @@ pub struct EnrollmentCredential {
     pub revoked: bool,
 }
 
+/// In-memory aggregate of the on-disk config. Reads assemble this from
+/// `settings.toml` (globals) + one `networks/<name>.toml` per network; writes
+/// are targeted (`update_settings` / `save_network` / `delete_network`) so a
+/// write to one network can never clobber another.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default = "default_true")]
@@ -757,7 +778,7 @@ pub struct AppConfig {
     /// records. With `replace`, public discovery uses the configured servers.
     #[serde(default)]
     pub discovery_dns: ServerOverride,
-    /// Custom Magic DNS upstream forwarders for non-`.ray` queries (IPv4 only).
+    /// Custom Magic DNS upstream forwarders for non-`.ray` queries.
     #[serde(default)]
     pub dns_upstreams: ServerOverride,
     /// Whether Magic DNS resolves short names, only `.ray` names, or nothing.
@@ -1002,4 +1023,442 @@ pub fn revoked_device_ids(config: &AppConfig) -> Vec<EndpointId> {
         .iter()
         .filter_map(|s| s.parse::<EndpointId>().ok())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::settings;
+    use crate::config::testing::net;
+    use crate::membership::{GroupMode, test_id};
+    use iroh::SecretKey;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    /// A bare `ray config get` used to print a hand-kept list of five keys, so a
+    /// new setting was reachable but invisible. It now lists the whole enum.
+    #[test]
+    fn the_bare_listing_covers_every_global_key() {
+        let rows = config_get(&AppConfig::default(), None);
+        let names: Vec<&str> = rows.iter().map(|(k, _)| k.as_str()).collect();
+        for k in settings::GlobalKey::ALL {
+            assert!(names.contains(&k.name()), "{} not listed", k.name());
+        }
+        assert_eq!(rows.len(), settings::GlobalKey::ALL.len());
+    }
+
+    #[test]
+    fn relay_urls_expands_rayfish_preset() {
+        let o = ServerOverride {
+            servers: vec!["rayfish".into()],
+            replace: false,
+        };
+        assert_eq!(
+            relay_urls(&o).unwrap(),
+            vec![RELAY_PRESET_RAYFISH.to_string()]
+        );
+        let d = ServerOverride {
+            servers: vec!["rayfish".into()],
+            replace: false,
+        };
+        assert_eq!(
+            discovery_urls(&d).unwrap(),
+            vec![DISCOVERY_PRESET_RAYFISH.to_string()]
+        );
+    }
+
+    #[test]
+    fn url_entry_rejects_bad() {
+        assert!(
+            relay_urls(&ServerOverride {
+                servers: vec!["ftp://x".into()],
+                replace: false
+            })
+            .is_err()
+        );
+        assert!(
+            relay_urls(&ServerOverride {
+                servers: vec!["not a url".into()],
+                replace: false
+            })
+            .is_err()
+        );
+        // A real http URL passes through unchanged.
+        let ok = ServerOverride {
+            servers: vec!["http://r:1".into()],
+            replace: false,
+        };
+        assert_eq!(relay_urls(&ok).unwrap(), vec!["http://r:1".to_string()]);
+    }
+
+    #[test]
+    fn resolve_upstreams_augment_and_replace() {
+        let captured = vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))];
+        let one = Ipv4Addr::new(1, 1, 1, 1);
+
+        // Unset: captured unchanged.
+        assert_eq!(
+            resolve_upstreams(&ServerOverride::default(), captured.clone()),
+            captured
+        );
+
+        // Augment: custom first, then captured.
+        let aug = ServerOverride {
+            servers: vec!["1.1.1.1".into()],
+            replace: false,
+        };
+        assert_eq!(
+            resolve_upstreams(&aug, captured.clone()),
+            vec![IpAddr::V4(one), captured[0]]
+        );
+
+        // Replace: custom only.
+        let rep = ServerOverride {
+            servers: vec!["1.1.1.1".into()],
+            replace: true,
+        };
+        assert_eq!(
+            resolve_upstreams(&rep, captured.clone()),
+            vec![IpAddr::V4(one)]
+        );
+
+        // Tailscale remains the preferred upstream even when the user added a
+        // different resolver, while Rayfish itself still intercepts `.ray`.
+        let tailscale = IpAddr::V4(Ipv4Addr::new(100, 100, 100, 100));
+        assert_eq!(
+            resolve_upstreams(&aug, vec![captured[0], tailscale]),
+            vec![tailscale, IpAddr::V4(one), captured[0]]
+        );
+    }
+
+    /// A host whose resolv.conf names an IPv6 server keeps forwarding to it,
+    /// under the same override rules as its IPv4 ones.
+    #[test]
+    fn captured_v6_upstreams_follow_the_override_rules() {
+        let v4: IpAddr = "192.0.2.1".parse().unwrap();
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        assert_eq!(
+            resolve_upstreams(&ServerOverride::default(), vec![v4, v6]),
+            vec![v4, v6]
+        );
+        let replace = ServerOverride {
+            servers: vec!["9.9.9.9".into()],
+            replace: true,
+        };
+        assert_eq!(
+            resolve_upstreams(&replace, vec![v4, v6]),
+            vec![IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9))]
+        );
+        // Already listed (the operator named it too): not twice.
+        let augment = ServerOverride {
+            servers: vec![v6.to_string()],
+            replace: false,
+        };
+        assert_eq!(resolve_upstreams(&augment, vec![v6]), vec![v6]);
+    }
+
+    /// An IPv6 upstream can be a resolver on a mesh peer. `--replace` must leave
+    /// that address intact so it receives every non-`.ray` lookup.
+    #[test]
+    fn replace_with_only_ipv6_uses_the_configured_peer() {
+        let captured = vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))];
+        let peer: Ipv6Addr = "200::1234".parse().unwrap();
+        let v6_only = ServerOverride {
+            servers: vec![peer.to_string()],
+            replace: true,
+        };
+        assert_eq!(
+            resolve_upstreams(&v6_only, captured.clone()),
+            vec![IpAddr::V6(peer)]
+        );
+
+        // Both families retain their order under `--replace`.
+        let mixed = ServerOverride {
+            servers: vec![peer.to_string(), "1.1.1.1".into()],
+            replace: true,
+        };
+        assert_eq!(
+            resolve_upstreams(&mixed, captured),
+            vec![IpAddr::V6(peer), IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]
+        );
+    }
+
+    /// `has_usable_upstream` has to agree with what `resolve_upstreams` keeps.
+    ///
+    /// It waives the refusal to take over `/etc/resolv.conf` with no verified
+    /// upstream of our own. Answering yes on a setting that then narrows to
+    /// nothing would take the file, install the re-assert watcher, and leave the
+    /// forwarder with an empty list: the host loses every name outside `.ray`,
+    /// and repairing the file by hand is undone by the watcher. That is worse
+    /// than the refusal it bypassed, so the two must not disagree.
+    #[test]
+    fn only_a_usable_upstream_waives_the_takeover_guard() {
+        let captured: Vec<IpAddr> = Vec::new();
+        for (servers, usable) in [
+            (vec!["2606:4700:4700::1111"], true),
+            (vec!["2606:4700:4700::1111", "2001:4860:4860::8888"], true),
+            (vec!["1.1.1.1"], true),
+            (vec!["2606:4700:4700::1111", "1.1.1.1"], true),
+            (vec!["not-an-address"], false),
+            (vec![], false),
+        ] {
+            for replace in [false, true] {
+                let o = ServerOverride {
+                    servers: servers.iter().map(|s| s.to_string()).collect(),
+                    replace,
+                };
+                assert_eq!(has_usable_upstream(&o), usable, "{servers:?}");
+                // The claim this guard makes, stated the other way round: saying
+                // yes must mean the forwarder actually gets a server.
+                assert_eq!(
+                    !resolve_upstreams(&o, captured.clone()).is_empty(),
+                    usable,
+                    "{servers:?} replace={replace}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn config_set_n0_resets() {
+        let mut cfg = AppConfig::default();
+        config_set(&mut cfg, settings::GlobalKey::Relay, "rayfish", true).unwrap();
+        assert!(!cfg.relay.is_unset());
+        config_set(&mut cfg, settings::GlobalKey::Relay, "n0", false).unwrap();
+        assert!(cfg.relay.is_unset());
+    }
+
+    #[test]
+    fn config_set_dns_upstreams_rejects_non_ip() {
+        let mut cfg = AppConfig::default();
+        assert!(
+            config_set(
+                &mut cfg,
+                settings::GlobalKey::DnsUpstreams,
+                "1.1.1.1",
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            config_set(
+                &mut cfg,
+                settings::GlobalKey::DnsUpstreams,
+                "not-an-ip",
+                false
+            )
+            .is_err()
+        );
+        // rayfish is not a valid upstream keyword.
+        assert!(
+            config_set(
+                &mut cfg,
+                settings::GlobalKey::DnsUpstreams,
+                "rayfish",
+                false
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_serialize_roundtrip() {
+        let config = AppConfig {
+            networks: vec![
+                NetworkConfig {
+                    name: "gaming".to_string(),
+                    group_mode: GroupMode::Open,
+                    members: vec![
+                        MemberEntry {
+                            identity: test_id(2),
+                            is_coordinator: true,
+                            hostname: None,
+                        },
+                        MemberEntry {
+                            identity: test_id(3),
+                            is_coordinator: false,
+                            hostname: None,
+                        },
+                    ],
+                    last_group_hash_published: true,
+                    ..Default::default()
+                },
+                NetworkConfig {
+                    name: "work".to_string(),
+                    last_group_hash_published: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let toml_str = toml::to_string_pretty(&config).unwrap();
+        let parsed: AppConfig = toml::from_str(&toml_str).unwrap();
+        assert_eq!(parsed.networks.len(), 2);
+        assert_eq!(parsed.networks[0].name, "gaming");
+        assert_eq!(parsed.networks[0].members.len(), 2);
+        assert_eq!(parsed.networks[1].name, "work");
+    }
+
+    #[test]
+    fn test_deserialize_empty() {
+        let config: AppConfig = toml::from_str("").unwrap();
+        assert!(config.networks.is_empty());
+    }
+
+    #[test]
+    fn test_serialize_with_approved() {
+        let id1 = test_id(1);
+        let id2 = test_id(2);
+        let config = AppConfig {
+            networks: vec![NetworkConfig {
+                name: "gaming".to_string(),
+                members: vec![MemberEntry {
+                    identity: id1,
+                    is_coordinator: true,
+                    hostname: None,
+                }],
+                approved: vec![ApprovedConfigEntry {
+                    identity: id2,
+                    hostname: None,
+                }],
+                last_group_hash_published: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let toml_str = toml::to_string_pretty(&config).unwrap();
+        let parsed: AppConfig = toml::from_str(&toml_str).unwrap();
+        assert_eq!(parsed.networks[0].approved.len(), 1);
+        assert_eq!(parsed.networks[0].approved[0].identity, id2);
+    }
+
+    #[test]
+    fn test_serialize_with_network_key() {
+        let secret = SecretKey::generate();
+        let public = secret.public();
+        let config = AppConfig {
+            networks: vec![NetworkConfig {
+                name: "gaming".to_string(),
+                network_secret_key: Some(secret.clone()),
+                network_public_key: Some(public),
+                last_group_hash_published: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let toml_str = toml::to_string_pretty(&config).unwrap();
+        let parsed: AppConfig = toml::from_str(&toml_str).unwrap();
+        assert_eq!(parsed.networks[0].network_public_key, Some(public));
+        assert!(parsed.networks[0].network_secret_key.is_some());
+    }
+
+    #[test]
+    fn test_direct_flag_default_false() {
+        let toml_str = r#"
+[[networks]]
+name = "team-alice"
+"#;
+        let config: AppConfig = toml::from_str(toml_str).unwrap();
+        assert!(!config.networks[0].direct);
+    }
+
+    #[test]
+    fn test_deserialize_minimal() {
+        let toml_str = r#"
+[[networks]]
+name = "test"
+"#;
+        let config: AppConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.networks.len(), 1);
+        assert_eq!(config.networks[0].name, "test");
+        assert_eq!(config.networks[0].group_mode, GroupMode::Restricted);
+        assert!(config.networks[0].members.is_empty());
+        assert!(config.networks[0].approved.is_empty());
+        assert!(config.networks[0].network_secret_key.is_none());
+        assert!(config.networks[0].network_public_key.is_none());
+    }
+
+    #[test]
+    fn ephemeral_ttl_roundtrips_and_defaults_none() {
+        let mut n = net("eph");
+        n.ephemeral_ttl_secs = Some(3600);
+        let text = toml::to_string(&n).unwrap();
+        let back: NetworkConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.ephemeral_ttl_secs, Some(3600));
+        // A config written before the field existed omits the key -> None.
+        let minimal: NetworkConfig = toml::from_str("name = \"x\"").unwrap();
+        assert_eq!(minimal.ephemeral_ttl_secs, None);
+    }
+
+    #[test]
+    fn last_group_hash_roundtrips_and_defaults_none() {
+        let hash = blake3::hash(b"complete signed roster");
+        let mut n = net("cached");
+        n.last_group_hash = Some(hash);
+        n.last_group_hash_published = false;
+        let text = toml::to_string(&n).unwrap();
+        let back: NetworkConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.last_group_hash, Some(hash));
+        assert!(!back.last_group_hash_published);
+
+        let minimal: NetworkConfig = toml::from_str("name = \"x\"").unwrap();
+        assert_eq!(minimal.last_group_hash, None);
+        assert!(minimal.last_group_hash_published);
+    }
+
+    #[test]
+    fn last_record_timestamp_roundtrips_and_defaults_none() {
+        let mut n = net("floored");
+        n.last_record_timestamp = Some(1_700_000_000_000_000);
+        let text = toml::to_string(&n).unwrap();
+        let back: NetworkConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.last_record_timestamp, Some(1_700_000_000_000_000));
+
+        let minimal: NetworkConfig = toml::from_str("name = \"x\"").unwrap();
+        assert_eq!(minimal.last_record_timestamp, None);
+        assert!(
+            !toml::to_string(&minimal)
+                .unwrap()
+                .contains("last_record_timestamp")
+        );
+    }
+
+    #[test]
+    fn legacy_controller_grant_loads_without_a_receipt() {
+        let settings: AppConfig = toml::from_str(&format!(
+            "[[controllers]]\nidentity = '{}'\nenrolled_at = 100\n",
+            test_id(31)
+        ))
+        .unwrap();
+        assert!(settings.controllers[0].receipt.is_none());
+        assert!(settings.forgotten_machines.is_empty());
+    }
+
+    #[test]
+    fn dns_mode_accepts_only_named_values() {
+        for (value, mode) in [
+            ("on", DnsMode::On),
+            ("partial", DnsMode::Partial),
+            ("off", DnsMode::Off),
+        ] {
+            assert_eq!(value.parse::<DnsMode>().expect("named mode"), mode);
+        }
+        for value in [
+            "1", "yes", "true", "0", "no", "false", "ON", "OFF", "PARTIAL",
+        ] {
+            assert!(
+                value.parse::<DnsMode>().is_err(),
+                "{value} must be rejected"
+            );
+        }
+    }
+
+    /// A pending join saved before the transport was recorded still loads.
+    #[test]
+    fn a_pending_join_without_a_transport_loads() {
+        let entry: PendingJoinEntry =
+            toml::from_str("network_key = \"abc123\"\nname = \"homelab\"\n").unwrap();
+        assert_eq!(entry.name.as_deref(), Some("homelab"));
+        assert_eq!(entry.transport, None);
+    }
 }

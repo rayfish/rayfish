@@ -1,3 +1,5 @@
+//! A device with no mapping resolves to its own identity.
+
 use std::sync::Arc;
 
 use iroh::EndpointId;
@@ -29,13 +31,17 @@ impl DeviceUserMap {
 
     /// Every device key currently mapped to `user_identity`. The inverse of
     /// [`resolve`](Self::resolve), for callers holding a roster identity that
-    /// need the device key used by the peer table.
+    /// need the device key used by the peer table. Sorted, so a caller that takes
+    /// the first match always takes the same one.
     pub fn devices_for(&self, user_identity: &EndpointId) -> Vec<EndpointId> {
-        self.inner
+        let mut devices: Vec<EndpointId> = self
+            .inner
             .iter()
             .filter(|e| e.value() == user_identity)
             .map(|e| *e.key())
-            .collect()
+            .collect();
+        devices.sort_unstable();
+        devices
     }
 
     /// Drop a device's mapping so it stops resolving to a user identity.

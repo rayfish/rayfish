@@ -5,7 +5,7 @@
 //! These are the only functions in the crate that run on bytes chosen by a
 //! remote peer, so the properties here are about what must hold for *every*
 //! input, not for a handful of hand-written packets. The unit tests in
-//! `src/firewall.rs` cover the concrete cases; this file covers the space
+//! `src/firewall/` cover the concrete cases; this file covers the space
 //! around them.
 //!
 //! Kept out of `src/` so the proptest dependency and the slower runtime stay
@@ -15,7 +15,7 @@ mod generators;
 
 use std::net::{IpAddr, Ipv4Addr};
 
-use generators::{assert_info_eq, packet_spec};
+use generators::packet_spec;
 use proptest::prelude::*;
 use rayfish::firewall::{
     Action, DecidedBy, Direction, FirewallConfig, FirewallRule, PacketInfo, PeerFilter, PortRange,
@@ -46,7 +46,7 @@ proptest! {
     fn parse_recovers_encoded_fields(spec in packet_spec()) {
         let pkt = spec.encode();
         let info = parse_packet_info(&pkt).expect("well-formed packet must parse");
-        assert_info_eq(&info, &spec.expected())?;
+        prop_assert_eq!(info, spec.expected());
     }
 
     /// A fragment-free extension-header chain is transparent: the parser walks it
@@ -65,7 +65,12 @@ proptest! {
             return Ok(()); // IPv4 has no chain to walk
         };
         let info = parse_packet_info(&pkt).expect("a chain must be walked, not refused");
-        assert_info_eq(&info, &spec.expected())?;
+        // Every generated link is 8 octets, after the 40-octet fixed header.
+        let expected = PacketInfo {
+            transport_offset: 40 + links.len() * 8,
+            ..spec.expected()
+        };
+        prop_assert_eq!(info, expected);
     }
 
     /// A fragment is refused at every offset, including the first, and wherever

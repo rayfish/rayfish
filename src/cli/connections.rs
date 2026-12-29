@@ -1,3 +1,6 @@
+//! `ray ping` reports the path observed for each probe and never relabels an
+//! earlier reply with the final path.
+//!
 //! CLI direct-connection, ping/netcheck and admin handlers.
 
 use crate::*;

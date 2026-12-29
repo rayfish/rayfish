@@ -1,3 +1,5 @@
+//! The same spec applied to the same network state always gives the same rules.
+//!
 //! Declarative deployment spec for `ray apply`.
 //!
 //! The spec is a read-only description of the *intended* network state: which
@@ -599,16 +601,13 @@ fn merge_ssh_users(existing: &mut Vec<String>, new: &[String]) {
 /// of tokens sorted and deduplicated (canonical, so repeated expansions are
 /// idempotent). An empty existing value just adopts the new tokens.
 fn merge_spec(existing: &mut String, new: &str) {
-    let mut tokens: BTreeSet<&str> = existing
+    let tokens: BTreeSet<&str> = existing
         .split(',')
         .chain(new.split(','))
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .collect();
-    *existing = std::mem::take(&mut tokens)
-        .into_iter()
-        .collect::<Vec<_>>()
-        .join(",");
+    *existing = tokens.into_iter().collect::<Vec<_>>().join(",");
 }
 
 #[cfg(test)]

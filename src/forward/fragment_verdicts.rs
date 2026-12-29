@@ -1,3 +1,6 @@
+//! A later IPv6 fragment passes only if the first fragment of the same packet
+//! passed within the last ten seconds.
+//!
 //! Firewall verdicts for IPv6 fragments.
 //!
 //! An IP packet larger than the path is split by the sending host into

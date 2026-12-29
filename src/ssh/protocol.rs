@@ -1,3 +1,6 @@
+//! The only authentication method offered is `none`, because the mesh link has
+//! already proved who the peer is.
+//!
 //! SSH protocol configuration shared by desktop platforms.
 
 use std::borrow::Cow;

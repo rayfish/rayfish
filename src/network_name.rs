@@ -1,3 +1,6 @@
+//! A generated name is always valid as a local network name: lowercase letters
+//! and hyphens, well under 64 characters.
+//!
 //! Three-word network name generation (adjective-noun-noun).
 
 use rand::RngExt;

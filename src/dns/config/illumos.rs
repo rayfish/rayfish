@@ -1,3 +1,6 @@
+//! The zone's `/etc/resolv.conf` is taken over only when at least one of the
+//! DNS servers it names answers.
+//!
 //! illumos: take over `/etc/resolv.conf` directly.
 //!
 //! A non-global zone's `resolv.conf` is regenerated from the zone config at

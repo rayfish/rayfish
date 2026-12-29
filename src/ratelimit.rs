@@ -1,3 +1,6 @@
+//! A peer that stays over its control-message budget has messages dropped and
+//! is then marked for disconnection.
+//!
 //! Per-connection rate limiting for inbound control streams.
 //!
 //! Control-plane messages (`MemberSync`/`BlobUpdated` triggers, `MeshHello`,

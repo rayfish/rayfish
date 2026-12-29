@@ -1,3 +1,6 @@
+//! A batched read or write never blocks an async worker, because the descriptor
+//! is nonblocking and waits for readiness.
+//!
 //! Batched macOS utun I/O using the private `sendmsg_x` and `recvmsg_x`
 //! entry points. Symbols are resolved at runtime and callers fall back to
 //! tun-rs when either is unavailable.

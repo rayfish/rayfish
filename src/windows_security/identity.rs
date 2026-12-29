@@ -1,10 +1,13 @@
 #![cfg(windows)]
 
+//! A named-pipe caller is identified by its own access token, and the thread
+//! drops that identity before the result is returned.
+//!
 //! Win32 token identity helpers shared by service bootstrap and named-pipe IPC.
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
 use anyhow::{Context, Result};
@@ -22,7 +25,6 @@ use windows_sys::Win32::System::Threading::{
 
 #[derive(Debug)]
 pub(crate) struct WindowsPeerIdentity {
-    pub(crate) sid: String,
     pub(crate) is_local_system: bool,
     pub(crate) is_elevated_admin: bool,
     pub(crate) token: ClientToken,
@@ -47,9 +49,7 @@ impl ClientToken {
     pub(crate) fn sid(&self) -> &str {
         &self.sid
     }
-}
 
-impl ClientToken {
     /// This process's own user as a named-pipe caller would appear, for tests.
     #[cfg(test)]
     pub(crate) fn current_user() -> Option<Self> {
@@ -186,7 +186,7 @@ pub fn is_current_process_elevated_admin() -> bool {
 }
 
 pub fn account_sid(account: &OsStr) -> Result<String> {
-    let wide: Vec<u16> = account.encode_wide().chain(std::iter::once(0)).collect();
+    let wide = crate::windows_security::wide(account);
     let mut sid_size = 0u32;
     let mut domain_size = 0u32;
     let mut sid_use = 0;
@@ -257,11 +257,7 @@ pub(crate) fn named_pipe_client_identity(pipe: HANDLE) -> Result<WindowsPeerIden
     Ok(WindowsPeerIdentity {
         is_local_system: sid == "S-1-5-18",
         is_elevated_admin: token_is_admin(raw),
-        token: ClientToken {
-            handle: token,
-            sid: sid.clone(),
-        },
-        sid,
+        token: ClientToken { handle: token, sid },
     })
 }
 
@@ -319,7 +315,7 @@ mod tests {
         server.read_exact(&mut request).await.unwrap();
         let identity = named_pipe_client_identity(server.as_raw_handle() as HANDLE).unwrap();
         assert!(
-            identity.sid == expected_sid,
+            identity.token.sid() == expected_sid,
             "The pipe returned another client's SID."
         );
         assert_eq!(identity.is_local_system, expected_sid == "S-1-5-18");

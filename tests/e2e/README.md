@@ -150,7 +150,7 @@ against a direct-public-IP baseline that on one host is the same bridge.
   with no `:53` listener at all, so it passes for free.
 - tracefs is masked in the node image, so `v4bridge/run.sh` step 12 exercises
   the timer fallback and never the kernel listen events the daemon actually uses
-  on Linux (`src/listen_events.rs`). It says so when it runs. The masking is not
+  on Linux (`src/v4bridge/listen_events.rs`). It says so when it runs. The masking is not
   incidental: tracefs is not namespaced, so every container shares the host
   kernel's single `/sys/kernel/tracing`, and each node's daemon would open the
   same trace instance and read the same *consuming* `trace_pipe`, so one node's

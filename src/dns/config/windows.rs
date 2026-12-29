@@ -1,3 +1,6 @@
+//! DNS rules and search suffixes that rayfish did not add are kept, and a
+//! failed update starts a rollback.
+
 use std::net::{IpAddr, Ipv4Addr};
 
 use anyhow::{Context, Result};

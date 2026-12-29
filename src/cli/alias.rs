@@ -1,3 +1,6 @@
+//! `ray alias set` takes a full identity as given and resolves anything else
+//! among the hosts and aliases of that network.
+//!
 //! `ray alias` handlers: bind/list/remove node-local, per-network aliases for a
 //! user identity. Aliases are display-only (shown inline in `ray status`) and
 //! seed `ray apply`'s `aliases:` map; they never reach the signed blob.

@@ -1,3 +1,6 @@
+//! After a daemon panic the crash is recorded, host network state is restored,
+//! and the process aborts so that the service manager restarts it.
+//!
 //! Process setup for the `ray` binary: the root check, tracing and log files,
 //! the OpenTelemetry layer, and the panic hook.
 

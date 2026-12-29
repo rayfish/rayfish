@@ -11,7 +11,6 @@ use ray_proto::ipc::{
     PeerStatus,
 };
 use ray_proto::{Action, Direction, Protocol};
-use serde_json::json;
 
 use crate::model::{Firewall, Snapshot, SshRule, SshState};
 use crate::ui::{Dashboard, Page};
@@ -255,13 +254,18 @@ pub(crate) fn fixture(populated: bool) -> Snapshot {
 }
 
 fn peer(index: u8) -> PeerStatus {
-    serde_json::from_value(json!({
-        "endpoint_id": ENDPOINT_ID,
-        "ipv6": Ipv6Addr::from(u128::from(index)).to_string(),
-        "hostname": format!("workstation-{index}"),
-        "user_identity": null,
-        "connection": null,
-        "state": "Idle"
-    }))
-    .expect("The fabricated peer uses a valid public key and status fields.")
+    PeerStatus {
+        endpoint_id: ENDPOINT_ID.parse().expect("The fabricated key is valid."),
+        ipv6: Ipv6Addr::from(u128::from(index)),
+        hostname: Some(format!("workstation-{index}")),
+        user_identity: None,
+        is_own_device: false,
+        incompatible: false,
+        connection: None,
+        rtt_high: false,
+        state: PeerState::Idle,
+        exit_node: false,
+        exit_in_use: false,
+        is_coordinator: false,
+    }
 }

@@ -1,3 +1,6 @@
+//! `ray send` opens each file as the caller, so it sends only files the caller
+//! can read, and one failure does not stop the rest.
+//!
 //! CLI file-sharing handlers: send / list / accept.
 
 use crate::*;

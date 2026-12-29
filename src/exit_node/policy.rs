@@ -1,3 +1,6 @@
+//! Loopback, private, link-local, multicast and overlay destinations are never
+//! forwarded for a peer.
+//!
 //! Platform-neutral destination policy for exit-node transit.
 
 use std::net::IpAddr;
@@ -45,6 +48,49 @@ pub fn is_transitable(destination: IpAddr) -> bool {
                 || ip.is_unspecified()
                 || (ip.segments()[0] & 0xffc0) == 0xfe80
                 || (ip.segments()[0] & 0xfe00) == 0xfc00)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::exit_node::policy::is_transitable;
+    #[cfg(target_os = "freebsd")]
+    use anyhow::Context as _;
+
+    #[test]
+    fn only_globally_routable_destinations_transit() {
+        for ip in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "2001:4860:4860::8888",
+            "2606:4700:4700::1111",
+        ] {
+            assert!(
+                is_transitable(ip.parse().unwrap()),
+                "{ip} is on the internet and should transit"
+            );
+        }
+        for ip in [
+            "169.254.169.254", // cloud instance metadata
+            "192.168.1.1",     // LAN
+            "10.0.0.1",        // LAN
+            "172.16.0.1",      // LAN
+            "127.0.0.1",       // loopback
+            "0.0.0.0",         // unspecified
+            "255.255.255.255", // broadcast
+            "224.0.0.1",       // multicast
+            "::1",             // v6 loopback
+            "fe80::1",         // v6 link-local
+            "fd00::1",         // v6 unique-local
+            "ff02::1",         // v6 multicast
+            "100.64.0.1",      // the overlay itself: routed to its peer, never transited
+            "200::1",
+        ] {
+            assert!(
+                !is_transitable(ip.parse().unwrap()),
+                "{ip} is reachable only from inside the gateway and must not transit"
+            );
         }
     }
 }

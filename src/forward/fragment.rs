@@ -1,3 +1,6 @@
+//! Only complete IP packets leave reassembly, and incomplete ones cannot hold
+//! memory past a fixed limit and deadline.
+//!
 //! Mesh v6 packet framing. Whole packets keep `[handle:u16][IP packet]`.
 //!
 //! Rayfish carries IP packets in QUIC DATAGRAM frames, which cannot be fragmented

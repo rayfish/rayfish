@@ -1,3 +1,6 @@
+//! One app instance runs per Windows session, closing the window only hides it,
+//! and Quit exits only after the disconnect succeeds.
+
 use std::io::Error as IoError;
 use std::mem::size_of_val;
 use std::ptr::{null, null_mut};

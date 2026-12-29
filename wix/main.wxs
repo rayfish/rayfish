@@ -59,7 +59,7 @@
                         Start="auto" ErrorControl="normal" Account="LocalSystem"
                         Arguments="daemon" />
         <!-- No ServiceConfig here on purpose. The restart policy has one source,
-             `failure_actions()` in src/windows_service.rs, applied by the daemon
+             `failure_actions()` in src/service/windows.rs, applied by the daemon
              to its own service on every start. Declaring it here as well gave a
              machine a different policy depending on whether the service came
              from the MSI or from `ray install`. -->

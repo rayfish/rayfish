@@ -1,3 +1,6 @@
+//! A refused ticket does not stop the rest of a batch enrollment, and every
+//! refusal is reported at the end.
+//!
 //! Managed-machine enrollment, inventory, and delegated network operations.
 
 use std::fmt::{self, Display, Formatter};
@@ -240,15 +243,15 @@ pub(crate) async fn ipc_enroll_controllers(tickets: &[ipc::EnrollmentTicket]) ->
 }
 
 pub(crate) async fn ipc_delegated_join_request(
-    machine: &ipc::ManagedMachineSelector,
-    network: &ipc::NetworkName,
+    machine: ipc::ManagedMachineSelector,
+    network: ipc::NetworkName,
     hostname: Option<ipc::MachineHostname>,
     auto_accept_firewall: bool,
     auto_accept_files: bool,
 ) -> Result<String> {
     let response = ipc_request(ipc::IpcMessage::DelegatedJoin {
-        machine: machine.clone(),
-        network: network.clone(),
+        machine,
+        network,
         hostname,
         auto_accept_firewall,
         auto_accept_files,
@@ -258,14 +261,10 @@ pub(crate) async fn ipc_delegated_join_request(
 }
 
 pub(crate) async fn ipc_delegated_leave_request(
-    machine: &ipc::ManagedMachineSelector,
-    network: &ipc::NetworkName,
+    machine: ipc::ManagedMachineSelector,
+    network: ipc::NetworkName,
 ) -> Result<String> {
-    let response = ipc_request(ipc::IpcMessage::DelegatedLeave {
-        machine: machine.clone(),
-        network: network.clone(),
-    })
-    .await?;
+    let response = ipc_request(ipc::IpcMessage::DelegatedLeave { machine, network }).await?;
     result_message(response)
 }
 

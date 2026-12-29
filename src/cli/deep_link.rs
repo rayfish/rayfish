@@ -1,3 +1,6 @@
+//! Opening a link never turns on Tor or automatic firewall rules: a link
+//! carries no flags, so the plain defaults apply.
+//!
 //! CLI handler for `ray open <uri>`: dispatches a `rayfish://` deep link to
 //! the same join/pair paths the plain `ray join`/`ray pair` subcommands use.
 

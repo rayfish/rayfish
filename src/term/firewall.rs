@@ -1,3 +1,6 @@
+//! Peer, port and network names are escaped before they are printed, so a rule
+//! cannot inject terminal control codes.
+//!
 //! Plain-English formatting and grouping for firewall rules in CLI output.
 //!
 //! Shared by `ray firewall show`, `ray firewall pending` (both the interactive

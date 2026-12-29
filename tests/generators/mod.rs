@@ -194,20 +194,6 @@ impl PacketSpec {
     }
 }
 
-/// Field-by-field comparison, so a failure names the field that differs
-/// rather than dumping two whole structs.
-pub fn assert_info_eq(got: &PacketInfo, want: &PacketInfo) -> Result<(), TestCaseError> {
-    prop_assert_eq!(got.src_ip, want.src_ip);
-    prop_assert_eq!(got.dst_ip, want.dst_ip);
-    prop_assert_eq!(got.protocol, want.protocol);
-    prop_assert_eq!(got.src_port, want.src_port);
-    prop_assert_eq!(got.dst_port, want.dst_port);
-    prop_assert_eq!(got.tcp_flags, want.tcp_flags);
-    prop_assert_eq!(got.icmp_type, want.icmp_type);
-    prop_assert_eq!(got.icmp_id, want.icmp_id);
-    Ok(())
-}
-
 /// Protocols the parser treats specially, plus a spread of ones it should
 /// ignore. Weighted toward the interesting cases: uniform u8 would spend most
 /// of its budget on protocols with no parsing logic at all.

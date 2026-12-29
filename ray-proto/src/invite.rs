@@ -1,4 +1,5 @@
-//! Invite-code encoding shared by daemon clients. The byte format is unchanged.
+//! An invite code with a checksum decodes only if the checksum matches, and a
+//! code longer than `MAX_CODE_LEN` is refused before it is decoded.
 
 use std::fmt::{self, Debug, Formatter};
 

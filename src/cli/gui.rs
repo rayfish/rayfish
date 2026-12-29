@@ -1,3 +1,6 @@
+//! The GUI binds loopback only, and serves no page, asset or command to a
+//! request without the token made for that run.
+//!
 //! Local browser GUI for the `ray` CLI.
 
 use std::io::{Read, Write};

@@ -1,3 +1,6 @@
+//! A refusal on one network does not stop `ray exit-node none` from clearing
+//! the others, and the command still exits non-zero.
+//!
 //! `ray exit-node ...`: offer this node as an internet gateway, or route this
 //! node's non-mesh traffic through a peer that offers one.
 

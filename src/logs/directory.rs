@@ -1,3 +1,6 @@
+//! The log writer and its readers get the log directory from this one function,
+//! so they cannot disagree on it.
+//!
 //! Filesystem location for the daemon's rolling log files.
 //!
 //! The daemon runs as root, so these files are root-owned. `ray report` reads

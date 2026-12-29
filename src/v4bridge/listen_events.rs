@@ -1,3 +1,6 @@
+//! A burst of listen changes leaves at most one trigger pending, so the channel
+//! cannot grow.
+//!
 //! Noticing when the host's set of listening TCP sockets changes.
 //!
 //! [`crate::v4bridge`] needs to know when a service starts or stops listening,

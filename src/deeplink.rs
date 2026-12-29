@@ -1,3 +1,6 @@
+//! A link is either a join or a pair with a non-empty code, and anything else
+//! is refused.
+//!
 //! Shared `rayfish://` deep-link parser. Platform-agnostic: Android intents,
 //! iOS URL handling, and the desktop `ray open` subcommand all route through it.
 

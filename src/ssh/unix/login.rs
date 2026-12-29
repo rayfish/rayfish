@@ -1,3 +1,6 @@
+//! An account's groups are looked up once, at login, so a later privilege drop
+//! never waits on a name service.
+//!
 //! Local-account lookup for mesh SSH sessions.
 
 use std::ffi::{CStr, CString};

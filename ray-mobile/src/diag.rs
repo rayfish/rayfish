@@ -1,3 +1,6 @@
+//! The log buffer stays within fixed line and byte limits and drops the oldest
+//! lines first, and the warning and error counts never go down.
+//!
 //! In-memory capture of the Rust core's `tracing` output for Android
 //! diagnostics. A bounded ring buffer holds recent log lines; two atomic
 //! counters track WARN/ERROR since process start. Installed once as the process
@@ -5,7 +8,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tracing::field::{Field, Visit};
@@ -90,7 +93,7 @@ fn diag() -> &'static Diag {
     })
 }
 
-/// Formats an event's fields into a single string, prioritizing `message`.
+/// Formats an event's fields into one line; `message` has no name prefix.
 #[derive(Default)]
 struct LineVisitor {
     text: String,
@@ -140,11 +143,10 @@ where
         // only readable through the in-app "Send diagnostics" attachment).
         #[cfg(target_os = "android")]
         android_log::write(level, meta.target(), visitor.text.trim_end());
-        // Keep the log path non-blocking: drop the line if the buffer is
-        // momentarily contended rather than stalling a logging thread.
-        if let Ok(mut ring) = d.ring.try_lock() {
-            ring.push(line, level);
-        }
+        d.ring
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(line, level);
     }
 }
 

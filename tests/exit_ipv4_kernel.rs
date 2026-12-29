@@ -1,11 +1,12 @@
 //! Run only inside the isolated container from tests/exit-ipv4-kernel.sh.
 #![cfg(target_os = "linux")]
 
+use std::io::{BufRead, BufReader};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rayfish::config::{AppConfig, ServerOverride};
 use rayfish::exit_node::{
     ExitServer, disable, install_client_routing, ipv4, teardown_client_routing,
@@ -77,7 +78,7 @@ async fn ipv4_client_and_gateway_round_trip() -> Result<()> {
         command.extend(args);
         run(&command)?;
     }
-    let echo = Command::new("ip")
+    let mut echo = Command::new("ip")
         .args([
             "netns",
             "exec",
@@ -91,6 +92,7 @@ udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 udp.bind(('8.8.8.8', 9000))
 dns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 dns.bind(('8.8.8.8', 53))
+print('ready', flush=True)
 while True:
  for s in select.select([udp, dns], [], [])[0]:
   data, peer = s.recvfrom(65535)
@@ -105,9 +107,13 @@ while True:
   s.sendto(reply, peer)
 "#,
         ])
+        .stdout(Stdio::piped())
         .spawn()?;
+    let stdout = echo.stdout.take().context("echo stdout")?;
     let _cleanup = Cleanup { echo };
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut ready = String::new();
+    BufReader::new(stdout).read_line(&mut ready)?;
+    anyhow::ensure!(ready.trim() == "ready", "echo server failed to start");
     let (mut client_read, mut client_write, client_name) = tun::create("200::2".parse()?).await?;
     let server = ExitServer::new();
     server.reload([("example", &["*".to_owned()][..])]);

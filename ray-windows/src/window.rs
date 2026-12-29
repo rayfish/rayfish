@@ -1,3 +1,6 @@
+//! The app and its preview open the same window, with the same icon and minimum
+//! size.
+
 use anyhow::Result;
 use eframe::egui::{IconData, ViewportBuilder};
 

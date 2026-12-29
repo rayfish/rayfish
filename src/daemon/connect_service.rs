@@ -1,5 +1,6 @@
-//! `ray connect` (direct-connection) state and its ALPN accept arm, owned as one
-//! unit instead of living loose inside `ProtocolRouter`.
+//! An incoming `ray connect` request creates a network only after the user
+//! approves it, and an outgoing one is retried until it is answered or
+//! cancelled.
 //!
 //! Holds the three connect maps (pending/approved/outgoing) and the
 //! `CONNECT_ALPN` and `INVITE_ALPN` accept arm. The `ProtocolRouter` accept loop holds an
@@ -7,9 +8,10 @@
 //! for the IPC-side connect commands (`connect`/`connections approve`/…), which
 //! mint and join networks over the core registry.
 
-use super::*;
 use dashmap::mapref::entry::Entry;
 use tokio_util::sync::CancellationToken;
+
+use super::*;
 
 /// Cap on the queue of unapproved incoming `ray connect` requests.
 ///
@@ -594,17 +596,25 @@ impl ConnectService {
         }))
     }
 
-    /// List pending incoming `ray connect` requests awaiting approval.
+    /// List pending incoming `ray connect` requests awaiting approval, the
+    /// longest waiting first.
     pub(crate) fn list_connections(&self) -> Vec<ipc::PendingRequestInfo> {
         let now = Instant::now();
-        self.pending_connects
+        let mut requests: Vec<_> = self
+            .pending_connects
             .iter()
             .map(|p| ipc::PendingRequestInfo {
                 short_id: p.from_endpoint.fmt_short().to_string(),
                 hostname: p.hostname.clone(),
                 waiting_secs: now.saturating_duration_since(p.requested_at).as_secs(),
             })
-            .collect()
+            .collect();
+        requests.sort_by(|a, b| {
+            b.waiting_secs
+                .cmp(&a.waiting_secs)
+                .then_with(|| a.short_id.cmp(&b.short_id))
+        });
+        requests
     }
 
     /// Forget anything queued from a now-blocked identity, including the
@@ -769,8 +779,9 @@ impl ConnectService {
             let evicted = self
                 .connection_errors
                 .iter()
-                .find(|entry| *entry.key() != peer)
-                .map(|entry| *entry.key());
+                .map(|entry| *entry.key())
+                .filter(|key| *key != peer)
+                .min();
             let Some(evicted) = evicted else { break };
             self.connection_errors.remove(&evicted);
         }
@@ -1040,7 +1051,7 @@ mod tests {
             .await
             .unwrap();
         let store = FsStore::load(tmp.join("blobs")).await.unwrap();
-        let registry = crate::daemon::accept_handler_tests::sample_registry(
+        let registry = crate::daemon::testing::sample_registry(
             endpoint.clone(),
             IrohIdentityProvider::new(endpoint.id()),
             store,
@@ -1118,7 +1129,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let state = crate::daemon::accept_handler_tests::hold_network(
+        let state = crate::daemon::testing::hold_network(
             &service.registry,
             "me-them",
             NetworkRole::Coordinator,
@@ -1285,5 +1296,532 @@ mod tests {
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].hostname.as_deref(), Some("desk"));
         endpoint.close().await;
+    }
+
+    mod connect_request {
+        use super::super::*;
+        use crate::config::TestConfigDir;
+        use crate::daemon::testing::{
+            hold_network, invitations_of, invite_from, loopback_endpoint, receiving_service,
+            registry_on, roster_member, sample_net, test_registry,
+        };
+
+        /// The app Reject buttons have no way to unblock, so they only drop.
+        #[tokio::test]
+        async fn rejecting_from_an_app_drops_without_blocking() {
+            let env = TestConfigDir::new();
+            let (endpoint, registry) = test_registry(env.dir.path()).await;
+            let connect = ConnectService::new(registry);
+            let requester = SecretKey::from_bytes(&[37u8; 32]).public();
+            connect.pending_connects.insert(
+                requester,
+                connect_service::PendingConnect {
+                    from_endpoint: requester,
+                    hostname: Some("tablet".to_string()),
+                    requested_at: Instant::now(),
+                    stranger: true,
+                },
+            );
+            let reply = connect.reject_connection("tablet");
+            assert!(reply.is_ok(), "{reply:?}");
+            assert!(connect.pending_connects.is_empty());
+            assert!(config::load().unwrap().blocked.is_empty());
+            endpoint.close().await;
+        }
+
+        /// `ray block <user>` covers that user's devices for what they already
+        /// queued, not only for new dials.
+        #[tokio::test]
+        async fn blocking_a_user_drops_what_its_devices_queued() {
+            let env = TestConfigDir::new();
+            let (endpoint, registry) = test_registry(env.dir.path()).await;
+            let primary = SecretKey::from_bytes(&[42u8; 32]).public();
+            let laptop = SecretKey::from_bytes(&[43u8; 32]).public();
+            let other = SecretKey::from_bytes(&[44u8; 32]).public();
+            hold_network(
+                &registry,
+                "sample-net",
+                NetworkRole::Member,
+                vec![
+                    roster_member(laptop, Some(primary)),
+                    roster_member(other, None),
+                ],
+                vec![],
+            );
+            let connect = ConnectService::new(registry);
+            for requester in [laptop, other] {
+                connect.pending_connects.insert(
+                    requester,
+                    connect_service::PendingConnect {
+                        from_endpoint: requester,
+                        hostname: None,
+                        requested_at: Instant::now(),
+                        stranger: false,
+                    },
+                );
+                assert!(
+                    connect
+                        .receive_offer(
+                            requester,
+                            inbound::Inbound::Known,
+                            sample_net(),
+                            invite_from(requester)
+                        )
+                        .await
+                );
+            }
+            connect.block(primary).await.unwrap();
+            assert!(!connect.pending_connects.contains_key(&laptop));
+            assert!(connect.pending_connects.contains_key(&other));
+            let coordinators: Vec<_> = invitations_of(&connect)
+                .await
+                .into_iter()
+                .map(|i| i.coordinator)
+                .collect();
+            assert_eq!(coordinators, vec![other]);
+            endpoint.close().await;
+        }
+
+        /// A dialer admitted when it connected, then blocked while it held its
+        /// stream open, must not get its request queued.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_block_made_mid_dial_refuses_the_request() {
+            use iroh::address_lookup::memory::MemoryLookup;
+            let env = TestConfigDir::new();
+            let lookup = MemoryLookup::new();
+            let receiver = loopback_endpoint(MemoryLookup::new()).await;
+            let dialer = loopback_endpoint(lookup.clone()).await;
+            lookup.add_endpoint_info(receiver.addr());
+            let registry = registry_on(&receiver, &env.dir.path().join("blobs")).await;
+            let connect = Arc::new(ConnectService::new(registry));
+            let server = tokio::spawn({
+                let connect = Arc::clone(&connect);
+                let receiver = receiver.clone();
+                async move {
+                    let conn = receiver.accept().await.unwrap().await.unwrap();
+                    connect.accept_connect_request(conn).await;
+                }
+            });
+            let conn = transport::connect_to_peer_with_alpn(
+                &dialer,
+                receiver.id(),
+                transport::CONNECT_ALPN,
+            )
+            .await
+            .unwrap();
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            // Let the handler pass its first gate and wait on the stream.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            config::update_settings(|cfg| {
+                cfg.blocked = vec![dialer.id()];
+                Ok(())
+            })
+            .unwrap();
+            control::send_framed(
+                &mut send,
+                &control::ConnectMsg::Request {
+                    from_identity: dialer.id(),
+                    from_endpoint: dialer.id(),
+                    hostname: None,
+                },
+            )
+            .await
+            .unwrap();
+            let reply = control::recv_framed::<control::ConnectMsg>(&mut recv).await;
+            server.await.unwrap();
+            assert!(
+                matches!(reply, Ok(control::ConnectMsg::Denied { .. })),
+                "{reply:?}"
+            );
+            assert!(connect.pending_connects.is_empty());
+            receiver.close().await;
+            dialer.close().await;
+        }
+
+        #[tokio::test]
+        async fn a_dialer_that_never_opens_a_stream_is_dropped() {
+            use iroh::address_lookup::memory::MemoryLookup;
+            let env = TestConfigDir::new();
+            let lookup = MemoryLookup::new();
+            let receiver = loopback_endpoint(MemoryLookup::new()).await;
+            let dialer = loopback_endpoint(lookup.clone()).await;
+            lookup.add_endpoint_info(receiver.addr());
+            let registry = registry_on(&receiver, &env.dir.path().join("blobs")).await;
+            let connect = Arc::new(ConnectService::new(registry));
+            let server = tokio::spawn({
+                let receiver = receiver.clone();
+                async move {
+                    let conn = receiver.accept().await.unwrap().await.unwrap();
+                    connect.accept_connect_request(conn).await;
+                }
+            });
+            let _conn = transport::connect_to_peer_with_alpn(
+                &dialer,
+                receiver.id(),
+                transport::CONNECT_ALPN,
+            )
+            .await
+            .unwrap();
+            let done = tokio::time::timeout(
+                connect_service::CONNECT_READ_TIMEOUT + Duration::from_secs(5),
+                server,
+            )
+            .await;
+            assert!(done.is_ok(), "the handler still waits on an idle dialer");
+            receiver.close().await;
+            dialer.close().await;
+        }
+
+        #[tokio::test]
+        async fn deny_removes_the_request_and_blocks_the_sender() {
+            let env = TestConfigDir::new();
+            let (endpoint, registry) = test_registry(env.dir.path()).await;
+            let connect = ConnectService::new(registry);
+            let requester = SecretKey::from_bytes(&[27u8; 32]).public();
+            connect.pending_connects.insert(
+                requester,
+                connect_service::PendingConnect {
+                    from_endpoint: requester,
+                    hostname: Some("laptop".to_string()),
+                    requested_at: Instant::now(),
+                    stranger: true,
+                },
+            );
+            let reply = connect.deny_connection("laptop").await;
+            assert!(reply.is_ok(), "{reply:?}");
+            assert!(connect.pending_connects.is_empty());
+            assert_eq!(config::load().unwrap().blocked, vec![requester]);
+            endpoint.close().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn blocking_uses_the_dialing_endpoint_not_the_claimed_identity() {
+            use iroh::address_lookup::memory::MemoryLookup;
+            let env = TestConfigDir::new();
+            let lookup = MemoryLookup::new();
+            let receiver = loopback_endpoint(MemoryLookup::new()).await;
+            let blocked = loopback_endpoint(lookup.clone()).await;
+            let allowed = loopback_endpoint(lookup.clone()).await;
+            lookup.add_endpoint_info(receiver.addr());
+            let registry = registry_on(&receiver, &env.dir.path().join("blobs")).await;
+            let connect = Arc::new(ConnectService::new(registry));
+            config::update_settings(|cfg| {
+                cfg.blocked = vec![blocked.id()];
+                Ok(())
+            })
+            .unwrap();
+            let server = tokio::spawn({
+                let connect = Arc::clone(&connect);
+                let receiver = receiver.clone();
+                async move {
+                    for _ in 0..2 {
+                        let conn = receiver.accept().await.unwrap().await.unwrap();
+                        connect.accept_connect_request(conn).await;
+                    }
+                }
+            });
+            let ask = |from: &Endpoint, claimed: EndpointId| {
+                let from = from.clone();
+                let to = receiver.id();
+                async move {
+                    let conn =
+                        transport::connect_to_peer_with_alpn(&from, to, transport::CONNECT_ALPN)
+                            .await?;
+                    let (mut send, mut recv) = conn.open_bi().await?;
+                    control::send_framed(
+                        &mut send,
+                        &control::ConnectMsg::Request {
+                            from_identity: claimed,
+                            from_endpoint: from.id(),
+                            hostname: None,
+                        },
+                    )
+                    .await?;
+                    control::recv_framed::<control::ConnectMsg>(&mut recv).await
+                }
+            };
+            // The blocked endpoint receives a refusal, whatever it claims to be.
+            let refused = ask(&blocked, allowed.id()).await;
+            // A different endpoint claiming the blocked key is judged on itself.
+            let admitted = ask(&allowed, blocked.id()).await;
+            server.await.unwrap();
+            assert!(
+                matches!(refused, Ok(control::ConnectMsg::Denied { .. })),
+                "{refused:?}"
+            );
+            assert_eq!(admitted.unwrap(), control::ConnectMsg::Pending);
+            assert!(connect.pending_connects.contains_key(&allowed.id()));
+            assert!(!connect.pending_connects.contains_key(&blocked.id()));
+            for endpoint in [receiver, blocked, allowed] {
+                endpoint.close().await;
+            }
+        }
+
+        #[tokio::test]
+        async fn approved_connect_retries_after_join_failure() {
+            use iroh::address_lookup::memory::MemoryLookup;
+
+            let env = TestConfigDir::new();
+            let lookup = MemoryLookup::new();
+            let dialer = loopback_endpoint(lookup.clone()).await;
+            let receiver = loopback_endpoint(MemoryLookup::new()).await;
+            lookup.add_endpoint_info(receiver.addr());
+            let mut registry = registry_on(&dialer, &env.dir.path().join("blobs")).await;
+            let mut transport = (*registry.transport).clone();
+            transport.set_pkarr_relay("http://127.0.0.1:1/pkarr".parse().unwrap());
+            Arc::get_mut(&mut registry).unwrap().transport = Arc::new(transport);
+            let connect = Arc::new(ConnectService::new(registry));
+            connect.outgoing_connects.insert(receiver.id());
+            connect.spawn_connect_retry(receiver.id(), None);
+
+            let retried = tokio::time::timeout(Duration::from_secs(10), async {
+                for attempt in 0..2 {
+                    let conn = receiver.accept().await.unwrap().await.unwrap();
+                    let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                    assert!(matches!(
+                        control::recv_framed::<control::ConnectMsg>(&mut recv)
+                            .await
+                            .unwrap(),
+                        control::ConnectMsg::Request { .. }
+                    ));
+                    assert!(connect.outgoing_connects.contains(&receiver.id()));
+                    let reply = if attempt == 0 {
+                        control::ConnectMsg::Approved {
+                            room_id: SecretKey::from_bytes(&[26; 32]).public(),
+                            coordinator: receiver.id(),
+                        }
+                    } else {
+                        control::ConnectMsg::Denied {
+                            reason: "request withdrawn".into(),
+                        }
+                    };
+                    control::send_framed(&mut send, &reply).await.unwrap();
+                    conn.closed().await;
+                }
+            })
+            .await;
+            connect.registry.shutdown_token.cancel();
+            receiver.close().await;
+            dialer.close().await;
+            assert!(
+                retried.is_ok(),
+                "an approved request must retry a failed join"
+            );
+            assert!(
+                connect
+                    .connection_errors
+                    .get(&receiver.id())
+                    .is_some_and(|error| error.contains("request withdrawn"))
+            );
+        }
+
+        /// An offer is only taken on the invite ALPN, a request only on connect.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_offer_on_the_connect_channel_is_refused() {
+            let env = TestConfigDir::new();
+            let lookup = iroh::address_lookup::memory::MemoryLookup::new();
+            let (receiver, inbox) = receiving_service(env.dir.path()).await;
+            let dialer = loopback_endpoint(lookup.clone()).await;
+            lookup.add_endpoint_info(receiver.addr());
+            let server = tokio::spawn({
+                let inbox = Arc::clone(&inbox);
+                let receiver = receiver.clone();
+                async move {
+                    let conn = receiver.accept().await.unwrap().await.unwrap();
+                    inbox.accept_connect_request(conn).await;
+                }
+            });
+            let conn = transport::connect_to_peer_with_alpn(
+                &dialer,
+                receiver.id(),
+                transport::CONNECT_ALPN,
+            )
+            .await
+            .unwrap();
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            control::send_framed(
+                &mut send,
+                &control::ConnectMsg::InviteOffer {
+                    network: sample_net(),
+                    code: invite_from(dialer.id()),
+                },
+            )
+            .await
+            .unwrap();
+            let reply = control::recv_framed::<control::ConnectMsg>(&mut recv).await;
+            server.await.unwrap();
+            assert!(reply.is_err(), "{reply:?}");
+            assert!(invitations_of(&inbox).await.is_empty());
+            receiver.close().await;
+            dialer.close().await;
+        }
+
+        #[tokio::test]
+        async fn connecting_to_yourself_is_refused() {
+            let env = TestConfigDir::new();
+            let (endpoint, registry) = test_registry(env.dir.path()).await;
+            let me = endpoint.id();
+            let connect = ConnectService::new(registry);
+            assert!(connect.resolve_connect_target(&me.to_string()).is_err());
+            let user = SecretKey::from_bytes(&[9u8; 32]);
+            crate::identity::store_device_cert(&control::DeviceCert::create(&user, &me, 0))
+                .unwrap();
+            assert!(
+                connect
+                    .resolve_connect_target(&user.public().to_string())
+                    .is_err()
+            );
+            let other = SecretKey::from_bytes(&[10u8; 32]).public();
+            assert_eq!(
+                connect.resolve_connect_target(&other.to_string()),
+                Ok(other)
+            );
+            endpoint.close().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn protocol_reply_connect_rejection_is_terminal_on_next_poll() {
+            for block in [false, true] {
+                let env = TestConfigDir::new();
+                let lookup = iroh::address_lookup::memory::MemoryLookup::new();
+                let receiver =
+                    loopback_endpoint(iroh::address_lookup::memory::MemoryLookup::new()).await;
+                let requester = loopback_endpoint(lookup.clone()).await;
+                lookup.add_endpoint_info(receiver.addr());
+                let registry = registry_on(&receiver, &env.dir.path().join("blobs")).await;
+                let service = Arc::new(ConnectService::new(registry));
+                service.pending_connects.insert(
+                    requester.id(),
+                    connect_service::PendingConnect {
+                        from_endpoint: requester.id(),
+                        hostname: Some("tablet".into()),
+                        requested_at: Instant::now(),
+                        stranger: true,
+                    },
+                );
+                let answer = if block {
+                    service.deny_connection("tablet").await
+                } else {
+                    service.reject_connection("tablet")
+                };
+                assert!(answer.is_ok(), "{answer:?}");
+                let server = tokio::spawn({
+                    let service = Arc::clone(&service);
+                    let receiver = receiver.clone();
+                    async move {
+                        let conn = receiver.accept().await.unwrap().await.unwrap();
+                        service.accept_connect_request(conn).await;
+                    }
+                });
+                let conn = transport::connect_to_peer_with_alpn(
+                    &requester,
+                    receiver.id(),
+                    transport::CONNECT_ALPN,
+                )
+                .await
+                .unwrap();
+                let (mut send, mut recv) = conn.open_bi().await.unwrap();
+                // A refusal can close its receive stream before the requester writes.
+                let _sent = control::send_framed(
+                    &mut send,
+                    &control::ConnectMsg::Request {
+                        from_identity: requester.id(),
+                        from_endpoint: requester.id(),
+                        hostname: Some("tablet".into()),
+                    },
+                )
+                .await;
+                let reply = control::recv_framed::<control::ConnectMsg>(&mut recv)
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(reply, control::ConnectMsg::Denied { .. }),
+                    "{reply:?}"
+                );
+                recv.read_to_end(0).await.unwrap();
+                server.await.unwrap();
+                conn.close(0u32.into(), b"done");
+                assert!(service.pending_connects.is_empty());
+                if !block {
+                    let next_server = tokio::spawn({
+                        let service = Arc::clone(&service);
+                        let receiver = receiver.clone();
+                        async move {
+                            let conn = receiver.accept().await.unwrap().await.unwrap();
+                            service.accept_connect_request(conn).await;
+                        }
+                    });
+                    let conn = transport::connect_to_peer_with_alpn(
+                        &requester,
+                        receiver.id(),
+                        transport::CONNECT_ALPN,
+                    )
+                    .await
+                    .unwrap();
+                    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+                    control::send_framed(
+                        &mut send,
+                        &control::ConnectMsg::Request {
+                            from_identity: requester.id(),
+                            from_endpoint: requester.id(),
+                            hostname: Some("tablet".into()),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    let reply = control::recv_framed::<control::ConnectMsg>(&mut recv)
+                        .await
+                        .unwrap();
+                    assert_eq!(reply, control::ConnectMsg::Pending);
+                    conn.close(0u32.into(), b"done");
+                    next_server.await.unwrap();
+                }
+                requester.close().await;
+                receiver.close().await;
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn protocol_reply_invalid_invite_reports_refusal() {
+            let env = TestConfigDir::new();
+            let lookup = iroh::address_lookup::memory::MemoryLookup::new();
+            let requester = loopback_endpoint(lookup.clone()).await;
+            let (receiver, inbox) = receiving_service(env.dir.path()).await;
+            lookup.add_endpoint_info(receiver.addr());
+            let server = tokio::spawn({
+                let receiver = receiver.clone();
+                async move {
+                    let conn = receiver.accept().await.unwrap().await.unwrap();
+                    inbox.accept_connect_request(conn).await;
+                }
+            });
+            let conn = transport::connect_to_peer_with_alpn(
+                &requester,
+                receiver.id(),
+                transport::INVITE_ALPN,
+            )
+            .await
+            .unwrap();
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            control::send_framed(
+                &mut send,
+                &control::ConnectMsg::InviteOffer {
+                    network: ipc::NetworkName::new("sample-net".into()),
+                    code: invite_from(SecretKey::generate().public()),
+                },
+            )
+            .await
+            .unwrap();
+            let reply = control::recv_framed::<control::ConnectMsg>(&mut recv)
+                .await
+                .unwrap();
+            assert!(
+                matches!(reply, control::ConnectMsg::Denied { reason } if reason.contains("coordinator"))
+            );
+            conn.close(0u32.into(), b"done");
+            server.await.unwrap();
+            requester.close().await;
+            receiver.close().await;
+        }
     }
 }

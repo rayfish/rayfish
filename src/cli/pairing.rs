@@ -1,3 +1,5 @@
+//! Backup passwords are read from the terminal, never from the command line.
+//!
 //! CLI device-pairing handlers: pair, accept, backup/restore.
 
 use crate::*;
@@ -150,9 +152,7 @@ pub(crate) async fn ipc_pair_list() -> Result<()> {
     }
 }
 
-/// Produce the encrypted `enc1…` backup blob for the local identity, prompting
-/// for (and confirming) a backup password. The blob format lives in
-/// [`keybackup`]; this only handles the terminal side of it.
+/// Read a new backup password from the terminal, typed twice.
 pub(crate) fn backup_password() -> Result<String> {
     let password = rpassword::prompt_password("Enter backup password: ")?;
     if password.is_empty() {

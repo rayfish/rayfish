@@ -1,7 +1,5 @@
-//! Verified-blob reconvergence: resolve the network-key-signed pkarr record,
-//! fetch + verify the `GroupBlob`, re-seat IP collisions, then apply the roster
-//! to DNS and re-materialize suggested firewall rules. The group poller and the
-//! peer-cleanup-adjacent helpers that drive reconvergence live here.
+//! The roster and the suggested firewall rules come only from a blob named by a
+//! record signed with the network key, never from a peer's own message.
 
 use std::net::Ipv6Addr;
 
@@ -93,12 +91,13 @@ pub(crate) fn apply_suggested_firewall(
                 .map(|n| n.auto_accept_firewall)
         })
         .unwrap_or(false);
+    let persist = |config: &firewall::FirewallConfig| {
+        if let Err(e) = firewall::save_firewall(config) {
+            tracing::warn!(error = %e, network = network_name, "failed to persist firewall config");
+        }
+    };
     if auto_accept {
-        firewall.replace_network_rules(network_name, rules, |config| {
-            if let Err(e) = firewall::save_firewall(config) {
-                tracing::warn!(error = %e, network = network_name, "failed to persist firewall config");
-            }
-        });
+        firewall.replace_network_rules(network_name, rules, persist);
         state.write().unwrap().pending_suggestions.clear();
         tracing::info!(
             network = network_name,
@@ -119,11 +118,7 @@ pub(crate) fn apply_suggested_firewall(
                     .then_some(())
                     .ok_or(())
             },
-            |config| {
-                if let Err(e) = firewall::save_firewall(config) {
-                    tracing::warn!(error = %e, network = network_name, "failed to persist firewall config");
-                }
-            },
+            persist,
         );
         // Don't re-queue suggestions this node already installed: an accepted
         // rule is re-materialized on every blob reconverge, so without this it
@@ -1192,7 +1187,6 @@ pub(super) mod tests {
         }
 
         impl MemberFixture {
-            #[allow(clippy::await_holding_lock)]
             pub(in crate::daemon::mesh) async fn start() -> Self {
                 let env = config::TestConfigDir::new();
                 let relay = Relay::start().await;
@@ -1364,7 +1358,6 @@ pub(super) mod tests {
         /// whichever path delivered the record. The poller and the fast path skipped
         /// both, and a later trigger saw "already converged" and never repaired it.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        #[allow(clippy::await_holding_lock)]
         async fn applying_a_record_publishes_dns_and_routes() {
             let fx = MemberFixture::start().await;
             let registry = fx.registry();
@@ -1399,7 +1392,6 @@ pub(super) mod tests {
         /// fetched. The poller had no floor, so a relay serving an old copy rolled the
         /// roster back.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        #[allow(clippy::await_holding_lock)]
         async fn an_older_record_is_refused_on_every_path() {
             let fx = MemberFixture::start().await;
             fx.state.write().unwrap().last_record_timestamp = Some(1_000);
@@ -1425,7 +1417,6 @@ pub(super) mod tests {
         /// A blob that no longer lists this node is our removal, not a roster to adopt,
         /// whichever path fetched it.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        #[allow(clippy::await_holding_lock)]
         async fn a_blob_without_us_departs_instead_of_adopting() {
             let fx = MemberFixture::start().await;
             let me = fx.daemon.transport.endpoint.id();
@@ -1451,7 +1442,6 @@ pub(super) mod tests {
         /// A renewal of the record we already hold fetches nothing but raises the replay
         /// floor, so an older record for a different roster is refused afterwards.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        #[allow(clippy::await_holding_lock)]
         async fn renewing_the_current_record_raises_the_floor() {
             let fx = MemberFixture::start().await;
             let current = fx.generation();
@@ -1479,7 +1469,6 @@ pub(super) mod tests {
         /// it holds sets one. Without that, a kicked member could replay an older record
         /// for another roster over the mesh and roll the network back.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        #[allow(clippy::await_holding_lock)]
         async fn the_first_current_record_sets_the_floor_of_a_resumed_member() {
             let fx = MemberFixture::start().await;
             let current = fx.generation();
@@ -1503,7 +1492,6 @@ pub(super) mod tests {
         /// device holds when it runs. It kept the one it started with, so a device
         /// paired after that never noticed its primary nullifying it on this path.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        #[allow(clippy::await_holding_lock)]
         async fn the_reconverge_worker_follows_a_later_pairing() {
             let fx = MemberFixture::start().await;
             let registry = fx.registry();
@@ -1558,7 +1546,6 @@ pub(super) mod tests {
         /// the saved network survive, whether it is refused before the fetch or after.
         /// A newer one is our removal and forgets the saved network.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        #[allow(clippy::await_holding_lock)]
         async fn an_older_removal_keeps_membership_and_the_saved_network() {
             let fx = MemberFixture::start().await;
             let me = fx.daemon.transport.endpoint.id();
@@ -1604,7 +1591,6 @@ pub(super) mod tests {
         /// record read as newer, and one from before this node joined, which anyone
         /// holding the network id can hand over the mesh, deleted the saved network.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        #[allow(clippy::await_holding_lock)]
         async fn a_restart_keeps_refusing_an_old_record_that_drops_us() {
             let mut fx = MemberFixture::start().await;
             let me = fx.daemon.transport.endpoint.id();
@@ -1637,7 +1623,6 @@ pub(super) mod tests {
         /// a record handed over the mesh cannot remove this node. The same record
         /// resolved from the relay still can.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        #[allow(clippy::await_holding_lock)]
         async fn a_mesh_record_cannot_remove_us_before_any_floor() {
             let fx = MemberFixture::start().await;
             let registry = fx.registry();
@@ -1687,7 +1672,6 @@ pub(super) mod tests {
         /// and taking that as the removal let the kick message alone delete the saved
         /// network.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        #[allow(clippy::await_holding_lock)]
         async fn a_kick_is_confirmed_only_by_a_newer_record() {
             let fx = MemberFixture::start().await;
             let registry = fx.registry();
@@ -1787,7 +1771,6 @@ pub(super) mod tests {
         }
 
         impl CoordinatorFixture {
-            #[allow(clippy::await_holding_lock)]
             async fn start() -> Self {
                 let env = config::TestConfigDir::new();
                 let relay = Relay::start().await;
@@ -1839,7 +1822,6 @@ pub(super) mod tests {
         /// and restored coordinators ran no poller, so they missed such an edit until
         /// a trigger happened to reach them.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        #[allow(clippy::await_holding_lock)]
         async fn a_coordinator_polls_an_edit_another_coordinator_published() {
             let fx = CoordinatorFixture::start().await;
             let edit = fx.second_coordinators_edit().await;
@@ -1876,7 +1858,6 @@ pub(super) mod tests {
         /// kept no floor, so once it polled its own record, a relay serving an older
         /// copy would roll back its edit and the publisher would sign the rollback.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        #[allow(clippy::await_holding_lock)]
         async fn a_coordinator_refuses_a_record_older_than_its_own_publish() {
             let fx = CoordinatorFixture::start().await;
             let registry = Arc::clone(&fx.daemon.registry);
@@ -1914,7 +1895,6 @@ pub(super) mod tests {
         /// a newer edit another coordinator published that this one has not applied
         /// yet: the member took the older roster and then refused the edit as stale.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        #[allow(clippy::await_holding_lock)]
         async fn a_coordinator_hands_out_the_record_it_published() {
             let fx = CoordinatorFixture::start().await;
             let registry = Arc::clone(&fx.daemon.registry);
@@ -1949,7 +1929,6 @@ pub(super) mod tests {
         /// coordinator published the same roster later, hands out nothing: a member
         /// holding that later record would refuse its older copy on every reconnect.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        #[allow(clippy::await_holding_lock)]
         async fn a_coordinator_withholds_a_record_older_than_its_floor() {
             let fx = CoordinatorFixture::start().await;
             let registry = Arc::clone(&fx.daemon.registry);
@@ -1978,7 +1957,6 @@ pub(super) mod tests {
         /// last, its record is the one to hand out: with nothing to hand out, a direct
         /// link refused its own peer until this node's next renewal.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        #[allow(clippy::await_holding_lock)]
         async fn a_coordinator_hands_out_another_coordinators_later_renewal() {
             let fx = CoordinatorFixture::start().await;
             let registry = Arc::clone(&fx.daemon.registry);
@@ -2018,7 +1996,6 @@ pub(super) mod tests {
         /// An edit adopted from another coordinator comes with the record that signed
         /// it, so there is no gap until this node publishes the new roster itself.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        #[allow(clippy::await_holding_lock)]
         async fn a_coordinator_hands_out_the_record_of_an_edit_it_adopted() {
             let fx = CoordinatorFixture::start().await;
             let registry = Arc::clone(&fx.daemon.registry);

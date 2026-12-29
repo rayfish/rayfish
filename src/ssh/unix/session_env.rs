@@ -1,3 +1,6 @@
+//! A client can set only locale variables, `TZ`, `COLORTERM` and `TERM` in its
+//! session.
+//!
 //! Process setup shared by PTY and pipe SSH sessions.
 
 use std::ffi::OsString;
@@ -45,6 +48,7 @@ pub(super) fn prepare_pts(pts: &impl AsRawFd) {
     const I_FIND: libc::c_int = STR | 0o13;
     let fd = pts.as_raw_fd();
     for module in [c"ptem", c"ldterm"] {
+        // SAFETY: the fd is open and each module name is NUL-terminated.
         unsafe {
             if libc::ioctl(fd, I_FIND, module.as_ptr()) == 0 {
                 libc::ioctl(fd, I_PUSH, module.as_ptr());
@@ -58,10 +62,12 @@ pub(super) fn prepare_pts(_pts: &impl AsRawFd) {}
 
 pub(super) fn tty_name(pts: &impl AsRawFd) -> Option<String> {
     let mut buf = [0 as libc::c_char; 128];
+    // SAFETY: the buffer is writable for the length given.
     let result = unsafe { libc::ttyname_r(pts.as_raw_fd(), buf.as_mut_ptr(), buf.len()) };
     if result != 0 {
         return None;
     }
+    // SAFETY: ttyname_r succeeded, so the buffer holds a NUL-terminated name.
     let name = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) };
     name.to_str().ok().map(str::to_string)
 }
@@ -76,7 +82,7 @@ pub(super) struct Launch {
 }
 
 /// Tools that start a session in its own systemd scope.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(target_os = "linux")]
 struct ScopeTools {
     systemd_run: PathBuf,
     setpriv: PathBuf,
@@ -103,21 +109,22 @@ pub(super) async fn shell_launch(info: &LoginInfo, command: Option<&str>) -> Lau
         Some(command) => vec!["-c".into(), command.into()],
         None => vec!["-l".into()],
     };
-    let tools = tokio::task::spawn_blocking(scope_tools)
+    #[cfg(target_os = "linux")]
+    if let Some(tools) = tokio::task::spawn_blocking(scope_tools)
         .await
         .ok()
-        .flatten();
-    match tools {
-        Some(tools) => scoped_launch(&tools, info, shell_args),
-        None => Launch {
-            program: info.shell.clone(),
-            args: shell_args,
-            drop_in_child: true,
-        },
+        .flatten()
+    {
+        return scoped_launch(&tools, info, shell_args);
+    }
+    Launch {
+        program: info.shell.clone(),
+        args: shell_args,
+        drop_in_child: true,
     }
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(target_os = "linux")]
 fn scoped_launch(tools: &ScopeTools, info: &LoginInfo, shell_args: Vec<OsString>) -> Launch {
     let mut command: Vec<OsString> = vec![info.shell.clone().into()];
     command.extend(shell_args);
@@ -131,7 +138,7 @@ fn scoped_launch(tools: &ScopeTools, info: &LoginInfo, shell_args: Vec<OsString>
 
 /// The `systemd-run` arguments that run `command` in a scope as `uid` and
 /// `gid`. Sessions and the probe share them, so the probe tests what runs.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(target_os = "linux")]
 fn scope_args(
     tools: &ScopeTools,
     description: &str,
@@ -161,7 +168,7 @@ fn scope_args(
 #[cfg(target_os = "linux")]
 fn scope_tools() -> Option<ScopeTools> {
     // Only root can create a scope in the system manager and switch users.
-    if unsafe { libc::geteuid() } != 0 || !Path::new("/run/systemd/system").is_dir() {
+    if uzers::get_effective_uid() != 0 || !Path::new("/run/systemd/system").is_dir() {
         return None;
     }
     let find = |name: &str| {
@@ -229,11 +236,6 @@ fn probe_scope(tools: &ScopeTools, test_bin: &Path) -> Result<(), String> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn scope_tools() -> Option<ScopeTools> {
-    None
-}
-
 fn is_executable(path: &Path) -> bool {
     std::fs::metadata(path)
         .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
@@ -251,7 +253,7 @@ pub(super) fn drop_privs(
 ) -> impl FnMut() -> std::io::Result<()> + Send + Sync + 'static {
     let (uid, gid) = (info.uid, info.gid);
     let already_dropped =
-        uid != 0 && unsafe { libc::geteuid() } == uid && unsafe { libc::getegid() } == gid;
+        uid != 0 && uzers::get_effective_uid() == uid && uzers::get_effective_gid() == gid;
     let groups = if already_dropped {
         Vec::new()
     } else {
@@ -317,6 +319,7 @@ pub(super) fn session_dir(home: &Path) -> &Path {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ssh::unix::session_env::{env_accepted, prepare_pts, tty_name};
 
     #[test]
     fn a_missing_home_starts_the_session_in_root() {
@@ -377,6 +380,7 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&output.stdout), "[5][5]");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn scoped_launch_execs_the_shell_as_the_user_inside_a_scope() {
         let tools = ScopeTools {
@@ -419,5 +423,32 @@ mod tests {
                 "echo hi",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_pty_reports_its_terminal() {
+        // SSH_TTY names the pts the session runs on; `write`, `who` and
+        // anything that talks to a terminal by path need it.
+        let (_pty, pts) = pty_process::open().expect("open a pty");
+        prepare_pts(&pts);
+        let name = tty_name(&pts).expect("the child end of a pty has a name");
+        assert!(name.starts_with("/dev/"), "a terminal path, got {name:?}");
+    }
+
+    #[test]
+    fn accepted_env_is_locale_only() {
+        for name in ["LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM"] {
+            assert!(env_accepted(name), "{name}");
+        }
+        // The ones that would run the peer's code inside the session.
+        for name in [
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "PATH",
+            "BASH_ENV",
+            "SSH_AUTH_SOCK",
+        ] {
+            assert!(!env_accepted(name), "{name}");
+        }
     }
 }

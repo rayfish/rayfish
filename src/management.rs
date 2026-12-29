@@ -1,3 +1,6 @@
+//! An enrollment receipt is valid only for the one controller and the one
+//! machine named in it.
+//!
 //! Direct controller-to-machine management protocol.
 //!
 //! This protocol has its own ALPN because the two machines do not need to share

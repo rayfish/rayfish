@@ -1,3 +1,6 @@
+//! Without `--prune`, `ray apply` keeps live suggestions for subjects outside
+//! the spec, and publishes nothing to a network whose live set it cannot read.
+//!
 //! CLI firewall + declarative-apply handlers and their parsers/renderers.
 
 use std::collections::{BTreeSet, HashSet};
@@ -694,12 +697,9 @@ pub(crate) async fn ipc_firewall_pending(network: &str) -> Result<()> {
     })
     .await?
     {
-        ipc::IpcMessage::Ok { message } => {
-            println!("  {} {}", style::check(), style::value(&message));
-        }
+        ipc::IpcMessage::Ok { message } => print_checked_message(&message),
         other => fail_reply("firewall pending", other),
     }
-    Ok(())
 }
 
 /// Whether `ray firewall pending` opens the picker. It reads keys from stdin
@@ -935,14 +935,14 @@ pub(crate) async fn ipc_apply(
             net_name,
         )?;
 
-        let mut active_hosts = current.clone();
+        let mut active_hosts: BTreeSet<_> = current.into_iter().collect();
         for host in membership.joins {
             if let Some(managed_machine) =
                 managed_machine_for_hostname(status_network, &host, &managed_machines)
             {
                 let machine = managed_machine.identity.into();
                 let network = ipc::NetworkName::new(net_name.clone());
-                match ipc_delegated_join_request(&machine, &network, Some(host.clone()), true, true)
+                match ipc_delegated_join_request(machine, network, Some(host.clone()), true, true)
                     .await
                 {
                     Ok(message) => {
@@ -973,7 +973,7 @@ pub(crate) async fn ipc_apply(
             {
                 let machine = managed_machine.identity.into();
                 let network = ipc::NetworkName::new(net_name.clone());
-                match ipc_delegated_leave_request(&machine, &network).await {
+                match ipc_delegated_leave_request(machine, network).await {
                     Ok(message) => println!("{}  {message}", style::faint("managed:")),
                     Err(error) => {
                         removal_failures = true;

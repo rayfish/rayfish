@@ -1,3 +1,6 @@
+//! A write keeps the permission bits of the regular file it replaces, so it
+//! does not change who can read it.
+//!
 //! Writing, backing up and restoring `/etc/resolv.conf` (Linux direct mode).
 //!
 //! Every write goes to a temporary file next to the target, is synced, and is

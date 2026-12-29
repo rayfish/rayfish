@@ -23,10 +23,8 @@ rayfish = { path = "..", default-features = false }
 # `cli` pulls in `uniffi_bindgen_main` for the tiny bindgen bin target.
 uniffi = { version = "0.29", features = ["cli"] }
 tokio = { version = "1", features = ["full"] }
-# For the `Endpoint` type returned by `transport::create_endpoint_with_alpns`
-# (its `id()`/`close()` methods). Same crate/version as `rayfish` uses, so cargo
-# unifies to a single instance.
-iroh = { version = "1.6", features = ["metrics", "unstable-custom-transports", "unstable-net-report"] }
+# Same crate and version as `rayfish`, for `EndpointId`.
+iroh = "1.6"
 bytes = "1"
 anyhow = "1"
 libc = "0.2"

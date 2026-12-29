@@ -1,3 +1,6 @@
+//! A diagnostics bundle is opened only to the user who asked for it; where Unix
+//! cannot hand it over, every local user can read it.
+//!
 //! Diagnostics bundle creation and access control.
 
 use std::fs::File;
@@ -138,13 +141,10 @@ fn create_bundle_file(path: &Path, _owner: Option<&ReportRequester>) -> std::io:
 /// Windows has no ownership handoff to widen *from*.
 #[cfg(windows)]
 fn create_bundle_file(path: &Path, owner: Option<&ReportRequester>) -> std::io::Result<File> {
-    let ReportRequester::Windows { sid } = match owner {
-        Some(owner) => owner,
-        // No identified caller, so nobody beyond SYSTEM and Administrators gets
-        // to read the daemon's logs.
-        None => return crate::windows_security::create_report_file(path, None).map_err(to_io),
-    };
-    crate::windows_security::create_report_file(path, Some(sid)).map_err(to_io)
+    // Without an identified caller, nobody beyond SYSTEM and Administrators gets
+    // to read the daemon's logs.
+    let sid = owner.map(|ReportRequester::Windows { sid }| sid.as_str());
+    crate::windows_security::create_report_file(path, sid).map_err(to_io)
 }
 
 /// Flatten back to an `io::Error` **keeping the kind**. `create_report_bundle`

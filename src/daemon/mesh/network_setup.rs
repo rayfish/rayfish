@@ -1,10 +1,11 @@
-//! Network create + join handlers for `Daemon`: `create_network*`, the join
-//! handshake (`join_network*`, dial/fetch/restore-roster helpers). Split out of `daemon/mod.rs`.
+//! A join never replaces a live network: it claims the network key first and
+//! refuses a name or key that is already live.
+
+use futures::StreamExt;
 
 use super::super::diagnostics::short_network_key;
 use super::super::network_registry::Claim;
 use super::super::*;
-use futures::StreamExt;
 
 /// A cold resume should give every recently known peer an equal chance to win
 /// the first connection race.  This cap avoids turning a large roster into an
@@ -1109,7 +1110,6 @@ impl NetworkRegistry {
     /// Run the mesh handshake over an established connection (shared by both dial
     /// paths). `initial` distinguishes a fresh join (we speak first) from a
     /// reconnect/restore (we re-announce, then reconverge from the signed record).
-    #[allow(clippy::too_many_arguments)]
     async fn run_join_handshake(
         self: &Arc<Self>,
         ctx: &JoinContext<'_>,
@@ -1537,7 +1537,10 @@ impl NetworkRegistry {
                     );
                     return;
                 }
-                crate::spawn_path_logger(peer_conn.clone(), m.identity.fmt_short().to_string());
+                crate::transport::spawn_path_logger(
+                    peer_conn.clone(),
+                    m.identity.fmt_short().to_string(),
+                );
                 // Register the route, then drive the new connection's control
                 // demux (which owns the data reader) and announce our handles.
                 let Some(router) = self.protocol_router() else {
@@ -1676,22 +1679,18 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn pending_join_reuses_a_shared_connection_and_reaches_both_coordinators() {
         join_two_coordinators(false).await;
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn denied_join_stops_even_if_another_coordinator_queued_it() {
         join_two_coordinators(true).await;
     }
 
-    #[allow(clippy::await_holding_lock)]
     async fn join_two_coordinators(deny: bool) {
         use iroh::RelayMode;
         use iroh::endpoint::presets;
-
         use tokio::time::timeout;
 
         let _env = config::TestConfigDir::new();
@@ -2105,7 +2104,6 @@ mod tests {
     /// under the name of a saved network that is not active would overwrite that
     /// network's config, its secret key included. Both are refused instead.
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn a_saved_network_keeps_its_name_while_inactive() {
         let _config = config::TestConfigDir::new();
         let daemon = build_headless(false).await.unwrap();
@@ -2152,7 +2150,6 @@ mod tests {
     /// A name this node picks itself takes the next free suffix instead. The
     /// network that holds a name keeps it, so a rejoin lands on its own config.
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn a_picked_name_skips_names_other_networks_hold() {
         let _config = config::TestConfigDir::new();
         let daemon = build_headless(false).await.unwrap();
@@ -2251,7 +2248,6 @@ mod tests {
     /// leaving two coordinator states whose publishers fought over the record:
     /// a joiner admitted by one was then removed by the other's older roster.
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn a_restore_sweep_skips_a_network_still_being_created() {
         let _config = config::TestConfigDir::new();
         let (open_tx, open_rx) = tokio::sync::watch::channel(false);
@@ -2317,7 +2313,6 @@ mod tests {
     /// `ray rename` refuses an invalid name, a name another saved network holds,
     /// the network's own name and a network it does not know, and moves nothing.
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn rename_refuses_names_it_cannot_take() {
         let _config = config::TestConfigDir::new();
         let daemon = build_headless(false).await.unwrap();
@@ -2347,7 +2342,6 @@ mod tests {
     /// network never asked for Tor and the endpoint never enabled it. It is now
     /// saved on the network, or refused when this build has no Tor support.
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn create_saves_the_requested_transport() {
         let _config = config::TestConfigDir::new();
         let daemon = build_headless(false).await.unwrap();
@@ -2376,7 +2370,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn a_saved_transport_lands_on_the_created_network() {
         let _config = config::TestConfigDir::new();
         config::save_network(&config::empty_network_config("onion")).unwrap();
@@ -2434,7 +2427,6 @@ mod tests {
         /// is not its key, is stale. Startup used to look the key up in the
         /// name-keyed map, miss, and queue a join that could only fail.
         #[tokio::test]
-        #[allow(clippy::await_holding_lock)]
         async fn startup_drops_a_pending_join_for_a_live_network() {
             let _config = config::TestConfigDir::new();
             let daemon = build_headless(false).await.unwrap();
@@ -2544,7 +2536,6 @@ mod tests {
         /// an ephemeral network that lost its original coordinator kept offline
         /// members forever.
         #[tokio::test]
-        #[allow(clippy::await_holding_lock)]
         async fn a_promoted_member_prunes_stale_members() {
             let _config = config::TestConfigDir::new();
             offline_discovery();
@@ -2608,7 +2599,6 @@ mod tests {
         /// primary used to start its own loop, and none of them stopped once another
         /// had landed the join: they kept retrying into "already in network".
         #[tokio::test]
-        #[allow(clippy::await_holding_lock)]
         async fn a_queued_join_has_one_retry_loop() {
             let _config = config::TestConfigDir::new();
             offline_discovery();
@@ -2636,7 +2626,6 @@ mod tests {
         /// the saved entry keeps the running retry's options. A second `--tor` join
         /// used to report a fresh request while the running loop dropped its transport.
         #[tokio::test]
-        #[allow(clippy::await_holding_lock)]
         async fn a_second_queued_join_is_told_a_retry_runs() {
             let _config = config::TestConfigDir::new();
             offline_discovery();
@@ -2663,7 +2652,6 @@ mod tests {
 
         /// A retry stops once its network is live, and drops the restart marker.
         #[tokio::test]
-        #[allow(clippy::await_holding_lock)]
         async fn a_queued_join_stops_retrying_once_the_network_is_live() {
             let _config = config::TestConfigDir::new();
             offline_discovery();
@@ -2693,7 +2681,6 @@ mod tests {
         /// dials. It used to pass the name check, and the dial replaced the live
         /// network's accept handler before `finalize_join` noticed.
         #[tokio::test]
-        #[allow(clippy::await_holding_lock)]
         async fn a_fresh_join_refuses_a_network_live_under_another_name() {
             refuses_a_network_live_under_another_name(true).await;
         }
@@ -2701,7 +2688,6 @@ mod tests {
         /// A restore of a saved name is refused the same way when the network is live
         /// under another one, as after a `ray join --name lab` of a saved `home`.
         #[tokio::test]
-        #[allow(clippy::await_holding_lock)]
         async fn a_restore_refuses_a_network_live_under_another_name() {
             refuses_a_network_live_under_another_name(false).await;
         }
@@ -2726,7 +2712,6 @@ mod tests {
         /// the second is refused while the first is still dialing, before it can
         /// register an accept handler over the first's.
         #[tokio::test]
-        #[allow(clippy::await_holding_lock)]
         async fn a_join_waits_out_another_join_of_the_same_network() {
             let _config = config::TestConfigDir::new();
             offline_discovery();
@@ -2767,7 +2752,6 @@ mod tests {
         /// A join that loses to a live network drops the handler it registered,
         /// unless a live network has the same key and so owns that handler.
         #[tokio::test]
-        #[allow(clippy::await_holding_lock)]
         async fn an_abandoned_join_drops_only_what_no_live_network_owns() {
             let _config = config::TestConfigDir::new();
             offline_discovery();
@@ -2836,7 +2820,6 @@ mod tests {
         /// claim a restore sweep could start on the config the join had just saved
         /// and register a second live state beside the join's.
         #[tokio::test]
-        #[allow(clippy::await_holding_lock)]
         async fn a_fresh_join_waits_out_a_restore_of_the_same_name() {
             let _config = config::TestConfigDir::new();
             offline_discovery();
@@ -2858,7 +2841,6 @@ mod tests {
         /// another path used to overwrite it, leaving the first handle's tasks running
         /// forever on a state nothing could reach.
         #[tokio::test]
-        #[allow(clippy::await_holding_lock)]
         async fn a_warm_resume_never_replaces_a_live_network() {
             let _config = config::TestConfigDir::new();
             offline_discovery();
@@ -2885,7 +2867,6 @@ mod tests {
         /// `BlobUpdated` was dropped until the next poll, and a queued rename was
         /// never retried.
         #[tokio::test]
-        #[allow(clippy::await_holding_lock)]
         async fn a_warm_resumed_member_reconverges_on_a_trigger() {
             let _config = config::TestConfigDir::new();
             let mut lookups = watching_relay().await;
@@ -2922,7 +2903,6 @@ mod tests {
         /// record was read, so on an offline boot `ray network rename` was refused as
         /// "still being restored" for as long as the boot stayed offline.
         #[tokio::test]
-        #[allow(clippy::await_holding_lock)]
         async fn a_warm_resume_releases_its_claim_while_the_record_is_unreadable() {
             let _config = config::TestConfigDir::new();
             // Every lookup is a 404, so the version check keeps retrying.
@@ -2956,7 +2936,6 @@ mod tests {
         /// to register it as healthy: `ray status` showed a network no peer on it could
         /// reach, and nothing watched for the coordinator to republish.
         #[tokio::test]
-        #[allow(clippy::await_holding_lock)]
         async fn a_warm_resume_records_an_incompatible_mesh_version() {
             let _config = config::TestConfigDir::new();
             let relay = super::super::super::destruction::tests::Relay::start().await;
@@ -3037,7 +3016,6 @@ mod tests {
         /// used to keep it, because a handler was already there, so every trigger
         /// woke a worker reconverging the dead state.
         #[tokio::test]
-        #[allow(clippy::await_holding_lock)]
         async fn a_member_registered_from_the_blob_replaces_a_failed_handshakes_handler() {
             let _config = config::TestConfigDir::new();
             offline_discovery();
@@ -3068,7 +3046,6 @@ mod tests {
         /// spawned before the name was checked, so the poller's immediate first apply
         /// could write the loser's roster into the winner's saved network.
         #[tokio::test]
-        #[allow(clippy::await_holding_lock)]
         async fn a_losing_install_runs_nothing_on_its_state() {
             let _config = config::TestConfigDir::new();
             offline_discovery();
@@ -3103,7 +3080,6 @@ mod tests {
         /// Installing over a live network stops what it spawned and leaves the live
         /// handle and its handler alone.
         #[tokio::test]
-        #[allow(clippy::await_holding_lock)]
         async fn an_install_gives_way_to_a_live_network() {
             let _config = config::TestConfigDir::new();
             offline_discovery();
@@ -3142,7 +3118,6 @@ mod tests {
         /// coordinate it, and refuses the dial. The join used to fall through to the
         /// real coordinator, which would admit the machine on that secret.
         #[tokio::test]
-        #[allow(clippy::await_holding_lock)]
         async fn a_delegated_join_never_falls_through_to_another_coordinator() {
             use iroh::RelayMode;
             use iroh::endpoint::presets;
@@ -3237,7 +3212,6 @@ mod tests {
         /// alone let both go live: two handles on one key, each with a poller, and
         /// leaving either unregistered the handler the other relied on.
         #[tokio::test]
-        #[allow(clippy::await_holding_lock)]
         async fn a_second_install_of_a_live_key_is_refused() {
             let _config = config::TestConfigDir::new();
             offline_discovery();

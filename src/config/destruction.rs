@@ -1,3 +1,6 @@
+//! A destroyed network cannot be saved again, because its signed deletion proof
+//! outlives its config and its key.
+//!
 //! Retain signed deletion proofs after removing network membership and keys.
 
 use std::{fs, path::Path};

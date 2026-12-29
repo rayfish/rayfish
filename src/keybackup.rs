@@ -1,3 +1,5 @@
+//! A backup that fails its checks changes nothing on disk.
+//!
 //! Password-encrypted backups of the device identity and its saved networks.
 //!
 //! Backups are base58-encoded blobs. `enc1` contains only the device key;
@@ -264,13 +266,8 @@ pub fn install(backup: &RestoredBackup, same_identity: bool) -> Result<Vec<Strin
         }
     }
     if let Some(cert) = &backup.device_cert {
-        let existing = if same_identity {
-            crate::identity::load_device_cert()?
-        } else {
-            None
-        };
         let keep_existing = same_identity
-            && existing.as_ref().is_some_and(|current| {
+            && crate::identity::load_device_cert()?.is_some_and(|current| {
                 current.device_key == cert.device_key
                     && current.user_identity == cert.user_identity
                     && current.generation >= cert.generation

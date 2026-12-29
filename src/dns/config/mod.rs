@@ -1,3 +1,6 @@
+//! Every backend points the OS at the same address, the IPv6 one from
+//! `resolver_addr`.
+//!
 //! OS-level DNS resolver configuration for Magic DNS.
 //!
 //! Configures the system to route `.ray` queries to our local resolver at

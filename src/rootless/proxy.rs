@@ -1,3 +1,6 @@
+//! Proxies and forwards listen on loopback only, and the number of open
+//! connections has a fixed limit.
+//!
 //! Authenticated SOCKS5/HTTP proxies and explicit TCP forwarding. Each listener
 //! owns its connection tasks; one semaphore bounds all proxy connections.
 
@@ -22,7 +25,7 @@ use super::stack::Stack;
 use super::{Expose, LocalForward, Options, Target};
 use crate::daemon::Daemon;
 use crate::instance::UserInstance;
-use crate::listener::AcceptBackoff;
+use crate::listener::accept_retrying;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -247,23 +250,12 @@ async fn serve_local(
     slots: Arc<Semaphore>,
 ) -> Result<()> {
     let mut tasks = JoinSet::new();
-    let mut backoff = AcceptBackoff::new();
     loop {
         tokio::select! {
             result = tasks.join_next(), if !tasks.is_empty() => log_connection(result),
-            accepted = listener.accept() => {
-                // A failed accept (EMFILE, ECONNABORTED) must not end this
-                // listener: `run` would then tear down every other one too.
-                let mut client = match accepted {
-                    Ok((client, _)) => {
-                        backoff.reset();
-                        client
-                    }
-                    Err(e) => {
-                        backoff.wait(&e, "rootless proxy").await;
-                        continue;
-                    }
-                };
+            // A failed accept (EMFILE, ECONNABORTED) must not end this
+            // listener: `run` would then tear down every other one too.
+            (mut client, _) = accept_retrying("rootless proxy", || listener.accept()) => {
                 let permit = match Arc::clone(&slots).try_acquire_owned() {
                     Ok(permit) => permit,
                     Err(_) => continue,

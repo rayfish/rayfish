@@ -1,3 +1,6 @@
+//! `--json` is declared only on the commands that render JSON, so the parser
+//! rejects it everywhere else.
+//!
 //! The clap definitions for every `ray` command.
 
 use crate::*;
@@ -9,8 +12,8 @@ pub(crate) const FULL_VERSION: &str =
     concat!(env!("CARGO_PKG_VERSION"), " (", env!("RAY_GIT_SHA"), ")");
 
 /// The `on`/`off` domain shared by the toggle arguments. Suggestions, not a
-/// `value_parser`: these arguments also take `true`/`yes`/`1` (see
-/// `config::parse_bool_setting`), and restricting them to two words here would
+/// `value_parser`: these arguments also take `true`/`yes` (see `parse_on_off`
+/// and `settings::parse_bool`), and restricting them to two words here would
 /// start rejecting spellings that work today.
 pub(crate) const ON_OFF: [&str; 2] = ["on", "off"];
 

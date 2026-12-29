@@ -1,3 +1,6 @@
+//! SSH serves the host's own ed25519 key when it has a usable one, so clients
+//! that know the host see no key change.
+//!
 //! Host-key discovery and SFTP subsystem lookup.
 
 use std::io::Read;
@@ -7,7 +10,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use russh::keys::{Algorithm, PrivateKey};
 use tracing::{info, warn};
 
@@ -18,7 +21,14 @@ const DEFAULT_HOST_KEY_PATHS: [&str; 2] = [
     "/usr/local/etc/ssh/ssh_host_ed25519_key",
 ];
 
-pub(super) fn load_host_key() -> Result<PrivateKey> {
+/// [`load_host_key_blocking`] on the blocking pool: it may run `sshd -T`.
+pub(super) async fn load_host_key() -> Result<PrivateKey> {
+    tokio::task::spawn_blocking(load_host_key_blocking)
+        .await
+        .context("joining SSH host key loader")?
+}
+
+fn load_host_key_blocking() -> Result<PrivateKey> {
     if let Some((path, key)) = discover_host_ed25519_key() {
         info!(path = %path.display(), "mesh SSH: reusing host ed25519 key");
         return Ok(key);
@@ -171,6 +181,8 @@ pub(super) fn parse_sftp_subsystem(dump: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ssh::unix::host_keys::{host_key_paths, parse_hostkey_paths, parse_sftp_subsystem};
+    use std::path::PathBuf;
 
     #[test]
     fn a_hung_sshd_dump_is_killed_not_waited_on() {
@@ -188,6 +200,78 @@ mod tests {
         assert_eq!(
             bounded_output(command, Duration::from_secs(10)).as_deref(),
             Some("subsystem sftp /bin/true\n")
+        );
+    }
+
+    #[test]
+    fn parse_sftp_subsystem_keeps_the_command_and_its_arguments() {
+        // `/bin/sh` stands in for sftp-server: the parser only requires an
+        // absolute path that exists, and every unix host has this one.
+        let dump = "permitrootlogin no\nsubsystem sftp /bin/sh -f AUTH -l INFO\n";
+        assert_eq!(
+            parse_sftp_subsystem(dump).as_deref(),
+            Some("/bin/sh -f AUTH -l INFO")
+        );
+    }
+
+    #[test]
+    fn parse_sftp_subsystem_rejects_what_it_cannot_spawn() {
+        // internal-sftp is code inside sshd, not a binary.
+        assert_eq!(parse_sftp_subsystem("subsystem sftp internal-sftp\n"), None);
+        // A path this host doesn't have (sshd config copied from elsewhere).
+        assert_eq!(
+            parse_sftp_subsystem("subsystem sftp /nonexistent/sftp-server\n"),
+            None
+        );
+        // Another subsystem, and a bare directive, must not match.
+        assert_eq!(parse_sftp_subsystem("subsystem netconf /bin/sh\n"), None);
+        assert_eq!(parse_sftp_subsystem("subsystem\nsubsystem sftp\n"), None);
+        assert_eq!(parse_sftp_subsystem(""), None);
+    }
+
+    #[test]
+    fn parse_hostkey_paths_extracts_hostkey_lines() {
+        // `sshd -T` prints one lowercase directive per line; only `hostkey`
+        // lines carry a path, and there can be several. Other directives and
+        // blank lines are ignored.
+        let dump = "port 22\n\
+            hostkey /etc/ssh/ssh_host_rsa_key\n\
+            hostkey /etc/ssh/ssh_host_ecdsa_key\n\
+            HostKey /etc/ssh/ssh_host_ed25519_key\n\
+            hostkeyalgorithms ssh-ed25519\n\
+            permitrootlogin no\n";
+        let paths = parse_hostkey_paths(dump);
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("/etc/ssh/ssh_host_rsa_key"),
+                PathBuf::from("/etc/ssh/ssh_host_ecdsa_key"),
+                PathBuf::from("/etc/ssh/ssh_host_ed25519_key"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_hostkey_paths_empty_when_no_hostkey() {
+        assert!(parse_hostkey_paths("port 22\npermitrootlogin no\n").is_empty());
+    }
+
+    #[test]
+    fn host_key_paths_fall_back_when_sshd_dump_fails() {
+        assert_eq!(
+            host_key_paths(None),
+            vec![
+                PathBuf::from("/etc/ssh/ssh_host_ed25519_key"),
+                PathBuf::from("/usr/local/etc/ssh/ssh_host_ed25519_key"),
+            ]
+        );
+    }
+
+    #[test]
+    fn host_key_paths_use_sshd_configuration_when_available() {
+        assert_eq!(
+            host_key_paths(Some("hostkey /custom/ssh_host_ed25519_key\n")),
+            vec![PathBuf::from("/custom/ssh_host_ed25519_key")]
         );
     }
 }

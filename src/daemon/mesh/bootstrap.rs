@@ -1,4 +1,5 @@
-//! Daemon process bootstrap and the IPC server. Moved out of `daemon/mod.rs`.
+//! The daemon claims its IPC endpoint before it changes any host state, so a
+//! second daemon fails without touching the running one.
 //!
 //! `run_daemon` is the process entry point (called by the `ray daemon`
 //! command): it builds the shared [`Daemon`], reconnects saved networks,
@@ -10,14 +11,17 @@
 
 #[cfg(unix)]
 use std::fs::File;
-use std::sync::Mutex;
-
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
 #[cfg(windows)]
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use iroh_blobs::provider::events::{
+    ConnectMode, EventMask, EventSender, ProviderMessage, RequestMode, RequestUpdate,
+};
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 #[cfg(unix)]
@@ -27,10 +31,6 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::codec::Framed;
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::HANDLE;
-
-use iroh_blobs::provider::events::{
-    ConnectMode, EventMask, EventSender, ProviderMessage, RequestMode, RequestUpdate,
-};
 
 use super::super::*;
 use super::diagnostics::Hangup;
@@ -140,7 +140,9 @@ pub async fn run_rootless(
     token: CancellationToken,
 ) -> Result<()> {
     use crate::instance::{ensure_private_dir, user_instance};
-    use crate::rootless::{proxy::Proxy, stack};
+    use crate::rootless::proxy::Proxy;
+    use crate::rootless::stack;
+
     let instance = user_instance().context("rootless instance was not selected")?;
     ensure_private_dir(&instance.directory, instance.owner_uid)?;
     ensure_private_dir(&instance.runtime, instance.owner_uid)?;
@@ -191,17 +193,11 @@ pub async fn run_rootless(
     result
 }
 
-/// Construct all always-on daemon infrastructure: identity, iroh endpoint, blob
-/// store, TUN device, forwarding loop, DNS resolver, mDNS discovery, protocol
-/// router, and metrics server. Returns the shared [`Daemon`] (still on
-/// standby, so the caller is expected to run [`Daemon::activate`]) and the
-/// metrics-server guard, which must outlive the process.
 /// The ALPNs the endpoint advertises at boot: supported mesh versions plus the
 /// network-independent blobs / file-transfer / pairing / connect ALPNs. A
 /// freshly-started daemon with no active network must still accept `ray pair` /
 /// `ray send` / `ray connect`, otherwise the initial handshake fails with "peer
-/// doesn't support any known protocol" until the first create/join triggers
-/// `refresh_alpns()`.
+/// doesn't support any known protocol".
 fn initial_alpns() -> Vec<Vec<u8>> {
     // Each mesh version carries every network, so this set is independent of
     // the saved networks.
@@ -235,17 +231,13 @@ pub async fn build_headless(on_demand: bool) -> Result<Arc<Daemon>> {
     daemon.connect.resume_outgoing_connects();
     daemon.spawn_exit_reapply_listener();
     daemon.spawn_exit_kernel_watch();
-    // Control readers and the join path now run their network ops (promotion,
-    // self-unpair) directly via NetworkRegistry, so a headless embedder needs no
-    // hand-off drain loop.
     Ok(daemon)
 }
 
 /// Build all always-on daemon infrastructure WITHOUT a packet interface or the
 /// Unix-socket IPC server. The returned [`Daemon`] is on standby (no data
 /// plane); attach a TUN with [`Daemon::attach_tun`], connect saved networks,
-/// then bring the data plane up with [`Daemon::activate`]. The promotion
-/// receiver and metrics-server guard are stashed on the state for the caller.
+/// then bring the data plane up with [`Daemon::activate`].
 ///
 /// Shared by [`run_daemon`] (desktop) and [`build_headless`] (embedders).
 ///
@@ -473,7 +465,9 @@ async fn build_daemon_inner(
                                         // our copy can go. Dropped rather than
                                         // awaited so a wedged drain cannot stall
                                         // the provider's update stream.
-                                        let _ = send_done_tx.try_send((hash, peer));
+                                        if let Err(error) = send_done_tx.try_send((hash, peer)) {
+                                            tracing::warn!(%hash, %error, "completed send not recorded; its blob is not reclaimed");
+                                        }
                                     }
                                     RequestUpdate::Aborted(_) => {
                                         transfers.provider_finished(hash, peer, false)
@@ -492,25 +486,17 @@ async fn build_daemon_inner(
                     // `SendError::ReceiverClosed` and aborts the request. Drain
                     // it to completion and discard, same as the Get arm, but
                     // without touching the registry.
-                    ProviderMessage::GetManyRequestReceivedNotify(msg) => {
-                        let mut updates = msg.rx;
+                    other => {
+                        let mut updates = match other {
+                            ProviderMessage::GetManyRequestReceivedNotify(msg) => msg.rx,
+                            ProviderMessage::PushRequestReceivedNotify(msg) => msg.rx,
+                            ProviderMessage::ObserveRequestReceivedNotify(msg) => msg.rx,
+                            _ => continue,
+                        };
                         tokio::spawn(
                             async move { while let Ok(Some(_)) = updates.recv().await {} },
                         );
                     }
-                    ProviderMessage::PushRequestReceivedNotify(msg) => {
-                        let mut updates = msg.rx;
-                        tokio::spawn(
-                            async move { while let Ok(Some(_)) = updates.recv().await {} },
-                        );
-                    }
-                    ProviderMessage::ObserveRequestReceivedNotify(msg) => {
-                        let mut updates = msg.rx;
-                        tokio::spawn(
-                            async move { while let Ok(Some(_)) = updates.recv().await {} },
-                        );
-                    }
-                    _ => {}
                 }
             }
         });
@@ -590,9 +576,7 @@ async fn build_daemon_inner(
 
     // --- Protocol router + the shared Daemon ---
     // Group the foundation handles so extracted services can depend on
-    // `Arc<Transport>`. Clones here are cheap (all fields are `Arc`-backed); the
-    // loose `Daemon` fields below still hold the originals until the daemon
-    // god object is dissolved.
+    // `Arc<Transport>`. Clones here are cheap (all fields are `Arc`-backed).
     let transport = Arc::new(Transport::new(
         ep.clone(),
         identity.clone(),
@@ -841,11 +825,6 @@ async fn build_daemon_inner(
     // back to the queue, as before.
     #[cfg(not(target_os = "android"))]
     daemon.files.resume_accepted_receives();
-
-    // Device-cert revocation is now carried per-network in the signed blob's
-    // nullifier set (`ray unpair`); no separate pkarr record or background
-    // publisher/poller is needed. Coordinated networks seed their nullifiers from
-    // the persisted `revoked_devices` set at seal time (see `seal_and_publish`).
 
     tracing::info!(ip = %my_ip, id = %daemon.transport.endpoint.id().fmt_short(), "daemon started");
     Ok(daemon)
@@ -1621,6 +1600,7 @@ fn create_named_pipe(name: &str, first: bool) -> Result<NamedPipeServer> {
     let mut attributes = descriptor.attributes();
     let mut options = ServerOptions::new();
     options.first_pipe_instance(first);
+    // SAFETY: `attributes` points into `descriptor`, and both outlive this call.
     unsafe {
         options.create_with_security_attributes_raw(
             name,
@@ -1649,7 +1629,7 @@ async fn read_windows_request(
     let identity =
         windows_identity::named_pipe_client_identity(framed.get_ref().as_raw_handle() as HANDLE)?;
     let peer = PeerIdentity::Windows {
-        sid: identity.sid,
+        sid: identity.token.sid().to_owned(),
         is_local_system: identity.is_local_system,
         is_elevated_admin: identity.is_elevated_admin,
         token: Some(Arc::new(identity.token)),
@@ -2112,7 +2092,6 @@ mod tests {
         /// A process out of descriptors fails every accept while the client stays
         /// queued, so an immediate retry spins.
         #[tokio::test]
-        #[allow(clippy::await_holding_lock)]
         async fn ipc_accept_errors_are_retried_with_a_pause() {
             let _env = config::TestConfigDir::new();
             let dir = tempfile::tempdir().unwrap();
@@ -2308,7 +2287,6 @@ mod tests {
         }
 
         // The shared test lock protects process-wide environment for the whole node lifetime.
-        #[allow(clippy::await_holding_lock)]
         #[tokio::test]
         async fn cli_reads_embedded_status_and_leaves_tunnel_lifecycle_to_host() {
             let env = config::TestConfigDir::new();
@@ -2395,14 +2373,12 @@ mod tests {
 
     #[cfg(windows)]
     mod windows_ipc {
-        use std::process;
-
-        use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
-
         use super::super::{
             IpcMessage, PeerIdentity, ipc, is_internal_file_frame, is_ipc_upload_temp_name,
             read_windows_request, windows_identity,
         };
+        use std::process;
+        use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
 
         #[test]
         fn only_rayfish_partial_upload_names_are_sweep_candidates() {
@@ -2459,6 +2435,704 @@ mod tests {
             );
             assert_eq!(is_local_system, expected_sid == "S-1-5-18");
             assert_eq!(is_elevated_admin, expected_admin);
+        }
+    }
+
+    mod headless {
+        use super::super::*;
+
+        /// `build_headless()` constructs a usable `Arc<DaemonState>` (identity,
+        /// endpoint, blob store, DNS, pollers) in an isolated config dir and answers a
+        /// `status()` call, all without binding the Unix-socket IPC server that
+        /// `run_daemon`/`serve_ipc` would.
+        ///
+        /// Multi-threaded flavor: `build_headless` builds an iroh endpoint and an
+        /// iroh-blobs `FsStore` whose background actor tasks must make progress while
+        /// the builder awaits, matching the daemon binary's `#[tokio::main]` runtime.
+        /// The `timeout` guard turns a future startup regression into a fast failure
+        /// instead of a hung test.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn build_headless_returns_usable_state_without_ipc_socket() {
+            // Serialize against any other test that touches env vars read by
+            // `config::config_dir()`, so no concurrent test observes a bled-through
+            // `RAYFISH_CONFIG_DIR`.
+            let env = config::TestConfigDir::new();
+            let _tmp = &env.dir;
+
+            let daemon =
+                tokio::time::timeout(std::time::Duration::from_secs(30), build_headless(false))
+                    .await
+                    .expect("build_headless should not hang")
+                    .expect("build_headless should succeed");
+
+            // It returns a shared `Arc<DaemonState>`.
+            assert!(Arc::strong_count(&daemon) >= 1);
+
+            // The embedding `status()` API answers without a socket ever being bound.
+            daemon.status();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn file_auto_accept_persists_exact_peers_without_a_network() {
+            let env = config::TestConfigDir::new();
+            let _tmp = &env.dir;
+            let daemon = build_headless(false).await.unwrap();
+            let first = SecretKey::from([41; 32]).public();
+            let second = SecretKey::from([42; 32]).public();
+            assert!(!daemon.files.should_auto_accept_file(first));
+            assert!(!daemon.files.should_auto_accept_file(second));
+            assert!(
+                daemon
+                    .set_file_auto_accept(&first.to_string(), true)
+                    .await
+                    .is_ok()
+            );
+            assert!(
+                daemon
+                    .set_file_auto_accept(&second.to_string(), true)
+                    .await
+                    .is_ok()
+            );
+            assert_eq!(
+                config::load().unwrap().file_auto_accept_peers,
+                vec![first, second]
+            );
+            assert!(daemon.files.should_auto_accept_file(first));
+            assert!(daemon.files.should_auto_accept_file(second));
+            assert!(
+                !daemon
+                    .files
+                    .should_auto_accept_file(SecretKey::from([43; 32]).public())
+            );
+            assert!(
+                daemon
+                    .set_file_auto_accept("unknown-peer", true)
+                    .await
+                    .is_err()
+            );
+            assert!(daemon.set_file_auto_accept("", true).await.is_err());
+            assert_eq!(
+                config::load().unwrap().file_auto_accept_peers,
+                vec![first, second]
+            );
+            assert!(
+                daemon
+                    .set_file_auto_accept(&first.to_string(), false)
+                    .await
+                    .is_ok()
+            );
+            assert_eq!(config::load().unwrap().file_auto_accept_peers, vec![second]);
+            assert!(!daemon.files.should_auto_accept_file(first));
+            assert!(daemon.files.should_auto_accept_file(second));
+        }
+
+        /// The app bridges block, unblock and set the inbound policy through
+        /// `config_set`, the same arm `ray block` and `ray config set` use.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn embedder_config_set_blocks_unblocks_and_sets_inbound() {
+            let env = config::TestConfigDir::new();
+            let _tmp = &env.dir;
+            let daemon = tokio::time::timeout(Duration::from_secs(30), build_headless(false))
+                .await
+                .expect("build_headless should not hang")
+                .expect("build_headless should succeed");
+            let peer = SecretKey::from_bytes(&[41u8; 32]).public();
+
+            let msg = daemon
+                .config_set(GlobalKey::Blocked, &peer.to_string())
+                .await;
+            assert!(msg.is_ok(), "{msg:?}");
+            assert_eq!(config::load_inbound().unwrap().blocked, vec![peer]);
+
+            let msg = daemon
+                .config_set(GlobalKey::Blocked, &format!("-{peer}"))
+                .await;
+            assert!(msg.is_ok(), "{msg:?}");
+            assert!(config::load_inbound().unwrap().blocked.is_empty());
+
+            let msg = daemon
+                .config_set(GlobalKey::Inbound, config::InboundPolicy::Known.as_ref())
+                .await;
+            assert!(msg.is_ok(), "{msg:?}");
+            assert_eq!(
+                config::load_inbound().unwrap().inbound,
+                config::InboundPolicy::Known
+            );
+
+            // One-peer edits refuse what a raw list value would treat as
+            // "clear" or "remove", so a stray comma cannot empty the list.
+            daemon
+                .config_set(GlobalKey::Blocked, &peer.to_string())
+                .await
+                .unwrap();
+            for bad in [",", " ", "-x", "a,b"] {
+                let msg = daemon.edit_peer_list(GlobalKey::Blocked, bad, false).await;
+                assert!(msg.is_err(), "{bad:?}: {msg:?}");
+            }
+            assert_eq!(config::load_inbound().unwrap().blocked, vec![peer]);
+            let msg = daemon
+                .edit_peer_list(GlobalKey::Blocked, &peer.to_string(), true)
+                .await;
+            assert!(msg.is_ok(), "{msg:?}");
+            assert!(config::load_inbound().unwrap().blocked.is_empty());
+            let msg = daemon
+                .edit_peer_list(GlobalKey::Inbound, &peer.to_string(), false)
+                .await;
+            assert!(msg.is_err(), "{msg:?}");
+
+            let msg = daemon.config_set(GlobalKey::Blocked, "no-such-peer").await;
+            assert!(
+                matches!(&msg, Err(error) if error.message().contains("unknown peer")),
+                "{msg:?}"
+            );
+        }
+
+        /// `net_config_set` gates on the network's presence ON DISK, not in the
+        /// live network map: the old `NetworkRegistry::contains` check it replaced
+        /// gated on the live map instead, so a saved-but-inactive network used to
+        /// error here. That drift was reviewed and kept deliberately (the daemon
+        /// connects every saved network at startup, so "on disk" and "live" agree
+        /// in practice); this test pins the disk-presence semantics so any future
+        /// change to that gate is a deliberate decision, not an accident.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn net_config_set_gates_on_the_network_existing_on_disk() {
+            let env = config::TestConfigDir::new();
+            let _tmp = &env.dir;
+
+            let daemon =
+                tokio::time::timeout(std::time::Duration::from_secs(30), build_headless(false))
+                    .await
+                    .expect("build_headless should not hang")
+                    .expect("build_headless should succeed");
+
+            // No network saved yet: not-found, matching the old live-map check.
+            let msg = daemon
+                .net_config_set("gaming", NetworkKey::AutoAcceptFiles, "off")
+                .await;
+            assert!(
+                matches!(&msg, Err(error) if error.message().contains("not found")),
+                "{msg:?}"
+            );
+
+            // Save the network to disk without registering it in the live map
+            // (nothing here calls `create_network`/`join_network`), i.e. exactly
+            // the "saved but inactive" case the review flagged.
+            config::save_network(&config::empty_network_config("gaming")).unwrap();
+
+            let msg = daemon
+                .net_config_set("gaming", NetworkKey::AutoAcceptFiles, "off")
+                .await;
+            assert!(msg.is_ok(), "{msg:?}");
+
+            let msg = daemon
+                .net_config_set("gaming", NetworkKey::EphemeralTtl, "3599")
+                .await;
+            assert!(
+                matches!(&msg, Err(error)
+                    if error.message() == "ttl must be at least 3600 seconds (1 hour)"),
+                "validation errors must not be mislabeled as save failures: {msg:?}"
+            );
+        }
+
+        /// A signed roster is the authority for membership. When it no longer lists
+        /// this node, the network must disappear from saved state as well as the live
+        /// runtime, or the dashboard keeps showing it and startup tries to restore it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn kicked_network_is_removed_from_saved_state() {
+            let env = config::TestConfigDir::new();
+            let _tmp = &env.dir;
+
+            let daemon =
+                tokio::time::timeout(std::time::Duration::from_secs(30), build_headless(false))
+                    .await
+                    .expect("build_headless should not hang")
+                    .expect("build_headless should succeed");
+            config::save_network(&config::empty_network_config("test-network")).unwrap();
+
+            daemon.registry.remove_kicked_network("test-network").await;
+
+            let saved = config::load().unwrap();
+            assert!(saved.networks.iter().all(|net| net.name != "test-network"));
+            daemon.shutdown_and_close().await;
+        }
+
+        /// A mobile rebuild drops the old daemon. Nothing it built may keep its
+        /// registry alive afterwards through a reference cycle.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn shutdown_and_close_frees_the_registry() {
+            let env = config::TestConfigDir::new();
+            let _tmp = &env.dir;
+
+            let daemon = build_headless(false).await.unwrap();
+            let registry = Arc::downgrade(&daemon.registry);
+            daemon.shutdown_and_close().await;
+            drop(daemon);
+            // Background tasks end on their own after shutdown and drop their
+            // clones as they go; wait for that rather than guessing a delay.
+            let freed = tokio::time::timeout(Duration::from_secs(10), async {
+                while registry.strong_count() > 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            assert!(
+                freed.is_ok(),
+                "{} references still hold the registry",
+                registry.strong_count()
+            );
+        }
+
+        /// A stopped node must be rebuildable in the same process, which is the
+        /// mobile disable/enable cycle (`Node::stop` then `Node::start`, both in one
+        /// app process).
+        ///
+        /// What makes this sharp: two `FsStore`s over the same directory do not
+        /// error, they *block*. redb waits for the lock on `blobs/blobs.db` rather
+        /// than returning `DatabaseAlreadyOpen`, so a rebuild that overlaps a store
+        /// the previous daemon has not released yet never returns at all, and on
+        /// Android that wedges the thread `Node::start` was called on for the life of
+        /// the process. Before `shutdown_and_close` shut the protocol router down,
+        /// nothing in it released the store: the release happened later, if at all,
+        /// when the router's accept task noticed the closed endpoint and dropped its
+        /// handlers. This asserts the router is shut down before the call returns
+        /// (which is what drives `BlobsProtocol::shutdown` -> `Store::shutdown`) and
+        /// then reopens the store immediately, with the daemon `Arc` still held.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn shutdown_and_close_releases_the_blob_store_for_a_rebuild() {
+            // One config dir throughout: sharing `blobs/blobs.db` is the whole point,
+            // so a per-build tempdir would pass even with the bug.
+            let env = config::TestConfigDir::new();
+            let _tmp = &env.dir;
+
+            let first = tokio::time::timeout(Duration::from_secs(30), build_headless(false))
+                .await
+                .expect("first build_headless should not hang")
+                .expect("first build_headless should succeed");
+            tokio::time::timeout(Duration::from_secs(30), first.shutdown_and_close())
+                .await
+                .expect("shutdown_and_close should not hang");
+            assert!(
+                first.router.is_shutdown(),
+                "shutdown_and_close must shut the protocol router down, which is what \
+                 releases the blob store, rather than leaving it to the accept task"
+            );
+
+            // Still holding `first`, and reopening on the very next line. Waiting for
+            // the last `Arc` to drop is not something a caller can arrange
+            // (background tasks hold their own clones and wind down on their own
+            // schedule), so releasing the store has to be something the call itself
+            // guarantees before it returns.
+            let blobs_dir = config::blobs_dir().unwrap();
+            let reopened = tokio::time::timeout(
+                Duration::from_secs(10),
+                iroh_blobs::store::fs::FsStore::load(&blobs_dir),
+            )
+            .await
+            .expect("the blob store is still locked after shutdown_and_close")
+            .expect("reopening the blob store should succeed");
+            let _ = reopened.shutdown().await;
+
+            // And the whole rebuild works, which is what the app actually does.
+            tokio::time::timeout(Duration::from_secs(30), build_headless(false))
+                .await
+                .expect("rebuild should not hang")
+                .expect("rebuilding after shutdown_and_close should succeed");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn lan_peers_reach_status_and_the_scan_reply() {
+            let env = config::TestConfigDir::new();
+            let _tmp = &env.dir;
+
+            let daemon =
+                tokio::time::timeout(std::time::Duration::from_secs(30), build_headless(false))
+                    .await
+                    .expect("build_headless should not hang")
+                    .expect("build_headless should succeed");
+
+            // Nothing seen yet: the scan reply is empty and status counts nothing.
+            match daemon.list_lan_peers() {
+                IpcMessage::LanPeersList { peers, .. } => assert!(peers.is_empty()),
+                other => panic!("expected LanPeersList, got {other:?}"),
+            }
+
+            // Feed the map the way the mDNS browse loop does.
+            let peer = SecretKey::from_bytes(&[42u8; 32]).public();
+            let addr = SocketAddr::from(([192, 168, 1, 24], 41641));
+            daemon.transport.lan_peers.discovered(peer, vec![addr]);
+
+            match daemon.list_lan_peers() {
+                IpcMessage::LanPeersList {
+                    peers,
+                    mdns_enabled: _,
+                } => {
+                    assert_eq!(peers.len(), 1);
+                    assert_eq!(peers[0].endpoint_id, peer);
+                    assert_eq!(peers[0].addrs, vec![addr.to_string()]);
+                    // We share no network with this sighting, so it is connectable.
+                    assert_eq!(peers[0].shared_network, None);
+                }
+                other => panic!("expected LanPeersList, got {other:?}"),
+            }
+
+            // The same sighting is listed in `ray status`, with its addresses.
+            let lan_peers = daemon.status().lan_peers;
+            assert_eq!(lan_peers.len(), 1);
+            assert_eq!(lan_peers[0].endpoint_id, peer);
+            assert_eq!(lan_peers[0].addrs, vec![addr.to_string()]);
+
+            // An expiry clears it from both.
+            daemon.transport.lan_peers.expired(&peer);
+            assert!(daemon.status().lan_peers.is_empty());
+        }
+
+        /// In-memory TUN writer that records every written packet into a shared
+        /// buffer, so a test can observe which writer the data plane routed to.
+        #[derive(Clone, Default)]
+        struct FakeTunWriter {
+            written: Arc<Mutex<Vec<Vec<u8>>>>,
+            mtu: Option<u16>,
+        }
+
+        impl crate::tun::TunWrite for FakeTunWriter {
+            fn mtu(&self) -> u16 {
+                self.mtu.unwrap_or(crate::tun::TUN_MTU)
+            }
+
+            async fn write_packet(&mut self, packet: &[u8]) -> anyhow::Result<()> {
+                self.written.lock().unwrap().push(packet.to_vec());
+                Ok(())
+            }
+        }
+
+        /// In-memory TUN reader that never yields a packet, so `MeshForwarder::run` parks in
+        /// its read and only exits when its task is cancelled/aborted. It carries an
+        /// `Arc<()>` liveness token: the reader is owned solely by the spawned
+        /// `MeshForwarder::run` future, so the token's strong count drops back to the caller's
+        /// single reference the moment that task's future is dropped on abort. That
+        /// makes "the old data plane was torn down" directly observable.
+        struct FakeTunReader {
+            _alive: Arc<()>,
+        }
+
+        impl crate::tun::TunRead for FakeTunReader {
+            async fn read_packet(&mut self) -> anyhow::Result<bytes::Bytes> {
+                std::future::pending::<()>().await;
+                unreachable!("FakeTunReader never returns");
+            }
+        }
+
+        /// Poll `sink` until it holds `want` packets. Bounded (~2s total) so a real
+        /// failure fails fast instead of hanging; the short poll interval leaves room
+        /// for the cross-thread wakeup of the writer task without a fixed sleep that
+        /// would either flake (too short) or slow the suite (too long).
+        async fn wait_for_len(sink: &Arc<Mutex<Vec<Vec<u8>>>>, want: usize) -> bool {
+            for _ in 0..400 {
+                if sink.lock().unwrap().len() >= want {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            false
+        }
+
+        #[cfg(feature = "desktop")]
+        fn v4_bridge_token(daemon: &Daemon) -> Option<CancellationToken> {
+            daemon
+                .v4_bridge
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|bridge| bridge.token.clone())
+        }
+
+        /// `(enabled, running)` as `ray v4-bridge` reads them over IPC.
+        #[cfg(feature = "desktop")]
+        async fn v4_bridge_view(daemon: &Arc<Daemon>) -> (bool, bool) {
+            match daemon
+                .handle_authorized_request(IpcMessage::V4BridgeShow, None, Vec::new())
+                .await
+            {
+                IpcMessage::V4BridgeState(view) => {
+                    // An external TUN on macOS hands the bridge to the app's helper.
+                    assert_eq!(
+                        view.in_app_helper,
+                        cfg!(target_os = "macos") && view.running,
+                        "only the macOS helper hides the bridge's details"
+                    );
+                    if !view.running {
+                        assert_eq!(view.host_v4, None);
+                        assert!(view.ports.is_empty());
+                    }
+                    (view.enabled, view.running)
+                }
+                other => panic!("wrong reply: {other:?}"),
+            }
+        }
+
+        #[cfg(feature = "desktop")]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn external_tun_v4_bridge_follows_settings_and_tunnel_lifetime() {
+            let env = config::TestConfigDir::new();
+            let _tmp = &env.dir;
+            let daemon = tokio::time::timeout(Duration::from_secs(30), build_headless(false))
+                .await
+                .expect("headless startup must finish")
+                .expect("build the headless node");
+
+            for enabled in [true, false, true] {
+                config::update_settings(|cfg| {
+                    cfg.v4_bridge = enabled;
+                    Ok(())
+                })
+                .expect("save the bridge setting");
+                daemon
+                    .attach_external_tun(
+                        FakeTunReader {
+                            _alive: Arc::new(()),
+                        },
+                        FakeTunWriter::default(),
+                    )
+                    .await;
+                let mut token = v4_bridge_token(&daemon);
+                assert_eq!(token.is_some(), enabled, "startup follows the setting");
+                if let Some(token) = &token {
+                    assert!(!token.is_cancelled(), "the bridge is running");
+                }
+                assert_eq!(v4_bridge_view(&daemon).await, (enabled, enabled));
+
+                if enabled {
+                    assert!(daemon.v4_bridge_config_set("off").is_ok());
+                    assert!(
+                        token
+                            .as_ref()
+                            .expect("the bridge was running")
+                            .is_cancelled()
+                    );
+                    assert!(v4_bridge_token(&daemon).is_none());
+                    assert_eq!(v4_bridge_view(&daemon).await, (false, false));
+                    assert!(daemon.v4_bridge_config_set("on").is_ok());
+                    token = v4_bridge_token(&daemon);
+                    assert!(!token.as_ref().expect("the bridge restarted").is_cancelled());
+                    assert_eq!(v4_bridge_view(&daemon).await, (true, true));
+                }
+
+                daemon.detach_tun();
+                assert!(v4_bridge_token(&daemon).is_none());
+                assert_eq!(
+                    v4_bridge_view(&daemon).await,
+                    (enabled, false),
+                    "enabled but stopped with the data plane"
+                );
+                if let Some(token) = token {
+                    assert!(token.is_cancelled(), "disconnect stops the bridge");
+                }
+            }
+        }
+
+        /// Re-attaching the TUN after a `detach_tun` must resume forwarding to the
+        /// new writer (the VPN off/on toggle path), and a second `attach_tun`
+        /// WITHOUT an intervening detach must stop the previous writer instead of
+        /// leaking it (two live writers on two fds).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn attach_tun_is_self_healing_on_reattach_and_double_attach() {
+            let env = config::TestConfigDir::new();
+            let _tmp = &env.dir;
+
+            let daemon =
+                tokio::time::timeout(std::time::Duration::from_secs(30), build_headless(false))
+                    .await
+                    .expect("build_headless should not hang")
+                    .expect("build_headless should succeed");
+
+            // Helper: send one packet through the same `tun_tx` cell the peer-reader
+            // and DNS-injection paths use, then wait for the given writer to see it.
+            async fn send_pkt(daemon: &Arc<DaemonState>, pkt: &'static [u8]) {
+                daemon
+                    .registry
+                    .tun_tx
+                    .load_full()
+                    .send(Bytes::from_static(pkt))
+                    .await
+                    .expect("tun_tx send should reach the live writer");
+            }
+
+            // Poll until `token`'s strong count falls back to 1 (only this test
+            // holds it), i.e. the `MeshForwarder::run` task that owned the matching reader was
+            // dropped. Bounded so a leak fails fast instead of hanging.
+            async fn wait_for_reader_dropped(token: &Arc<()>) -> bool {
+                for _ in 0..400 {
+                    if Arc::strong_count(token) == 1 {
+                        return true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                false
+            }
+
+            // 1. First attach: reader1 + writer1, forwarding active.
+            #[cfg(all(target_os = "macos", feature = "desktop"))]
+            assert!(!daemon.app_ssh_helper.load(Ordering::SeqCst));
+            let writer1 = FakeTunWriter::default();
+            let sink1 = Arc::clone(&writer1.written);
+            daemon
+                .attach_external_tun(
+                    FakeTunReader {
+                        _alive: Arc::new(()),
+                    },
+                    writer1,
+                )
+                .await;
+            assert!(daemon.status().active);
+
+            #[cfg(all(target_os = "macos", feature = "desktop"))]
+            assert!(daemon.app_ssh_helper.load(Ordering::SeqCst));
+
+            send_pkt(&daemon, b"packet-1").await;
+            assert!(
+                wait_for_len(&sink1, 1).await,
+                "writer1 should receive the first packet"
+            );
+
+            // 2. Toggle: detach, then re-attach reader2 + writer2. This is the path
+            //    that used to silently break before the fresh-channel-per-attach fix.
+            daemon.detach_tun();
+            assert!(!daemon.status().active);
+            let writer2 = FakeTunWriter {
+                mtu: Some(1280),
+                ..Default::default()
+            };
+            let sink2 = Arc::clone(&writer2.written);
+            let alive2 = Arc::new(());
+            daemon
+                .attach_external_tun(
+                    FakeTunReader {
+                        _alive: Arc::clone(&alive2),
+                    },
+                    writer2,
+                )
+                .await;
+
+            // A packet queued across the MTU change must not reach the smaller TUN.
+            // The small packet acts as a barrier after the oversized packet.
+            send_pkt(&daemon, &[0; 1500]).await;
+            send_pkt(&daemon, b"packet-2").await;
+            assert_eq!(daemon.registry.peers.local_mtu(), 1280);
+            assert!(
+                wait_for_len(&sink2, 1).await,
+                "writer2 should receive the packet after a detach->attach toggle"
+            );
+            assert_eq!(*sink2.lock().unwrap(), vec![b"packet-2".to_vec()]);
+
+            // 3. Double-attach guard: attach writer3 WITHOUT detaching first. The
+            //    previous data plane (writer2's mesh loop + writer) must be aborted,
+            //    not leaked. Observe both halves of "no two live data planes":
+            //    - writer3 receives the packet (the cell now routes to writer3), and
+            //    - reader2's `MeshForwarder::run` task was dropped (`alive2` count back to 1),
+            //      which without the self-healing guard would leak and stay at 2.
+            let writer3 = FakeTunWriter::default();
+            let sink3 = Arc::clone(&writer3.written);
+            daemon
+                .attach_external_tun(
+                    FakeTunReader {
+                        _alive: Arc::new(()),
+                    },
+                    writer3,
+                )
+                .await;
+
+            send_pkt(&daemon, b"packet-3").await;
+            assert_eq!(daemon.registry.peers.local_mtu(), 1500);
+            assert!(
+                wait_for_len(&sink3, 1).await,
+                "writer3 should receive the packet after a double-attach"
+            );
+            assert!(
+                wait_for_reader_dropped(&alive2).await,
+                "the prior mesh loop must be aborted on a second attach without detach (no leak)"
+            );
+
+            daemon.detach_tun();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn ssh_preauthorization_persists_without_a_network_and_before_peer_joins() {
+            let env = config::TestConfigDir::new();
+            let _tmp = &env.dir;
+            let daemon = build_headless(false).await.unwrap();
+            let peer = SecretKey::from([51; 32]).public();
+
+            daemon
+                .firewall_ssh_allow("*", &peer.to_string(), vec!["*".into()], true)
+                .await
+                .expect("global identity pre-authorization without a network");
+            assert_eq!(
+                config::load().unwrap().ssh_allow,
+                vec![config::SshRule {
+                    peer: peer.to_string(),
+                    users: vec!["*".into()],
+                }]
+            );
+
+            daemon
+                .firewall_ssh_allow("*", "*", Vec::new(), true)
+                .await
+                .expect("global wildcard pre-authorization without a network");
+            match daemon.firewall_ssh_show() {
+                ray_proto::ipc::IpcMessage::FirewallSshState { networks, .. } => {
+                    assert_eq!(networks.len(), 1);
+                    assert_eq!(networks[0].0, "*");
+                    assert_eq!(networks[0].1.len(), 2);
+                }
+                other => panic!("unexpected ssh show reply: {other:?}"),
+            }
+
+            #[cfg(feature = "desktop")]
+            {
+                let authz = daemon.ssh_authz.load();
+                assert_eq!(authz.get("*").map(Vec::len), Some(2));
+            }
+
+            let network = config::NetworkConfig {
+                name: "infra".into(),
+                ..Default::default()
+            };
+            config::save_network(&network).unwrap();
+            daemon
+                .firewall_ssh_allow("infra", &peer.to_string(), vec!["deploy".into()], true)
+                .await
+                .expect("per-network identity pre-authorization before peer joins");
+            assert_eq!(
+                config::load_network("infra").unwrap().unwrap().ssh_allow,
+                vec![config::SshRule {
+                    peer: peer.to_string(),
+                    users: vec!["deploy".into()],
+                }]
+            );
+
+            assert!(
+                daemon
+                    .firewall_ssh_allow("missing", "*", Vec::new(), true)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                daemon
+                    .firewall_ssh_allow("*", "unknown-host", Vec::new(), true)
+                    .await
+                    .is_err()
+            );
+
+            daemon
+                .firewall_ssh_allow("*", "*", Vec::new(), false)
+                .await
+                .unwrap();
+            daemon
+                .firewall_ssh_allow("*", &peer.to_string(), Vec::new(), false)
+                .await
+                .unwrap();
+            assert!(config::load().unwrap().ssh_allow.is_empty());
+            daemon.shutdown_and_close().await;
         }
     }
 }

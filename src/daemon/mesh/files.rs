@@ -1,5 +1,5 @@
-//! File-sharing and device-pairing handlers for `Daemon`: `send_file`,
-//! `list_files`, `accept_file`, pairing. Split out of `daemon/mod.rs`.
+//! An auto-accepted file goes only to a configured directory or a configured
+//! user's Downloads, and with neither the offer stays queued.
 
 #[cfg(unix)]
 use super::super::file_service::configured_dir_owner as dir_owner;
@@ -266,11 +266,8 @@ impl Daemon {
             if conn.remote_id() != primary {
                 anyhow::bail!("connected to an unexpected primary");
             }
-            let (mut send, mut recv) = conn.open_bi().await?;
             let request = control::PairMsg::NetworkListRequest { cert: request_cert };
-            control::send_framed(&mut send, &request).await?;
-            let response: control::PairMsg = control::recv_framed(&mut recv).await?;
-            match response {
+            match exchange_pair_request(&conn, &request, PAIR_CONNECT_TIMEOUT).await? {
                 control::PairMsg::NetworkListResponse { networks } => Ok(networks),
                 _ => anyhow::bail!("unexpected paired network response"),
             }
@@ -405,19 +402,31 @@ pub(crate) fn store_refreshed_cert(cert: &control::DeviceCert) {
 /// (gid, home) for a uid via the passwd db, or None if it can't be resolved.
 #[cfg(unix)]
 fn pw_gid_home(uid: u32) -> Option<(u32, PathBuf)> {
-    // SAFETY: getpwuid returns a pointer into a static buffer; copy fields out
-    // immediately before any other libc call can clobber it.
-    unsafe {
-        let pw = libc::getpwuid(uid);
-        if pw.is_null() || (*pw).pw_dir.is_null() {
-            return None;
-        }
-        let gid = (*pw).pw_gid;
-        let home = std::ffi::CStr::from_ptr((*pw).pw_dir)
-            .to_string_lossy()
-            .into_owned();
-        Some((gid, PathBuf::from(home)))
+    // SAFETY: an all-zero passwd is valid: integers and null pointers.
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buffer = vec![0; 16 * 1024];
+    let mut found = std::ptr::null_mut();
+    // SAFETY: every pointer is valid for the call, and `buffer` is writable for
+    // its whole length. The reentrant call is needed because offers resolve
+    // their target on several threads at once.
+    let status = unsafe {
+        libc::getpwuid_r(
+            uid,
+            &mut entry,
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut found,
+        )
+    };
+    if status != 0 || found.is_null() || entry.pw_dir.is_null() {
+        return None;
     }
+    // SAFETY: on success `pw_dir` is a C string inside `buffer`, still alive.
+    let home = unsafe { std::ffi::CStr::from_ptr(entry.pw_dir) };
+    Some((
+        entry.pw_gid,
+        PathBuf::from(home.to_string_lossy().into_owned()),
+    ))
 }
 
 /// A uid's ~/Downloads plus its (uid, gid) owner, if the uid resolves.

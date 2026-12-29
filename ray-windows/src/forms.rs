@@ -1,3 +1,6 @@
+//! A form becomes a daemon request only when its required fields are filled and
+//! its choices are valid.
+
 use anyhow::{Result, bail};
 
 use ray_proto::invite::decode_invite_code;

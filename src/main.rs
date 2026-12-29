@@ -1,3 +1,6 @@
+//! The `ray` binary parses the command line, selects the instance and output
+//! format, and hands each command to its handler in `cli`.
+
 // The daemon's modules live in the `rayfish` library crate (`src/lib.rs`) so
 // integration tests and benchmarks can reach them; this binary is the CLI/IPC
 // client built on top.
@@ -127,12 +130,9 @@ fn print_pending_requests(
 
 /// Whether the parsed command carried `--json`.
 ///
-/// `--json` used to be a `global = true` flag on `Cli`, which meant every one of
-/// the 44 commands accepted it and the 30-odd that render no JSON ignored it in
-/// silence (`ray version --json` printed the same plain text). It is now declared
-/// only on the commands that honour it, so the parser rejects it elsewhere. This
-/// funnels those per-command flags into the one `JSON_FLAG` read by `printout`
-/// and the interactive firewall pending command.
+/// `--json` is declared only on the commands that render JSON, so the parser
+/// rejects it elsewhere. This funnels those per-command flags into the one
+/// `JSON_FLAG` read by `printout` and the interactive firewall pending command.
 fn json_requested(command: &Command) -> bool {
     match command {
         Command::Status { json, .. }
@@ -243,7 +243,7 @@ async fn run() -> Result<()> {
         Command::Leave { name, delegate } => match delegate {
             Some(machine) => {
                 let network = ipc::NetworkName::new(name);
-                let message = ipc_delegated_leave_request(&machine, &network).await?;
+                let message = ipc_delegated_leave_request(machine, network).await?;
                 println!("{}", style::printable_lines(&message));
                 Ok(())
             }
@@ -281,8 +281,8 @@ async fn run() -> Result<()> {
                 let network = ipc::NetworkName::new(network_key);
                 let hostname = hostname.map(|value| value.parse()).transpose()?;
                 let message = ipc_delegated_join_request(
-                    &machine,
-                    &network,
+                    machine,
+                    network,
                     hostname,
                     auto_accept_firewall,
                     !no_auto_accept_files,
@@ -547,9 +547,6 @@ async fn cmd_auto_update(state: &str) -> Result<()> {
     .await
 }
 
-/// `ray config get/set/unset`: view or change global daemon settings via the
-/// daemon (see the module note above on why writes are not client-side). Changes
-/// to relay/discovery/dns-upstreams all take effect on the next daemon restart.
 #[derive(serde::Serialize)]
 #[serde(transparent)]
 struct ConfigOutput<'a> {
@@ -566,6 +563,9 @@ impl DisplayOut for ConfigOutput<'_> {
     }
 }
 
+/// `ray config get/set/unset`: view or change global daemon settings via the
+/// daemon (see the module note above on why writes are not client-side). Changes
+/// to relay/discovery/dns-upstreams all take effect on the next daemon restart.
 async fn cmd_config(action: Option<ConfigAction>) -> Result<()> {
     match action.unwrap_or(ConfigAction::Get { key: None }) {
         ConfigAction::Get { key } => {

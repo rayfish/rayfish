@@ -590,7 +590,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn daemon_startup_prunes_expired_paths_across_restart() {
         use crate::daemon::build_headless;

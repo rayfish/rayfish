@@ -1,3 +1,6 @@
+//! The UI sees a daemon reply only when it is the kind that was asked for; any
+//! other reply is an error.
+
 use std::collections::BTreeMap;
 
 use anyhow::{Result, bail};

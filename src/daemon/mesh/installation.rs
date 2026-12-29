@@ -1,7 +1,10 @@
-//! Registering a live network. Creating, restoring, joining and warm-resuming
-//! a network all end the same way: spawn the network's tasks, insert its
-//! handle, expose its accept handler, then publish its names and dial its
-//! members. [`NetworkRegistry::install_network`] is that one step.
+//! A network is live at most once: an install that finds its name or key
+//! already live leaves that network untouched and returns `false`.
+//!
+//! Creating, restoring, joining and warm-resuming a network all end the same
+//! way: spawn the network's tasks, insert its handle, expose its accept
+//! handler, then publish its names and dial its members.
+//! [`NetworkRegistry::install_network`] is that one step.
 
 use super::super::network_registry::{Claim, coordinator_tasks};
 use super::super::*;

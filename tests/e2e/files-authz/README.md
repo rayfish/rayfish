@@ -45,7 +45,7 @@ and `mallory`, who never is.
    bytes of a name carrying terminal escape sequences. A modified peer sending
    `../x` directly is covered by the unit tests
    `only_plain_file_names_are_safe` and
-   `an_offer_with_a_traversing_name_is_declined` (`src/daemon/file_service.rs`).
+   `an_offer_with_a_traversing_name_is_declined` (`src/daemon/file_service/`).
 6. **Reads and mutations.** `mallory` can run `ray files`, `ray status`,
    `download-dir`, `download-user` and `auto-accept list`. She is refused
    `accept`, `reject`, `cancel-transfer` (both ends) and `auto-accept`, and

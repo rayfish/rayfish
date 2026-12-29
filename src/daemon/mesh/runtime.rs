@@ -1,5 +1,5 @@
-//! Network runtime handlers for `Daemon`: coordinator restore, nuke,
-//! connect-all, activate/deactivate (data plane), teardown, leave. Split out of `daemon/mod.rs`.
+//! Standby stops only the data plane: `ray down` keeps peer connections open,
+//! and a saved network that is not live is retried until it is.
 
 use super::super::diagnostics::short_network_key;
 use super::super::*;
@@ -176,7 +176,7 @@ fn apply_coordinator_restore_to_config(
     members: &MemberList,
     approved: &ApprovedList,
     net_secret_key: &SecretKey,
-    last_group_hash: Option<blake3::Hash>,
+    last_group_hash: blake3::Hash,
     last_group_hash_published: bool,
 ) {
     config.group_mode = mode;
@@ -185,10 +185,8 @@ fn apply_coordinator_restore_to_config(
     config.approved = to_approved_entries(approved.iter());
     config.network_secret_key = Some(net_secret_key.clone());
     config.network_public_key = Some(net_secret_key.public());
-    if let Some(hash) = last_group_hash {
-        config.last_group_hash = Some(hash);
-        config.last_group_hash_published = last_group_hash_published;
-    }
+    config.last_group_hash = Some(last_group_hash);
+    config.last_group_hash_published = last_group_hash_published;
 }
 
 impl NetworkRegistry {
@@ -231,7 +229,7 @@ impl NetworkRegistry {
         self: &Arc<Self>,
         name: &str,
         mode: GroupMode,
-    ) -> Result<CreatedNetwork> {
+    ) -> Result<()> {
         anyhow::ensure!(
             !self.networks.contains_key(name),
             "network '{name}' already active"
@@ -305,7 +303,7 @@ impl NetworkRegistry {
                 &net_state.group.members,
                 &net_state.group.approved,
                 &net_secret_key,
-                Some(last_group_hash),
+                last_group_hash,
                 restored_hash_was_published,
             );
             Ok(())
@@ -355,11 +353,7 @@ impl NetworkRegistry {
 
         tracing::info!(name = %name, key = %net_public_key.fmt_short(), ip = %my_ip, "network restored (coordinator)");
 
-        Ok(CreatedNetwork {
-            name: name.to_string(),
-            network_key: net_public_key,
-            my_ipv6: derive_ipv6(&self.transport.identity.local_identity()),
-        })
+        Ok(())
     }
 
     #[tracing::instrument(skip(self), fields(net = name))]
@@ -528,9 +522,6 @@ impl NetworkRegistry {
         let candidate_user = self.device_user_map.resolve(&candidate);
         // Membership follows the user identity, so a kick removes the person and
         // every device they hold rather than whichever roster row matched first.
-        // It used to take the first: naming a paired secondary resolved to its
-        // primary, and since the primary's row is normally seated earlier,
-        // `ray kick <phone>` removed the *laptop* and left the phone in place.
         // The removed member's own row is matched too, so a device with no live
         // pairing (a stale row from a reinstall) is still kickable by its own id.
         let (targets, is_coord, display) = {
@@ -578,11 +569,8 @@ impl NetworkRegistry {
             };
         }
 
-        // The two calls the ephemeral pruner makes, which is what
-        // `remove_member_roster_only`'s doc has always claimed the manual kick
-        // shared with it. It did not: this path closed the removed member's
-        // connection with `KICK_CODE` instead, and a close code cannot name a
-        // network, so it is not a kick the removed member can act on.
+        // A close code cannot name a network, so on its own it is not a kick the
+        // removed member can act on.
         // `confirm_kick_and_leave` runs off the in-band, network-scoped
         // `ControlMsg::KickedFromNetwork`, which only
         // `finalize_removal` sends. The signed-record poll remains the fallback
@@ -936,7 +924,7 @@ impl NetworkRegistry {
         let mode = net.group_mode;
         Some(tokio::spawn(async move {
             match me.restore_coordinator_network(&name, mode).await {
-                Ok(_) => tracing::info!(network = %name, "restored coordinator network"),
+                Ok(()) => tracing::info!(network = %name, "restored coordinator network"),
                 Err(e) => {
                     tracing::warn!(network = %name, error = %format!("{e:#}"), "failed to restore network");
                 }
@@ -1423,9 +1411,6 @@ impl Daemon {
             }
         }
 
-        // Clone the TUN name out of the lock before awaiting: the embedder
-        // (mobile) stores it behind a mutex, and a std guard can't be held across
-        // an await point.
         let dns_tun_name = self.registry.tun_name.load().as_str().to_owned();
         self.registry
             .dns
@@ -1617,7 +1602,7 @@ impl Daemon {
         peer: Option<String>,
     ) -> IpcMessage {
         let selecting = peer.is_some();
-        let reply = self.registry.exit_node_use(network, peer).await;
+        let reply = self.registry.exit_node_use(network, peer);
         if !matches!(reply, IpcMessage::Ok { .. }) {
             return reply;
         }
@@ -1631,7 +1616,7 @@ impl Daemon {
                 .iter()
                 .filter(|n| n.name != network && n.exit_node_use.is_some())
             {
-                let cleared = self.registry.exit_node_use(&other.name, None).await;
+                let cleared = self.registry.exit_node_use(&other.name, None);
                 if !matches!(cleared, IpcMessage::Ok { .. }) {
                     return cleared;
                 }
@@ -2046,13 +2031,13 @@ impl Daemon {
     /// Nudge every live peer connection so it re-punches a direct path after the
     /// full-tunnel rebind dropped it to the relay. Fire-and-forget (the mesh is
     /// still reachable over the relay meanwhile); only the exit peer is worth
-    /// blocking on, which [`warm_exit_peer`](Self::warm_exit_peer) does.
+    /// blocking on, which [`await_exit_ready`](Self::await_exit_ready) does.
     #[cfg(target_os = "macos")]
     fn nudge_all_peers(&self) {
         let exit_ip = self.registry.exit_client.selection().map(|s| s.ipv6);
         for (ip, conn) in self.registry.peers.all_connections() {
             if Some(ip) == exit_ip {
-                continue; // warmed synchronously below
+                continue; // `apply_exit_client` waits for it
             }
             let router = self.protocol_router.clone();
             tokio::spawn(async move { nudge_holepunch(&router, &conn).await });
@@ -2232,8 +2217,7 @@ impl Daemon {
         #[cfg(feature = "desktop")]
         self.stop_v4_bridge();
 
-        // Clone the TUN name out of the lock before awaiting (see `activate`);
-        // the DnsService reverts system DNS and clears the TUN search domains.
+        // The DnsService reverts system DNS and clears the TUN search domains.
         let tun_name = self.registry.tun_name.load().as_str().to_owned();
         self.registry.dns.revert(&tun_name).await;
 
@@ -2516,7 +2500,7 @@ mod tests {
                 &members,
                 &ApprovedList::new(),
                 &key,
-                Some(hash),
+                hash,
                 true,
             );
 
@@ -2529,21 +2513,6 @@ mod tests {
             assert_eq!(config.last_group_hash, Some(hash));
             assert!(config.last_group_hash_published);
             assert_eq!(config.network_public_key, Some(key.public()));
-
-            apply_coordinator_restore_to_config(
-                &mut config,
-                GroupMode::Restricted,
-                &members,
-                &ApprovedList::new(),
-                &key,
-                None,
-                false,
-            );
-            assert_eq!(
-                config.last_group_hash,
-                Some(hash),
-                "a failed replacement snapshot write must retain the recovery pointer"
-            );
         }
     }
 
@@ -2829,7 +2798,6 @@ mod tests {
 
         /// `down` must wait for an `up` in progress, or the rest of the activation
         /// installs DNS and listeners on a daemon that says it is on standby.
-        #[allow(clippy::await_holding_lock)]
         #[tokio::test]
         async fn up_and_down_wait_for_the_one_in_progress() {
             let _env = config::TestConfigDir::new();
@@ -2851,7 +2819,6 @@ mod tests {
             daemon.shutdown_and_close().await;
         }
 
-        #[allow(clippy::await_holding_lock)]
         #[tokio::test]
         async fn shutdown_does_not_wait_forever_for_a_hung_activation() {
             let _env = config::TestConfigDir::new();

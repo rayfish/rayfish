@@ -1,3 +1,6 @@
+//! A downloaded binary, other than a Windows MSI, must run `--version` on this
+//! host before it replaces the running one.
+//!
 //! Reusable self-update engine shared by the `ray update` CLI and the daemon's
 //! opt-in auto-updater. Pure GitHub-release plumbing: resolve a release, fetch
 //! and verify its SHA-256 sidecar, and atomically swap the running binary (or
@@ -7,8 +10,6 @@
 
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
-#[cfg(windows)]
-use std::os::windows::ffi::OsStrExt;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -654,11 +655,7 @@ impl Drop for RemoveFileOnDrop {
 fn schedule_delete_on_reboot(path: &Path) -> Result<()> {
     use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
 
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide = crate::windows_security::wide(path.as_os_str());
     let ok = unsafe { MoveFileExW(wide.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT) };
     anyhow::ensure!(
         ok != 0,

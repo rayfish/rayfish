@@ -1,3 +1,6 @@
+//! Leaving with Ctrl-C decides nothing: every queued suggestion stays as it
+//! was.
+//!
 //! Inline interactive picker for reviewing suggested firewall rules.
 //!
 //! Drawn with `crossterm` in raw mode but **without** the alternate screen, so

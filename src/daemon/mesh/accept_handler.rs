@@ -1,4 +1,5 @@
-//! Connection-accept machinery for the mesh core. Moved out of `daemon/mod.rs`.
+//! An accepted connection gets a route on a network only after its peer is
+//! seated in that network's roster.
 //!
 //! Holds the per-network accept handlers (`CoordinatorAcceptState` admits or
 //! queues joiners; `MemberAcceptState` welcomes approved members), the
@@ -9,9 +10,8 @@
 
 use std::fmt;
 
-use crate::daemon;
-
 use super::super::*;
+use crate::daemon;
 
 /// A peer table update can close this connection when another shared-network
 /// connection already won selection. Wait until the Welcome stream has been
@@ -426,9 +426,7 @@ impl CoordinatorAcceptState {
     }
 
     /// A fresh joiner's `JoinRequest` (or an older client's bare `MeshHello`): gate
-    /// by prior approval, invite secret, and access mode, then admit or queue. The
-    /// admission decisions are unchanged from the per-network-connection era; only
-    /// the transport (one shared connection, demux-dispatched) differs.
+    /// by prior approval, invite secret, and access mode, then admit or queue.
     async fn handle_join_request(
         &self,
         conn: &Connection,
@@ -662,7 +660,7 @@ impl CoordinatorAcceptState {
             return None;
         };
 
-        crate::spawn_path_logger(conn.clone(), remote_id.fmt_short().to_string());
+        crate::transport::spawn_path_logger(conn.clone(), remote_id.fmt_short().to_string());
         // Reply on the request stream before any further reconnect work. This is
         // the durable replay path for a direct peer that was admitted and marked
         // coordinator in the signed roster but crashed before persisting its key.
@@ -1038,7 +1036,7 @@ impl CoordinatorAcceptState {
 
         // Register the peer's route + start its single data reader (the accept-side
         // demux already owns this connection's control loop).
-        crate::spawn_path_logger(conn.clone(), remote_id.fmt_short().to_string());
+        crate::transport::spawn_path_logger(conn.clone(), remote_id.fmt_short().to_string());
         self.registry
             .register_peer_conn(conn, remote_id, &self.network_name);
 
@@ -1274,8 +1272,7 @@ pub(crate) struct MemberAcceptState {
     /// Our own identity, recorded on the roster when we are promoted.
     pub(crate) my_identity: EndpointId,
     /// The network-owning service. On an `AdminGrant` this reader promotes itself
-    /// by calling `registry.promote_to_coordinator` directly (was the `promote_tx`
-    /// hand-off to the daemon loop).
+    /// by calling `registry.promote_to_coordinator` directly.
     pub(crate) registry: Arc<NetworkRegistry>,
     /// Serializes single-use invite ledger access for the gossip arms.
     pub(crate) invite_lock: Arc<AsyncMutex<()>>,
@@ -1466,7 +1463,6 @@ impl MemberAcceptState {
     /// over a connection to us. Verify identity, then either promote an approved
     /// peer to a member (replying `Welcome`) or register a known member's
     /// connection.
-    #[allow(clippy::too_many_arguments)]
     async fn handle_mesh_hello(
         &self,
         conn: &Connection,
@@ -1555,6 +1551,10 @@ impl MemberAcceptState {
         claim: Option<String>,
         device_cert: Option<control::DeviceCert>,
     ) -> Option<Ipv6Addr> {
+        // The address is derived from the identity that dialed, so there is
+        // nothing left for a peer to claim and nothing to cross-check it
+        // against: the approved entry and the hello agree by construction.
+        let member_ip = derive_ipv6(&peer_identity);
         let snapshot_commit = Arc::clone(&self.state.read().unwrap().snapshot_commit);
         let commit_guard = snapshot_commit.lock().await;
         let pending = { self.state.read().unwrap().unconfirmed_durable_hash };
@@ -1572,7 +1572,7 @@ impl MemberAcceptState {
             send_join_pending(&mut send, self.net_pubkey).await;
             return None;
         }
-        let (snap_bytes, member_ip, final_hostname) = {
+        let (snap_bytes, final_hostname) = {
             let mut s = self.state.write().unwrap();
             let final_hostname = claim.map(|desired| {
                 let taken = s.taken_hostnames(peer_identity);
@@ -1581,10 +1581,6 @@ impl MemberAcceptState {
             });
             s.group.approved.remove(&peer_identity);
             let user_id_opt = device_cert.as_ref().map(|c| c.user_identity);
-            // The address is derived from the identity that dialed, so there is
-            // nothing left for a peer to claim and nothing to cross-check it
-            // against: the approved entry and the hello agree by construction.
-            let member_ip = derive_ipv6(&peer_identity);
             s.group.members.add(Member {
                 identity: peer_identity,
                 is_coordinator: false,
@@ -1598,7 +1594,6 @@ impl MemberAcceptState {
             s.refresh_snapshot();
             (
                 s.snapshot.as_ref().map(|snap| snap.msgpack_bytes.clone()),
-                member_ip,
                 final_hostname,
             )
         };
@@ -1618,7 +1613,7 @@ impl MemberAcceptState {
                 &self.registry.dns.reverse_table,
                 &self.network_name,
                 h,
-                derive_ipv6(&peer_identity),
+                member_ip,
             )
             .await;
         }
@@ -1650,7 +1645,7 @@ impl MemberAcceptState {
             &self.registry,
             self.net_pubkey,
             &self.network_name,
-            Some(derive_ipv6(&peer_identity)),
+            Some(member_ip),
         )
         .await;
         Some(member_ip)
@@ -2664,7 +2659,6 @@ mod tests {
         /// advance the floor first, and a failed fetch then had every later path
         /// refuse the record as a replay.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        #[allow(clippy::await_holding_lock)]
         async fn an_unfetched_record_does_not_advance_the_floor() {
             let fx = MemberFixture::start().await;
             let handler = MemberAcceptState {
@@ -2696,7 +2690,6 @@ mod tests {
         /// and send, for anyone who knows the network id. The first sight of the
         /// record still raises the floor.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        #[allow(clippy::await_holding_lock)]
         async fn a_replayed_current_record_does_no_work() {
             let fx = MemberFixture::start().await;
             let handler = MemberAcceptState {
@@ -2737,11 +2730,8 @@ mod tests {
 
     mod concurrent_admission {
         use super::super::*;
-        use crate::daemon::accept_handler_tests::{
-            hold_network, loopback_endpoint_on, test_registry,
-        };
+        use crate::daemon::testing::{hold_network, loopback_endpoint_on, test_registry};
 
-        #[allow(clippy::await_holding_lock)]
         #[tokio::test]
         async fn admissions_waiting_on_one_commit_get_distinct_hostnames() {
             let env = crate::config::TestConfigDir::new();
@@ -2790,6 +2780,1132 @@ mod tests {
                 .collect();
             names.sort();
             assert_eq!(names, ["name", "name-1"]);
+        }
+    }
+
+    mod control_frame {
+        use super::super::*;
+        use crate::config::TestConfigDir;
+        use crate::daemon::testing::{
+            ServedNetwork, loopback_endpoint_on, make_network_state, sample_registry,
+            sample_test_endpoint, seated, serve_coordinator,
+        };
+
+        /// The live state and context behind a handler, whichever role it is. Lets a
+        /// test seat members and device bindings on a handler it just built.
+        fn handler_parts(h: &AcceptHandler) -> (&SharedNetworkState, &Arc<NetworkRegistry>) {
+            match h {
+                AcceptHandler::Coordinator(s) => (&s.state, &s.registry),
+                AcceptHandler::Member(s) => (&s.state, &s.registry),
+            }
+        }
+
+        /// The demux wall: a peer on the roster may speak for this network.
+        #[tokio::test]
+        async fn knows_sender_accepts_a_seated_member() {
+            let h = sample_coordinator_handler().await;
+            let (state, _) = handler_parts(&h);
+            let member = SecretKey::from_bytes(&[9u8; 32]).public();
+            state.write().unwrap().group.members.add(seated(member));
+            assert!(h.knows_sender(member));
+        }
+
+        /// A peer approved but not yet seated is still accounted for: it is mid-join
+        /// and its `MeshHello` is what completes the admission.
+        #[tokio::test]
+        async fn knows_sender_accepts_an_approved_peer() {
+            let h = sample_coordinator_handler().await;
+            let (state, _) = handler_parts(&h);
+            let peer = SecretKey::from_bytes(&[10u8; 32]).public();
+            {
+                let mut s = state.write().unwrap();
+                s.group.approved.approve(ApprovedEntry::for_test(peer));
+            }
+            assert!(h.knows_sender(peer));
+        }
+
+        /// The branch the doc comment calls out: a paired peer can be on the roster
+        /// under its *user* identity while its frames arrive under a device key, so
+        /// the lookup has to try the resolved identity too.
+        #[tokio::test]
+        async fn knows_sender_resolves_a_device_to_its_roster_user() {
+            let h = sample_coordinator_handler().await;
+            let (state, registry) = handler_parts(&h);
+            let user = SecretKey::from_bytes(&[11u8; 32]).public();
+            let device = SecretKey::from_bytes(&[12u8; 32]).public();
+            state.write().unwrap().group.members.add(seated(user));
+            // Unmapped, the device key is a stranger.
+            assert!(!h.knows_sender(device));
+            registry.device_user_map.insert(device, user);
+            assert!(h.knows_sender(device));
+        }
+
+        /// The case the wall exists for: knowing the room id is not being in the room.
+        #[tokio::test]
+        async fn knows_sender_refuses_a_stranger() {
+            let h = sample_coordinator_handler().await;
+            let (state, _) = handler_parts(&h);
+            let member = SecretKey::from_bytes(&[13u8; 32]).public();
+            state.write().unwrap().group.members.add(seated(member));
+            let stranger = SecretKey::from_bytes(&[14u8; 32]).public();
+            assert!(!h.knows_sender(stranger));
+        }
+
+        async fn sample_coordinator_handler() -> AcceptHandler {
+            let tmp = tempfile::tempdir().unwrap();
+            let blob_store = FsStore::load(tmp.path()).await.unwrap();
+            let my_key = SecretKey::from_bytes(&[2u8; 32]);
+            let my_id = my_key.public();
+            let registry = sample_registry(
+                sample_test_endpoint().await,
+                IrohIdentityProvider::new(my_id),
+                blob_store.clone(),
+            );
+            AcceptHandler::Coordinator(Arc::new(CoordinatorAcceptState {
+                registry,
+                network_name: "test-net".to_string(),
+                state: make_network_state(),
+                dht_notify: None,
+                invite_lock: Arc::new(AsyncMutex::new(())),
+            }))
+        }
+
+        async fn sample_member_handler() -> AcceptHandler {
+            let tmp = tempfile::tempdir().unwrap();
+            let blob_store = FsStore::load(tmp.path()).await.unwrap();
+            let my_key = SecretKey::from_bytes(&[3u8; 32]);
+            let my_id = my_key.public();
+            let endpoint = sample_test_endpoint().await;
+            let registry = sample_registry(
+                endpoint.clone(),
+                IrohIdentityProvider::new(my_id),
+                blob_store.clone(),
+            );
+            AcceptHandler::Member(Arc::new(MemberAcceptState {
+                network_name: "test-net".to_string(),
+                state: make_network_state(),
+                net_pubkey: SecretKey::from_bytes(&[1u8; 32]).public(),
+                my_identity: my_id,
+                registry,
+                invite_lock: Arc::new(AsyncMutex::new(())),
+                reconverge_notify: Arc::new(tokio::sync::Notify::new()),
+            }))
+        }
+
+        #[tokio::test]
+        async fn reconnect_registration_survives_a_stopped_welcome_reply() {
+            for stop_reply in [false, true] {
+                let alpn = transport::mesh_alpn();
+                let server = Endpoint::builder(iroh::endpoint::presets::N0)
+                    .alpns(vec![alpn.clone()])
+                    .relay_mode(iroh::RelayMode::Disabled)
+                    .bind()
+                    .await
+                    .unwrap();
+                let client = Endpoint::builder(iroh::endpoint::presets::N0)
+                    .alpns(vec![alpn.clone()])
+                    .relay_mode(iroh::RelayMode::Disabled)
+                    .bind()
+                    .await
+                    .unwrap();
+                let (outgoing, incoming) =
+                    tokio::join!(client.connect(server.addr(), &alpn), async {
+                        server.accept().await.unwrap().await.unwrap()
+                    },);
+                let outgoing = outgoing.unwrap();
+                let handler = sample_coordinator_handler().await;
+                let (state, registry) = handler_parts(&handler);
+                let mut member = seated(client.id());
+                member.hostname = Some("member".to_string());
+                state.write().unwrap().group.members.add(member);
+                let ip = derive_ipv6(&client.id());
+                // The first network has already registered and announced itself.
+                // The coordinator's hello adds a second network to this connection.
+                registry
+                    .peers
+                    .add(ip, incoming.clone(), client.id(), "other-net");
+                let net_key = state.read().unwrap().network_public_key;
+                let (mut send, recv) = outgoing.open_bi().await.unwrap();
+                let mut recv = Some(recv);
+                if stop_reply {
+                    // A legacy peer can discard the receive half immediately.
+                    drop(recv.take());
+                }
+                control::send_msg(
+                    &mut send,
+                    Some(net_key),
+                    &ControlMsg::MeshHello {
+                        identity: client.id(),
+                        hostname: Some("member".to_string()),
+                        device_cert: None,
+                    },
+                )
+                .await
+                .unwrap();
+                let (reply, mut request) = incoming.accept_bi().await.unwrap();
+                let control::FrameRead::Frame(frame) =
+                    control::recv_frame(&mut request).await.unwrap()
+                else {
+                    panic!("expected MeshHello");
+                };
+                if stop_reply {
+                    // Ensure STOP_SENDING arrives before the handler writes Welcome,
+                    // making the failure deterministic rather than timing-dependent.
+                    assert_eq!(
+                        tokio::time::timeout(Duration::from_secs(3), reply.stopped())
+                            .await
+                            .unwrap()
+                            .unwrap(),
+                        Some(VarInt::from_u32(0))
+                    );
+                }
+                let registered = handler
+                    .handle_frame(&incoming, reply, client.id(), frame.msg)
+                    .await;
+                assert!(registry.peers.shares_network_v6(&ip, "other-net"));
+                assert!(registry.peers.shares_network_v6(&ip, "test-net"));
+                assert_eq!(
+                    registered,
+                    Some(ip),
+                    "the demux must announce handles for the registered network even if Welcome fails"
+                );
+                assert_eq!(
+                    registry.dns.hostname_table.read().await["test-net"]["member"],
+                    ip,
+                    "a failed reply must not skip the peer's DNS refresh"
+                );
+                if let Some(mut recv) = recv {
+                    assert!(matches!(
+                        tokio::time::timeout(Duration::from_secs(3), control::recv_msg(&mut recv))
+                            .await
+                            .unwrap()
+                            .unwrap(),
+                        ControlMsg::Welcome { .. }
+                    ));
+                }
+            }
+        }
+
+        /// A plain member takes a seated peer's name only from the signed record. A
+        /// `MeshHello` claiming another name must leave the roster and Magic DNS on
+        /// the signed one, or any member could pick the name others resolve it by.
+        #[tokio::test]
+        async fn member_ignores_hostname_claim_in_mesh_hello() {
+            let alpn = transport::mesh_alpn();
+            let server = Endpoint::builder(iroh::endpoint::presets::N0)
+                .alpns(vec![alpn.clone()])
+                .relay_mode(iroh::RelayMode::Disabled)
+                .bind()
+                .await
+                .unwrap();
+            let client = Endpoint::builder(iroh::endpoint::presets::N0)
+                .alpns(vec![alpn.clone()])
+                .relay_mode(iroh::RelayMode::Disabled)
+                .bind()
+                .await
+                .unwrap();
+            let (outgoing, incoming) = tokio::join!(client.connect(server.addr(), &alpn), async {
+                server.accept().await.unwrap().await.unwrap()
+            });
+            let outgoing = outgoing.unwrap();
+            let handler = sample_member_handler().await;
+            let (state, registry) = handler_parts(&handler);
+            let ip = derive_ipv6(&client.id());
+            let mut member = seated(client.id());
+            member.hostname = Some("signed-name".to_string());
+            state.write().unwrap().group.members.add(member);
+            dns::update_hostname(
+                &registry.dns.hostname_table,
+                &registry.dns.reverse_table,
+                "test-net",
+                "signed-name",
+                ip,
+            )
+            .await;
+
+            let net_key = SecretKey::from_bytes(&[1u8; 32]).public();
+            let (mut send, _recv) = outgoing.open_bi().await.unwrap();
+            control::send_msg(
+                &mut send,
+                Some(net_key),
+                &ControlMsg::MeshHello {
+                    identity: client.id(),
+                    hostname: Some("claimed-name".to_string()),
+                    device_cert: None,
+                },
+            )
+            .await
+            .unwrap();
+            let (reply, mut request) = incoming.accept_bi().await.unwrap();
+            let control::FrameRead::Frame(frame) = control::recv_frame(&mut request).await.unwrap()
+            else {
+                panic!("expected MeshHello");
+            };
+            let registered = tokio::time::timeout(
+                Duration::from_secs(5),
+                handler.handle_frame(&incoming, reply, client.id(), frame.msg),
+            )
+            .await
+            .expect("the hello is handled");
+
+            assert_eq!(registered, Some(ip), "a seated member is still registered");
+            assert_eq!(
+                state
+                    .read()
+                    .unwrap()
+                    .group
+                    .members
+                    .get(&client.id())
+                    .and_then(|m| m.hostname.clone())
+                    .as_deref(),
+                Some("signed-name"),
+            );
+            let table = registry.dns.hostname_table.read().await;
+            assert_eq!(table["test-net"].get("signed-name"), Some(&ip));
+            assert_eq!(table["test-net"].get("claimed-name"), None);
+            drop(table);
+            client.close().await;
+            server.close().await;
+        }
+
+        #[tokio::test]
+        async fn register_replaces_member_handler_with_coordinator() {
+            // AcceptHandler exposes whether it is the coordinator variant.
+            assert!(!sample_member_handler().await.is_coordinator());
+            assert!(sample_coordinator_handler().await.is_coordinator());
+        }
+
+        #[tokio::test]
+        async fn exit_offer_is_recorded_by_every_handler_role() {
+            // `ExitNodeOffer` must be handled identically by both accept-handler
+            // roles: it once reached only the Member dispatch, so a plain
+            // coordinator (the one node that can record the offer on the signed
+            // roster) silently discarded it and no exit node was ever advertised.
+            use crate::membership::{ExitFamilies, Member};
+            for handler in [
+                sample_coordinator_handler().await,
+                sample_member_handler().await,
+            ] {
+                let (registry, state) = match &handler {
+                    AcceptHandler::Coordinator(s) => {
+                        (Arc::clone(&s.registry), Arc::clone(&s.state))
+                    }
+                    AcceptHandler::Member(s) => (Arc::clone(&s.registry), Arc::clone(&s.state)),
+                };
+                // Hold the network key (recording needs it) and list the sender.
+                let sender = SecretKey::from_bytes(&[9u8; 32]).public();
+                {
+                    let mut s = state.write().unwrap();
+                    s.network_secret_key = Some(SecretKey::from_bytes(&[1u8; 32]));
+                    s.group.members.add(Member::for_test(sender));
+                }
+                registry.networks.insert(
+                    "test-net".to_string(),
+                    NetworkHandle {
+                        name: "test-net".to_string(),
+                        network_key: state.read().unwrap().network_public_key,
+                        role: NetworkRole::Coordinator,
+                        state: Arc::clone(&state),
+                        dht_notify: None,
+                        cancel: CancellationToken::new(),
+                        tasks: Vec::new(),
+                        invite_lock: Arc::new(AsyncMutex::new(())),
+                        incompatible: None,
+                    },
+                );
+                assert!(
+                    handler.handle_common(
+                        sender,
+                        &ControlMsg::ExitNodeOffer {
+                            enabled: true,
+                            exit_families: ExitFamilies::Dual,
+                        },
+                    ),
+                    "ExitNodeOffer must be consumed by the role-independent dispatch"
+                );
+                // The recording runs off the demux loop; wait for it to land.
+                let mut recorded = false;
+                for _ in 0..100 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    // Both halves of the offer: the IPv6 claim rides the same message
+                    // and has to reach the signed roster with it, or an IPv6-only
+                    // client sees a gateway it will refuse to select.
+                    let done = state
+                        .read()
+                        .unwrap()
+                        .group
+                        .members
+                        .get(&sender)
+                        .is_some_and(|m| m.exit_node && m.exit_families.carries_v6());
+                    if done {
+                        recorded = true;
+                        break;
+                    }
+                }
+                assert!(
+                    recorded,
+                    "exit offer not recorded (coordinator variant: {})",
+                    handler.is_coordinator()
+                );
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn exit_offer_over_the_wire_reaches_the_coordinator_roster() {
+            // End-to-end replication of the original bug: a member opens a real mesh
+            // connection to a coordinator and sends `ExitNodeOffer` over it. The frame
+            // has to travel through the connection demux into the coordinator's
+            // recording path and flip the member's roster `exit_node` flag. Before the
+            // fix the coordinator's accept handler dropped the frame on its catch-all,
+            // so nothing was recorded and no exit node was ever advertised.
+            use crate::membership::{ExitFamilies, Member};
+            use iroh::endpoint::presets;
+            use iroh::{Endpoint, RelayMode, SecretKey};
+
+            let alpn = transport::mesh_alpn();
+
+            // Coordinator (accepts) and member (dials), on loopback with relay
+            // disabled for a deterministic direct connection.
+            let coord_key = SecretKey::from_bytes(&[7u8; 32]);
+            let coord_id = coord_key.public();
+            let coord_ep = Endpoint::builder(presets::N0)
+                .secret_key(coord_key)
+                .alpns(vec![alpn.clone()])
+                .relay_mode(RelayMode::Disabled)
+                .bind()
+                .await
+                .unwrap();
+            let member_ep = Endpoint::builder(presets::N0)
+                .secret_key(SecretKey::from_bytes(&[8u8; 32]))
+                .alpns(vec![alpn.clone()])
+                .relay_mode(RelayMode::Disabled)
+                .bind()
+                .await
+                .unwrap();
+            let member_id = member_ep.id();
+
+            // Coordinator registry holding the network key, member already in roster.
+            let tmp = tempfile::tempdir().unwrap();
+            let blob_store = FsStore::load(tmp.path()).await.unwrap();
+            let registry = sample_registry(
+                coord_ep.clone(),
+                IrohIdentityProvider::new(coord_id),
+                blob_store.clone(),
+            );
+            let state = make_network_state();
+            let net_pubkey = state.read().unwrap().network_public_key;
+            {
+                let mut s = state.write().unwrap();
+                s.network_secret_key = Some(SecretKey::from_bytes(&[1u8; 32]));
+                s.group.members.add(Member::for_test(member_id));
+            }
+            registry.networks.insert(
+                "test-net".to_string(),
+                NetworkHandle {
+                    name: "test-net".to_string(),
+                    network_key: net_pubkey,
+                    role: NetworkRole::Coordinator,
+                    state: Arc::clone(&state),
+                    dht_notify: None,
+                    cancel: CancellationToken::new(),
+                    tasks: Vec::new(),
+                    invite_lock: Arc::new(AsyncMutex::new(())),
+                    incompatible: None,
+                },
+            );
+
+            // Coordinator accepts and drives the demux; member dials.
+            let coord_addr = coord_ep.addr();
+            let accept = serve_coordinator(
+                &coord_ep,
+                &registry,
+                vec![ServedNetwork {
+                    key: net_pubkey,
+                    name: "test-net",
+                    state: Arc::clone(&state),
+                }],
+            );
+            let conn = member_ep
+                .connect(coord_addr, &alpn)
+                .await
+                .expect("member dials coordinator");
+
+            // Member advertises its exit-node offer over the wire.
+            let (mut send, _recv) = conn.open_bi().await.unwrap();
+            control::send_msg(
+                &mut send,
+                Some(net_pubkey),
+                &ControlMsg::ExitNodeOffer {
+                    enabled: true,
+                    exit_families: ExitFamilies::V4,
+                },
+            )
+            .await
+            .unwrap();
+
+            // The coordinator's roster must reflect the offer.
+            let mut recorded = false;
+            for _ in 0..300 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                if state
+                    .read()
+                    .unwrap()
+                    .group
+                    .members
+                    .get(&member_id)
+                    .is_some_and(|m| m.exit_node)
+                {
+                    recorded = true;
+                    break;
+                }
+            }
+            accept.abort();
+            assert!(
+                recorded,
+                "coordinator did not record the member's exit-node offer received over the wire"
+            );
+        }
+
+        #[tokio::test]
+        async fn denied_request_is_delivered_on_retry_instead_of_being_queued_again() {
+            use iroh::address_lookup::memory::MemoryLookup;
+
+            let env = TestConfigDir::new();
+            let alpn = transport::mesh_alpn();
+            let coordinator = loopback_endpoint_on(MemoryLookup::new(), vec![alpn.clone()]).await;
+            let joiner = loopback_endpoint_on(MemoryLookup::new(), vec![alpn.clone()]).await;
+            let store = FsStore::load(env.dir.path().join("blobs")).await.unwrap();
+            let registry = sample_registry(
+                coordinator.clone(),
+                IrohIdentityProvider::new(coordinator.id()),
+                store.clone(),
+            );
+            let state = make_network_state();
+            let network_key = state.read().unwrap().network_public_key;
+            registry.networks.insert(
+                "test-net".into(),
+                NetworkHandle {
+                    name: "test-net".into(),
+                    network_key,
+                    role: NetworkRole::Coordinator,
+                    state: Arc::clone(&state),
+                    dht_notify: None,
+                    cancel: CancellationToken::new(),
+                    tasks: Vec::new(),
+                    invite_lock: Arc::new(AsyncMutex::new(())),
+                    incompatible: None,
+                },
+            );
+            let accepting = serve_coordinator(
+                &coordinator,
+                &registry,
+                vec![ServedNetwork {
+                    key: network_key,
+                    name: "test-net",
+                    state: Arc::clone(&state),
+                }],
+            );
+            let connection = joiner.connect(coordinator.addr(), &alpn).await.unwrap();
+            for attempt in 0..2 {
+                let (mut send, mut recv) = connection.open_bi().await.unwrap();
+                control::send_msg(
+                    &mut send,
+                    Some(network_key),
+                    &ControlMsg::JoinRequest {
+                        invite_secret: None,
+                        hostname: Some("joining-peer".into()),
+                        device_cert: None,
+                    },
+                )
+                .await
+                .unwrap();
+                let reply =
+                    tokio::time::timeout(Duration::from_secs(5), control::recv_msg(&mut recv))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                // Consume FIN so the handler knows the decision reached the joiner.
+                assert!(recv.read_to_end(0).await.unwrap().is_empty());
+                if attempt == 1 {
+                    assert!(matches!(reply, ControlMsg::JoinDenied { .. }), "{reply:?}");
+                } else {
+                    assert!(matches!(reply, ControlMsg::JoinPending), "{reply:?}");
+                    assert!(registry.deny_request("test-net", "joining-peer").is_ok());
+                    assert!(registry.list_requests("test-net").unwrap().is_empty());
+                }
+            }
+            accepting.abort();
+            joiner.close().await;
+            coordinator.close().await;
+            store.shutdown().await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn invalid_hostname_claim_never_enters_the_join_queue() {
+            use iroh::address_lookup::memory::MemoryLookup;
+
+            let env = TestConfigDir::new();
+            let alpn = transport::mesh_alpn();
+            let coordinator = loopback_endpoint_on(MemoryLookup::new(), vec![alpn.clone()]).await;
+            let joiner = loopback_endpoint_on(MemoryLookup::new(), vec![alpn.clone()]).await;
+            let store = FsStore::load(env.dir.path().join("blobs")).await.unwrap();
+            let registry = sample_registry(
+                coordinator.clone(),
+                IrohIdentityProvider::new(coordinator.id()),
+                store.clone(),
+            );
+            let state = make_network_state();
+            let network_key = state.read().unwrap().network_public_key;
+            registry.networks.insert(
+                "test-net".into(),
+                NetworkHandle {
+                    name: "test-net".into(),
+                    network_key,
+                    role: NetworkRole::Coordinator,
+                    state: Arc::clone(&state),
+                    dht_notify: None,
+                    cancel: CancellationToken::new(),
+                    tasks: Vec::new(),
+                    invite_lock: Arc::new(AsyncMutex::new(())),
+                    incompatible: None,
+                },
+            );
+            let accepting = serve_coordinator(
+                &coordinator,
+                &registry,
+                vec![ServedNetwork {
+                    key: network_key,
+                    name: "test-net",
+                    state: Arc::clone(&state),
+                }],
+            );
+            let connection = joiner.connect(coordinator.addr(), &alpn).await.unwrap();
+            let (mut send, mut recv) = connection.open_bi().await.unwrap();
+            control::send_msg(
+                &mut send,
+                Some(network_key),
+                &ControlMsg::JoinRequest {
+                    invite_secret: None,
+                    hostname: Some("\x1b[2Jowned".into()),
+                    device_cert: None,
+                },
+            )
+            .await
+            .unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(5), control::recv_msg(&mut recv))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(reply, ControlMsg::JoinPending), "{reply:?}");
+            let requests = registry.list_requests("test-net").unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].hostname, None);
+            accepting.abort();
+            joiner.close().await;
+            coordinator.close().await;
+            store.shutdown().await.unwrap();
+        }
+
+        /// One coordinator serving two networks, with `device` revoked (`ray unpair`)
+        /// on `net-a` only. The device then speaks to the coordinator on `net-b`, which
+        /// has not heard about the revocation.
+        struct RevokedElsewhere {
+            _env: TestConfigDir,
+            coord_ep: Endpoint,
+            device_ep: Endpoint,
+            store: FsStore,
+            registry: Arc<NetworkRegistry>,
+            state_b: SharedNetworkState,
+            net_b: EndpointId,
+            user: EndpointId,
+            cert: control::DeviceCert,
+            accept: tokio::task::JoinHandle<()>,
+        }
+
+        impl RevokedElsewhere {
+            async fn start(seated_on_b: bool) -> Self {
+                use iroh::address_lookup::memory::MemoryLookup;
+
+                let env = TestConfigDir::new();
+                let alpn = transport::mesh_alpn();
+                let coord_ep = loopback_endpoint_on(MemoryLookup::new(), vec![alpn.clone()]).await;
+                let device_ep = loopback_endpoint_on(MemoryLookup::new(), vec![alpn]).await;
+                let store = FsStore::load(env.dir.path().join("blobs")).await.unwrap();
+                let registry = sample_registry(
+                    coord_ep.clone(),
+                    IrohIdentityProvider::new(coord_ep.id()),
+                    store.clone(),
+                );
+                let user_secret = SecretKey::from_bytes(&[7u8; 32]);
+                let user = user_secret.public();
+                let cert = control::DeviceCert::create(&user_secret, &device_ep.id(), 1);
+
+                let state_a = make_network_state();
+                let net_a = state_a.read().unwrap().network_public_key;
+                state_a
+                    .write()
+                    .unwrap()
+                    .group
+                    .nullifiers
+                    .insert(device_ep.id());
+                let state_b = make_network_state();
+                let net_b = SecretKey::from_bytes(&[3u8; 32]).public();
+                {
+                    let mut s = state_b.write().unwrap();
+                    s.network_public_key = net_b;
+                    s.network_name = "net-b".to_string();
+                    if seated_on_b {
+                        s.group.members.add(seated(device_ep.id()));
+                    }
+                }
+                for (name, key, state) in [("net-a", net_a, &state_a), ("net-b", net_b, &state_b)] {
+                    registry.networks.insert(
+                        name.into(),
+                        NetworkHandle {
+                            name: name.into(),
+                            network_key: key,
+                            role: NetworkRole::Coordinator,
+                            state: Arc::clone(state),
+                            dht_notify: None,
+                            cancel: CancellationToken::new(),
+                            tasks: Vec::new(),
+                            invite_lock: Arc::new(AsyncMutex::new(())),
+                            incompatible: None,
+                        },
+                    );
+                }
+                let accept = serve_coordinator(
+                    &coord_ep,
+                    &registry,
+                    vec![
+                        ServedNetwork {
+                            key: net_a,
+                            name: "net-a",
+                            state: state_a,
+                        },
+                        ServedNetwork {
+                            key: net_b,
+                            name: "net-b",
+                            state: Arc::clone(&state_b),
+                        },
+                    ],
+                );
+                Self {
+                    _env: env,
+                    coord_ep,
+                    device_ep,
+                    store,
+                    registry,
+                    state_b,
+                    net_b,
+                    user,
+                    cert,
+                    accept,
+                }
+            }
+
+            /// Send `msg` on `net-b` and return the coordinator's reply.
+            async fn ask_b(&self, msg: &ControlMsg) -> ControlMsg {
+                let conn = self
+                    .device_ep
+                    .connect(self.coord_ep.addr(), &transport::mesh_alpn())
+                    .await
+                    .unwrap();
+                let (mut send, mut recv) = conn.open_bi().await.unwrap();
+                control::send_msg(&mut send, Some(self.net_b), msg)
+                    .await
+                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(5), control::recv_msg(&mut recv))
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+
+            async fn stop(self) {
+                self.accept.abort();
+                self.device_ep.close().await;
+                self.coord_ep.close().await;
+                self.store.shutdown().await.unwrap();
+            }
+        }
+
+        /// A device revoked on one network must not earn its user binding back by
+        /// joining another network on the same coordinator: the binding is daemon-wide.
+        #[tokio::test]
+        async fn a_join_cannot_reuse_a_cert_revoked_on_another_network() {
+            let fx = RevokedElsewhere::start(false).await;
+            let reply = fx
+                .ask_b(&ControlMsg::JoinRequest {
+                    invite_secret: None,
+                    hostname: Some("revoked-device".into()),
+                    device_cert: Some(fx.cert.clone()),
+                })
+                .await;
+            assert!(matches!(reply, ControlMsg::JoinDenied { .. }), "{reply:?}");
+            let device = fx.device_ep.id();
+            assert_ne!(fx.registry.device_user_map.resolve(&device), fx.user);
+            fx.stop().await;
+        }
+
+        /// The coordinator's hello path drops the binding of a device revoked on any
+        /// network, as the member path (`check_hello_identity`) already does.
+        #[tokio::test]
+        async fn a_hello_cannot_reuse_a_cert_revoked_on_another_network() {
+            let fx = RevokedElsewhere::start(true).await;
+            let device = fx.device_ep.id();
+            // The binding the device held before it was revoked. The coordinator
+            // replies Welcome before it settles the binding, so wait for it to go.
+            fx.registry.device_user_map.insert(device, fx.user);
+            let reply = fx
+                .ask_b(&ControlMsg::MeshHello {
+                    identity: device,
+                    hostname: None,
+                    device_cert: Some(fx.cert.clone()),
+                })
+                .await;
+            assert!(matches!(reply, ControlMsg::Welcome { .. }), "{reply:?}");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while fx.registry.device_user_map.resolve(&device) == fx.user {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the revoked binding is dropped");
+            let member = fx
+                .state_b
+                .read()
+                .unwrap()
+                .group
+                .members
+                .get(&device)
+                .cloned();
+            assert_eq!(member.and_then(|m| m.user_identity), None);
+            fx.stop().await;
+        }
+
+        async fn mesh_request_reply(
+            connection: &Connection,
+            network: EndpointId,
+            message: &ControlMsg,
+        ) -> ControlMsg {
+            let (mut send, mut recv) = connection.open_bi().await.unwrap();
+            control::send_msg(&mut send, Some(network), message)
+                .await
+                .unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(5), control::recv_msg(&mut recv))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(recv.read_to_end(0).await.unwrap().is_empty());
+            reply
+        }
+
+        #[tokio::test]
+        async fn rejected_join_certificates_and_destroyed_networks_explain_the_refusal() {
+            use iroh::address_lookup::memory::MemoryLookup;
+
+            let env = TestConfigDir::new();
+            let alpn = transport::mesh_alpn();
+            let coordinator = loopback_endpoint_on(MemoryLookup::new(), vec![alpn.clone()]).await;
+            let joiner = loopback_endpoint_on(MemoryLookup::new(), vec![alpn.clone()]).await;
+            let store = FsStore::load(env.dir.path().join("blobs")).await.unwrap();
+            let registry = sample_registry(
+                coordinator.clone(),
+                IrohIdentityProvider::new(coordinator.id()),
+                store.clone(),
+            );
+            let state = make_network_state();
+            let key = state.read().unwrap().network_public_key;
+            let accepting = serve_coordinator(
+                &coordinator,
+                &registry,
+                vec![ServedNetwork {
+                    key,
+                    name: "test-net",
+                    state: Arc::clone(&state),
+                }],
+            );
+            let connection = joiner.connect(coordinator.addr(), &alpn).await.unwrap();
+            let owner = SecretKey::generate();
+            let mut invalid = control::DeviceCert::create(&owner, &joiner.id(), 1);
+            invalid.generation += 1;
+            let wrong_device =
+                control::DeviceCert::create(&owner, &SecretKey::generate().public(), 1);
+            let revoked = control::DeviceCert::create(&owner, &joiner.id(), 1);
+            for (cert, expected) in [
+                (invalid, "invalid device certificate"),
+                (wrong_device, "invalid device certificate"),
+                (revoked, "device certificate has been revoked"),
+            ] {
+                if expected.contains("revoked") {
+                    state.write().unwrap().group.nullifiers.insert(joiner.id());
+                }
+                let reply = mesh_request_reply(
+                    &connection,
+                    key,
+                    &ControlMsg::JoinRequest {
+                        invite_secret: None,
+                        hostname: None,
+                        device_cert: Some(cert),
+                    },
+                )
+                .await;
+                assert_eq!(
+                    reply,
+                    ControlMsg::JoinDenied {
+                        reason: expected.to_string()
+                    }
+                );
+                assert!(state.read().unwrap().pending.is_empty());
+            }
+            state.write().unwrap().destroyed = true;
+            let reply = mesh_request_reply(
+                &connection,
+                key,
+                &ControlMsg::JoinRequest {
+                    invite_secret: None,
+                    hostname: None,
+                    device_cert: None,
+                },
+            )
+            .await;
+            assert_eq!(
+                reply,
+                ControlMsg::JoinDenied {
+                    reason: "network has been destroyed".to_string()
+                }
+            );
+            accepting.abort();
+            joiner.close().await;
+            coordinator.close().await;
+            store.shutdown().await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn unavailable_network_returns_a_retryable_error_instead_of_dropping_the_join() {
+            use iroh::address_lookup::memory::MemoryLookup;
+
+            let env = TestConfigDir::new();
+            let alpn = transport::mesh_alpn();
+            let server = loopback_endpoint_on(MemoryLookup::new(), vec![alpn.clone()]).await;
+            let client = loopback_endpoint_on(MemoryLookup::new(), vec![alpn.clone()]).await;
+            let store = FsStore::load(env.dir.path().join("blobs")).await.unwrap();
+            let registry = sample_registry(
+                server.clone(),
+                IrohIdentityProvider::new(server.id()),
+                store.clone(),
+            );
+            let accepting = serve_coordinator(&server, &registry, Vec::new());
+            let connection = client.connect(server.addr(), &alpn).await.unwrap();
+            let reply = mesh_request_reply(
+                &connection,
+                SecretKey::generate().public(),
+                &ControlMsg::JoinRequest {
+                    invite_secret: None,
+                    hostname: None,
+                    device_cert: None,
+                },
+            )
+            .await;
+            assert_eq!(
+                reply,
+                ControlMsg::JoinUnavailable {
+                    reason: "network is not active on this peer".to_string()
+                }
+            );
+            accepting.abort();
+            client.close().await;
+            server.close().await;
+            store.shutdown().await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn member_replies_to_join_and_invalid_admin_grant() {
+            use iroh::address_lookup::memory::MemoryLookup;
+
+            let env = TestConfigDir::new();
+            let alpn = transport::mesh_alpn();
+            let server = loopback_endpoint_on(MemoryLookup::new(), vec![alpn.clone()]).await;
+            let client = loopback_endpoint_on(MemoryLookup::new(), vec![alpn.clone()]).await;
+            let store = FsStore::load(env.dir.path().join("blobs")).await.unwrap();
+            let registry = sample_registry(
+                server.clone(),
+                IrohIdentityProvider::new(server.id()),
+                store.clone(),
+            );
+            let state = make_network_state();
+            state
+                .write()
+                .unwrap()
+                .group
+                .members
+                .add(seated(client.id()));
+            let key = state.read().unwrap().network_public_key;
+            let manager = Arc::new(ConnectionManager::new());
+            manager.set_mesh_dispatch(MeshDispatch {
+                registry: Arc::downgrade(&registry),
+                token: CancellationToken::new(),
+                on_peer_connected: Arc::new(|_| {}),
+            });
+            manager.register(
+                key,
+                AcceptHandler::Member(Arc::new(MemberAcceptState {
+                    network_name: "test-net".to_string(),
+                    state: Arc::clone(&state),
+                    net_pubkey: key,
+                    my_identity: server.id(),
+                    registry,
+                    invite_lock: Arc::new(AsyncMutex::new(())),
+                    reconverge_notify: Arc::new(tokio::sync::Notify::new()),
+                })),
+            );
+            let accepting = {
+                let server = server.clone();
+                tokio::spawn(async move {
+                    let conn = server.accept().await.unwrap().await.unwrap();
+                    manager.drive_mesh_connection(conn, false).await;
+                })
+            };
+            let connection = client.connect(server.addr(), &alpn).await.unwrap();
+            let reply = mesh_request_reply(
+                &connection,
+                key,
+                &ControlMsg::JoinRequest {
+                    invite_secret: None,
+                    hostname: None,
+                    device_cert: None,
+                },
+            )
+            .await;
+            assert_eq!(
+                reply,
+                ControlMsg::JoinUnavailable {
+                    reason: "peer is not a coordinator for this network".to_string()
+                }
+            );
+            let reply = mesh_request_reply(
+                &connection,
+                key,
+                &ControlMsg::AdminGrant {
+                    network_pubkey: key,
+                    secret_key: SecretKey::generate().to_bytes(),
+                },
+            )
+            .await;
+            assert!(
+                matches!(reply, ControlMsg::AdminGrantResult { network_pubkey, error: Some(error) }
+                if network_pubkey == key && error == "admin grant key does not match network public key")
+            );
+            let reply = mesh_request_reply(
+                &connection,
+                key,
+                &ControlMsg::AdminGrant {
+                    network_pubkey: key,
+                    secret_key: SecretKey::from_bytes(&[1; 32]).to_bytes(),
+                },
+            )
+            .await;
+            assert!(
+                matches!(reply, ControlMsg::AdminGrantResult { error: Some(error), .. }
+                if error.contains("durably committed") || error.contains("persist admin grant"))
+            );
+            assert!(state.read().unwrap().network_secret_key.is_none());
+            let reply = mesh_request_reply(
+                &connection,
+                key,
+                &ControlMsg::MeshHello {
+                    identity: SecretKey::generate().public(),
+                    hostname: None,
+                    device_cert: None,
+                },
+            )
+            .await;
+            assert!(
+                matches!(reply, ControlMsg::JoinDenied { reason } if reason.contains("identity claim"))
+            );
+            state.write().unwrap().group.members.remove(&client.id());
+            let reply = mesh_request_reply(
+                &connection,
+                key,
+                &ControlMsg::MeshHello {
+                    identity: client.id(),
+                    hostname: None,
+                    device_cert: None,
+                },
+            )
+            .await;
+            assert!(
+                matches!(reply, ControlMsg::JoinDenied { reason } if reason.contains("not a member"))
+            );
+            accepting.abort();
+            client.close().await;
+            server.close().await;
+            store.shutdown().await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn coordinator_acknowledges_repeated_grants_with_a_durable_key() {
+            use iroh::address_lookup::memory::MemoryLookup;
+
+            let env = TestConfigDir::new();
+            let alpn = transport::mesh_alpn();
+            let server = loopback_endpoint_on(MemoryLookup::new(), vec![alpn.clone()]).await;
+            let client = loopback_endpoint_on(MemoryLookup::new(), vec![alpn.clone()]).await;
+            let store = FsStore::load(env.dir.path().join("blobs")).await.unwrap();
+            let registry = sample_registry(
+                server.clone(),
+                IrohIdentityProvider::new(server.id()),
+                store.clone(),
+            );
+            let state = make_network_state();
+            let secret = SecretKey::from_bytes(&[1; 32]);
+            let key = secret.public();
+            state.write().unwrap().network_secret_key = Some(secret.clone());
+            state
+                .write()
+                .unwrap()
+                .group
+                .members
+                .add(seated(client.id()));
+            config::save_network(&config::NetworkConfig {
+                name: "test-net".to_string(),
+                network_secret_key: Some(secret.clone()),
+                network_public_key: Some(key),
+                ..Default::default()
+            })
+            .unwrap();
+            let accepting = serve_coordinator(
+                &server,
+                &registry,
+                vec![ServedNetwork {
+                    key,
+                    name: "test-net",
+                    state: Arc::clone(&state),
+                }],
+            );
+            let connection = client.connect(server.addr(), &alpn).await.unwrap();
+            for _ in 0..2 {
+                let reply = mesh_request_reply(
+                    &connection,
+                    key,
+                    &ControlMsg::AdminGrant {
+                        network_pubkey: key,
+                        secret_key: secret.to_bytes(),
+                    },
+                )
+                .await;
+                assert_eq!(
+                    reply,
+                    ControlMsg::AdminGrantResult {
+                        network_pubkey: key,
+                        error: None
+                    }
+                );
+            }
+            accepting.abort();
+            client.close().await;
+            server.close().await;
+            store.shutdown().await.unwrap();
         }
     }
 }

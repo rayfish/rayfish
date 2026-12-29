@@ -1,3 +1,5 @@
+//! An empty value resets any key to its default.
+//!
 //! What each settings key means: the parse, the field it writes, and how it
 //! renders back. The key *names* live in `ray-proto` ([`GlobalKey`],
 //! [`FirewallKey`], [`NetworkKey`]) because they travel on the wire; this

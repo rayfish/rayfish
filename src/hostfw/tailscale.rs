@@ -1,3 +1,6 @@
+//! With cgroup v2 and the standard Tailscale service, Tailscale's own UDP
+//! cannot use the mesh as its path, and other mesh traffic is not affected.
+//!
 //! Keep Tailscale from using mesh addresses as transport endpoints on Linux.
 //!
 //! Tailscale sets SO_MARK on its transport sockets (net/netns/netns_linux.go).

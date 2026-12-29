@@ -1,32 +1,56 @@
-use super::*;
+//! Exit-node sysctls, routes, rules and nftables tables on Linux can be undone
+//! without in-memory state, so a crash does not strand them.
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+use std::fs;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd", test))]
+use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv6Addr};
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+use std::path::Path;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+use std::process::Command;
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+use anyhow::{Context as _, Result};
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+use super::V6_OVERLAY;
+use super::loop_prevention::SOCKET_MARK;
+use super::server::prefix_contains;
+use super::sysctl_snapshot::V6_FORWARD;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+use super::sysctl_snapshot::{SavedSysctl, Snapshot, snapshot_path};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use super::{NON_INTERNET_V4, NON_INTERNET_V6};
+use super::{gateway_firewall, ipv4};
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+use crate::child::{run_with_stdin, stdout_of};
 
 // ---------------------------------------------------------------------------
 // Linux kernel state (nftables + policy routing)
 // ---------------------------------------------------------------------------
 
-/// The nftables tables we own (one per role, so gateway and client are
-/// independent) and the sysctls and routing state the two roles need.
-mod names {
-    pub(in crate::exit_node) const SERVER_TABLE: &str = "rayfish_exit";
-    pub(in crate::exit_node) const CLIENT_TABLE: &str = "rayfish_exit_client";
-    /// Policy-routing table holding the client's full-tunnel default route
-    /// (`default dev <tun>`), separate from `main` so marked traffic can bypass it.
-    pub(in crate::exit_node) const EXIT_TABLE: &str = "29793";
-    /// `ip rule` preferences (lower = higher priority). Named so install and
-    /// teardown stay in sync.
-    /// Destinations another VPN's own table owns -> our table, where
-    /// `mirror_foreign_routes` put a copy of its route. Above `PREF_SRC` because
-    /// the two rules below it both look up `main`, which is exactly the table a
-    /// policy-routing VPN does *not* keep its prefixes in: without this, that
-    /// VPN's traffic reaches `main`, misses, and takes main's default out the
-    /// physical uplink. The mirror alone only rescues the `PREF_TUNNEL` path.
-    pub(in crate::exit_node) const PREF_FOREIGN: &str = "98";
-    pub(in crate::exit_node) const PREF_SRC: &str = "99"; // physical-sourced traffic -> main table
-    pub(in crate::exit_node) const PREF_BYPASS: &str = "100"; // marked traffic -> main table
-    pub(in crate::exit_node) const PREF_MAIN: &str = "101"; // main table minus its default route
-    pub(in crate::exit_node) const PREF_TUNNEL: &str = "102"; // everything else -> the tunnel
-}
-pub(super) use names::*;
+/// The nftables tables we own, one per role, so gateway and client are
+/// independent.
+pub(super) const SERVER_TABLE: &str = "rayfish_exit";
+pub(super) const CLIENT_TABLE: &str = "rayfish_exit_client";
+/// Policy-routing table holding the client's full-tunnel default route
+/// (`default dev <tun>`), separate from `main` so marked traffic can bypass it.
+pub(super) const EXIT_TABLE: &str = "29793";
+/// `ip rule` preferences (lower = higher priority). Named so install and
+/// teardown stay in sync.
+/// Destinations another VPN's own table owns -> our table, where
+/// `mirror_foreign_routes` put a copy of its route. Above `PREF_SRC` because
+/// the two rules below it both look up `main`, which is exactly the table a
+/// policy-routing VPN does *not* keep its prefixes in: without this, that
+/// VPN's traffic reaches `main`, misses, and takes main's default out the
+/// physical uplink. The mirror alone only rescues the `PREF_TUNNEL` path.
+pub(super) const PREF_FOREIGN: &str = "98";
+pub(super) const PREF_SRC: &str = "99"; // physical-sourced traffic -> main table
+pub(super) const PREF_BYPASS: &str = "100"; // marked traffic -> main table
+pub(super) const PREF_MAIN: &str = "101"; // main table minus its default route
+pub(super) const PREF_TUNNEL: &str = "102"; // everything else -> the tunnel
 
 pub(super) use crate::sysctl::{ipv6_conf, read_sysctl, write_sysctl};
 
@@ -1113,35 +1137,6 @@ fn argv(args: &[&str]) -> Vec<String> {
     args.iter().map(|a| (*a).to_string()).collect()
 }
 
-/// Run `program` with `input` on stdin and stderr captured. `spawn` and `what`
-/// name the command and the input in error context.
-fn run_with_stdin(
-    program: &str,
-    args: &[&str],
-    spawn: &str,
-    what: &str,
-    input: &str,
-) -> Result<std::process::Output> {
-    use std::io::Write as _;
-    use std::process::Stdio;
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("spawning {spawn}"))?;
-    child
-        .stdin
-        .take()
-        .with_context(|| format!("{program} stdin unavailable"))?
-        .write_all(input.as_bytes())
-        .with_context(|| format!("writing {what}"))?;
-    child
-        .wait_with_output()
-        .with_context(|| format!("waiting for {program}"))
-}
-
 /// The stdin of `ip -batch -`: one command per line, without the leading `ip`
 /// and without the family, which [`run_ip_batch`] passes once for all of them.
 pub(super) fn batch_script(commands: &[Vec<String>]) -> String {
@@ -1516,4 +1511,476 @@ fn ensure_ipv4_routes_available(routes: &str, tun_name: &str) -> Result<()> {
         anyhow::bail!("IPv4 exit address space overlaps an existing route: {line}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exit_node::ipv4;
+    use crate::exit_node::testing::strs;
+    use std::net::IpAddr;
+
+    /// Teardown reads back what it installed. It must recognise its own rules and
+    /// leave anything else at that pref alone: `ip rule del` matches on the keys
+    /// given, so deleting somebody else's rule is a real possibility.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_our_own_source_rules_are_reclaimed() {
+        let show = "\
+    0:\tfrom all lookup local
+99:\tfrom 212.47.229.78 lookup main
+99:\tfrom 2001:bc8:1234::1 lookup main
+99:\tfrom 10.0.0.5 lookup 42
+100:\tfrom all fwmark 0x7261 lookup main
+102:\tfrom all lookup 29793
+32766:\tfrom all lookup main
+";
+        assert_eq!(
+            parse_source_rules(show),
+            vec!["212.47.229.78".to_string(), "2001:bc8:1234::1".to_string()],
+            "only `from <addr> lookup main` rules at pref 99 are ours"
+        );
+    }
+
+    /// The rule that hands a co-resident VPN's destinations back to it, spelled
+    /// out, and the sweep that reclaims the shape it replaced.
+    ///
+    /// `suppress_prefixlength 0` is what makes one rule cover every mirrored
+    /// prefix: the lookup itself is the selector, matching the copies and
+    /// suppressing our own default. Verified against a live kernel (iproute2
+    /// 6.1.0) with a mirrored `172.20.0.0/16` and our default in the table: a
+    /// packet to that prefix resolves to the foreign interface whether it is
+    /// sourced from the physical address or carries our mark, an ordinary
+    /// destination still takes the tunnel, and a marked one still bypasses it.
+    /// What is pinned here is the spelling, because a `del` that omits any of it
+    /// matches nothing and leaves the rule to stack on the next add.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_foreign_rule_is_spelled_the_same_way_twice() {
+        assert_eq!(
+            foreign_rule_args("-6", "add"),
+            [
+                "-6",
+                "rule",
+                "add",
+                "table",
+                EXIT_TABLE,
+                "suppress_prefixlength",
+                "0",
+                "pref",
+                PREF_FOREIGN,
+            ]
+        );
+        // The del names the identical rule, differing in the verb alone.
+        let add = foreign_rule_args("-4", "add");
+        let del = foreign_rule_args("-4", "del");
+        assert_eq!(add[2], "add");
+        assert_eq!(del[2], "del");
+        assert_eq!(add[3..], del[3..], "a del that names less matches nothing");
+
+        // `suppress_prefixlength 0` is the whole mechanism, not decoration: it is
+        // what excludes our own default from the lookup. Without it the rule sends
+        // *everything* to the tunnel table at a preference above the bypasses.
+        let spec = add.join(" ");
+        assert!(spec.contains("suppress_prefixlength 0"), "{spec}");
+        assert!(spec.contains(&format!("table {EXIT_TABLE}")), "{spec}");
+    }
+
+    /// A host that ran the per-prefix build keeps those rules across a binary
+    /// swap, and nothing else looks at pref 98 any more.
+    ///
+    /// Kernel rules outlive the process and the panic hook `abort()`s, so this is
+    /// a supported path rather than a corner. A stranded `to <prefix>` rule
+    /// outlives the mirrored route it depends on; once the co-resident VPN drops
+    /// that prefix, the rule sends those destinations to the tunnel default in the
+    /// same table, which is the failure the single-rule form exists to prevent.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_old_per_prefix_rules_are_reclaimed_and_a_foreign_one_is_not() {
+        let show = "\
+    0:\tfrom all lookup local
+98:\tfrom all to fd7a:115c:a1e0::/48 lookup 29793
+98:\tfrom all to 100.64.0.0/10 lookup corpvpn
+98:\tfrom all lookup 29793 suppress_prefixlength 0
+99:\tfrom 2a01:4f8:121:33c3::2 lookup main
+5270:\tfrom all to 10.9.0.0/24 lookup 52
+";
+        assert_eq!(
+            parse_strays(show),
+            vec![
+                "fd7a:115c:a1e0::/48".to_string(),
+                // Matched by shape, not by table text: `ip rule show` prints the
+                // name when /etc/iproute2/rt_tables maps our id, and reading that
+                // as somebody else's rule is what left these behind before.
+                "100.64.0.0/10".to_string(),
+            ],
+        );
+        // The current rule has no `to`, so the sweep never touches it, and a rule
+        // at another pref is not ours whatever its shape.
+        assert!(!parse_strays(show).iter().any(|d| d == "10.9.0.0/24"));
+    }
+
+    /// A re-install must recognize its own catch-all and leave it standing.
+    ///
+    /// It is the only rule between tunnel-bound traffic and `main`, and the
+    /// rebuild around it re-mirrors one route per foreign prefix, a separate `ip`
+    /// process each, so tearing it down first leaks every packet out the physical
+    /// uplink for as long as that takes. Recognizing it also has to be exact: a co-resident VPN's own
+    /// catch-all has the identical shape and differs only in the preference, so a
+    /// looser match would read someone else's rule as ours and skip installing
+    /// one at all.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn our_catch_all_is_recognized_and_a_foreign_one_is_not() {
+        assert!(parse_catch_all("102:\tfrom all lookup 29793\n"));
+        assert!(parse_catch_all(
+            "0:\tfrom all lookup local\n102:\tfrom all lookup 29793\n5270:\tfrom all lookup 52\n"
+        ));
+        // Tailscale's catch-all: same shape, different pref.
+        assert!(!parse_catch_all("5270:\tfrom all lookup 52\n"));
+        // Our own table under a name, which is what `ip rule show` prints when
+        // /etc/iproute2/rt_tables maps our id. Still ours: a false negative here
+        // used to fail the install, and a failed install tears the tunnel down.
+        assert!(parse_catch_all("102:\tfrom all lookup corpvpn\n"));
+        // A selector makes it a different rule (this is the PREF_FOREIGN shape).
+        assert!(!parse_catch_all(
+            "102:\tfrom all to 10.0.0.0/8 lookup 29793\n"
+        ));
+        // Nothing installed at all, which is what a first install sees.
+        assert!(!parse_catch_all(
+            "0:\tfrom all lookup local\n32766:\tfrom all lookup main\n"
+        ));
+    }
+
+    /// The guard only refuses new flows leaving outside the tunnel: replies,
+    /// marked traffic, mid-flow TCP and the excepted ranges all pass first.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_client_guard_only_drops_new_flows_to_the_internet() {
+        let local = GuardExceptions {
+            v4: strs(&["10.0.0.0/8", "172.17.0.0/16"]),
+            v6: strs(&["fc00::/7"]),
+        };
+        let script = client_nft_script("tun-rayfish", &local);
+        let guard = script
+            .split("chain guard {")
+            .nth(1)
+            .and_then(|rest| rest.split("chain guard_output").next())
+            .expect("the script has a guard chain");
+        let order = [
+            "oifname { \"lo\", \"tun-rayfish\" } return",
+            "ct direction reply return",
+            "ip daddr { 10.0.0.0/8, 172.17.0.0/16 } return",
+            "ip6 daddr { fc00::/7 } return",
+            "tcp flags & (syn | ack) != syn return",
+            "ct state new drop",
+        ];
+        let positions: Vec<usize> = order
+            .iter()
+            .map(|rule| {
+                guard
+                    .find(rule)
+                    .unwrap_or_else(|| panic!("{rule}: {guard}"))
+            })
+            .collect();
+        assert!(positions.is_sorted(), "{guard}");
+        assert_eq!(script.matches("policy drop").count(), 0, "{script}");
+        assert_eq!(script.matches("jump guard").count(), 2, "{script}");
+    }
+
+    /// Routes in `main` and other tables become guard exceptions; our own TUN,
+    /// our own table, `default` and typed routes do not.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn routed_prefixes_skip_defaults_and_our_own_routes() {
+        let show = "\
+    default via 192.0.2.1 dev eth0 proto dhcp metric 100
+192.0.2.0/24 dev eth0 proto kernel scope link src 192.0.2.10
+172.17.0.0/16 dev docker0 proto kernel scope link src 172.17.0.1
+100.64.0.0/10 dev tailscale0 table 52
+default dev tun-rayfish table 29793
+198.51.100.0/24 dev tun-rayfish scope link
+203.0.113.7 dev wg0 scope link
+local 192.0.2.10 dev eth0 table local proto kernel scope host src 192.0.2.10
+unreachable default metric 4294967295 table 29793
+\tnexthop via 192.0.2.1 dev eth0 weight 1
+";
+        assert_eq!(
+            parse_routed_prefixes(show, "tun-rayfish"),
+            strs(&[
+                "192.0.2.0/24",
+                "172.17.0.0/16",
+                "100.64.0.0/10",
+                "203.0.113.7/32"
+            ])
+        );
+    }
+
+    /// The `ip` command that copies each foreign route, `table` ahead of the
+    /// nexthops, and nothing for the routes that must not be copied.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn foreign_routes_are_mirrored_into_our_table() {
+        let show = "\
+    default via 192.0.2.1 dev eth0 proto dhcp metric 100
+192.0.2.0/24 dev eth0 proto kernel scope link src 192.0.2.10
+100.64.0.0/10 dev tailscale0 table 52
+10.20.0.0/16 via 10.9.0.1 dev wg0 table 77 proto static metric 50 onlink
+203.0.113.7 dev wg0 table vpn scope link
+198.51.100.0/24 table 77 proto static
+\tnexthop via 10.9.0.1 dev wg0 weight 2
+\tcached
+\tnexthop dev wg1 weight 1
+10.30.0.0/16 table 77
+\tnexthop via 10.9.0.1 dev wg0 weight 1
+\tnexthop dev tun-rayfish weight 1
+10.40.0.0/16 table 77 proto static
+default dev wg0 table 77
+10.50.0.0/16 dev tun-rayfish table 77
+10.60.0.0/16 dev wg0 table 29793
+10.70.0.0/16 dev wg0 table main
+local 192.0.2.10 dev eth0 table local proto kernel scope host src 192.0.2.10
+unreachable 10.80.0.0/16 dev lo table 77
+
+";
+        let commands: Vec<String> = parse_foreign_routes(show, "tun-rayfish")
+            .iter()
+            .map(|route| mirror_args("-4", route).join(" "))
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                "-4 route replace 100.64.0.0/10 table 29793 dev tailscale0",
+                "-4 route replace 10.20.0.0/16 table 29793 via 10.9.0.1 dev wg0 metric 50",
+                "-4 route replace 203.0.113.7 table 29793 dev wg0",
+                "-4 route replace 198.51.100.0/24 table 29793 \
+                 nexthop via 10.9.0.1 dev wg0 weight 2 nexthop dev wg1 weight 1",
+            ]
+        );
+    }
+
+    /// The stale-copy sweep reads destinations only: no nexthop lines, and not
+    /// our `unreachable default`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_tunnel_table_lists_its_destinations() {
+        let show = "\
+    default dev tun-rayfish scope link src 10.64.0.2
+unreachable default metric 4294967295
+100.64.0.0/10 dev tailscale0
+198.51.100.0/24
+\tnexthop via 10.9.0.1 dev wg0 weight 2
+
+";
+        let dests: Vec<&str> = parse_table_routes(show).collect();
+        assert_eq!(dests, ["default", "100.64.0.0/10", "198.51.100.0/24"]);
+    }
+
+    /// The TUN's IPv4 address must never get a "leave via main" source rule:
+    /// tunnel traffic is sourced from it, so such a rule would send every exit
+    /// flow straight out the physical uplink. It sits inside 10/8, which a host
+    /// address on a LAN otherwise would.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_client_addresses_never_bypass_the_tunnel() {
+        assert!(!is_bypass_source(IpAddr::V4(ipv4::LOCAL_CLIENT_ADDR)));
+        assert!(!is_bypass_source(IpAddr::V4(ipv4::WIRE_CLIENT_ADDR)));
+        assert!(is_bypass_source("10.64.0.3".parse().unwrap()));
+        assert!(is_bypass_source("192.0.2.10".parse().unwrap()));
+    }
+
+    /// nft refuses a set with overlapping intervals, so covered prefixes and
+    /// duplicates go, and the two families never cover each other.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn merged_prefixes_do_not_overlap() {
+        assert_eq!(
+            merge_prefixes(strs(&[
+                "10.0.0.0/8",
+                "10.1.0.0/16",
+                "192.168.1.0/24",
+                "192.168.1.0/24",
+                "0.0.0.0/8",
+                "::/8",
+                "fc00::/7",
+                "fd00::/8",
+            ])),
+            strs(&[
+                "10.0.0.0/8",
+                "192.168.1.0/24",
+                "0.0.0.0/8",
+                "::/8",
+                "fc00::/7"
+            ])
+        );
+    }
+
+    /// The bypass rule matches the mark under its mask, add and del alike, and the
+    /// batch carries one command per line without the family.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_bypass_rule_is_masked_and_batched() {
+        assert_eq!(
+            bypass_rule_args("add"),
+            strs(&[
+                "rule",
+                "add",
+                "fwmark",
+                "0x7261/0x7261",
+                "table",
+                "main",
+                "pref",
+                PREF_BYPASS
+            ])
+        );
+        assert_eq!(bypass_rule_args("del")[1], "del");
+        assert_eq!(
+            batch_script(&[bypass_rule_args("add"), strs(&["rule", "del", "pref", "1"])]),
+            "rule add fwmark 0x7261/0x7261 table main pref 100\nrule del pref 1\n"
+        );
+    }
+
+    /// A JSON dump answers for itself; without one, the plain listing does,
+    /// so an `nft` without JSON support does not read every table as gone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_table_check_without_json_falls_back_to_listing_it() {
+        let json = r#"{"nftables":[{"table":{"family":"inet","name":"rayfish-exit"}}]}"#;
+        let never = || panic!("a readable dump needs no second run");
+        assert!(nft_table_exists_with(Some(json), "rayfish-exit", never));
+        assert!(!nft_table_exists_with(Some(json), "other", never));
+        for unreadable in [None, Some(""), Some("JSON support not compiled-in")] {
+            assert!(nft_table_exists_with(unreadable, "rayfish-exit", || true));
+            assert!(!nft_table_exists_with(unreadable, "rayfish-exit", || false));
+        }
+    }
+
+    /// The gateway clamps the MSS of SYNs crossing the TUN in both directions,
+    /// and the chain that does it filters nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_server_nft_ruleset_clamps_mss_on_the_tun() {
+        let rules = server_nft_ruleset("tun-rayfish");
+        assert!(
+            rules.contains("type filter hook forward priority mangle; policy accept;"),
+            "{rules}"
+        );
+        for dir in ["iifname", "oifname"] {
+            assert!(
+                rules.contains(&format!(
+                    "{dir} \"tun-rayfish\" tcp flags & (syn | rst) == syn \
+                     tcp option maxseg size > 1220 tcp option maxseg size set 1220"
+                )),
+                "{rules}"
+            );
+        }
+        // The only drops are new inbound flows to clients; transit is untouched.
+        let drops: Vec<_> = rules.lines().filter(|l| l.contains(" drop")).collect();
+        assert_eq!(drops.len(), 2, "{rules}");
+        assert!(
+            drops.iter().all(|l| l
+                .trim()
+                .starts_with("iifname != \"tun-rayfish\" oifname \"tun-rayfish\"")
+                && l.ends_with("ct direction original drop")),
+            "{rules}"
+        );
+        assert!(!rules.contains("rt mtu"), "{rules}");
+    }
+
+    /// The periodic check sees a full rule set as intact, and a missing piece or
+    /// an older build's unmasked bypass as broken.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn client_rules_are_checked_for_every_piece() {
+        let full = "\
+    0:\tfrom all lookup local
+99:\tfrom 2001:db8::5 lookup main
+100:\tfrom all fwmark 0x7261/0x7261 lookup main
+101:\tfrom all lookup main suppress_prefixlength 0
+102:\tfrom all lookup 29793
+32766:\tfrom all lookup main
+";
+        assert!(client_rules_present(full));
+        assert!(!client_rules_present(
+            &full.replace("0x7261/0x7261", "0x7261")
+        ));
+        assert!(!client_rules_present(&full.replace("102:", "103:")));
+        assert!(!client_rules_present(&full.replace(
+            "101:\tfrom all lookup main suppress_prefixlength 0\n",
+            ""
+        )));
+    }
+
+    /// Only real interfaces at `accept_ra=1` are raised: not the templates, not
+    /// loopback, not our TUN, not one already at 0 or 2, and not one that was
+    /// already forwarding.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn accept_ra_is_raised_only_where_forwarding_would_silence_it() {
+        let current: Vec<(String, String)> = [
+            ("all", "1"),
+            ("default", "1"),
+            ("lo", "1"),
+            ("tun-rayfish", "1"),
+            ("eth0", "1"),
+            ("eth1", "0"),
+            ("wlan0", "2"),
+            ("enp3s0", "1"),
+        ]
+        .iter()
+        .map(|(n, v)| (n.to_string(), v.to_string()))
+        .collect();
+        assert_eq!(
+            ra_interfaces_to_raise(&current, "tun-rayfish", &[]),
+            ["eth0", "enp3s0"]
+        );
+        // An interface that was forwarding on its own already ignored RAs.
+        assert_eq!(
+            ra_interfaces_to_raise(&current, "tun-rayfish", &["enp3s0".to_string()]),
+            ["eth0"]
+        );
+    }
+
+    /// The Linux twin of the above, and the same argument: `nft_load` never runs in
+    /// CI either, so the ruleset text is pinned rather than exercised.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_server_nft_ruleset_masquerades_only_mesh_and_exit_addresses() {
+        let rules = server_nft_ruleset("tun-rayfish");
+        assert!(
+            rules.contains(
+                "iifname \"tun-rayfish\" ip6 saddr 200::/7 oifname != \"tun-rayfish\" masquerade"
+            ),
+            "the overlay's own range is what a gateway masquerades: {rules}"
+        );
+        // The overlay routes no IPv4, so there is no `ip saddr` rule to write.
+        assert!(!rules.contains("100.64.0.0/10"), "{rules}");
+        assert!(rules.contains("ip saddr 10.65.0.0/16"), "{rules}");
+    }
+
+    /// The client marks are OR'd in under a mask, only for traffic to this host,
+    /// and the reply mark only goes onto packets nobody else marked.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_client_marks_never_clobber_another_tools_bits() {
+        let script = client_nft_script("tun-rayfish", &GuardExceptions::default());
+        assert!(
+            script.contains("fib daddr type local ct mark set ct mark | 0x7261"),
+            "{script}"
+        );
+        assert!(
+            script.contains("fib daddr type local meta mark set meta mark | 0x7261"),
+            "{script}"
+        );
+        assert!(
+            script.contains(
+                "meta mark == 0 ct mark & 0x7261 == 0x7261 meta mark set meta mark | 0x7261"
+            ),
+            "{script}"
+        );
+        assert!(
+            !script.contains("mark set 0x"),
+            "no bare assignment: {script}"
+        );
+    }
 }

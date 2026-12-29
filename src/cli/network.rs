@@ -1,3 +1,6 @@
+//! `ray kick` never removes more than one roster row without a confirmation,
+//! typed at the prompt or given as `--yes`.
+//!
 //! CLI handlers for network lifecycle: create / join / nuke / leave.
 
 use std::io::IsTerminal;
@@ -28,11 +31,7 @@ pub(crate) async fn ipc_create(
         } => {
             assign_group(&name, group.as_deref()).await?;
             let key_str = network_key.to_string();
-            let short = if key_str.len() > 12 {
-                format!("{}…{}", &key_str[..4], &key_str[key_str.len() - 4..])
-            } else {
-                key_str.clone()
-            };
+            let short = format!("{}…{}", &key_str[..4], &key_str[key_str.len() - 4..]);
             println!();
             println!(
                 "  {} {} {}",
@@ -216,20 +215,19 @@ fn print_kick_targets(network: &str, display: &str, targets: &[ipc::KickTarget])
     println!();
     let mut rows: Vec<&ipc::KickTarget> = targets.iter().collect();
     rows.sort_by_key(|t| !t.primary);
-    let names: Vec<String> = rows.iter().map(|t| kick_name(t)).collect();
-    // Pad to the longest name: styling wraps the string in escapes, so the width
-    // has to be applied to the plain text, not to the styled cell.
-    let width = names.iter().map(|n| n.len()).max().unwrap_or(0);
-    for (t, name) in rows.iter().zip(&names) {
-        let role = if t.primary { "primary" } else { "device" };
-        println!(
-            "    {}{}  {}  {}",
-            style::value(name),
-            " ".repeat(width - name.len()),
-            style::rose(&t.short_id),
-            style::faint(role)
-        );
-    }
+    let cells: Vec<_> = rows
+        .iter()
+        .map(|target| {
+            let name = kick_name(target);
+            let role = if target.primary { "primary" } else { "device" };
+            vec![
+                layout::Cell::new(name.as_str(), style::value(&name)),
+                layout::Cell::new(target.short_id.as_str(), style::rose(&target.short_id)),
+                layout::Cell::new(role, style::faint(role)),
+            ]
+        })
+        .collect();
+    println!("{}", indent(&layout::columns(&cells, 2), 4));
     println!();
 }
 

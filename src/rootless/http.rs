@@ -1,3 +1,6 @@
+//! The client's hop-by-hop headers and proxy credentials are never forwarded to
+//! the upstream server.
+//!
 //! HTTP/1 forward proxy and CONNECT tunnels, sharing the SOCKS5 credentials.
 //! Hyper owns HTTP framing; every upstream connection is owned by its client task.
 

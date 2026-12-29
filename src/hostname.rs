@@ -1,3 +1,6 @@
+//! A hostname admitted to a network is always a valid DNS label, so it cannot
+//! answer for a name in another network.
+//!
 //! Hostname generation, validation, and collision handling for Magic DNS.
 
 use rand::RngExt;

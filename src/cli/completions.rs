@@ -1,3 +1,6 @@
+//! Every value taken from the daemon is checked before it is offered, so a name
+//! chosen by a peer cannot put shell syntax on the command line.
+//!
 //! Tab completion that knows which networks and peers you actually have.
 //!
 //! A generated script can only offer what was true when it was written, which
@@ -748,8 +751,9 @@ const ZSH_FALLBACK_DIR: &str = match cfg!(target_os = "macos") {
 /// case where nothing we choose can be checked anyway.
 fn zsh_system_dir() -> PathBuf {
     zsh_default_fpath()
-        .into_iter()
+        .iter()
         .find(|dir| is_zsh_site_dir(dir))
+        .cloned()
         .unwrap_or_else(|| PathBuf::from(ZSH_FALLBACK_DIR))
 }
 
@@ -764,27 +768,25 @@ fn is_zsh_site_dir(dir: &Path) -> bool {
 /// `-f` skips `.zshenv` and `.zshrc`, so this is the search path every zsh on
 /// the box starts with rather than one a single user has already extended.
 /// Empty when zsh is not installed, or is too broken to answer.
-fn zsh_default_fpath() -> Vec<PathBuf> {
+fn zsh_default_fpath() -> &'static [PathBuf] {
     static FPATH: OnceLock<Vec<PathBuf>> = OnceLock::new();
-    FPATH
-        .get_or_init(|| {
-            let Ok(out) = Command::new("zsh")
-                .args(["-f", "-c", "print -rl -- $fpath"])
-                .output()
-            else {
-                return Vec::new();
-            };
-            if !out.status.success() {
-                return Vec::new();
-            }
-            String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(PathBuf::from)
-                .collect()
-        })
-        .clone()
+    FPATH.get_or_init(|| {
+        let Ok(out) = Command::new("zsh")
+            .args(["-f", "-c", "print -rl -- $fpath"])
+            .output()
+        else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(PathBuf::from)
+            .collect()
+    })
 }
 
 /// Whether zsh searches the directory a stub was written to.
@@ -886,7 +888,7 @@ fn install_system_under(root: &Path) -> Vec<PathBuf> {
     if !HAS_SYSTEM_DIRS {
         return Vec::new();
     }
-    remove_our_stubs(Shell::Zsh, &stale_zsh_paths(root));
+    remove_stale_zsh_stubs(root);
     INSTALLABLE
         .iter()
         .filter_map(|&shell| {
@@ -896,17 +898,17 @@ fn install_system_under(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Unlink the given paths, but only where the file is one we wrote.
+/// Unlink the [`stale_zsh_paths`], but only where the file is one we wrote.
 ///
 /// Content-checked rather than unlinked on sight: these are shared directories,
 /// and a `_ray` somebody else put there is not ours to delete.
-fn remove_our_stubs(shell: Shell, paths: &[PathBuf]) {
+fn remove_stale_zsh_stubs(root: &Path) {
     let mut ours = Vec::new();
-    if registration(shell, &mut ours).is_err() {
+    if registration(Shell::Zsh, &mut ours).is_err() {
         return;
     }
-    for path in paths {
-        if std::fs::read(path).is_ok_and(|existing| existing == ours) {
+    for path in stale_zsh_paths(root) {
+        if std::fs::read(&path).is_ok_and(|existing| existing == ours) {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -928,7 +930,7 @@ fn uninstall_system_under(root: &Path) {
     }
     // An uninstall on a box whose install predates `zsh_system_dir` still has
     // to take that copy with it.
-    remove_our_stubs(Shell::Zsh, &stale_zsh_paths(root));
+    remove_stale_zsh_stubs(root);
 }
 
 /// Install completions as part of installing the service.

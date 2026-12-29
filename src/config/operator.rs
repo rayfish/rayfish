@@ -1,7 +1,25 @@
+//! An automatic claim never replaces an operator that is already set.
+//!
 //! The Windows operator SID file: which local account may run mutating
 //! commands without elevation.
 
-use super::*;
+#[cfg(any(target_os = "linux", all(test, unix)))]
+use std::fs::{self, File};
+#[cfg(any(target_os = "linux", all(test, unix)))]
+use std::io::{self, ErrorKind};
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+
+use super::durable_file::write_file;
+#[cfg(windows)]
+use super::paths::*;
+#[cfg(unix)]
+use super::schema::*;
+#[cfg(windows)]
+use super::windows_stage::{create_windows_config_stage, windows_config_stage_path};
 
 pub(super) const OPERATOR_SID_FILE: &str = "operator.sid";
 

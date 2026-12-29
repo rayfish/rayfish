@@ -1,5 +1,6 @@
-//! DHT publishers for the mesh core: the notify-driven network-record
-//! publisher, the lazy co-coordinator publisher, and the shared snapshot-refresh + publish step.
+//! The publisher signs a roster only after its blob is stored and its hash is
+//! saved as the recovery pointer.
+//!
 //! Also holds the thin `Daemon` direct-connection (`ray connect`) handlers that
 //! delegate to `ConnectService`.
 
@@ -206,11 +207,8 @@ fn group_hash_needing_persistence(
         let state = state.read().unwrap();
         (state.converged_hash?, state.unconfirmed_durable_hash)
     };
-    let configured = config::load_network(network).ok().flatten();
-    let needs_write = durability_pending.is_some()
-        || configured
-            .as_ref()
-            .is_none_or(|net| net.last_group_hash != Some(converged));
+    let needs_write =
+        durability_pending.is_some() || configured_group_hash(network) != Some(converged);
     needs_write.then_some(converged)
 }
 
@@ -288,7 +286,6 @@ async fn destruction_proof(client: &PkarrClient, key: &SecretKey) -> Result<Opti
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_network_publisher(
     net_secret_key: SecretKey,
     state: SharedNetworkState,
@@ -706,22 +703,17 @@ pub(crate) async fn persist_group_hash_if_needed(
     if !current {
         return false;
     }
-    let effective_published = pending
-        .filter(|pending| pending.hash == hash)
-        .map(|pending| pending.published)
-        .unwrap_or(published);
     let already_durable = pending.is_none()
         && config::load_network(network)
             .ok()
             .flatten()
             .is_some_and(|net| {
-                net.last_group_hash == Some(hash)
-                    && (!effective_published || net.last_group_hash_published)
+                net.last_group_hash == Some(hash) && (!published || net.last_group_hash_published)
             });
     if already_durable {
         return true;
     }
-    persist_group_hash_locked(state, blob_store, network, hash, effective_published).await
+    persist_group_hash_locked(state, blob_store, network, hash, published).await
 }
 
 /// Commit the latest snapshot while the caller holds this state's
@@ -966,7 +958,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    #[allow(clippy::await_holding_lock)] // serializes this process-global env override
     async fn authored_snapshot_remains_converged_after_commit() {
         let _config = config::TestConfigDir::new();
         config::save_network(&config::empty_network_config("test")).unwrap();
@@ -985,7 +976,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    #[allow(clippy::await_holding_lock)] // serializes this process-global env override
     async fn pointer_retry_recreates_a_locally_authored_blob_after_store_failure() {
         let env = config::TestConfigDir::new();
         let _config_dir = &env.dir;
@@ -1013,7 +1003,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    #[allow(clippy::await_holding_lock)] // serializes this process-global env override
     async fn published_provenance_is_bound_to_the_expected_generation() {
         let env = config::TestConfigDir::new();
         let _config_dir = &env.dir;
@@ -1104,7 +1093,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    #[allow(clippy::await_holding_lock)] // serializes this process-global env override
     async fn publication_requires_both_the_recovery_pointer_and_blob() {
         let env = config::TestConfigDir::new();
         let _config_dir = &env.dir;
@@ -1162,7 +1150,6 @@ mod tests {
     /// stop publishing: the publisher used to return for good on this error and
     /// the network's record expired.
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn an_unreadable_saved_proof_falls_back_to_the_relay() {
         use super::super::destruction::tests::Relay;
 
@@ -1405,7 +1392,6 @@ mod tests {
             UnavailableCanonical,
         }
 
-        #[allow(clippy::await_holding_lock)] // serializes the process-wide config override
         async fn renewal_scenario(scenario: Scenario) {
             let _env = config::TestConfigDir::new();
             let _directory = &_env.dir;

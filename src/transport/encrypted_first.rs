@@ -37,7 +37,7 @@ pub(super) fn resolver(
 ) -> DnsResolver {
     let local_names = local_names
         .into_iter()
-        .map(|name| normalize(&name).to_owned())
+        .map(|name| normalize(&name))
         .collect();
     DnsResolver::custom(EncryptedFirst {
         encrypted,

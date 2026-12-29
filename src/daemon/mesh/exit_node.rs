@@ -1,3 +1,6 @@
+//! A selected exit stays selected when its peer is missing from the roster or
+//! has no uplink, so a lost gateway does not by itself restore direct egress.
+//!
 //! Exit-node control plane: `ray exit-node {allow,disallow,use,none,status}`.
 //!
 //! Two roles, both per-network and both stored in `NetworkConfig` (never on the
@@ -260,12 +263,7 @@ impl NetworkRegistry {
     /// Add or remove a peer from a network's exit-node allow list, then advertise
     /// the resulting offer state (offering iff the list is non-empty). `peer` is
     /// `*` (any member) or a name/ip/id resolved to the peer's user identity.
-    pub(crate) async fn exit_node_allow(
-        &self,
-        network: &str,
-        peer: &str,
-        allow: bool,
-    ) -> IpcMessage {
+    pub(crate) fn exit_node_allow(&self, network: &str, peer: &str, allow: bool) -> IpcMessage {
         // Resolve to a stored allow-entry: `*` stays literal, otherwise the peer's
         // **user identity** hex, so a paired multi-device peer matches on any of
         // its devices (same normalization the SSH allow-list uses). A removal
@@ -325,7 +323,7 @@ impl NetworkRegistry {
     }
 
     /// Select an advertised gateway with at least one usable address family.
-    pub(crate) async fn exit_node_use(&self, network: &str, peer: Option<String>) -> IpcMessage {
+    pub(crate) fn exit_node_use(&self, network: &str, peer: Option<String>) -> IpcMessage {
         // Validate the selection against the live roster before persisting.
         // Set when the gateway is allowed on an absent IPv6 claim rather than a
         // positive one, so the reply can say so: a log line is not where someone
@@ -1031,6 +1029,171 @@ mod tests {
             let refusal = super::gateway_family_refusal(&gateway(true, Neither), "gw")
                 .expect("a gateway that carries nothing must be refused");
             assert!(refusal.contains("cannot carry IPv4 or IPv6"), "{refusal}");
+        }
+    }
+
+    mod offer_sync {
+        use super::super::*;
+        use crate::daemon::testing::{
+            ServedNetwork, make_network_state, sample_registry, serve_coordinator,
+        };
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn sync_exit_offers_delivers_over_the_retained_connection() {
+            // Full replication of the live failure: an offering member runs the real
+            // `sync_exit_offers` and the coordinator's roster must end up flagged.
+            // The member delivers over its retained mesh connection (the one the
+            // ConnectionManager owns); the earlier bug dialed a throwaway connection
+            // and dropped it, so the frame never flushed and the coordinator's
+            // roster never changed even though the sender logged "delivered".
+            use crate::membership::{Member, derive_ipv6};
+            use iroh::endpoint::presets;
+            use iroh::{Endpoint, RelayMode, SecretKey};
+
+            let alpn = transport::mesh_alpn();
+            let net_secret = SecretKey::from_bytes(&[1u8; 32]);
+            let net_pubkey = net_secret.public();
+
+            let coord_key = SecretKey::from_bytes(&[7u8; 32]);
+            let coord_id = coord_key.public();
+            let coord_ep = Endpoint::builder(presets::N0)
+                .secret_key(coord_key)
+                .alpns(vec![alpn.clone()])
+                .relay_mode(RelayMode::Disabled)
+                .bind()
+                .await
+                .unwrap();
+            let member_key = SecretKey::from_bytes(&[8u8; 32]);
+            let member_id = member_key.public();
+            let member_ep = Endpoint::builder(presets::N0)
+                .secret_key(member_key)
+                .alpns(vec![alpn.clone()])
+                .relay_mode(RelayMode::Disabled)
+                .bind()
+                .await
+                .unwrap();
+
+            // A roster both sides share: the coordinator (key holder) and the member.
+            let roster = || {
+                vec![
+                    Member {
+                        is_coordinator: true,
+                        ..Member::for_test(coord_id)
+                    },
+                    Member::for_test(member_id),
+                ]
+            };
+
+            // --- Coordinator side: holds the key, drives the demux. ---
+            let coord_tmp = tempfile::tempdir().unwrap();
+            let coord_blobs = FsStore::load(coord_tmp.path()).await.unwrap();
+            let coord_reg = sample_registry(
+                coord_ep.clone(),
+                IrohIdentityProvider::new(coord_id),
+                coord_blobs.clone(),
+            );
+            let coord_state = make_network_state();
+            {
+                let mut s = coord_state.write().unwrap();
+                s.network_secret_key = Some(net_secret.clone());
+                s.group.members = MemberList::from(roster());
+            }
+            coord_reg.networks.insert(
+                "test-net".to_string(),
+                NetworkHandle {
+                    name: "test-net".to_string(),
+                    network_key: net_pubkey,
+                    role: NetworkRole::Coordinator,
+                    state: Arc::clone(&coord_state),
+                    dht_notify: None,
+                    cancel: CancellationToken::new(),
+                    tasks: Vec::new(),
+                    invite_lock: Arc::new(AsyncMutex::new(())),
+                    incompatible: None,
+                },
+            );
+            let accept = serve_coordinator(
+                &coord_ep,
+                &coord_reg,
+                vec![ServedNetwork {
+                    key: net_pubkey,
+                    name: "test-net",
+                    state: Arc::clone(&coord_state),
+                }],
+            );
+
+            // --- Member side: offers an exit, holds a retained connection to coord. ---
+            let member_tmp = tempfile::tempdir().unwrap();
+            let member_blobs = FsStore::load(member_tmp.path()).await.unwrap();
+            let member_reg = sample_registry(
+                member_ep.clone(),
+                IrohIdentityProvider::new(member_id),
+                member_blobs.clone(),
+            );
+            let member_state = make_network_state();
+            {
+                let mut s = member_state.write().unwrap();
+                s.network_secret_key = None; // plain member
+                s.group.members = MemberList::from(roster());
+            }
+            member_reg.networks.insert(
+                "test-net".to_string(),
+                NetworkHandle {
+                    name: "test-net".to_string(),
+                    network_key: net_pubkey,
+                    role: NetworkRole::Member,
+                    state: Arc::clone(&member_state),
+                    dht_notify: None,
+                    cancel: CancellationToken::new(),
+                    tasks: Vec::new(),
+                    invite_lock: Arc::new(AsyncMutex::new(())),
+                    incompatible: None,
+                },
+            );
+            // Offering an exit, and the data plane is up so sync is enabled.
+            member_reg
+                .exit_server
+                .reload([("test-net", ["*".to_string()].as_slice())]);
+            member_reg
+                .exit_sync_enabled
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+
+            // The member dials the coordinator and retains the connection in its
+            // PeerTable, exactly like the live daemon keeps its coordinator link.
+            let member_conn = member_ep
+                .connect(coord_ep.addr(), &alpn)
+                .await
+                .expect("member dials coordinator");
+            member_reg.peers.add(
+                derive_ipv6(&coord_id),
+                member_conn.clone(),
+                coord_id,
+                "test-net",
+            );
+
+            // Run the real reconcile: it must deliver the offer over the retained link.
+            member_reg.sync_exit_offers().await;
+
+            let mut recorded = false;
+            for _ in 0..300 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                if coord_state
+                    .read()
+                    .unwrap()
+                    .group
+                    .members
+                    .get(&member_id)
+                    .is_some_and(|m| m.exit_node)
+                {
+                    recorded = true;
+                    break;
+                }
+            }
+            accept.abort();
+            assert!(
+                recorded,
+                "sync_exit_offers did not get the offer recorded on the coordinator over the retained connection"
+            );
         }
     }
 }

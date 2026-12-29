@@ -1,3 +1,7 @@
+//! A host with a DNS manager that can route `.ray` keeps its
+//! `/etc/resolv.conf`; the file is taken over only as the last resort, and only
+//! with a DNS server left to forward to.
+
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,6 +19,7 @@ use super::resolv_file::{
     backup_resolv_file, exists_no_follow, restore_resolv_backup, write_resolv_file,
 };
 use crate::DNS_DOMAIN;
+use crate::exit_node::if_index;
 
 /// Pick the backend this host's resolution path goes through.
 ///
@@ -36,7 +41,7 @@ pub(super) async fn detect(tun_name: &str) -> Box<dyn DnsConfigurator> {
         if let Some(c) = try_systemd_resolved_dbus(tun_name).await {
             return Box::new(c);
         }
-        if let Some(c) = try_systemd_resolved_cli(tun_name) {
+        if let Some(c) = try_systemd_resolved_cli(tun_name).await {
             return Box::new(c);
         }
     } else {
@@ -47,7 +52,7 @@ pub(super) async fn detect(tun_name: &str) -> Box<dyn DnsConfigurator> {
         );
     }
     if (resolved_in_path || !resolvconf_is_resolved_shim())
-        && let Some(c) = try_resolvconf()
+        && let Some(c) = try_resolvconf().await
     {
         return Box::new(c);
     }
@@ -135,16 +140,14 @@ pub(super) async fn set_search_domains_linux(
     rayfish_domains: &[SearchDomain],
     tun_name: &str,
 ) -> Result<()> {
-    let ifindex = get_ifindex(tun_name);
-
     // Try D-Bus first
-    if let Some(idx) = ifindex
+    if let Some(idx) = if_index(tun_name)
         && let Ok(conn) = Connection::system().await
     {
         // `.ray` is the only routing domain; bare network names are not
         // registered, so a network named `dev` never captures `*.dev`.
         let domains = resolved_link_domains(rayfish_domains);
-        let reply = resolved_call(&conn, "SetLinkDomains", &(idx as i32, &domains)).await;
+        let reply = resolved_call(&conn, "SetLinkDomains", &(idx.get() as i32, &domains)).await;
         if reply.is_ok() {
             resolved_best_effort(&conn, "FlushCaches", &()).await;
             return Ok(());
@@ -152,10 +155,11 @@ pub(super) async fn set_search_domains_linux(
     }
 
     // Fall back to resolvectl CLI
-    use std::process::Command;
+    use tokio::process::Command;
     if Command::new("resolvectl")
         .arg("status")
         .output()
+        .await
         .is_ok_and(|o| o.status.success())
     {
         let mut args = vec!["domain".to_string(), tun_name.to_string()];
@@ -163,6 +167,7 @@ pub(super) async fn set_search_domains_linux(
         let status = Command::new("resolvectl")
             .args(&args)
             .status()
+            .await
             .context("resolvectl domain")?;
         anyhow::ensure!(status.success(), "resolvectl domain failed");
         resolvectl_best_effort(&["flush-caches"]).await;
@@ -175,11 +180,11 @@ pub(super) async fn set_search_domains_linux(
 /// list has to mean no `.ray` routing either, which `SetLinkDomains` with our
 /// list cannot say (it always carries `.ray`).
 pub(super) async fn revert_resolved_link(tun_name: &str) {
-    let Some(idx) = get_ifindex(tun_name) else {
+    let Some(idx) = if_index(tun_name) else {
         return; // the link is gone, and resolved forgot it with it
     };
     if let Ok(conn) = Connection::system().await
-        && resolved_call(&conn, "RevertLink", &(idx as i32,))
+        && resolved_call(&conn, "RevertLink", &(idx.get() as i32,))
             .await
             .is_ok()
     {
@@ -322,17 +327,6 @@ async fn apply_link_settings_cli(tun: &str) {
 }
 
 // ---------------------------------------------------------------------------
-// Linux: shared helpers
-// ---------------------------------------------------------------------------
-
-fn get_ifindex(tun_name: &str) -> Option<u32> {
-    use std::ffi::CString;
-    let cname = CString::new(tun_name).ok()?;
-    let idx = unsafe { libc::if_nametoindex(cname.as_ptr()) };
-    if idx == 0 { None } else { Some(idx) }
-}
-
-// ---------------------------------------------------------------------------
 // Linux: systemd-resolved via D-Bus
 // ---------------------------------------------------------------------------
 
@@ -406,7 +400,7 @@ async fn resolved_reachable() -> bool {
 /// `resolvectl`. If it is, the resolvconf backend is just another door into
 /// resolved and inherits its "not in the resolution path" problem.
 fn resolvconf_is_resolved_shim() -> bool {
-    ["/sbin/resolvconf", "/usr/sbin/resolvconf"]
+    RESOLVCONF_PATHS
         .iter()
         .filter_map(|p| std::fs::canonicalize(p).ok())
         .any(|p| p.file_name().is_some_and(|n| n == "resolvectl"))
@@ -417,7 +411,7 @@ struct SystemdResolvedDBus {
 }
 
 async fn try_systemd_resolved_dbus(tun_name: &str) -> Option<SystemdResolvedDBus> {
-    let ifindex = get_ifindex(tun_name)? as i32;
+    let ifindex = if_index(tun_name)?.get() as i32;
     resolved_reachable()
         .await
         .then_some(SystemdResolvedDBus { ifindex })
@@ -478,9 +472,13 @@ struct SystemdResolvedCli {
     tun_iface: String,
 }
 
-fn try_systemd_resolved_cli(tun_name: &str) -> Option<SystemdResolvedCli> {
-    use std::process::Command;
-    let output = Command::new("resolvectl").arg("status").output().ok()?;
+async fn try_systemd_resolved_cli(tun_name: &str) -> Option<SystemdResolvedCli> {
+    use tokio::process::Command;
+    let output = Command::new("resolvectl")
+        .arg("status")
+        .output()
+        .await
+        .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -578,12 +576,12 @@ struct Resolvconf {
     search: SearchDomains,
 }
 
-fn try_resolvconf() -> Option<Resolvconf> {
-    use std::process::Command;
+async fn try_resolvconf() -> Option<Resolvconf> {
+    use tokio::process::Command;
     if !RESOLVCONF_PATHS.iter().any(|p| Path::new(p).exists()) {
         return None;
     }
-    let variant = match Command::new("resolvconf").arg("--version").output() {
+    let variant = match Command::new("resolvconf").arg("--version").output().await {
         Ok(output) => ResolvconfVariant::from_version_output(&output.stdout, &output.stderr),
         Err(_) => ResolvconfVariant::Debian,
     };
@@ -594,10 +592,6 @@ fn try_resolvconf() -> Option<Resolvconf> {
 }
 
 impl Resolvconf {
-    fn iface_name(&self) -> &str {
-        self.variant.record()
-    }
-
     /// (Re-)register our stanza with the current search domains. resolvconf
     /// replaces an interface's whole record on `-a`, so this is also how a
     /// join or leave lands.
@@ -611,7 +605,7 @@ impl Resolvconf {
         if !search.is_empty() {
             config.push_str(&format!("search {}\n", join_domains(&search)));
         }
-        let iface = self.iface_name();
+        let iface = self.variant.record();
         let mut child = Command::new("resolvconf")
             .args(["-a", iface])
             .stdin(Stdio::piped())
@@ -675,7 +669,7 @@ impl DnsConfigurator for Resolvconf {
 
     async fn revert(&self) -> Result<()> {
         use tokio::process::Command;
-        let iface = self.iface_name();
+        let iface = self.variant.record();
         let _ = Command::new("resolvconf")
             .args(["-d", iface])
             .status()
@@ -732,7 +726,7 @@ async fn reassert_resolv_conf(
 /// in direct mode, so on an NM host this watch mostly fires for dhclient or
 /// other writers; it remains the catch-all repair either way.
 ///
-/// Returns why it stopped, or `None` if it was cancelled. Both exit reasons mean
+/// Returns why it stopped, or `None` if it was cancelled. Every reason means
 /// the same thing to the caller: rebuild the backend from the file as it stands
 /// now, because the set of resolvers to forward to has changed.
 pub async fn run_resolv_reassert(
@@ -918,7 +912,7 @@ fn backup_network_servers(source: &Path, backup: &Path) -> std::io::Result<()> {
     backup_resolv_file(source, backup)
 }
 
-/// Why the re-assert watcher stopped. Both reasons say the resolvers named in
+/// Why the re-assert watcher stopped. Every reason says the resolvers named in
 /// `/etc/resolv.conf` are no longer the ones we captured, which is a thing only
 /// detection can fix: it re-reads the file, probes what it finds, and applies a
 /// backend built from that.
@@ -1178,11 +1172,11 @@ async fn restore_file(path: &Path) -> Result<()> {
 /// our now-dead resolver) and removes the `dns=none` NetworkManager drop-in,
 /// reloading NM so it resumes owning DNS. No async, best-effort.
 ///
-/// This is the safety net the user asked for: with NM quieting, a panic that
-/// left `dns=none` in place **and** resolv.conf pointing at 100.100.100.53 would
-/// blackhole all DNS until the service restarts and `restore_stale_backups()`
-/// runs. Restoring synchronously here closes that window immediately. A no-op
-/// when no backup exists (split-DNS modes never overwrite resolv.conf).
+/// With NM quieting, a panic that left `dns=none` in place **and** resolv.conf
+/// pointing at our dead resolver would blackhole all DNS until the service
+/// restarts and `restore_stale_backups()` runs. Restoring synchronously here
+/// closes that window immediately. A no-op when no backup exists (split-DNS
+/// modes never overwrite resolv.conf).
 pub fn emergency_restore_resolv_conf() {
     let path = Path::new("/etc/resolv.conf");
     let backup = backup_path(path);
@@ -1299,7 +1293,7 @@ struct DirectResolvConf {
     ///
     /// Both families, IPv4 first and each in the file's order: this is also
     /// the list rendered after ours (see [`DnsConfigurator::captured_upstreams`]).
-    captured_upstreams: Arc<ArcSwap<Vec<IpAddr>>>,
+    captured_upstreams: ArcSwap<Vec<IpAddr>>,
     /// The search domains the file already had. Kept separately from the live
     /// list so a later join/leave re-merges against the host's own domains
     /// instead of accumulating ours on top of the previous render.
@@ -1313,15 +1307,7 @@ struct DirectResolvConf {
     /// own: [`DnsService::configure`] merges theirs in after detection, so the
     /// forwarder does get somewhere to send queries.
     ///
-    /// Counts only entries that survive [`crate::config::resolve_upstreams`],
-    /// which narrows to IPv4. `dns_upstreams` accepts any `IpAddr` since the
-    /// IPv6-only exit tunnel needed it, so a purely IPv6 setting is a real
-    /// possibility and would otherwise waive this guard while contributing
-    /// nothing: we would take over `/etc/resolv.conf`, install the re-assert
-    /// watcher, and leave the forwarder with an empty upstream list, which is the
-    /// exact black hole the `ensure!` below exists to prevent. The IPv6 entries
-    /// are not ignored, they are reached by `exit_node::tunnel_upstreams`, the one
-    /// caller whose transport can carry them.
+    /// Counts only entries that parse as an IP address.
     operator_upstreams: bool,
     /// Another mesh VPN's resolver, if the file we captured names one. Means
     /// this apply is a merge: it is already in [`Self::captured_upstreams`], so
@@ -1358,7 +1344,7 @@ impl DirectResolvConf {
             );
         }
         Self {
-            captured_upstreams: Arc::new(ArcSwap::from_pointee(live)),
+            captured_upstreams: ArcSwap::from_pointee(live),
             search: Arc::new(ArcSwap::from_pointee(search.clone())),
             captured_search: search,
             operator_upstreams: crate::config::load()

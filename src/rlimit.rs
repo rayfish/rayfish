@@ -1,3 +1,6 @@
+//! The daemon never lowers its open-file limit, and it can give the shells it
+//! starts the limit it was started with.
+//!
 //! The daemon's open-file limit.
 //!
 //! Every peer connection, IPC client and transfer costs descriptors, and the

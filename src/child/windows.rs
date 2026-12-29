@@ -1,3 +1,6 @@
+//! A Windows child and every process it started are killed when the run ends or
+//! times out.
+//!
 //! Hidden, bounded subprocess execution for Windows platform adapters.
 
 use std::ffi::OsStr;
@@ -9,7 +12,7 @@ use anyhow::{Context, Result};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::task::JoinHandle;
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
@@ -27,9 +30,6 @@ const WINDOWS_CREATION_FLAGS: u32 = CREATE_NO_WINDOW | CREATE_SUSPENDED;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Closing the last job handle terminates the full assigned process tree.
-struct KillOnCloseJob(OwnedHandle);
-
 /// An unnamed job that terminates its processes when the last handle closes.
 pub(crate) fn kill_on_close_job() -> Result<OwnedHandle> {
     // SAFETY: null security/name creates an unnamed job.
@@ -39,10 +39,10 @@ pub(crate) fn kill_on_close_job() -> Result<OwnedHandle> {
     }
     // SAFETY: CreateJobObjectW succeeded, so the handle is ours alone.
     let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-    // SAFETY: the zeroed structure is a valid baseline and the API reads
-    // exactly the size supplied below.
+    // SAFETY: the structure is plain integers, for which all zeroes is valid.
     let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: the job handle is live, and the pointer and size describe `limits`.
     let configured = unsafe {
         SetInformationJobObject(
             handle.as_raw_handle(),
@@ -58,56 +58,55 @@ pub(crate) fn kill_on_close_job() -> Result<OwnedHandle> {
     Ok(handle)
 }
 
-impl KillOnCloseJob {
-    fn new() -> Result<Self> {
-        kill_on_close_job().map(Self)
+/// Puts `child` in `job`: closing the job's last handle then terminates the
+/// child's whole process tree.
+fn assign_to_job(job: &OwnedHandle, child: &tokio::process::Child) -> Result<()> {
+    let process = child
+        .raw_handle()
+        .context("Windows child has no process handle")? as HANDLE;
+    // SAFETY: both handles are live for this call and ownership is retained.
+    if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process) } == 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("assign Windows process to kill-on-close Job Object");
     }
-
-    fn assign(&self, child: &tokio::process::Child) -> Result<()> {
-        let process = child
-            .raw_handle()
-            .context("Windows child has no process handle")? as HANDLE;
-        // SAFETY: both handles are live for this call and ownership is retained.
-        if unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), process) } == 0 {
-            return Err(std::io::Error::last_os_error())
-                .context("assign Windows process to kill-on-close Job Object");
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
 fn resume_suspended_process(process_id: u32) -> Result<()> {
     // CREATE_SUSPENDED creates exactly one thread. Enumerate it while still
     // suspended, then resume only after the process has joined our Job Object.
+    // SAFETY: the call takes no pointers.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
         return Err(std::io::Error::last_os_error()).context("snapshot suspended Windows threads");
     }
+    // SAFETY: CreateToolhelp32Snapshot succeeded, so the handle is ours alone.
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
     let mut entry = THREADENTRY32 {
         dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
         ..Default::default()
     };
     let mut found = None;
-    let mut has_entry = unsafe { Thread32First(snapshot, &mut entry) } != 0;
+    // SAFETY: the snapshot is open and `entry` is writable with `dwSize` set.
+    let mut has_entry = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) } != 0;
     while has_entry {
         if entry.th32OwnerProcessID == process_id {
             found = Some(entry.th32ThreadID);
             break;
         }
-        has_entry = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
-    }
-    unsafe {
-        CloseHandle(snapshot);
+        // SAFETY: as for Thread32First.
+        has_entry = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) } != 0;
     }
     let thread_id = found.context("find primary thread of suspended Windows process")?;
+    // SAFETY: the call takes no pointers.
     let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, thread_id) };
     if thread.is_null() {
         return Err(std::io::Error::last_os_error()).context("open suspended Windows thread");
     }
-    let resumed = unsafe { ResumeThread(thread) };
-    unsafe {
-        CloseHandle(thread);
-    }
+    // SAFETY: OpenThread succeeded, so the handle is ours alone.
+    let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
+    // SAFETY: the thread handle is live and has THREAD_SUSPEND_RESUME access.
+    let resumed = unsafe { ResumeThread(thread.as_raw_handle()) };
     if resumed == u32::MAX {
         return Err(std::io::Error::last_os_error()).context("resume suspended Windows process");
     }
@@ -176,11 +175,11 @@ impl WindowsProcessRunner {
             .stderr(Stdio::piped())
             .args(args);
 
-        let job = KillOnCloseJob::new()?;
+        let job = kill_on_close_job()?;
         let mut child = command
             .spawn()
             .with_context(|| format!("spawn hidden Windows process {program:?}"))?;
-        if let Err(error) = job.assign(&child) {
+        if let Err(error) = assign_to_job(&job, &child) {
             let _ = child.start_kill();
             return Err(error);
         }

@@ -1,7 +1,11 @@
+//! A UDP query with a full DNS header always gets a reply, at worst SERVFAIL,
+//! so a dead upstream does not make the client hang.
+//!
 //! In-daemon DNS resolver reached via the magic IP (no host :53 socket).
 //! Answers names held in the hostname tables and forwards everything else to
 //! the captured system upstreams.
 
+use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,8 +16,6 @@ use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
 use simple_dns::{CLASS, Name, Packet, PacketFlag, QCLASS, QTYPE, Question, RCODE, TYPE};
 use smol_str::SmolStr;
-
-use std::borrow::Cow;
 
 use crate::dns::packet::MAX_DNS_PAYLOAD;
 use crate::dns::{HostnameTable, MAGIC_DNS_V4, MAGIC_DNS_V6, ReverseLookupTable};
@@ -684,7 +686,7 @@ fn rcode_reply(query: &[u8], rcode: u8) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dns::tests::query;
+    use crate::dns::testing::query;
     use crate::firewall::{PacketInfo, parse_packet_info};
 
     /// The IPv6/UDP packet that carries `dns_query` from an app on port 50000 to

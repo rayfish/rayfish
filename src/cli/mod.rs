@@ -1,3 +1,6 @@
+//! When no daemon is running, `connect_daemon` names what to start: the app in
+//! a macOS bundle, the service everywhere else.
+//!
 //! CLI command handlers, split by domain, plus the clap definitions (`args`)
 //! and process setup (`startup`). `main.rs` (the binary crate root) holds `main`
 //! dispatch and the shared `--json` output helpers.

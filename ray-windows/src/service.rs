@@ -1,3 +1,6 @@
+//! Starting a service that already runs is a no-op, and a service that is not
+//! installed is an error to start but counts as stopped.
+//!
 //! Start the installed service when needed. Connection readiness comes from IPC.
 
 use std::io::Error as IoError;

@@ -1,3 +1,6 @@
+//! An empty `allows` or `denies` map is always written, never skipped, so a
+//! deny list cannot be read as an allow list.
+//!
 //! Coordinator-suggested firewall rules, distributed in the signed `GroupBlob`.
 //!
 //! These types are the single authoritative shape for a trusted network's

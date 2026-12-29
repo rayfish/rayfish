@@ -30,7 +30,7 @@ RUN apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https
 # same `instances/rayfish` and read the same *consuming* `trace_pipe`. One
 # node's listen event is then delivered to whichever daemon reads first, and the
 # node that opened the socket falls back to its timer. Left mounted, that makes
-# `src/listen_events.rs` deliver on a real host and at random here, and
+# `src/v4bridge/listen_events.rs` deliver on a real host and at random here, and
 # `v4bridge/run.sh` step 12 fail on a fleet-size accident. Masked, every node
 # has no tracefs, takes the timer path deterministically, and the scenario
 # reports the event path as uncovered (which it is on this backend either way).

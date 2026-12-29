@@ -1,3 +1,6 @@
+//! A phone that sends nothing for about two minutes closes its mesh links and
+//! relay, and keeps its VPN interface and DNS up.
+//!
 //! Idle suspension for the mesh transport on phones (Android and iOS).
 //!
 //! The VPN service, TUN interface, and DNS path remain alive. This task only

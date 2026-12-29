@@ -1,4 +1,5 @@
-//! Persistent Ed25519 identity stored at `~/.config/rayfish/secret_key`.
+//! The device key file is readable only by its owner, and a corrupt one is an
+//! error, never a reason to create a new key.
 //!
 //! The same keypair is used across restarts, giving each node a stable
 //! [`EndpointId`](iroh::EndpointId) and deterministic virtual IP.

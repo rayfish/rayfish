@@ -1,6 +1,8 @@
+//! Every choice here depends only on its arguments, so the same roster always
+//! gives the same dial order.
+//!
 //! Pure decision helpers for the join/gossip paths: coordinator dial order,
-//! gossip targets, and connection-path classification. No I/O, so these are unit
-//! tested directly (see the tests in `daemon/mod.rs`).
+//! gossip targets, and connection-path classification.
 
 use super::super::*;
 
@@ -113,4 +115,100 @@ pub(crate) fn choose_path_index(classes: &[(ipc::ConnType, bool)]) -> Option<usi
     // A path with no IP/relay/custom classification (none today) or, really,
     // only reached when `classes` is empty.
     (!classes.is_empty()).then_some(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::membership::{Member, test_id};
+
+    #[test]
+    fn dial_order_puts_minter_first_then_other_coordinators() {
+        let (a, b, c, me) = (test_id(1), test_id(2), test_id(3), test_id(9));
+        let mk = |id, coord| Member {
+            is_coordinator: coord,
+            ..Member::for_test(id)
+        };
+        let members = MemberList::from(vec![mk(a, true), mk(b, true), mk(c, false), mk(me, true)]);
+        // minter = b: b first, then the other coordinator a, never c (not coord), never me.
+        assert_eq!(super::coordinator_dial_order(b, &members, me), vec![b, a]);
+    }
+
+    #[test]
+    fn dial_order_edge_cases() {
+        let (a, b, me) = (test_id(1), test_id(2), test_id(9));
+        let mk = |id, coord| Member {
+            is_coordinator: coord,
+            ..Member::for_test(id)
+        };
+
+        // No coordinators in the roster ⇒ empty order (caller bails).
+        let none_coord = MemberList::from(vec![mk(a, false), mk(b, false)]);
+        assert!(super::coordinator_dial_order(a, &none_coord, me).is_empty());
+
+        // Minter == me (the no-invite case where we pass our own id): we are
+        // filtered out, leaving just the other coordinators.
+        let members = MemberList::from(vec![mk(a, true), mk(me, true)]);
+        assert_eq!(super::coordinator_dial_order(me, &members, me), vec![a]);
+
+        // Minter isn't a coordinator in the blob: it is not promoted to the
+        // front, but real coordinators still get dialed.
+        let members = MemberList::from(vec![mk(a, true), mk(b, false)]);
+        assert_eq!(super::coordinator_dial_order(b, &members, me), vec![a]);
+
+        // Minter is a coordinator AND also appears in the member scan: listed
+        // once (front), no duplicate.
+        let members = MemberList::from(vec![mk(a, true), mk(b, true)]);
+        assert_eq!(super::coordinator_dial_order(a, &members, me), vec![a, b]);
+    }
+
+    #[test]
+    fn gossip_targets_are_coordinator_peers_only() {
+        let (a, b, c) = (test_id(1), test_id(2), test_id(3));
+        let mk = |id, coord| Member {
+            is_coordinator: coord,
+            ..Member::for_test(id)
+        };
+        let members = MemberList::from(vec![mk(a, true), mk(b, false), mk(c, true)]);
+        let me = a;
+        // gossip to other coordinators only: c (not b, not me).
+        assert_eq!(super::gossip_targets(&members, me), vec![c]);
+    }
+
+    #[test]
+    fn gossip_targets_empty_when_sole_coordinator() {
+        let me = test_id(1);
+        let mk = |id, coord| Member {
+            is_coordinator: coord,
+            ..Member::for_test(id)
+        };
+        // Only members are us (coordinator) and a plain member: nobody to gossip to.
+        let members = MemberList::from(vec![mk(me, true), mk(test_id(2), false)]);
+        assert!(super::gossip_targets(&members, me).is_empty());
+    }
+
+    #[test]
+    fn choose_path_prefers_selected() {
+        use ipc::ConnType::*;
+        // The selected path wins even when it isn't the "best" type.
+        let classes = [(Relay, false), (Direct, true)];
+        assert_eq!(super::choose_path_index(&classes), Some(1));
+    }
+
+    #[test]
+    fn choose_path_falls_back_to_best_unselected() {
+        use ipc::ConnType::*;
+        // No path selected: report a concrete path (Direct > Relay > Tor)
+        // instead of Unknown, so a live connection never shows `?`.
+        let classes = [(Relay, false), (Direct, false), (Tor, false)];
+        assert_eq!(super::choose_path_index(&classes), Some(1));
+
+        let only_relay = [(Relay, false)];
+        assert_eq!(super::choose_path_index(&only_relay), Some(0));
+    }
+
+    #[test]
+    fn choose_path_empty_is_none() {
+        assert_eq!(super::choose_path_index(&[]), None);
+    }
 }

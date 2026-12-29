@@ -1,3 +1,6 @@
+//! Every session process leads its own process group, so a signal from the
+//! client never reaches the daemon.
+//!
 //! Shared session input for PTY and pipe execution.
 //!
 //! Use channel halves here: `into_stream` closes the channel on drop, before
@@ -18,7 +21,7 @@ use russh::server::{Handle, Msg};
 use russh::{Channel, ChannelId};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
-use tokio::sync::mpsc;
+use tokio::sync::watch;
 
 use super::login::LoginInfo;
 use super::session_env::{
@@ -176,7 +179,7 @@ pub(super) async fn run_pty_session(
     channel: Channel<Msg>,
     spec: SessionSpec,
     pty_req: PtyReq,
-    mut resize_rx: mpsc::UnboundedReceiver<Size>,
+    mut resize_rx: watch::Receiver<Size>,
 ) -> Result<Exit> {
     let SessionSpec {
         info,
@@ -251,7 +254,8 @@ pub(super) async fn run_pty_session(
                     Ok(length) if pty_write.write_all(&buf[..length]).await.is_err() => break,
                     Ok(_) => {}
                 },
-                Some(size) = resize_rx.recv() => {
+                Ok(()) = resize_rx.changed() => {
+                    let size = *resize_rx.borrow_and_update();
                     let _ = pty_write.resize(size);
                 }
             }

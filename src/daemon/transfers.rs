@@ -1,3 +1,6 @@
+//! Only the peer a file was offered to can complete that send, and finished
+//! transfers leave the list on their own.
+//!
 //! In-flight file transfers, for progress reporting.
 //!
 //! Fed from both directions of a transfer:

@@ -1,3 +1,5 @@
+//! `ray v4-bridge` only reads the bridge's state and never changes it.
+//!
 //! `ray v4-bridge`: what the IPv4 listener bridge is doing (see
 //! `crate::v4bridge`). It is turned on and off with `ray config set v4-bridge`.
 

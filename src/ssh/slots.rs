@@ -1,3 +1,5 @@
+//! No single mesh peer or local account can take every SSH connection place.
+//!
 //! Limits on concurrent mesh SSH connections.
 //!
 //! A connection is admitted against the total on accept, before anything is

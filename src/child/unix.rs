@@ -1,10 +1,12 @@
-//! Running a blocking child process: reading its output, and waiting on it
-//! without letting it hang the caller.
+//! `wait_bounded` kills and reaps a child that runs past its time limit;
+//! `stdout_of` waits without a limit.
 
-use std::io::{Error, ErrorKind, Result};
-use std::process::{Child, Command, ExitStatus};
+use std::io::{Error, ErrorKind, Result, Write as _};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use anyhow::Context as _;
 
 /// The stdout of `program`, or `None` when it could not be run or failed.
 pub(crate) fn stdout_of(program: &str, args: &[&str]) -> Option<String> {
@@ -12,6 +14,33 @@ pub(crate) fn stdout_of(program: &str, args: &[&str]) -> Option<String> {
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Run `program` with `input` on stdin and stderr captured. `spawn` and `what`
+/// name the command and the input in error context.
+pub(crate) fn run_with_stdin(
+    program: &str,
+    args: &[&str],
+    spawn: &str,
+    what: &str,
+    input: &str,
+) -> anyhow::Result<Output> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("spawning {spawn}"))?;
+    child
+        .stdin
+        .take()
+        .with_context(|| format!("{program} stdin unavailable"))?
+        .write_all(input.as_bytes())
+        .with_context(|| format!("writing {what}"))?;
+    child
+        .wait_with_output()
+        .with_context(|| format!("waiting for {program}"))
 }
 
 /// Wait up to `timeout` for `child` to exit. One that has not by then, or whose
@@ -32,7 +61,7 @@ pub(crate) fn wait_bounded(child: &mut Child, timeout: Duration) -> Result<ExitS
     Err(outcome)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

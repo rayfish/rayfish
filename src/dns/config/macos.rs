@@ -1,3 +1,6 @@
+//! Only `.ray` lookups are routed to our resolver, unless an exit node is
+//! selected and it takes them all.
+
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Mutex, OnceLock};
 

@@ -1,3 +1,6 @@
+//! Modules here sit below `daemon`, so they can use the private fields of
+//! `Daemon` without making them visible elsewhere.
+//!
 //! [`Daemon`]'s IPC operations, split by domain. Each submodule holds an
 //! additional `impl Daemon` block and opens with `use super::super::*;` to
 //! inherit the imports and private types declared in `daemon/mod.rs`.
@@ -5,9 +8,7 @@
 //! These live under `mesh/` (rather than as siblings of `daemon/mod.rs`) so the
 //! module names can be the clean domain names (`firewall`, `connect`, …)
 //! without colliding with the `use crate::{firewall, dns, …}` aliases that
-//! `daemon/mod.rs` brings into its own namespace. The modules export no names of
-//! their own (only `impl Daemon` blocks), so no re-export is needed; the
-//! methods attach to `Daemon` and are called as `self.method()`.
+//! `daemon/mod.rs` brings into its own namespace.
 
 mod accept_handler;
 mod admin;
@@ -31,11 +32,8 @@ mod reconvergence;
 mod runtime;
 mod unpairing;
 
-// The join handshake (`join`) and the background-task / reconvergence modules
-// (split out of the former `background.rs`: `publish`, `reconverge`,
-// `coordinator`, `select`, `rename`) moved here from `daemon/mod.rs`; re-export
-// their names so the rest of the daemon reaches them (via the daemon-level
-// `pub(crate) use mesh::*`).
+// Re-exported so the rest of the daemon reaches them by bare name, through the
+// daemon-level `pub(crate) use mesh::*`.
 pub(crate) use accept_handler::*;
 pub(crate) use coordinator::*;
 pub(crate) use network_setup::{ensure_transport_supported, save_network_transport};
@@ -48,10 +46,8 @@ pub(crate) use publisher::*;
 pub(crate) use reconvergence::*;
 // The pairing's confirmation, saved by the pairing accept arm, and the mesh
 // versions whose unpair notice names none, read by the control demux.
-pub(crate) use unpairing::{predates_pairing_generations, save_certificate_saved};
-// The saved-network parameter group the member-restore loop hands to
-// `warm_resume_member_network` in `network_setup`.
 pub(crate) use dial_order::*;
+pub(crate) use unpairing::{predates_pairing_generations, save_certificate_saved};
 // `run_daemon` is the public process entry point (called by `ray daemon`).
 pub use bootstrap::run_daemon;
 #[cfg(all(target_os = "linux", feature = "desktop"))]

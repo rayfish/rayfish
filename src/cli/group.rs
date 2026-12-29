@@ -1,3 +1,6 @@
+//! A group only changes how this device lists its networks, never a network's
+//! members or rules.
+//!
 //! `ray group` handlers: create, rename, delete, list, and assign local
 //! network groups/folders. Stored on this device only, never shared over the
 //! mesh.

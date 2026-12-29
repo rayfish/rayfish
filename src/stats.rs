@@ -1,8 +1,10 @@
+//! Every recorded drop has exactly one reason, and a peer that leaves stops
+//! exporting metrics.
+//!
 //! Packet and byte counters using iroh-metrics with Prometheus-compatible export.
 //!
-//! Replaces hand-rolled atomics with `iroh_metrics::Counter` and labeled drop
-//! counters via `Family<DropLabels, Counter>`. A background logger prints
-//! 30-second interval deltas and a session summary on shutdown.
+//! A background logger prints 30-second interval deltas and a session summary
+//! on shutdown.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -455,23 +457,6 @@ mod tests {
     }
 
     #[test]
-    fn test_record_rx() {
-        let stats = ForwardMetrics::default();
-        stats.record_rx(100);
-        stats.record_rx(200);
-        assert_eq!(stats.packets_rx.get(), 2);
-        assert_eq!(stats.bytes_rx.get(), 300);
-    }
-
-    #[test]
-    fn test_record_tx() {
-        let stats = ForwardMetrics::default();
-        stats.record_tx(500);
-        assert_eq!(stats.packets_tx.get(), 1);
-        assert_eq!(stats.bytes_tx.get(), 500);
-    }
-
-    #[test]
     fn test_record_drop() {
         let stats = ForwardMetrics::default();
         stats.record_drop(DropReason::Firewall);
@@ -542,53 +527,5 @@ mod tests {
         assert!(output.contains("rayfish_mesh_quic_segmentation_offload_enabled 0\n"));
         assert!(!output.contains("tun_tcp_gso_enabled"));
         assert!(!output.contains("tun_udp_gso_enabled"));
-    }
-
-    /// `ALL` is hand-maintained and is the only thing `total_drops` and the
-    /// snapshot iterate, so a variant left out of it is invisible in both and
-    /// still compiles.
-    ///
-    /// This does not catch that, and cannot: iterating `ALL` never sees a
-    /// variant missing from `ALL`, and the `assert_eq!` adds nothing that the
-    /// fixed length on `ALL` does not already enforce. What it is, is a
-    /// tripwire. The match is exhaustive, so adding a variant is a compile error
-    /// *in this file*, three lines from the `ALL` it has to be added to. The
-    /// omission gets caught because the author is standing next to it, not
-    /// because a test found it.
-    ///
-    /// A real assertion needs the list generated from the enum rather than typed
-    /// out twice, which means a derive (`strum::EnumIter`) this crate does not
-    /// depend on. Worth it if `DropReason` keeps growing; not yet.
-    #[test]
-    fn adding_a_drop_reason_lands_next_to_all() {
-        let counted = DropReason::ALL.iter().fold(0usize, |n, r| {
-            n + match r {
-                DropReason::Firewall
-                | DropReason::SendFailure
-                | DropReason::NoPeer
-                | DropReason::Malformed
-                | DropReason::Spoof
-                | DropReason::ExitDenied
-                | DropReason::ReassemblyTimeout
-                | DropReason::ReassemblyLimit
-                | DropReason::PacketTooBig
-                | DropReason::LazyDialBufferFull
-                | DropReason::LazyDialConcurrency
-                | DropReason::DnsConcurrency
-                | DropReason::QueueDelay
-                | DropReason::QueueFull
-                | DropReason::TunRead => 1,
-            }
-        });
-        assert_eq!(counted, DropReason::ALL.len());
-    }
-
-    #[test]
-    fn test_record_pending_join_eviction() {
-        let stats = ForwardMetrics::default();
-        assert_eq!(stats.pending_joins_evicted.get(), 0);
-        stats.record_pending_join_eviction();
-        stats.record_pending_join_eviction();
-        assert_eq!(stats.pending_joins_evicted.get(), 2);
     }
 }

@@ -9,9 +9,8 @@ use futures::future::BoxFuture;
 use hickory_resolver::Resolver as HickoryResolver;
 use hickory_resolver::config::{CLOUDFLARE, GOOGLE, NameServerConfig, QUAD9, ResolverConfig};
 use hickory_resolver::lookup::Lookup;
-use hickory_resolver::net::runtime::{
-    RuntimeProvider, TokioRuntimeProvider, iocompat::AsyncIoTokioAsStd,
-};
+use hickory_resolver::net::runtime::iocompat::AsyncIoTokioAsStd;
+use hickory_resolver::net::runtime::{RuntimeProvider, TokioRuntimeProvider};
 use hickory_resolver::net::{DnsError as HickoryDnsError, NetError};
 use hickory_resolver::proto::op::ResponseCode;
 use hickory_resolver::proto::rr::RData;
@@ -21,7 +20,7 @@ use socket2::{Domain, SockRef};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio::time::timeout;
 
-use super::LoopPrevention;
+use crate::exit_node::LoopPrevention;
 
 /// Lets the endpoint's own DNS reach `server` past the macOS exit filter. The
 /// first use of a server reloads pf, so it runs on the blocking pool.
@@ -224,9 +223,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "run tests/transport-dns-fallback.sh"]
     async fn public_discovery_dns_survives_blocked_plain_dns() {
-        use std::env;
-
         use iroh::dns::{DNS_TIMEOUT, NameserverConfig as IrohNameserverConfig};
+        use std::env;
 
         assert_eq!(env::var("RAYFISH_BLOCK_PLAIN_DNS_TEST").as_deref(), Ok("1"));
         let primary = [

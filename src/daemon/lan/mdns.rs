@@ -1,3 +1,6 @@
+//! Awake nodes with mDNS on open their listening windows at the same clock
+//! times, so two of them on one LAN can find each other.
+//!
 //! Runtime mDNS discovery on an endpoint that stays alive across setting changes.
 //!
 //! Discovery runs in short windows instead of keeping its sockets open. An

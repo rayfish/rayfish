@@ -399,7 +399,7 @@ tcp_probe(){
 #
 # Binds `::`, not `0.0.0.0`. The overlay is IPv6-only, so a socket on the IPv4
 # wildcard has no presence on the TUN of its own: what reaches one now is the
-# daemon's IPv4 listener bridge (`src/v4bridge.rs`), and a firewall assertion
+# daemon's IPv4 listener bridge (`src/v4bridge/`), and a firewall assertion
 # resting on that would be testing the bridge instead. `::` accepts both families
 # on Linux (net.ipv6.bindv6only defaults to 0) and needs nothing in front of it,
 # so these probes stay about the packet path. The bridge has its own scenario

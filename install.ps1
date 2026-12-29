@@ -152,7 +152,7 @@ function Install-Arm64Binary {
     Invoke-WebRequest -Uri $url -OutFile $exe -UseBasicParsing
     Assert-Checksum -Path $exe -Url $url
 
-    # ray.exe loads wintun.dll from its own directory (src/tun.rs), so without
+    # ray.exe loads wintun.dll from its own directory (src/tun/interface.rs), so without
     # this the binary installs fine and then cannot create the tunnel.
     Write-Info 'Downloading Wintun...'
     $archive = Join-Path $Workspace 'wintun.zip'

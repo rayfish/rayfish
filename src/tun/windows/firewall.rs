@@ -1,3 +1,6 @@
+//! The echo rule covers one adapter, this node's mesh address and mesh peers
+//! only, and never replaces a rule from another owner.
+//!
 //! Permit mesh echo requests for the Windows kernel on its own adapter.
 
 use std::net::Ipv6Addr;

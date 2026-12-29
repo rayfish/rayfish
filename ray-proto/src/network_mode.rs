@@ -1,3 +1,6 @@
+//! An unknown group mode name is an error, and the default mode is
+//! `Restricted`, so a network is never open by accident.
+//!
 //! Small enums referenced by [`crate::ipc::IpcMessage`].
 //!
 //! These live here (rather than in `ray`'s `membership`/`config` modules) so the

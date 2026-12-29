@@ -1,3 +1,6 @@
+//! A machine acts only for controllers it enrolled with, and once a local
+//! revoke returns, no request from that controller is still running.
+//!
 //! Enrollment and direct management of machines controlled by this node.
 
 use super::*;
@@ -506,11 +509,14 @@ impl ManagementService {
 
     /// The networks this node is currently on, as reported in a status reply.
     fn local_networks(&self) -> Vec<NetworkName> {
-        self.registry
+        let mut names: Vec<String> = self
+            .registry
             .networks
             .iter()
-            .map(|entry| NetworkName::new(entry.key().clone()))
-            .collect()
+            .map(|entry| entry.key().clone())
+            .collect();
+        names.sort_unstable();
+        names.into_iter().map(NetworkName::new).collect()
     }
 
     fn local_hostname(&self) -> anyhow::Result<MachineHostname> {
@@ -1083,22 +1089,10 @@ impl ManagementService {
             .get()
             .and_then(Weak::upgrade)
             .ok_or_else(|| "daemon is not ready".to_string())?;
-        let is_coordinator = {
-            let handle = self
-                .registry
-                .networks
-                .get(network_name.as_ref())
-                .ok_or_else(|| format!("network '{network_name}' not active"))?;
-            handle
-                .state
-                .read()
-                .unwrap()
-                .group
-                .members
-                .get(&controller)
-                .is_some_and(|member| member.is_coordinator)
-        };
-        if !is_coordinator {
+        if !self.registry.networks.contains_key(network_name.as_ref()) {
+            return Err(format!("network '{network_name}' not active"));
+        }
+        if !self.coordinates(network_name.as_ref(), controller) {
             return Err("controller is not a coordinator of this network".to_string());
         }
         for (peer, users) in &grants {
@@ -1532,7 +1526,6 @@ mod tests {
             .unwrap()
         }
 
-        #[allow(clippy::await_holding_lock)]
         #[tokio::test]
         async fn old_peers_can_enroll_and_manage_new_nodes_but_cannot_use_receipts_on_v1() {
             let key = SecretKey::generate();
@@ -1645,7 +1638,6 @@ mod tests {
             remote.close().await;
         }
 
-        #[allow(clippy::await_holding_lock)]
         #[tokio::test]
         async fn new_nodes_negotiate_v1_for_old_peers_without_claiming_receipt_support() {
             let remote = peer(&SecretKey::generate()).await;
@@ -1759,7 +1751,6 @@ mod tests {
             remote.close().await;
         }
 
-        #[allow(clippy::await_holding_lock)]
         #[tokio::test]
         async fn unsigned_v1_acknowledgement_is_not_accepted_on_v2() {
             let remote = peer(&SecretKey::generate()).await;
@@ -1877,7 +1868,6 @@ mod tests {
             .expect("machine did not announce itself")
         }
 
-        #[allow(clippy::await_holding_lock)]
         #[tokio::test]
         async fn enrollment_receipt_recovers_lost_inventory_but_not_forgotten_inventory() {
             let remote = peer(&SecretKey::generate()).await;
@@ -1993,7 +1983,6 @@ mod tests {
             stranger.close().await;
         }
 
-        #[allow(clippy::await_holding_lock)]
         #[tokio::test]
         async fn legacy_confirmation_announces_on_receipt_reconnect_and_restart() {
             let controller_key = SecretKey::generate();
@@ -2066,7 +2055,6 @@ mod tests {
             remote.close().await;
         }
 
-        #[allow(clippy::await_holding_lock)]
         #[tokio::test]
         async fn enrollment_persists_only_a_valid_receipt_and_announces_it() {
             let controller_key = SecretKey::generate();
@@ -2126,7 +2114,6 @@ mod tests {
             remote.close().await;
         }
 
-        #[allow(clippy::await_holding_lock)]
         #[tokio::test]
         async fn machine_enrolls_with_multiple_controllers_and_revokes_independently() {
             let first_key = SecretKey::generate();
@@ -2357,7 +2344,6 @@ mod tests {
             }
         }
 
-        #[allow(clippy::await_holding_lock)]
         #[tokio::test]
         async fn controller_can_only_leave_networks_it_coordinates() {
             let remote = peer(&SecretKey::generate()).await;
@@ -2423,7 +2409,6 @@ mod tests {
             remote.close().await;
         }
 
-        #[allow(clippy::await_holding_lock)]
         #[tokio::test]
         async fn controller_cannot_join_a_machine_with_a_foreign_invite() {
             let remote = peer(&SecretKey::generate()).await;
@@ -2554,7 +2539,6 @@ mod tests {
 
         /// Revocation removes what the controller installed, and nothing another one
         /// did. A grant saved before the controller was recorded goes with the last one.
-        #[allow(clippy::await_holding_lock)]
         #[tokio::test]
         async fn revoking_a_controller_removes_its_ssh_grants() {
             let remote = peer(&SecretKey::generate()).await;
@@ -2601,7 +2585,6 @@ mod tests {
             daemon.shutdown_and_close().await;
         }
 
-        #[allow(clippy::await_holding_lock)]
         #[tokio::test]
         async fn an_exact_machine_hostname_wins_over_an_identity_prefix() {
             let remote = peer(&SecretKey::generate()).await;

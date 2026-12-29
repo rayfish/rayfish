@@ -1,3 +1,6 @@
+//! A control frame reaches only the handler of the network it names, and one
+//! for an unknown network reaches none.
+//!
 //! `ConnectionManager`: the per-peer mesh connection driver, in the daemon
 //! dependency graph.
 //!
@@ -59,8 +62,6 @@ impl ConnectionManager {
         }
     }
 
-    /// Install the daemon-wide mesh dispatch context. Called once by
-    /// `Daemon` right after it is built.
     /// Invoke the composition-root peer-connected hook (no-op before dispatch
     /// is installed). Called by each `MeshConnection` as its run loop starts.
     pub(crate) fn notify_peer_connected(&self, peer: EndpointId) {
@@ -69,6 +70,8 @@ impl ConnectionManager {
         }
     }
 
+    /// Install the daemon-wide mesh dispatch context. Called once by
+    /// `Daemon` right after it is built.
     pub(crate) fn set_mesh_dispatch(&self, dispatch: MeshDispatch) {
         let _ = self.mesh.set(dispatch);
     }
@@ -136,8 +139,7 @@ impl ConnectionManager {
 
     /// Apply a peer's announced `NetworkHandles` (its handle → network decode
     /// table) so our data reader can resolve inbound datagram tags. Stores the
-    /// table on the peer's registered mesh IPs (falling back to the index-0
-    /// derivation if it isn't registered yet).
+    /// table on the peer's mesh address.
     pub(crate) fn apply_network_handles(
         &self,
         conn: &Connection,

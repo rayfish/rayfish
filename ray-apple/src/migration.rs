@@ -1,3 +1,6 @@
+//! Legacy state is copied whole or not at all: it is staged beside the
+//! destination, which must be empty, and moved into place with one rename.
+
 use std::fs;
 use std::path::Path;
 

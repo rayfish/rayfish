@@ -1,3 +1,6 @@
+//! The view never talks to the daemon: `Dashboard::draw` returns the actions a
+//! frame asked for, and the caller runs them.
+//!
 //! Rayfish's macOS design expressed as a desktop egui view.
 
 use std::collections::{BTreeSet, HashSet};
@@ -2671,48 +2674,37 @@ fn peer_is_active(peer: &PeerStatus) -> bool {
     peer.connection.is_some() || peer.state == PeerState::Active
 }
 
+/// The rule's peer as `hostname (short id)`, looked up in the rule's own network
+/// first.
 fn resolve_rule_peer(snapshot: &Snapshot, rule: &FirewallRuleView) -> String {
-    let raw = scope_label(&rule.peer);
-    if raw == "Any" {
+    let target = rule.peer.as_str();
+    if scope_label(target) == "Any" {
         return "Any".into();
     }
-    let find_in = |network: &NetworkStatus| -> Option<String> {
-        for peer in &network.peers {
-            let ep_full = peer.endpoint_id.to_string();
-            let ep_short = &ep_full[..10.min(ep_full.len())];
-            let user_full = peer.user_identity.map(|id| id.to_string());
-            let user_short = user_full.as_deref().map(|s| &s[..10.min(s.len())]);
-            let matches_user = user_full.as_deref() == Some(rule.peer.as_str())
-                || user_short == Some(rule.peer.as_str());
-            let matches_ep = rule.peer == ep_full || rule.peer == ep_short;
-            let matches_host = peer.hostname.as_deref() == Some(rule.peer.as_str());
-            let matches_ip = peer.ipv6.to_string() == rule.peer;
-            if (matches_user || matches_ep || matches_host || matches_ip)
-                && let Some(hostname) = &peer.hostname
-            {
-                let short_id = if matches_user {
-                    user_short.unwrap_or(ep_short)
-                } else {
-                    ep_short
-                };
-                return Some(format!("{hostname} ({short_id})"));
-            }
+    let label = |peer: &PeerStatus| {
+        let hostname = peer.hostname.as_deref()?;
+        let endpoint = peer.endpoint_id.to_string();
+        let user = peer.user_identity.map(|id| id.to_string());
+        let named = user
+            .iter()
+            .chain([&endpoint])
+            .find(|id| target == id.as_str() || target == &id[..10]);
+        if named.is_none() && target != hostname && target != peer.ipv6.to_string() {
+            return None;
         }
-        None
+        Some(format!(
+            "{hostname} ({})",
+            &named.unwrap_or(&endpoint)[..10]
+        ))
     };
-    if scope_label(&rule.network) != "Any"
-        && let Some(network) =
-            visible_networks(&snapshot.status).find(|network| network.name == rule.network)
-        && let Some(resolved) = find_in(network)
-    {
-        return resolved;
-    }
-    for network in visible_networks(&snapshot.status) {
-        if let Some(resolved) = find_in(network) {
-            return resolved;
-        }
-    }
-    raw.to_owned()
+    let networks = || visible_networks(&snapshot.status);
+    let scoped = scope_label(&rule.network) != "Any";
+    networks()
+        .filter(|network| scoped && network.name == rule.network)
+        .chain(networks())
+        .flat_map(|network| &network.peers)
+        .find_map(label)
+        .unwrap_or_else(|| target.to_owned())
 }
 
 fn compact_button(ui: &mut Ui, title: &str, enabled: bool) -> bool {

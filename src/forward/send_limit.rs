@@ -1,3 +1,6 @@
+//! A standing queue in the standalone engine's QUIC buffer causes packet drops,
+//! while a short burst that fits the buffer passes.
+//!
 //! CoDel-style admission for the standalone engine's QUIC datagram buffer.
 //!
 //! The standalone engine hands packets to noQ without waiting. noQ's datagram

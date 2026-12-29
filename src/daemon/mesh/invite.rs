@@ -1,5 +1,5 @@
-//! Invite + join-request handlers for `Daemon`: mint/list/revoke invites and
-//! reusable keys, list/accept/deny pending join requests. Split out of `daemon/mod.rs`.
+//! Only a network key holder can mint, list or revoke invites, and other
+//! coordinators are sent the hash of a secret, never the secret.
 
 use super::super::*;
 
@@ -304,10 +304,10 @@ impl NetworkRegistry {
             ));
         }
         let s = handle.state.read().unwrap();
-        let requests = s
-            .pending
-            .iter()
-            .filter(|(_, pj)| !pj.denied)
+        let mut pending: Vec<_> = s.pending.iter().filter(|(_, pj)| !pj.denied).collect();
+        pending.sort_by_key(|(id, pj)| (pj.requested_at, **id));
+        let requests = pending
+            .into_iter()
             .map(|(id, pj)| ipc::PendingRequestInfo {
                 short_id: id.fmt_short().to_string(),
                 hostname: pj.hostname.clone(),
@@ -404,7 +404,6 @@ mod tests {
     /// suggestions stay live, warn, and still reach the other members: an
     /// accept used to fail after moving the joiner out of the pending list.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::await_holding_lock)]
     async fn a_failed_snapshot_commit_is_reported() {
         let _env = config::TestConfigDir::new();
         let _dir = &_env.dir;

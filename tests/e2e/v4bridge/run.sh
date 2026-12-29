@@ -252,7 +252,7 @@ fi
 
 # ---------------------------------------------------------------------------
 step "12. a new listener is picked up from the kernel, not from a timer"
-# Where the kernel reports listen changes (`src/listen_events.rs`), the timer
+# Where the kernel reports listen changes (`src/v4bridge/listen_events.rs`), the timer
 # drops to a 300s backstop, so anything close to immediate can only have come
 # from an event. That is what makes this assertion non-vacuous: it is not
 # "faster than the poll" by a margin someone has to trust, it is a whole order

@@ -1,3 +1,6 @@
+//! Installing, starting or restarting the system service needs root or an
+//! elevated Administrator, and is refused in the macOS app bundle.
+//!
 //! CLI service-management handlers: up, install, start/stop/restart, operator.
 
 use crate::*;
@@ -216,7 +219,6 @@ pub(crate) fn strip_deleted_suffix(path: &str) -> &str {
 /// currently running so the service execs the same `ray` the user invoked
 /// (rather than a hardcoded /usr/local/bin/ray). Idempotent, safe to call on
 /// every `ray up`, keeping the exec path fresh if the binary moves.
-#[allow(unused_variables)]
 pub(crate) fn ensure_service_installed() -> Result<()> {
     ensure_service_managed()?;
     let exe = std::env::current_exe()
@@ -235,7 +237,7 @@ pub(crate) fn ensure_service_installed() -> Result<()> {
         // systemd, OpenRC and SysV each get their own template; `require` fails
         // with a "run `sudo ray daemon`" hint when the host runs none of them.
         InitSystem::require()?.install_unit(&exe)?;
-        return Ok(());
+        Ok(())
     }
 
     #[cfg(target_os = "macos")]
@@ -244,17 +246,18 @@ pub(crate) fn ensure_service_installed() -> Result<()> {
             include_str!("../../contrib/com.rayfish.vpn.plist").replace("/usr/local/bin/ray", &exe);
         std::fs::write(LAUNCHD_PLIST, plist)
             .with_context(|| format!("failed to write {LAUNCHD_PLIST}"))?;
-        return Ok(());
+        Ok(())
     }
 
     #[cfg(windows)]
     {
         rayfish::windows_service::install(std::path::Path::new(&exe))?;
-        return Ok(());
+        Ok(())
     }
 
-    #[allow(unreachable_code)]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
+        let _ = exe;
         anyhow::bail!("system service not supported on this platform");
     }
 }
@@ -475,16 +478,12 @@ pub(crate) async fn grant_operator_to_invoking_user() {
 
 /// Ensure the process is running as root for service-manager operations.
 /// Prints a clear `sudo` hint and exits non-zero otherwise.
-#[allow(unreachable_code)]
 pub(crate) fn require_root() -> Result<()> {
     #[cfg(windows)]
-    {
-        anyhow::ensure!(
-            rayfish::windows_identity::is_current_process_elevated_admin(),
-            "this command requires an elevated Administrator terminal"
-        );
-        return Ok(());
-    }
+    anyhow::ensure!(
+        rayfish::windows_identity::is_current_process_elevated_admin(),
+        "this command requires an elevated Administrator terminal"
+    );
     #[cfg(unix)]
     if !is_root() {
         let cmd = sudo_current_command();
@@ -559,17 +558,17 @@ pub(crate) async fn cmd_install(auto_update: bool) -> Result<()> {
 pub(crate) fn service_unit_exists() -> bool {
     #[cfg(target_os = "linux")]
     {
-        return InitSystem::installed().is_some();
+        InitSystem::installed().is_some()
     }
     #[cfg(target_os = "macos")]
     {
-        return Path::new(LAUNCHD_PLIST).exists();
+        Path::new(LAUNCHD_PLIST).exists()
     }
     #[cfg(windows)]
     {
-        return rayfish::windows_service::exists();
+        rayfish::windows_service::exists()
     }
-    #[allow(unreachable_code)]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     false
 }
 

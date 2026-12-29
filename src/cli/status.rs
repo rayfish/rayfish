@@ -1,3 +1,6 @@
+//! `fail_reply` ends a command non-zero on a daemon error or an unknown reply,
+//! so a script never reads either as success.
+//!
 //! CLI status & diagnostics output plus shared presentation helpers
 //! (`table`, `print_error`, …): status, report.
 
@@ -1333,10 +1336,6 @@ fn print_pending_summary(
     print!("{}", indent(&layout::columns(&rows, 3), 4));
 }
 
-/// Base repository for `ray report`. Swap this for a managed upload endpoint
-/// once the diagnostics service exists; the rest of the flow stays the same.
-pub(crate) const REPORT_REPO_URL: &str = "https://github.com/rayfish/rayfish";
-
 /// Ask the daemon to build a diagnostic bundle, then open a pre-filled GitHub
 /// issue so the user can attach it. The bundle is built daemon-side (logs are
 /// root-owned) and written to a path owned by the invoking user.
@@ -1354,7 +1353,10 @@ pub(crate) async fn ipc_report() -> Result<()> {
                  but no private keys."
             );
             let url = url::Url::parse_with_params(
-                &format!("{REPORT_REPO_URL}/issues/new"),
+                &format!(
+                    "https://github.com/{}/issues/new",
+                    rayfish::update::REPO_SLUG
+                ),
                 &[
                     ("title", issue_title.as_str()),
                     ("body", issue_body.as_str()),

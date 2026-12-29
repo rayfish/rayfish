@@ -1,3 +1,6 @@
+//! Columns line up by display width, so a wide character in one cell does not
+//! shift the next column.
+//!
 //! ANSI-aware column alignment for CLI tables.
 //!
 //! Hand-rolled (no `comfy-table`) to keep the lightweight, borderless "polished
@@ -93,8 +96,7 @@ pub fn columns(rows: &[Vec<Cell>], gap: usize) -> String {
                 }
             }
         }
-        // Trim trailing spaces that a right-aligned last column can't produce
-        // but a left-aligned padding never added anyway.
+        // An empty last cell leaves the separator behind.
         out.push_str(line.trim_end());
         out.push('\n');
     }

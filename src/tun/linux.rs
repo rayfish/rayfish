@@ -1,3 +1,6 @@
+//! While the VPN is up, a mesh address, mesh route or link state that something
+//! else removes from the TUN is put back.
+//!
 //! Keeping the Linux TUN's address, route and link state in place while the
 //! VPN is up, and spotting other interfaces that claim part of the overlay.
 //!

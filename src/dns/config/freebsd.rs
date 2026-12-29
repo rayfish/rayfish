@@ -1,3 +1,6 @@
+//! A `local_unbound` config file that rayfish did not write is never replaced
+//! or removed.
+
 use super::backend::{SearchDomain, join_domains, resolver_addr};
 
 #[cfg(target_os = "freebsd")]

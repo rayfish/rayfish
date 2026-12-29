@@ -1,3 +1,6 @@
+//! No reject is ever built for an ICMP error, a TCP reset or a multicast
+//! source, so replies cannot loop.
+//!
 //! Synthesis of "fail fast" REJECT replies for firewall-denied packets.
 //!
 //! When the firewall denies SSH traffic, or `reject` mode is enabled (opt-in,

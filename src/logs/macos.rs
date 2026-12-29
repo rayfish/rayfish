@@ -1,3 +1,5 @@
+//! Dropping a `LogReader` stops every `log` subprocess it started.
+//!
 //! Unified logs for the native app, packet tunnel, and embedded Rust core.
 //!
 //! Read through Apple's log utility so retention and privacy rules stay with

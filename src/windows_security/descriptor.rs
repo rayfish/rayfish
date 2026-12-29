@@ -1,5 +1,8 @@
 #![cfg(windows)]
 
+//! A protected file or directory that rayfish creates has its access list from
+//! the moment it exists.
+//!
 //! Win32 security descriptors used before creating privileged IPC and state.
 
 use std::ffi::{OsStr, OsString};

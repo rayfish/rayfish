@@ -1,7 +1,12 @@
 //! Terminal, network-key-signed deletion. The separate discovery key is never
 //! used by roster publishers, so a stale live publication cannot erase deletion.
 
-use super::*;
+use anyhow::{Context as _, Result, ensure};
+use iroh::{EndpointId, SecretKey};
+use iroh_dns::pkarr::SignedPacket;
+
+use super::network_record::{RECORD_NAME, RECORD_TTL, RECORD_VERSION, verify_network_record};
+use super::pkarr_client::PkarrClient;
 
 const DESTROYED: &str = "destroyed";
 const KEY_CONTEXT: &str = "rayfish network destruction discovery v1";
@@ -100,6 +105,7 @@ pub(crate) async fn publish(client: &PkarrClient, packet: &SignedPacket) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dht::{decode_network_record, encode_network_record};
 
     #[test]
     fn destruction_is_terminal_and_bound_to_the_network() {

@@ -1,7 +1,7 @@
 # `v4bridge` e2e scenario
 
 Two hosts on one closed network `v4br` (coordinator `srv-a`, member `srv-b`),
-exercising the IPv4-only listener bridge (`src/v4bridge.rs`) end to end on real
+exercising the IPv4-only listener bridge (`src/v4bridge/`) end to end on real
 Linux. The mesh is IPv6-only, so a service bound to `0.0.0.0` has a socket the
 kernel will never hand an IPv6 packet: it needs a real TUN, a real host listener
 table and a real peer to test at all.

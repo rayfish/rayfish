@@ -1,3 +1,6 @@
+//! Ordinary packet loss never shrinks the QUIC window; queueing delay, ECN
+//! marks and persistent congestion do.
+//!
 //! QUIC congestion controller selection for the data plane.
 //!
 //! Every DATAGRAM frame counts against the congestion window, so the outer

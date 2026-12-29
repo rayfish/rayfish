@@ -1,3 +1,6 @@
+//! Flow queues share a peer's link by bytes, and a queue whose delay stays
+//! above 5 ms loses packets.
+//!
 //! FQ-CoDel for inner flows, before mesh fragmentation enters QUIC's FIFO.
 //!
 //! RFC 8290: salted flow buckets, byte deficits, new/old active lists, and
@@ -19,13 +22,14 @@ use std::time::Duration;
 
 use ahash::RandomState;
 use iroh::endpoint::Connection;
-use tokio::sync::mpsc::{Receiver, Sender as PacketSender, channel, error::TrySendError};
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::mpsc::{Receiver, Sender as PacketSender, channel};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 use super::fragment::Encoded;
 use crate::firewall::PacketInfo;
-use crate::peers::{ActivityClock, PeerRoute};
+use crate::peers::{LinkState, PeerRoute};
 use crate::stats::{DropReason, ForwardMetrics};
 
 const BUCKETS: usize = 1024;
@@ -66,7 +70,7 @@ impl Sender {
         let (ingress, rx) = channel(INGRESS_CAPACITY);
         tokio::spawn(run_sender(
             route.conn.clone(),
-            route.activity_clock(),
+            Arc::clone(&route.link),
             rx,
             Arc::clone(&active),
             Arc::clone(&stats),
@@ -125,7 +129,7 @@ impl Sender {
 
 async fn run_sender(
     conn: Connection,
-    activity: ActivityClock,
+    link: Arc<LinkState>,
     mut rx: Receiver<Packet>,
     active: Arc<AtomicBool>,
     stats: Arc<ForwardMetrics>,
@@ -168,7 +172,7 @@ async fn run_sender(
                 Ok(SendOutcome::Sent) => {
                     fill.record(packet.bytes, Instant::now());
                     stats.record_tx(packet.ip_len);
-                    activity.touch();
+                    link.touch();
                 }
                 Ok(SendOutcome::Standby) => {
                     queue.clear();
@@ -423,14 +427,7 @@ impl Queue {
     }
 
     fn clear(&mut self) {
-        for flow in &mut self.flows {
-            *flow = Flow::default();
-        }
-        self.new.clear();
-        self.old.clear();
-        self.bytes = 0;
-        self.packets = 0;
-        self.max_packet = QUANTUM as usize;
+        *self = Self::new(Arc::clone(&self.stats));
     }
 
     fn enqueue(&mut self, packet: Packet) {
@@ -563,9 +560,11 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::QuicEngine;
     use bytes::Bytes;
     use std::cell::Cell;
     use std::net::Ipv6Addr;
+    use std::time::Duration;
     use tokio::sync::oneshot;
     use tokio::time::timeout;
 
@@ -587,8 +586,9 @@ mod tests {
 
     #[tokio::test]
     async fn ipv6_fragment_burst_keeps_heads_before_tails() {
-        use super::super::{Admission, TAG_LEN};
         use crate::firewall::{self, IPV6_FRAGMENT};
+        use crate::forward::TAG_LEN;
+        use crate::forward::send_path::Admission;
 
         let stats = Arc::new(ForwardMetrics::default());
         let (ingress, mut rx) = channel(INGRESS_CAPACITY);
@@ -965,7 +965,7 @@ mod tests {
         active.store(false, Ordering::Release);
         let worker = tokio::spawn(run_sender(
             route.conn.clone(),
-            route.activity_clock(),
+            Arc::clone(&route.link),
             rx,
             Arc::clone(&active),
             Arc::clone(&queued_stats),
@@ -1042,5 +1042,51 @@ mod tests {
         .unwrap();
         a.close().await;
         b.close().await;
+    }
+
+    #[tokio::test]
+    async fn standalone_datagram_burst_reaches_peer() {
+        use iroh::endpoint::presets;
+        use iroh::{Endpoint, RelayMode};
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        let endpoint = || {
+            Endpoint::builder(presets::N0)
+                .alpns(vec![crate::transport::mesh_alpn()])
+                .relay_mode(RelayMode::Disabled)
+                .transport_config(crate::transport::quic_transport_config(
+                    QuicEngine::Standalone,
+                ))
+        };
+        let sender = endpoint().bind().await.unwrap();
+        let receiver = endpoint().bind().await.unwrap();
+        let alpn = crate::transport::mesh_alpn();
+        let (send, recv) = timeout(Duration::from_secs(10), async {
+            tokio::join!(sender.connect(receiver.addr(), &alpn), async {
+                receiver.accept().await.unwrap().await.unwrap()
+            })
+        })
+        .await
+        .unwrap();
+        let send = send.unwrap();
+        let packets: Vec<Bytes> = (0..128u8)
+            .map(|index| Bytes::from(vec![index; 1024]))
+            .collect();
+        send.send_many_datagrams(&packets).unwrap();
+        timeout(Duration::from_secs(10), async {
+            let mut received = [false; 128];
+            for _ in 0..packets.len() {
+                let packet = recv.read_datagram().await.unwrap();
+                let index = usize::from(packet[0]);
+                assert!(!received[index], "datagram arrived twice");
+                assert_eq!(packet, packets[index]);
+                received[index] = true;
+            }
+        })
+        .await
+        .expect("the complete burst reaches the peer");
+        sender.close().await;
+        receiver.close().await;
     }
 }

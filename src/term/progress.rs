@@ -1,3 +1,5 @@
+//! A spinner never writes to stdout, and draws nothing when styling is off.
+//!
 //! Spinner / progress-bar constructors for genuinely-slow CLI operations.
 //!
 //! Thin factory over `indicatif`: each returns a configured
@@ -19,7 +21,7 @@ pub fn spinner(msg: impl Into<String>) -> ProgressBar {
     pb.set_draw_target(ProgressDrawTarget::stderr());
     pb.set_style(
         ProgressStyle::with_template("  {spinner} {msg}")
-            .unwrap()
+            .expect("the spinner template is valid")
             .tick_strings(&["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", " "]),
     );
     pb.set_message(msg.into());

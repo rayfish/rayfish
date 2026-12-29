@@ -1,3 +1,6 @@
+//! A request ends with a reply, an error, a cancellation or a timeout, and an
+//! unexpected reply is never printed, because it may hold credentials.
+
 use std::future::Future;
 use std::io::Error as IoError;
 use std::io::ErrorKind;

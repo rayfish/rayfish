@@ -1,3 +1,6 @@
+//! A blocked peer never gets past the connect channel's gate, whatever the
+//! `inbound` policy says.
+//!
 //! Who may use the connect channel (`ray connect` requests and invitations).
 //!
 //! Every decision uses the dialer's authenticated endpoint id, never a claim
@@ -107,5 +110,102 @@ mod tests {
         );
         assert!(pending.contains_key(&id(200)));
         assert_eq!(pending.len(), MAX_STRANGER_CONNECTS);
+    }
+
+    mod roster_standing {
+        use super::super::*;
+        use crate::config::TestConfigDir;
+        use crate::daemon::testing::{hold_network, roster_member, test_registry};
+
+        #[tokio::test]
+        async fn classify_marks_blocked_known_and_strangers() {
+            let env = TestConfigDir::new();
+            let (endpoint, registry) = test_registry(env.dir.path()).await;
+            let device = SecretKey::from_bytes(&[21u8; 32]).public();
+            let user = SecretKey::from_bytes(&[22u8; 32]).public();
+            let approved = SecretKey::from_bytes(&[23u8; 32]).public();
+            let primary = SecretKey::from_bytes(&[24u8; 32]);
+            let stranger = SecretKey::from_bytes(&[25u8; 32]).public();
+            hold_network(
+                &registry,
+                "sample-net",
+                NetworkRole::Member,
+                vec![roster_member(device, Some(user))],
+                vec![ApprovedEntry::for_test(approved)],
+            );
+            crate::identity::store_device_cert(&control::DeviceCert::create(
+                &primary,
+                &endpoint.id(),
+                0,
+            ))
+            .unwrap();
+            let mut cfg = AppConfig::default();
+            let classify = |cfg: &AppConfig, id| inbound::classify(&registry, &cfg.blocked, id);
+            assert_eq!(classify(&cfg, device), inbound::Inbound::Known);
+            assert_eq!(classify(&cfg, user), inbound::Inbound::Known);
+            assert_eq!(classify(&cfg, approved), inbound::Inbound::Known);
+            assert_eq!(classify(&cfg, primary.public()), inbound::Inbound::Known);
+            assert_eq!(classify(&cfg, stranger), inbound::Inbound::Stranger);
+            cfg.blocked = vec![stranger];
+            assert_eq!(classify(&cfg, stranger), inbound::Inbound::Blocked);
+            endpoint.close().await;
+        }
+
+        #[tokio::test]
+        async fn blocking_a_user_identity_covers_its_roster_devices() {
+            let env = TestConfigDir::new();
+            let (endpoint, registry) = test_registry(env.dir.path()).await;
+            let primary = SecretKey::from_bytes(&[28u8; 32]).public();
+            let laptop = SecretKey::from_bytes(&[29u8; 32]).public();
+            let unrelated = SecretKey::from_bytes(&[36u8; 32]).public();
+            hold_network(
+                &registry,
+                "sample-net",
+                NetworkRole::Member,
+                vec![
+                    roster_member(laptop, Some(primary)),
+                    roster_member(unrelated, None),
+                ],
+                vec![],
+            );
+            let cfg = AppConfig {
+                blocked: vec![primary],
+                ..Default::default()
+            };
+            assert_eq!(
+                inbound::classify(&registry, &cfg.blocked, laptop),
+                inbound::Inbound::Blocked
+            );
+            assert_eq!(
+                inbound::classify(&registry, &cfg.blocked, unrelated),
+                inbound::Inbound::Known
+            );
+            endpoint.close().await;
+        }
+
+        #[tokio::test]
+        async fn blocked_member_is_refused_on_connect_but_stays_known_elsewhere() {
+            let env = TestConfigDir::new();
+            let (endpoint, registry) = test_registry(env.dir.path()).await;
+            let member = SecretKey::from_bytes(&[26u8; 32]).public();
+            hold_network(
+                &registry,
+                "sample-net",
+                NetworkRole::Member,
+                vec![roster_member(member, None)],
+                vec![],
+            );
+            let cfg = AppConfig {
+                blocked: vec![member],
+                ..Default::default()
+            };
+            assert_eq!(
+                inbound::classify(&registry, &cfg.blocked, member),
+                inbound::Inbound::Blocked
+            );
+            assert!(registry.roster_standing(member).known);
+            assert!(registry.networks.get("sample-net").is_some());
+            endpoint.close().await;
+        }
     }
 }

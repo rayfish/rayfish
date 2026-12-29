@@ -1,4 +1,28 @@
-use super::*;
+//! The original forwarding sysctls are saved to disk before forwarding is
+//! turned on, so a crash cannot lose them.
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+use std::fs;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd", test))]
+use std::net::Ipv4Addr;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+use std::path::Path;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+use std::process::Command;
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+use anyhow::{Context as _, Result};
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+use super::V6_OVERLAY;
+#[cfg(any(target_os = "macos", target_os = "freebsd", test))]
+use super::host_interfaces::is_tunnel_iface;
+use super::ipv4;
+use super::sysctl_snapshot::V6_FORWARD;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+use super::sysctl_snapshot::{Snapshot, snapshot_path};
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+use crate::child::{run_with_stdin, stdout_of};
 
 // ---------------------------------------------------------------------------
 // macOS / FreeBSD kernel state (pf)
@@ -213,22 +237,13 @@ pub(super) fn pf_running() -> bool {
 /// loads a second anchor of ours for a different job; the pf primitives live
 /// here because this module is where the rest of them already are.
 pub(crate) fn pf_load_anchor(anchor: &str, rules: &str) -> Result<()> {
-    use std::io::Write as _;
-    use std::process::Stdio;
-    let mut child = Command::new("pfctl")
-        .args(["-a", anchor, "-f", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("spawning `pfctl -f -`")?;
-    child
-        .stdin
-        .take()
-        .context("pfctl stdin unavailable")?
-        .write_all(rules.as_bytes())
-        .context("writing pf ruleset")?;
-    let out = child.wait_with_output().context("waiting for pfctl")?;
+    let out = run_with_stdin(
+        "pfctl",
+        &["-a", anchor, "-f", "-"],
+        "`pfctl -f -`",
+        "pf ruleset",
+        rules,
+    )?;
     if !out.status.success() {
         anyhow::bail!(
             "pf ruleset load failed: {}",
@@ -450,4 +465,34 @@ fn remove_alias(tun: &str, addr: Ipv4Addr) {
     let _ = Command::new("ifconfig")
         .args([tun, "inet", &addr.to_string(), "-alias"])
         .output();
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(not(target_os = "macos"))]
+    use super::*;
+    use crate::exit_node::pf;
+    #[cfg(not(target_os = "macos"))]
+    use anyhow::Context as _;
+
+    /// The pf rule text is the whole of the BSD gateway, and nothing in CI ever runs
+    /// it: pin the syntax here so a typo shows up as a failing test rather than as a
+    /// gateway that comes up and quietly NATs nothing.
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    #[test]
+    fn gateway_rules_masquerade_each_uplink_and_admit_only_replies() {
+        assert_eq!(
+            pf::gateway_rules("utun9", Some("en0"), Some("en1")),
+            "nat on en0 inet from 10.65.0.0/16 to any -> (en0)\n\
+             nat on en1 inet6 from 200::/7 to any -> (en1)\n\
+             block drop in quick on ! utun9 inet to 10.65.0.0/16\n\
+             block drop in quick on ! utun9 inet6 to 200::/7\n"
+        );
+        // No uplink is nothing to masquerade, not an error. The blocks stay.
+        assert_eq!(
+            pf::gateway_rules("utun9", None, None),
+            "block drop in quick on ! utun9 inet to 10.65.0.0/16\n\
+             block drop in quick on ! utun9 inet6 to 200::/7\n"
+        );
+    }
 }

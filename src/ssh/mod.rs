@@ -12,6 +12,9 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 
+// The server cannot bind `:22` itself: a host sshd on `0.0.0.0:22` makes the
+// kernel reject a more specific `<mesh-ip>:22` bind (EADDRINUSE). It binds this
+// port and the forwarding path translates the mesh SSH port to it.
 pub(crate) use crate::forward::SSH_LISTEN_PORT;
 pub use authz::{SshAuthz, new_authz};
 #[cfg(unix)]

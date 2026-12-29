@@ -1,3 +1,6 @@
+//! Only the hash of an invite's secret is stored, except for a private
+//! delivery, which keeps its code for retries.
+//!
 //! One-time invite codes (coordinator-only).
 //!
 //! An invite is a single-use, expiring credential that lets a new machine join a

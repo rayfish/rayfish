@@ -1,9 +1,10 @@
+//! After a link failure, a peer is dialed again with backoff until it answers
+//! or no live shared network lists it.
+//!
 //! The daemon-wide connection supervisor (dead-peer prune + reconnect) and the
 //! invite-gossip send helper. Under one mesh connection per identity, a dropped
 //! connection tears the peer down across every shared network at once, so
-//! teardown/reconnect is node-wide rather than per-network. The per-member rename
-//! reader and coordinator/member accept handlers now live in the per-connection
-//! demux (`ProtocolRouter::drive_mesh_connection` → `AcceptHandler::handle_frame`).
+//! teardown/reconnect is node-wide rather than per-network.
 
 use super::super::*;
 
@@ -1028,6 +1029,788 @@ mod tests {
             assert!(sender_is_coordinator(&state, a));
             assert!(sender_is_coordinator(&state, b));
             assert!(!sender_is_coordinator(&state, plain));
+        }
+    }
+
+    mod member_removal {
+        //! Removal of roster entries: leave, disconnect and kick.
+
+        use super::super::*;
+        use crate::config::TestConfigDir;
+        use crate::daemon::testing::{
+            hold_network, loopback_endpoint_on, registry_on, test_registry,
+        };
+        use crate::membership::test_id as id;
+        use std::time::Duration;
+
+        /// A coordinated `home` network seating a primary and its paired device.
+        fn paired_network(
+            registry: &NetworkRegistry,
+            primary: EndpointId,
+            device: EndpointId,
+        ) -> SharedNetworkState {
+            registry.device_user_map.insert(device, primary);
+            let mut paired = Member::for_test(device);
+            paired.user_identity = Some(primary);
+            hold_network(
+                registry,
+                "home",
+                NetworkRole::Coordinator,
+                vec![Member::for_test(primary), paired],
+                vec![],
+            )
+        }
+
+        /// Feed the supervisor one disconnect for `device`, holding a live connection.
+        async fn disconnect(
+            registry: &Arc<NetworkRegistry>,
+            local: &Endpoint,
+            device: &Endpoint,
+            reason: forward::CloseReason,
+        ) {
+            let alpn = transport::mesh_alpn();
+            let (conn, _remote) = tokio::join!(local.connect(device.addr(), &alpn), async {
+                device.accept().await.unwrap().await.unwrap()
+            });
+            let conn = conn.unwrap();
+            let ipv6 = derive_ipv6(&device.id());
+            registry.peers.add(ipv6, conn.clone(), device.id(), "home");
+            let (tx, rx) = mpsc::channel(1);
+            tx.send(forward::DisconnectEvent {
+                endpoint_id: device.id(),
+                ipv6,
+                reason,
+                conn_stable_id: Some(conn.stable_id()),
+            })
+            .await
+            .unwrap();
+            drop(tx);
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                Arc::clone(registry).run_connection_supervisor(rx, CancellationToken::new()),
+            )
+            .await
+            .unwrap();
+        }
+
+        async fn mesh_endpoint() -> Endpoint {
+            loopback_endpoint_on(Default::default(), vec![transport::mesh_alpn()]).await
+        }
+
+        #[tokio::test]
+        async fn leave_from_a_paired_device_removes_the_device() {
+            let env = TestConfigDir::new();
+            let (_endpoint, registry) = test_registry(env.dir.path()).await;
+            let (primary, device) = (id(1), id(2));
+            let state = paired_network(&registry, primary, device);
+
+            registry.handle_member_leave("home", device).await;
+
+            let state = state.read().unwrap();
+            assert!(!state.group.members.is_member(&device));
+            assert!(state.group.members.get(&primary).is_some());
+        }
+
+        #[tokio::test]
+        async fn leave_close_from_a_paired_device_removes_the_device() {
+            let env = TestConfigDir::new();
+            let (local, registry) = test_registry(env.dir.path()).await;
+            let device = mesh_endpoint().await;
+            let primary = id(1);
+            let state = paired_network(&registry, primary, device.id());
+
+            disconnect(&registry, &local, &device, forward::CloseReason::Left).await;
+
+            let state = state.read().unwrap();
+            assert!(state.group.members.get(&device.id()).is_none());
+            assert!(state.group.members.get(&primary).is_some());
+        }
+
+        #[tokio::test]
+        async fn dropped_paired_device_is_aged_from_its_own_disconnect() {
+            let env = TestConfigDir::new();
+            let (local, registry) = test_registry(env.dir.path()).await;
+            let device = mesh_endpoint().await;
+            let primary = id(1);
+            let state = paired_network(&registry, primary, device.id());
+            // Keep the reconnect loop the drop starts from running.
+            registry.shutdown_token.cancel();
+
+            disconnect(&registry, &local, &device, forward::CloseReason::Transient).await;
+
+            let state = state.read().unwrap();
+            let last_seen = |id| state.group.members.get(&id).unwrap().last_seen;
+            assert!(last_seen(device.id()).is_some());
+            assert_eq!(last_seen(primary), None);
+        }
+
+        /// Dial `remote` on `home`, which answers the hello and finishes, as the member
+        /// handler of a removed peer does.
+        async fn dial_answering(registry: &Arc<NetworkRegistry>, remote: &Endpoint) -> bool {
+            let network_key = registry.networks.get("home").unwrap().network_key;
+            let target = DialTarget {
+                network: "home".into(),
+                network_key,
+            };
+            let (connected, _conn) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(
+                    registry.dial_peer_once(remote.id(), std::slice::from_ref(&target)),
+                    async {
+                        let conn = remote.accept().await.unwrap().await.unwrap();
+                        let (send, mut recv) = conn.accept_bi().await.unwrap();
+                        control::recv_frame(&mut recv).await.unwrap();
+                        drop(send);
+                        conn
+                    }
+                )
+            })
+            .await
+            .unwrap();
+            connected
+        }
+
+        #[tokio::test]
+        async fn dial_does_not_route_a_peer_the_roster_dropped() {
+            let env = TestConfigDir::new();
+            let lookup = iroh::address_lookup::memory::MemoryLookup::new();
+            let local = loopback_endpoint_on(lookup.clone(), vec![transport::mesh_alpn()]).await;
+            let registry = registry_on(&local, env.dir.path()).await;
+            let remote = mesh_endpoint().await;
+            lookup.add_endpoint_info(remote.addr());
+            hold_network(&registry, "home", NetworkRole::Coordinator, vec![], vec![]);
+
+            assert!(!dial_answering(&registry, &remote).await);
+            assert!(
+                registry
+                    .peers
+                    .conn_for_ip(&derive_ipv6(&remote.id()))
+                    .is_none()
+            );
+        }
+
+        #[tokio::test]
+        async fn reconnect_drops_only_networks_whose_roster_dropped_the_peer() {
+            let env = TestConfigDir::new();
+            let (_endpoint, registry) = test_registry(env.dir.path()).await;
+            let (peer, user) = (id(1), id(2));
+            registry.device_user_map.insert(peer, user);
+            let role = || NetworkRole::Coordinator;
+            hold_network(
+                &registry,
+                "seated",
+                role(),
+                vec![Member::for_test(peer)],
+                vec![],
+            );
+            hold_network(
+                &registry,
+                "approved",
+                role(),
+                vec![],
+                vec![ApprovedEntry::for_test(peer)],
+            );
+            hold_network(
+                &registry,
+                "by-user",
+                role(),
+                vec![Member::for_test(user)],
+                vec![],
+            );
+            hold_network(&registry, "removed", role(), vec![], vec![]);
+
+            let mut nets: Vec<SmolStr> =
+                ["seated", "approved", "by-user", "removed", "not-live-yet"]
+                    .map(SmolStr::new)
+                    .to_vec();
+            registry.retain_listed_networks(peer, &mut nets);
+
+            assert_eq!(nets, ["seated", "approved", "by-user", "not-live-yet"]);
+        }
+
+        #[tokio::test]
+        async fn kick_drops_the_route_of_an_offline_member() {
+            let env = TestConfigDir::new();
+            let (_endpoint, registry) = test_registry(env.dir.path()).await;
+            let peer = id(1);
+            let state = hold_network(
+                &registry,
+                "home",
+                NetworkRole::Coordinator,
+                vec![Member::for_test(peer)],
+                vec![],
+            );
+            registry.sync_routes("home", &state.read().unwrap().roster());
+            let target = IpAddr::V6(derive_ipv6(&peer));
+            assert!(registry.resolve_route(target).is_some());
+
+            remove_member_roster_only(&registry, "home", &state, peer).await;
+            finalize_removal(&registry, "home", &state, &None, &[peer]).await;
+
+            assert!(registry.resolve_route(target).is_none());
+        }
+
+        /// Coordinate `home` with `other` as a second, connected coordinator. Returns
+        /// `other`'s end of the connection.
+        async fn coordinate_with(
+            registry: &NetworkRegistry,
+            local: &Endpoint,
+            other: &Endpoint,
+        ) -> iroh::endpoint::Connection {
+            let mut coordinator = Member::for_test(other.id());
+            coordinator.is_coordinator = true;
+            let state = hold_network(
+                registry,
+                "home",
+                NetworkRole::Coordinator,
+                vec![coordinator],
+                vec![],
+            );
+            state.write().unwrap().network_secret_key = Some(SecretKey::from_bytes(&[1; 32]));
+            let alpn = transport::mesh_alpn();
+            let (conn, remote) = tokio::join!(local.connect(other.addr(), &alpn), async {
+                other.accept().await.unwrap().await.unwrap()
+            });
+            let ip = derive_ipv6(&other.id());
+            registry.peers.add(ip, conn.unwrap(), other.id(), "home");
+            remote
+        }
+
+        /// The next control message on `conn` that carries invite state.
+        async fn invite_gossip(conn: &iroh::endpoint::Connection) -> ControlMsg {
+            loop {
+                let (_send, mut recv) =
+                    tokio::time::timeout(Duration::from_secs(10), conn.accept_bi())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                let control::FrameRead::Frame(frame) =
+                    control::recv_frame(&mut recv).await.unwrap()
+                else {
+                    continue;
+                };
+                if matches!(
+                    frame.msg,
+                    ControlMsg::InviteShare { .. } | ControlMsg::InviteUsed { .. }
+                ) {
+                    return frame.msg;
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn revoked_invite_is_burned_on_the_other_coordinator() {
+            let env = TestConfigDir::new();
+            let (local, registry) = test_registry(env.dir.path()).await;
+            let other = mesh_endpoint().await;
+            let coordinator_id = other.id();
+            let remote = coordinate_with(&registry, &local, &other).await;
+
+            let invite = registry
+                .invite_create("home", 3600, None, false)
+                .await
+                .unwrap();
+            // The other coordinator's ledger, under its own name in the same directory.
+            let mut ledger = crate::invite::InviteStore::load("other-ledger").unwrap();
+            let ControlMsg::InviteShare {
+                id,
+                secret_hash,
+                expires,
+            } = invite_gossip(&remote).await
+            else {
+                panic!("expected InviteShare");
+            };
+            let hash = String::from_utf8(secret_hash).unwrap();
+            ledger.record_shared(id, hash, expires).unwrap();
+
+            let IpcMessage::Ok { message } = registry.invite_revoke("home", &invite.id).await
+            else {
+                panic!("revoke failed");
+            };
+            assert!(message.contains("offline"), "{message}");
+            let ControlMsg::InviteUsed { secret_hash } = invite_gossip(&remote).await else {
+                panic!("expected InviteUsed");
+            };
+            ledger
+                .burn_by_hash(&String::from_utf8(secret_hash).unwrap())
+                .unwrap();
+            let secret = crate::invite::decode_invite_code(&invite.code)
+                .unwrap()
+                .secret;
+            assert!(ledger.redeem(&secret, coordinator_id).is_err());
+        }
+
+        /// The share carries no hostname, so another coordinator would let the holder
+        /// pick any name.
+        #[tokio::test]
+        async fn hostname_bound_invite_is_not_shared() {
+            let env = TestConfigDir::new();
+            let (local, registry) = test_registry(env.dir.path()).await;
+            let other = mesh_endpoint().await;
+            let remote = coordinate_with(&registry, &local, &other).await;
+
+            let bound = registry
+                .invite_create("home", 3600, Some("db".into()), false)
+                .await
+                .unwrap();
+            let plain = registry
+                .invite_create("home", 3600, None, false)
+                .await
+                .unwrap();
+
+            let ControlMsg::InviteShare { id, .. } = invite_gossip(&remote).await else {
+                panic!("expected InviteShare");
+            };
+            assert_ne!(id, bound.id);
+            assert_eq!(id, plain.id);
+        }
+    }
+
+    mod redial {
+        use super::super::*;
+        use crate::daemon::testing::{loopback_endpoint_on, registry_on, sample_registry};
+
+        #[tokio::test]
+        async fn reconnect_reuses_the_selected_connection_and_reports_success() {
+            let alpn = transport::mesh_alpn();
+            let local = Endpoint::builder(iroh::endpoint::presets::N0)
+                .alpns(vec![alpn.clone()])
+                .relay_mode(iroh::RelayMode::Disabled)
+                .bind()
+                .await
+                .unwrap();
+            let remote = Endpoint::builder(iroh::endpoint::presets::N0)
+                .alpns(vec![alpn.clone()])
+                .relay_mode(iroh::RelayMode::Disabled)
+                .bind()
+                .await
+                .unwrap();
+            let (conn, remote_conn) = tokio::join!(local.connect(remote.addr(), &alpn), async {
+                remote.accept().await.unwrap().await.unwrap()
+            },);
+            let conn = conn.unwrap();
+            let tmp = tempfile::tempdir().unwrap();
+            let store = FsStore::load(tmp.path()).await.unwrap();
+            let registry =
+                sample_registry(local.clone(), IrohIdentityProvider::new(local.id()), store);
+            let peer_ip = derive_ipv6(&remote.id());
+            registry
+                .peers
+                .add(peer_ip, conn.clone(), remote.id(), "net-a");
+            let targets = ["net-a", "net-b"].map(|network| DialTarget {
+                network: network.to_string(),
+                network_key: SecretKey::generate().public(),
+            });
+            // Previously an unchanged connection was reported as failure, so a
+            // reconnect loop kept dialing forever. It must also reuse this session
+            // when announcing another network instead of opening another connection.
+            for _ in 0..2 {
+                let (connected, ()) = tokio::join!(
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        registry.dial_peer_once(remote.id(), &targets)
+                    ),
+                    async {
+                        for target in &targets {
+                            loop {
+                                let (send, mut recv) = tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    remote_conn.accept_bi(),
+                                )
+                                .await
+                                .unwrap()
+                                .unwrap();
+                                let control::FrameRead::Frame(frame) =
+                                    control::recv_frame(&mut recv).await.unwrap()
+                                else {
+                                    panic!("expected a known control frame");
+                                };
+                                match frame.msg {
+                                    ControlMsg::NetworkHandles { .. } => continue,
+                                    ControlMsg::MeshHello { .. } => {
+                                        assert_eq!(frame.net, Some(target.network_key));
+                                        // A known member finishes its optional reply
+                                        // without a body, as the real demux does.
+                                        drop(send);
+                                        break;
+                                    }
+                                    other => panic!("expected MeshHello, got {other:?}"),
+                                }
+                            }
+                        }
+                    },
+                );
+                assert!(connected.expect("reuse completes without another dial"));
+                assert!(registry.peers.conn_is_current(&peer_ip, conn.stable_id()));
+            }
+        }
+
+        #[tokio::test]
+        async fn refused_hello_delays_traffic_retries_until_recovery() {
+            let lookup = iroh::address_lookup::memory::MemoryLookup::new();
+            let local = loopback_endpoint_on(lookup.clone(), vec![transport::mesh_alpn()]).await;
+            let remote =
+                loopback_endpoint_on(Default::default(), vec![transport::mesh_alpn()]).await;
+            lookup.add_endpoint_info(remote.addr());
+            let tmp = tempfile::tempdir().unwrap();
+            let registry = registry_on(&local, tmp.path()).await;
+            let target = DialTarget {
+                network: "test".into(),
+                network_key: SecretKey::generate().public(),
+            };
+            let id = remote.id();
+            let (connected, _conn) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    registry.dial_peer_once(id, std::slice::from_ref(&target)),
+                    async {
+                        let conn = remote.accept().await.unwrap().await.unwrap();
+                        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                        control::recv_frame(&mut recv).await.unwrap();
+                        control::send_msg(
+                            &mut send,
+                            Some(target.network_key),
+                            &ControlMsg::JoinPending,
+                        )
+                        .await
+                        .unwrap();
+                        conn
+                    }
+                )
+            })
+            .await
+            .unwrap();
+            assert!(!connected);
+            let history = &registry.reachability;
+            let window = Duration::from_secs(1);
+            assert!(history.retry_delay(&id, window).is_some());
+            assert!(history.retry_delay(&id, Duration::ZERO).is_none());
+            assert!(history.retry_delay(&local.id(), window).is_none());
+            history.note_ok(id);
+            assert!(history.retry_delay(&id, window).is_none());
+        }
+
+        #[tokio::test]
+        async fn cancelling_a_second_hello_keeps_the_first_network_connection_driven() {
+            let alpn = transport::mesh_alpn();
+            let lookup = iroh::address_lookup::memory::MemoryLookup::new();
+            let local = Endpoint::builder(iroh::endpoint::presets::N0)
+                .alpns(vec![alpn.clone()])
+                .relay_mode(iroh::RelayMode::Disabled)
+                .address_lookup(lookup.clone())
+                .bind()
+                .await
+                .unwrap();
+            let remote = Endpoint::builder(iroh::endpoint::presets::N0)
+                .alpns(vec![alpn])
+                .relay_mode(iroh::RelayMode::Disabled)
+                .bind()
+                .await
+                .unwrap();
+            lookup.add_endpoint_info(remote.addr());
+            let tmp = tempfile::tempdir().unwrap();
+            let store = FsStore::load(tmp.path()).await.unwrap();
+            let registry = sample_registry(
+                local.clone(),
+                IrohIdentityProvider::new(local.id()),
+                store.clone(),
+            );
+            let router = Arc::new(ProtocolRouter::new(
+                BlobsProtocol::new(&store, None),
+                Arc::new(FileService::new(
+                    SecretKey::generate(),
+                    Arc::clone(&registry.transport),
+                    Arc::clone(&registry),
+                    registry.device_user_map.clone(),
+                    Arc::new(transfers::TransferRegistry::new()),
+                )),
+                Arc::new(ConnectService::new(Arc::clone(&registry))),
+                Arc::new(ManagementService::new(
+                    Arc::clone(&registry.transport),
+                    Arc::clone(&registry),
+                    SecretKey::generate(),
+                )),
+                Arc::clone(&registry.conn),
+            ));
+            router.set_mesh_dispatch(MeshDispatch {
+                registry: Arc::downgrade(&registry),
+                token: registry.shutdown_token.clone(),
+                on_peer_connected: Arc::new(|_| {}),
+            });
+            registry.set_protocol_router(&router);
+            let targets = ["net-a", "net-b"].map(|network| DialTarget {
+                network: network.to_string(),
+                network_key: SecretKey::generate().public(),
+            });
+            let remote_id = remote.id();
+            let dial = {
+                let registry = Arc::clone(&registry);
+                let targets = targets.clone();
+                tokio::spawn(async move { registry.dial_peer_once(remote_id, &targets).await })
+            };
+            let (second_hello_tx, second_hello_rx) = tokio::sync::oneshot::channel();
+            let accepting = {
+                let remote = remote.clone();
+                tokio::spawn(async move {
+                    let conn = remote.accept().await.unwrap().await.unwrap();
+                    for (index, target) in targets.iter().enumerate() {
+                        loop {
+                            let (send, mut recv) = conn.accept_bi().await.unwrap();
+                            let control::FrameRead::Frame(frame) =
+                                control::recv_frame(&mut recv).await.unwrap()
+                            else {
+                                panic!("expected a known control frame");
+                            };
+                            match frame.msg {
+                                ControlMsg::NetworkHandles { .. } => continue,
+                                ControlMsg::MeshHello { .. } => {
+                                    assert_eq!(frame.net, Some(target.network_key));
+                                    if index == 0 {
+                                        drop(send);
+                                        break;
+                                    }
+                                    // Keep the second reply unfinished while the
+                                    // caller cancels the dial, without sleeping for
+                                    // its production deadline.
+                                    second_hello_tx.send((conn, send)).unwrap();
+                                    return;
+                                }
+                                other => panic!("expected MeshHello, got {other:?}"),
+                            }
+                        }
+                    }
+                })
+            };
+            let (remote_conn, second_reply) =
+                tokio::time::timeout(Duration::from_secs(5), second_hello_rx)
+                    .await
+                    .expect("the first hello completes and the second starts")
+                    .unwrap();
+            tokio::time::pause();
+            tokio::time::advance(MESH_DIAL_TIMEOUT).await;
+            assert!(dial.await.unwrap());
+            tokio::time::resume();
+            assert!(
+                !registry
+                    .reachability
+                    .is_offline(&remote_id, Duration::from_secs(60))
+            );
+            accepting.await.unwrap();
+            let peer_ip = derive_ipv6(&remote_id);
+            assert!(registry.peers.shares_network_v6(&peer_ip, "net-a"));
+            assert!(!registry.peers.shares_network_v6(&peer_ip, "net-b"));
+            open_and_send(&remote_conn, None, &ControlMsg::Ping { nonce: 7 })
+                .await
+                .unwrap();
+            let nonce = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let (_, mut recv) = remote_conn.accept_bi().await.unwrap();
+                    match control::recv_msg(&mut recv).await.unwrap() {
+                        ControlMsg::NetworkHandles { .. } => continue,
+                        ControlMsg::Pong { nonce } => break nonce,
+                        other => panic!("expected Pong from the connection driver, got {other:?}"),
+                    }
+                }
+            })
+            .await
+            .expect("cancelling the second hello must preserve the first network's driver");
+            assert_eq!(nonce, 7);
+            drop(second_reply);
+            registry.shutdown_token.cancel();
+            local.close().await;
+            remote.close().await;
+            store.shutdown().await.unwrap();
+        }
+    }
+
+    mod disconnect_recovery {
+        use super::super::*;
+        use crate::daemon::testing::{make_network_state, sample_registry, seated};
+        use iroh::RelayMode;
+        use iroh::address_lookup::memory::MemoryLookup;
+        use iroh::endpoint::presets;
+        use tokio::time::timeout;
+
+        #[derive(Clone, Copy)]
+        enum Successor {
+            Missing,
+            BeforeDisconnect,
+            DuringBackoff,
+        }
+
+        async fn check_recovery(
+            reason: forward::CloseReason,
+            successor: Successor,
+            expect_dial: bool,
+        ) {
+            let alpn = transport::mesh_alpn();
+            let lookup = MemoryLookup::new();
+            let local = Endpoint::builder(presets::N0)
+                .alpns(vec![alpn.clone()])
+                .relay_mode(RelayMode::Disabled)
+                .address_lookup(lookup.clone())
+                .bind()
+                .await
+                .unwrap();
+            let remote = Endpoint::builder(presets::N0)
+                .alpns(vec![alpn.clone()])
+                .relay_mode(RelayMode::Disabled)
+                .bind()
+                .await
+                .unwrap();
+            lookup.add_endpoint_info(remote.addr());
+            let (conn, remote_conn) = timeout(Duration::from_secs(5), async {
+                tokio::join!(local.connect(remote.addr(), &alpn), async {
+                    remote.accept().await.unwrap().await.unwrap()
+                })
+            })
+            .await
+            .expect("initial loopback connection completes");
+            let conn = conn.unwrap();
+            let tmp = tempfile::tempdir().unwrap();
+            let store = FsStore::load(tmp.path()).await.unwrap();
+            let registry = sample_registry(
+                local.clone(),
+                IrohIdentityProvider::new(local.id()),
+                store.clone(),
+            );
+            let peer_ip = derive_ipv6(&remote.id());
+            registry
+                .peers
+                .add(peer_ip, conn.clone(), remote.id(), "test-net");
+            let state = make_network_state();
+            state
+                .write()
+                .unwrap()
+                .group
+                .members
+                .add(seated(remote.id()));
+            registry.networks.insert(
+                "test-net".to_string(),
+                NetworkHandle {
+                    name: "test-net".to_string(),
+                    network_key: state.read().unwrap().network_public_key,
+                    role: NetworkRole::Member,
+                    state: Arc::clone(&state),
+                    dht_notify: None,
+                    cancel: CancellationToken::new(),
+                    tasks: Vec::new(),
+                    invite_lock: Arc::new(AsyncMutex::new(())),
+                    incompatible: None,
+                },
+            );
+            let code = match reason {
+                forward::CloseReason::Replaced => forward::REPLACED_CONNECTION_CODE,
+                forward::CloseReason::Idle => forward::IDLE_CODE,
+                _ => 0,
+            };
+            remote_conn.close(VarInt::from_u32(code), b"disconnect recovery test");
+            timeout(Duration::from_secs(2), conn.closed())
+                .await
+                .unwrap();
+
+            // Keep both ends of the successor alive through the retry window.
+            let register_successor = async {
+                let (new_conn, peer_conn) = timeout(Duration::from_secs(5), async {
+                    tokio::join!(local.connect(remote.addr(), &alpn), async {
+                        remote.accept().await.unwrap().await.unwrap()
+                    })
+                })
+                .await
+                .expect("successor connects");
+                let new_conn = new_conn.unwrap();
+                registry
+                    .peers
+                    .add(peer_ip, new_conn.clone(), remote.id(), "test-net");
+                (new_conn, peer_conn)
+            };
+            tokio::pin!(register_successor);
+            let mut replacement = if matches!(successor, Successor::BeforeDisconnect) {
+                Some(register_successor.as_mut().await)
+            } else {
+                None
+            };
+            let (tx, rx) = mpsc::channel(1);
+            let token = registry.shutdown_token.clone();
+            let supervisor =
+                tokio::spawn(Arc::clone(&registry).run_connection_supervisor(rx, token));
+            tx.send(forward::DisconnectEvent {
+                endpoint_id: remote.id(),
+                ipv6: peer_ip,
+                reason,
+                conn_stable_id: Some(conn.stable_id()),
+            })
+            .await
+            .unwrap();
+            drop(tx);
+            timeout(Duration::from_secs(2), supervisor)
+                .await
+                .unwrap()
+                .unwrap();
+
+            if replacement.is_none() {
+                assert!(
+                    registry.peers.conn_for_ip(&peer_ip).is_none(),
+                    "closed route is removed"
+                );
+            }
+            if matches!(successor, Successor::DuringBackoff) {
+                replacement = Some(register_successor.as_mut().await);
+            }
+            // With no packet traffic, only the supervisor can start this dial.
+            // Observe the incoming attempt without accepting it: the test does
+            // not need a second protocol router or a real TUN interface.
+            let incoming = timeout(Duration::from_secs(3), remote.accept()).await;
+            let attempted = matches!(&incoming, Ok(Some(_)));
+            if let Ok(Some(incoming)) = incoming {
+                incoming.refuse();
+            }
+            if let Some((new_conn, _)) = &replacement {
+                assert!(
+                    registry
+                        .peers
+                        .conn_is_current(&peer_ip, new_conn.stable_id())
+                );
+                assert!(new_conn.close_reason().is_none(), "successor stays live");
+            }
+            registry.shutdown_token.cancel();
+            local.close().await;
+            remote.close().await;
+            store.shutdown().await.unwrap();
+            assert_eq!(attempted, expect_dial, "recovery after {reason:?}");
+        }
+
+        #[tokio::test]
+        async fn replaced_without_a_successor_retries() {
+            check_recovery(forward::CloseReason::Replaced, Successor::Missing, true).await;
+        }
+
+        #[tokio::test]
+        async fn transient_disconnect_still_retries() {
+            check_recovery(forward::CloseReason::Transient, Successor::Missing, true).await;
+        }
+
+        #[tokio::test]
+        async fn stale_disconnect_preserves_ready_successor() {
+            check_recovery(
+                forward::CloseReason::Replaced,
+                Successor::BeforeDisconnect,
+                false,
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn retry_reuses_successor_that_arrives_during_backoff() {
+            check_recovery(
+                forward::CloseReason::Replaced,
+                Successor::DuringBackoff,
+                false,
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn deliberate_idle_disconnect_does_not_retry() {
+            check_recovery(forward::CloseReason::Idle, Successor::Missing, false).await;
         }
     }
 }

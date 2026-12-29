@@ -1,3 +1,6 @@
+//! The number of sockets and queued packets has a fixed limit, so a peer cannot
+//! make the stack grow without end.
+//!
 //! Bounded IPv6 TCP stack. Its packet queues implement the existing TUN contract.
 //! One task owns every smoltcp socket; local streams supply ordinary async I/O.
 //! Validated path MTU errors lower the shared TCP segmentation limit until restart.

@@ -1,3 +1,6 @@
+//! `ray down` puts back the host DNS settings that `configure` changed, and
+//! with DNS set to `off` the host's DNS is left alone.
+//!
 //! `DnsService`: Magic DNS, a leaf service in the daemon dependency graph.
 //!
 //! Holds the `.ray` naming tables (the single source of truth that the mesh
@@ -22,6 +25,20 @@ use std::sync::PoisonError;
 /// First and last backoff step for the OS-DNS configuration retry loop.
 const DNS_CONFIG_RETRY_MIN: Duration = Duration::from_secs(5);
 const DNS_CONFIG_RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// Put a fresh token in `cell` and cancel the one it replaces. A token dropped
+/// uncancelled leaves its task running with nothing left that can stop it.
+fn renew_token(cell: &Mutex<Option<CancellationToken>>) -> CancellationToken {
+    let token = CancellationToken::new();
+    let previous = cell
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .replace(token.clone());
+    if let Some(previous) = previous {
+        previous.cancel();
+    }
+    token
+}
 
 fn search_domains_for_mode(
     network_names: &[String],
@@ -194,17 +211,7 @@ impl DnsService {
         // file the watcher guards.
         #[cfg(target_os = "linux")]
         if let Some(search) = search_handle {
-            let rt = tokio_util::sync::CancellationToken::new();
-            // Cancel what this replaces, as the macOS branch below does: a token
-            // dropped from the cell uncancelled leaves its watcher running.
-            if let Some(old) = self
-                .reassert_token
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .replace(rt.clone())
-            {
-                old.cancel();
-            }
+            let rt = renew_token(&self.reassert_token);
             // Weak: the watcher outlives nothing. A shutdown that never got to
             // `revert` should not be held open by a task waiting on a 30s tick.
             let me = Arc::downgrade(self);
@@ -233,14 +240,10 @@ impl DnsService {
         // re-apply when it is gone.
         #[cfg(target_os = "macos")]
         {
-            let rt = CancellationToken::new();
-            // Cancel whatever the last adopt left running: `configure` can be
-            // called again without a `revert` in between (the retry loop
-            // succeeding is the usual way), and two watchers on one key would
-            // both answer the same removal.
-            if let Some(old) = self.reassert_token.lock().unwrap().replace(rt.clone()) {
-                old.cancel();
-            }
+            // `configure` can be called again without a `revert` in between (the
+            // retry loop succeeding is the usual way), and two watchers on one
+            // key would both answer the same removal.
+            let rt = renew_token(&self.reassert_token);
             tokio::spawn(Arc::clone(self).run_sc_reassert(tun_name.to_string(), rt.clone()));
             // Shares the re-assert token: both watch the same host DNS and both
             // are meaningless once the data plane is down, so `revert` cancelling
@@ -514,14 +517,7 @@ impl DnsService {
     /// and [`Duration::ZERO`] for `recapture`, where the file has demonstrably
     /// just changed and the whole point is to act on it now.
     fn spawn_configure_retry(self: &Arc<Self>, tun_name: String, first_delay: Duration) {
-        let token = CancellationToken::new();
-        // Cancel whatever this replaces. `configure` and `revert` already cancel
-        // before they call in here, but `recapture` does not, and a token that is
-        // dropped from the cell without being cancelled leaves its loop running
-        // with nothing left that can ever stop it.
-        if let Some(previous) = self.configure_retry.lock().unwrap().replace(token.clone()) {
-            previous.cancel();
-        }
+        let token = renew_token(&self.configure_retry);
         let me = Arc::clone(self);
         tokio::spawn(async move {
             let mut delay = first_delay;

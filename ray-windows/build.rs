@@ -1,3 +1,6 @@
+//! Build script: embeds the app icon and the manifest that makes Windows ask
+//! for administrator rights.
+
 use std::env;
 
 fn main() {

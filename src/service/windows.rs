@@ -1,5 +1,8 @@
 #![cfg(windows)]
 
+//! The service tries to set its own restart policy on every start, so the
+//! policy does not depend on how it was installed.
+//!
 //! Windows SCM integration. The installed service runs the same `daemon`
 //! command as the console binary, under LocalSystem.
 

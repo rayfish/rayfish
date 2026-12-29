@@ -1,3 +1,6 @@
+//! All services share one iroh endpoint, one identity and one blob store for
+//! the whole life of the daemon.
+//!
 //! The process-lifetime network + storage foundation.
 //!
 //! Groups the handles every service needs but none owns: the shared iroh

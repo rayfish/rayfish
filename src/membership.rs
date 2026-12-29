@@ -1,3 +1,6 @@
+//! Nodes that hold the same roster encode it to the same bytes, so they compute
+//! the same group blob hash.
+//!
 //! Network membership management: identity, IP derivation, member/approved lists, and policies.
 //!
 //! Mesh addresses are deterministically derived from [`EndpointId`] via blake3
@@ -749,12 +752,9 @@ pub fn is_cgnat_range(ip: Ipv4Addr) -> bool {
 }
 
 pub fn decode_group_blob(bytes: &[u8]) -> Result<GroupBlob> {
-    let blob: GroupBlob =
-        rmp_serde::from_slice(bytes).map_err(|e| anyhow::anyhow!("invalid group blob: {e}"))?;
-    // Nothing to validate at this boundary any more: a member's mesh address is
-    // derived from its identity rather than carried, so there is no field a
-    // malicious publisher could set inconsistently.
-    Ok(blob)
+    // No field needs a consistency check: a member's mesh address is derived from
+    // its identity, not carried.
+    rmp_serde::from_slice(bytes).map_err(|e| anyhow::anyhow!("invalid group blob: {e}"))
 }
 
 pub fn verify_group_blob(bytes: &[u8], expected_hash: &blake3::Hash) -> Result<GroupBlob> {

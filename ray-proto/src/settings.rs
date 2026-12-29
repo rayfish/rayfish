@@ -1,3 +1,6 @@
+//! A settings key names exactly one store, so a key used in the wrong scope is
+//! an error and not a silent write.
+//!
 //! The settings key namespace: one type per store, one variant per settable
 //! value.
 //!

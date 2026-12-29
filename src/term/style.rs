@@ -1,3 +1,6 @@
+//! Text that a peer controls is safe to print once it has passed through
+//! `printable` or `printable_lines`.
+//!
 //! Minimal, dependency-free ANSI styling for CLI output.
 //!
 //! Colors are applied only when stdout is a terminal and `NO_COLOR` is unset

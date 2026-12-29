@@ -1,3 +1,6 @@
+//! A session's process tree does not outlive its channel: it runs in a job that
+//! is terminated at cleanup.
+//!
 //! User-token process creation and cancellable SSH session I/O on Windows.
 
 use std::collections::BTreeMap;

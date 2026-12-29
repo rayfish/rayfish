@@ -1,3 +1,6 @@
+//! A control message from a newer build is reported by name as unknown instead
+//! of failing the read.
+//!
 //! Length-prefixed msgpack control protocol over QUIC bidirectional streams.
 //!
 //! Each message is encoded as a 4-byte big-endian length prefix followed by a msgpack body.
@@ -491,8 +494,8 @@ pub enum FrameRead {
 /// it does not.
 #[derive(Deserialize)]
 struct FrameProbe {
-    #[allow(dead_code)]
-    net: IgnoredAny,
+    #[serde(rename = "net")]
+    _net: IgnoredAny,
     msg: KindProbe,
 }
 

@@ -1,3 +1,6 @@
+//! A received file is never written through a link at its name, and a directory
+//! named by a non-root user must belong to them.
+//!
 //! Where an accepted file lands, opened without trusting the path.
 //!
 //! The daemon runs as root, but the directory a file is saved to comes from a

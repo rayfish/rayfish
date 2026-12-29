@@ -1,0 +1,2193 @@
+//! An offer stays queued until its file has landed or its recipient answered,
+//! across restarts.
+
+use dashmap::mapref::entry::Entry;
+use iroh_blobs::api::blobs::BlobStatus;
+use tokio::sync::Semaphore;
+#[cfg(unix)]
+use tokio_util::io::ReaderStream;
+
+use super::pairing_session::{
+    PAIR_REQUEST_TIMEOUT, PAIRING_TTL, PairCheck, PairingSession, authorized_network_sync,
+    await_certificate_saved, read_pair_request, saved_pair_networks,
+};
+use super::recipient::Recipient;
+#[cfg(windows)]
+use super::recipient::WindowsCaller;
+use super::saved_offers::{
+    DECISIONS_FILE, FileDecision, MAX_PENDING_FILES, MAX_PENDING_FILES_PER_SENDER, OUTBOX_FILE,
+    OutboxEntry, PendingFile, is_safe_file_name, load_declines, load_outbox, load_pending_files,
+    save_json_list, save_pending_files, state_path, take_pending,
+};
+use super::{blob_tags, receiver};
+use crate::daemon::{transfers, *};
+
+/// Upper bound on one background offer dial. `Endpoint::connect` retries
+/// discovery with no timeout of its own; the outbox retries on the next
+/// peer-connected event anyway, so a stuck dial must not pin the flush task.
+pub(super) const OFFER_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How often the outbox re-attempts delivery to peers that currently hold a
+/// live mesh connection. The peer-connected hook is the primary trigger; this
+/// sweep only catches offers whose delivery failed transiently while the
+/// connection stayed up.
+pub(crate) const OUTBOX_SWEEP_INTERVAL: Duration = Duration::from_secs(120);
+
+/// Peers with a flush pass running. The value is the rerun mark: a trigger
+/// that finds the pass already running sets it instead of starting its own,
+/// and the running pass goes round again so the trigger's offer is attempted.
+type FlushMarks = DashMap<EndpointId, bool>;
+
+/// Ownership of one peer's flush. Dropping it (cancellation, panic) releases
+/// the peer; the normal exit is [`FlushGuard::release_unless_rerun`].
+struct FlushGuard {
+    flushing: Arc<FlushMarks>,
+    peer: EndpointId,
+    held: bool,
+}
+
+impl FlushGuard {
+    /// Take the peer's flush, or mark the running one for a rerun and return
+    /// `None`.
+    fn acquire(flushing: &Arc<FlushMarks>, peer: EndpointId) -> Option<Self> {
+        match flushing.entry(peer) {
+            Entry::Occupied(mut running) => {
+                *running.get_mut() = true;
+                None
+            }
+            Entry::Vacant(free) => {
+                free.insert(false);
+                Some(Self {
+                    flushing: Arc::clone(flushing),
+                    peer,
+                    held: true,
+                })
+            }
+        }
+    }
+
+    /// Release the peer unless a rerun was requested during the pass; then
+    /// clear the mark, keep the peer, and return `false`. Checking the mark
+    /// and releasing happen under one shard lock, so a trigger either lands
+    /// before (and gets the rerun) or after (and starts its own pass).
+    fn release_unless_rerun(&mut self) -> bool {
+        match self.flushing.entry(self.peer) {
+            Entry::Occupied(mut running) if *running.get() => {
+                *running.get_mut() = false;
+                false
+            }
+            Entry::Occupied(running) => {
+                running.remove();
+                self.held = false;
+                true
+            }
+            Entry::Vacant(_) => {
+                self.held = false;
+                true
+            }
+        }
+    }
+}
+
+impl Drop for FlushGuard {
+    fn drop(&mut self) {
+        if self.held {
+            self.flushing.remove(&self.peer);
+        }
+    }
+}
+
+impl FileService {
+    /// Drop `tag`, making its blob collectable if nothing else points at it. The
+    /// store's periodic GC (see `BLOB_GC_INTERVAL`) does the actual reclaim;
+    /// `Blobs::delete` is private precisely so callers go through GC.
+    ///
+    /// Best-effort and detached: a failed reclaim wastes disk, it never fails
+    /// the transfer that triggered it, so the error is logged and swallowed.
+    pub(super) fn reclaim_blob(&self, tag: String) {
+        let store = self.transport.blob_store.clone();
+        tokio::spawn(async move {
+            if let Err(e) = store.tags().delete(&tag).await {
+                tracing::warn!(%tag, error = %e, "could not drop blob tag");
+            }
+        });
+    }
+
+    /// Save that accepted receive `offer_id` is about to be renamed to `name`,
+    /// for [`AcceptedReceive::saved_as`]. Runs on the blocking pool with the
+    /// rename. A failure is logged and the rename goes ahead: failing the receive
+    /// would put the offer back to be downloaded and saved again anyway.
+    pub(super) fn note_saving_as(&self, offer_id: control::FileOfferId, name: &str) {
+        let pending = self.pending_files.lock().unwrap();
+        let mut active = self.active_files.lock().unwrap();
+        let Some(accepted) = active
+            .iter_mut()
+            .find(|entry| entry.offer_id == offer_id)
+            .and_then(|entry| entry.accepted.as_mut())
+        else {
+            return;
+        };
+        accepted.saved_as = Some(name.to_string());
+        if let Err(error) = save_pending_files(&pending, &active) {
+            tracing::warn!(%error, "could not note the name a received file is saved under");
+        }
+    }
+}
+
+fn blob_store_error(error: impl std::fmt::Display) -> OpError {
+    OpError::msg(format!("blob store error: {error}"))
+}
+
+/// What a cancel adds to its reply when an attempt to offer the file is
+/// running.
+fn in_flight_note(entry: &OutboxEntry) -> &'static str {
+    if entry.offering {
+        "; the offer in flight may already have reached the peer"
+    } else {
+        ""
+    }
+}
+
+pub(super) struct FileOfferOutcome {
+    offer_id: control::FileOfferId,
+    pub(super) reply: control::FileReply,
+    pub(super) auto_accept: Option<u64>,
+}
+
+impl FileOfferOutcome {
+    fn received(offer_id: control::FileOfferId, auto_accept: Option<u64>) -> Self {
+        Self {
+            offer_id,
+            reply: control::FileReply::Received,
+            auto_accept,
+        }
+    }
+
+    fn declined(offer_id: control::FileOfferId, reason: impl Into<String>) -> Self {
+        Self {
+            offer_id,
+            reply: control::FileReply::Declined {
+                reason: reason.into(),
+            },
+            auto_accept: None,
+        }
+    }
+}
+
+pub(crate) struct FileService {
+    /// Received file offers awaiting `ray files accept`.
+    pub(crate) pending_files: Mutex<Vec<PendingFile>>,
+    /// Monotonic id source for pending offers.
+    file_id_counter: AtomicU64,
+    pub(super) active_files: Mutex<Vec<PendingFile>>,
+    /// Active pairing secret and when it was opened (set by `start_pairing`,
+    /// consumed by a matching pair request, and expired by [`PAIRING_TTL`]).
+    pairing_secret: Mutex<Option<PairingSession>>,
+    /// This node's transport secret key, used to sign device certs on pairing.
+    secret_key: SecretKey,
+    /// Foundation handles (endpoint + blob store) for fetching accepted files.
+    pub(super) transport: Arc<Transport>,
+    /// The network-owning service, for the own-device auto-accept membership gate.
+    pub(super) registry: Arc<NetworkRegistry>,
+    /// Transport-key → user-identity map, to resolve a file sender's owner.
+    device_user_map: peers::DeviceUserMap,
+    /// In-flight transfers, for progress reporting.
+    pub(crate) transfers: Arc<transfers::TransferRegistry>,
+    /// Outbound sends awaiting delivery (peer offline, or the offer dial
+    /// failed). Flushed on every peer-connected event and by a slow sweep.
+    /// Ids come from `file_id_counter`, shared with inbound pending offers.
+    pub(super) outbox: Mutex<Vec<OutboxEntry>>,
+    /// Peers with a flush in flight, so a burst of connect events (or the
+    /// sweep racing a connect) can't deliver the same offer twice, plus each
+    /// one's rerun mark so a collapsed trigger is not lost.
+    flushing: Arc<FlushMarks>,
+    pub(super) declines: Mutex<Vec<FileDecision>>,
+    /// Accepted receives still running, keyed by transfer id, so
+    /// `cancel-transfer` can stop one. Each token is a child of the daemon's
+    /// shutdown token.
+    pub(super) receives: Mutex<HashMap<u64, CancellationToken>>,
+    /// Bounds how many receives fetch at once.
+    pub(super) receive_slots: Semaphore,
+    /// Timing for retrying an interrupted receive.
+    pub(super) resume: receiver::ResumePolicy,
+}
+
+impl FileService {
+    pub(crate) fn new(
+        secret_key: SecretKey,
+        transport: Arc<Transport>,
+        registry: Arc<NetworkRegistry>,
+        device_user_map: peers::DeviceUserMap,
+        transfers: Arc<transfers::TransferRegistry>,
+    ) -> Self {
+        // Reload queued sends from the previous run. Ids and transfer entries
+        // are session-local: reassign fresh ones (the transfer re-registers as
+        // Offered so provider events find it by hash+peer when the peer pulls).
+        let mut queued = load_outbox();
+        let ids = AtomicU64::new(1);
+        for entry in &mut queued {
+            entry.id = ids.fetch_add(1, Ordering::Relaxed);
+            entry.transfer_id = transfers.register_send(
+                entry.peer,
+                entry.filename.clone(),
+                entry.size,
+                entry.blob_hash.into(),
+            );
+        }
+        let declines = load_declines();
+        let pending: Vec<_> = load_pending_files()
+            .into_iter()
+            .filter(|file| {
+                !declines
+                    .iter()
+                    .any(|entry| entry.peer == file.from && entry.offer_id == file.offer_id)
+            })
+            // An older daemon saved strings of any length.
+            .map(|mut file| {
+                file.fit_strings();
+                file
+            })
+            .collect();
+        // Preserve incoming IDs because receive blob tags are derived from them.
+        for file in &pending {
+            ids.fetch_max(file.id.saturating_add(1), Ordering::Relaxed);
+        }
+        Self {
+            pending_files: Mutex::new(pending),
+            file_id_counter: ids,
+            active_files: Mutex::default(),
+            pairing_secret: Mutex::new(None),
+            secret_key,
+            transport,
+            registry,
+            device_user_map,
+            transfers,
+            outbox: Mutex::new(queued),
+            flushing: Arc::new(DashMap::new()),
+            declines: Mutex::new(declines),
+            receives: Mutex::default(),
+            receive_slots: Semaphore::new(receiver::MAX_CONCURRENT_RECEIVES),
+            resume: receiver::ResumePolicy::default(),
+        }
+    }
+
+    /// `FILES_ALPN`: read a single `FileOffer` and queue it for `ray files`.
+    /// Rejects offers whose claimed sender doesn't match the dialing identity.
+    /// An idle Android node also checks the current roster before reading an
+    /// offer, so unknown endpoints cannot make the phone process file metadata.
+    pub(crate) async fn accept_file_offer(self: &Arc<Self>, conn: Connection) {
+        let remote_id = conn.remote_id();
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        if self.transport.is_suspended()
+            && self
+                .registry
+                .resolve_route(IpAddr::V6(derive_ipv6(&remote_id)))
+                .is_none()
+        {
+            conn.close(VarInt::from_u32(0), b"unknown file sender");
+            return;
+        }
+        let settled = |offer_id, what: &str, saved: Result<(), String>| match saved {
+            Ok(()) => FileOfferOutcome::received(offer_id, None),
+            Err(error) => {
+                FileOfferOutcome::declined(offer_id, format!("could not save file {what}: {error}"))
+            }
+        };
+        let exchange = async {
+            let (mut send, mut recv) = conn.accept_bi().await?;
+            let outcome = match control::recv_msg(&mut recv).await? {
+                control::ControlMsg::FileOffer {
+                    from,
+                    filename,
+                    size,
+                    mime_type,
+                    blob_hash,
+                    offer_id,
+                } => match self.queue_incoming_offer(
+                    remote_id,
+                    PendingFile {
+                        id: self.file_id_counter.fetch_add(1, Ordering::Relaxed),
+                        offer_id,
+                        accepted: None,
+                        from,
+                        filename,
+                        size,
+                        mime_type,
+                        blob_hash: blob_hash.into(),
+                    },
+                ) {
+                    Some(outcome) => outcome,
+                    None => {
+                        // No reply: a sender takes a decline as final, and
+                        // retries an exchange that failed.
+                        conn.close(VarInt::from_u32(0), b"file offer queue full");
+                        return Ok(None);
+                    }
+                },
+                control::ControlMsg::FileCompleted { offer_id } => {
+                    let saved =
+                        self.record_remote_outcome(remote_id, offer_id, |t, id| t.finish(id, true));
+                    settled(offer_id, "completion", saved)
+                }
+                control::ControlMsg::FileDeclined { offer_id, reason } => {
+                    let saved = self.record_remote_outcome(remote_id, offer_id, |t, id| {
+                        t.fail_receive(id, reason)
+                    });
+                    settled(offer_id, "decline", saved)
+                }
+                _ => anyhow::bail!("unexpected file message"),
+            };
+            control::send_msg(
+                &mut send,
+                None,
+                &control::ControlMsg::FileOfferReply {
+                    offer_id: outcome.offer_id,
+                    reply: outcome.reply,
+                },
+            )
+            .await?;
+            let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+            anyhow::Ok(outcome.auto_accept)
+        };
+        match tokio::time::timeout(OFFER_CONNECT_TIMEOUT, exchange).await {
+            Ok(Ok(Some(id))) => self.try_auto_accept_file(id).await,
+            Ok(Ok(None)) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, peer = %remote_id.fmt_short(), "file exchange failed")
+            }
+            Err(error) => {
+                tracing::warn!(%error, peer = %remote_id.fmt_short(), "file exchange timed out")
+            }
+        }
+    }
+
+    /// `None` when there is no room for the offer now, and the sender should
+    /// get no reply.
+    pub(super) fn queue_incoming_offer(
+        &self,
+        remote: EndpointId,
+        mut file: PendingFile,
+    ) -> Option<FileOfferOutcome> {
+        let offer_id = file.offer_id;
+        if file.from != remote {
+            return Some(FileOfferOutcome::declined(
+                offer_id,
+                "file offer sender identity mismatch",
+            ));
+        }
+        if !is_safe_file_name(&file.filename) {
+            return Some(FileOfferOutcome::declined(offer_id, "invalid file name"));
+        }
+        // Cut, not declined: Windows and macOS allow names of 255 characters,
+        // which can be more bytes, and the file is saved under a cut name anyway.
+        file.fit_strings();
+        let trusted = config::load()
+            .map(|cfg| cfg.file_auto_accept_peers)
+            .unwrap_or_default();
+        let decisions = self.declines.lock().unwrap();
+        if let Some(decision) = decisions
+            .iter()
+            .find(|entry| entry.peer == remote && entry.offer_id == offer_id)
+        {
+            return Some(if decision.accepted {
+                FileOfferOutcome {
+                    offer_id,
+                    reply: control::FileReply::Completed,
+                    auto_accept: None,
+                }
+            } else {
+                FileOfferOutcome::declined(offer_id, "recipient declined the file")
+            });
+        }
+        drop(decisions);
+        let mut queue = self.pending_files.lock().unwrap();
+        if let Some(existing) = queue
+            .iter()
+            .find(|entry| entry.from == remote && entry.offer_id == offer_id)
+        {
+            return Some(FileOfferOutcome::received(offer_id, Some(existing.id)));
+        }
+        let active = self.active_files.lock().unwrap();
+        if active
+            .iter()
+            .any(|entry| entry.from == remote && entry.offer_id == offer_id)
+        {
+            return Some(FileOfferOutcome::received(offer_id, None));
+        }
+        let held = queue
+            .iter()
+            .chain(active.iter())
+            .filter(|entry| entry.from == remote)
+            .count();
+        if held >= MAX_PENDING_FILES_PER_SENDER {
+            return None;
+        }
+        let evicted = if queue.len() + active.len() >= MAX_PENDING_FILES {
+            let index = queue
+                .iter()
+                .position(|entry| !self.is_known_sender(entry.from, &trusted))?;
+            Some((index, queue.remove(index)))
+        } else {
+            None
+        };
+        let id = file.id;
+        queue.push(file);
+        if let Err(error) = save_pending_files(&queue, &active) {
+            queue.pop();
+            if let Some((index, entry)) = evicted {
+                queue.insert(index, entry);
+            }
+            return Some(FileOfferOutcome::declined(
+                offer_id,
+                format!("could not save file offer: {error}"),
+            ));
+        }
+        if let Some((_, entry)) = evicted {
+            tracing::warn!(
+                evicted = entry.id,
+                from = %entry.from.fmt_short(),
+                "file offer queue full; dropped the oldest offer of an unknown sender"
+            );
+            self.reclaim_blob(blob_tags::recv(&entry.blob_hash, entry.id));
+        }
+        self.transfers.changed();
+        Some(FileOfferOutcome::received(offer_id, Some(id)))
+    }
+
+    /// Whether offers from `from` are protected when the queue is full: it
+    /// shares a network with us, is one of our devices, or is `trusted`.
+    fn is_known_sender(&self, from: EndpointId, trusted: &[EndpointId]) -> bool {
+        trusted.contains(&from)
+            || self.is_own_device_sender(from)
+            || self.registry.roster_standing(from).known
+    }
+
+    /// Whether a file sender resolves to *our own* user identity (a paired
+    /// device of ours), the gate for own-device file auto-accept. An unpaired
+    /// node uses its endpoint id as its own user identity, so a stranger can
+    /// never match. Shared by `try_auto_accept_file` and `list_files`.
+    pub(crate) fn is_own_device_sender(&self, from: EndpointId) -> bool {
+        self.device_user_map.resolve(&from) == self.registry.own_identity()
+    }
+
+    pub(crate) fn should_auto_accept_file(&self, from: EndpointId) -> bool {
+        let trusted = config::load()
+            .map(|cfg| cfg.file_auto_accept_peers.contains(&from))
+            .unwrap_or(false);
+        trusted
+            || (self.is_own_device_sender(from) && self.registry.member_on_autoaccept_network(from))
+    }
+
+    /// Evaluate a newly-queued (or already-pending) file offer against the
+    /// trusted-peer or own-device policy. Explicit trust applies to the exact
+    /// sender identity. Own devices still require an opted-in shared network.
+    /// Leaves the offer queued unless it actually accepts via `accept_file`.
+    pub(crate) async fn try_auto_accept_file(self: &Arc<Self>, id: u64) {
+        // Peek the offer's sender without consuming the queue entry.
+        let from = {
+            let pending = self.pending_files.lock().unwrap();
+            pending.iter().find(|f| f.id == id).map(|f| f.from)
+        };
+        let Some(from) = from else {
+            return;
+        };
+
+        if !self.should_auto_accept_file(from) {
+            return;
+        }
+
+        // Placement must be explicitly resolvable (download-dir / download-user /
+        // operator). With none configured we do not write as root: leave the
+        // offer queued for manual `ray files accept`.
+        let Some((dir, cred)) = resolve_download_target() else {
+            tracing::warn!(
+                from = %from.fmt_short(),
+                "auto-accept: no download target configured (set `ray files download-dir` or `download-user`); leaving offer queued"
+            );
+            return;
+        };
+        let output = Some(dir.to_string_lossy().into_owned());
+        // Root set both the directory and its user (`check_authorized`), so the
+        // directory is trusted as configured. Its user may still own part of
+        // the path, so a link in it is not (see `destination`).
+        let recipient = Recipient {
+            owner: cred,
+            caller_chose_dir: false,
+            #[cfg(windows)]
+            caller: WindowsCaller::System,
+        };
+
+        // Only the start is awaited: an interrupted receive keeps retrying for
+        // hours, and the receive task logs its own outcome.
+        match self.begin_receive(id, output, recipient, self.resume).await {
+            Ok(_) => tracing::info!(from = %from.fmt_short(), "file auto-accepted"),
+            Err(error) => {
+                tracing::warn!(from = %from.fmt_short(), %error, "file auto-accept failed");
+            }
+        }
+    }
+
+    /// Fetch a pending file's blob from its sender, write it to disk, and (when a
+    /// `peer_cred` is given) hand it to that user. A caller who names `output`
+    /// must own that directory unless they are root: the write happens with
+    /// the daemon's privileges. Failed receives stay queued with their
+    /// downloaded ranges so the destination can retry.
+    ///
+    /// The embedder entry point, which knows the caller only by uid. On
+    /// Windows that identifies nobody, so a named directory is refused there;
+    /// IPC goes through [`Self::accept_file_for`] with the pipe's caller.
+    ///
+    /// Its caller (the Android app) blocks until the receive ends, so it stops
+    /// retrying much sooner than a receive nobody waits on
+    /// ([`receiver::ResumePolicy::for_blocking_call`]). An accept that gives up keeps
+    /// what arrived, and accepting again continues from there.
+    pub(crate) async fn accept_file(
+        self: &Arc<Self>,
+        id: u64,
+        output: Option<String>,
+        peer_cred: Option<(u32, u32)>,
+    ) -> OpResult<Done> {
+        let recipient = Recipient {
+            owner: peer_cred,
+            ..Recipient::caller(None)
+        };
+        let policy = self.resume.for_blocking_call();
+        self.wait_for_receive(id, output, recipient, policy).await
+    }
+
+    /// Like [`Self::accept_file`], but returns once the receive has started.
+    /// For the apps, whose provider calls time out long before a large
+    /// download ends; they follow it in the transfer list.
+    pub(crate) async fn start_accepting_file(
+        self: &Arc<Self>,
+        id: u64,
+        output: Option<String>,
+        peer_cred: Option<(u32, u32)>,
+    ) -> OpResult<Done> {
+        let recipient = Recipient {
+            owner: peer_cred,
+            ..Recipient::caller(None)
+        };
+        // Dropping the outcome leaves the receive running; it logs the result.
+        drop(
+            self.begin_receive(id, output, recipient, self.resume)
+                .await?,
+        );
+        Ok(Done(format!(
+            "receiving file {id}; see `ray files` for progress"
+        )))
+    }
+
+    /// Start the receive and wait for its outcome. The receive itself runs
+    /// in a task of its own (see [`receive`]), so it continues, and keeps
+    /// retrying, if this caller goes away.
+    pub(crate) async fn accept_file_for(
+        self: &Arc<Self>,
+        id: u64,
+        output: Option<String>,
+        recipient: Recipient,
+    ) -> OpResult<Done> {
+        self.wait_for_receive(id, output, recipient, self.resume)
+            .await
+    }
+
+    async fn wait_for_receive(
+        self: &Arc<Self>,
+        id: u64,
+        output: Option<String>,
+        recipient: Recipient,
+        policy: receiver::ResumePolicy,
+    ) -> OpResult<Done> {
+        let outcome = self.begin_receive(id, output, recipient, policy).await?;
+        outcome
+            .await
+            .unwrap_or_else(|_| op_err("the receive stopped before reporting a result"))
+    }
+
+    /// `ray pair list`: enumerate this user's other paired devices as roster
+    /// members sharing our `user_identity` but a different device id.
+    pub(crate) fn list_paired_devices(&self) -> IpcMessage {
+        let own_user = self.registry.own_identity();
+        let own_device = self.transport.endpoint.id();
+        let mut by_device: BTreeMap<EndpointId, (Option<String>, Vec<String>)> = BTreeMap::new();
+        for entry in self.registry.networks.iter() {
+            let net_name = entry.key().clone();
+            let roster = entry.value().state.read().unwrap().roster();
+            for m in roster {
+                if m.user_identity == Some(own_user)
+                    && m.identity != own_user
+                    && m.identity != own_device
+                {
+                    let e = by_device
+                        .entry(m.identity)
+                        .or_insert_with(|| (m.hostname.clone(), Vec::new()));
+                    if e.0.is_none() {
+                        e.0 = m.hostname.clone();
+                    }
+                    e.1.push(net_name.clone());
+                }
+            }
+        }
+        let devices = by_device
+            .into_iter()
+            .map(|(device_id, (hostname, mut networks))| {
+                networks.sort();
+                networks.dedup();
+                ipc::PairedDeviceInfo {
+                    device_id,
+                    short_id: device_id.fmt_short().to_string(),
+                    hostname,
+                    networks,
+                }
+            })
+            .collect();
+        IpcMessage::PairedDevices { devices }
+    }
+
+    /// Add a file to the blob store and offer it to a peer over `FILES_ALPN`.
+    /// The read happens daemon-side, so this only works for paths the daemon
+    /// itself can see; other IPC sends use `send_file_fd`. It serves in-process
+    /// callers (ray-mobile), where daemon and app share one privilege domain, and
+    /// staged IPC sends. `requested_filename` overrides the name from the path.
+    pub(crate) async fn send_file_named(
+        self: &Arc<Self>,
+        path: &str,
+        requested_filename: Option<&str>,
+        peer: &str,
+    ) -> OpResult<Done> {
+        let file_path = Path::new(path);
+        // Same guard the fd path applies: a FIFO or a character device would
+        // stall or balloon the import.
+        match std::fs::metadata(file_path) {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => return op_err(format!("not a regular file: '{}'", file_path.display())),
+            Err(e) => return op_err(format!("cannot read '{}': {e}", file_path.display())),
+        };
+        let filename = requested_filename
+            .and_then(|name| Path::new(name).file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .or_else(|| {
+                file_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| "file".to_string());
+
+        let Some(peer_id) = self.registry.resolve_peer_flexible(peer).await else {
+            return op_err(format!("unknown peer '{peer}'"));
+        };
+        // `add_path` streams the file into the blob store a chunk at a time (and
+        // reflinks instead of copying where the filesystem supports it). Reading
+        // the whole file into a `Vec` first, as this used to, meant peak memory of
+        // one full file per concurrent send, which is what killed the Android app
+        // on large videos.
+        let temp = self
+            .transport
+            .blob_store
+            .blobs()
+            .add_path(file_path)
+            .temp_tag()
+            .await
+            .map_err(blob_store_error)?;
+        self.queue_offer(peer_id, peer, filename, temp).await
+    }
+
+    /// [`Self::send_file_named`] for a descriptor received over IPC (`SendFileFd`): the
+    /// client opened the file with its own privileges, the daemon never
+    /// resolves a path. This is what lets `ray send` reach TCC-protected
+    /// folders on macOS and files the daemon can't read but the caller can.
+    #[cfg(unix)]
+    pub(crate) async fn send_file_fd(
+        self: &Arc<Self>,
+        fd: OwnedFd,
+        filename: &str,
+        peer: &str,
+    ) -> OpResult<Done> {
+        let file = File::from(fd);
+        // fstat before reading: an fd is attacker-chosen input, and reading a
+        // FIFO or a device (/dev/zero) here would stall or balloon the daemon.
+        match file.metadata() {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => return op_err("not a regular file"),
+            Err(e) => return op_err(format!("cannot stat file: {e}")),
+        };
+        // The client names the file; keep only the basename so a hostile
+        // client can't smuggle path components into the offer.
+        let filename = Path::new(filename)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file".to_string());
+
+        let Some(peer_id) = self.registry.resolve_peer_flexible(peer).await else {
+            return op_err(format!("unknown peer '{peer}'"));
+        };
+        // There is no path to hand `add_path` here, only the caller's fd, so feed
+        // the store a chunk stream off the descriptor. Same reason as the path
+        // case: `read_to_end` into a `Vec` put the whole file in RAM.
+        let chunks = ReaderStream::new(tokio::fs::File::from_std(file));
+        let temp = self
+            .transport
+            .blob_store
+            .blobs()
+            .add_stream(chunks)
+            .await
+            .temp_tag()
+            .await
+            .map_err(blob_store_error)?;
+        self.queue_offer(peer_id, peer, filename, temp).await
+    }
+
+    /// Shared tail of the send flow: pin the imported blob with a durable tag,
+    /// queue the offer, and reply immediately. Delivery is asynchronous: a
+    /// background flush attempts it right away, and the outbox re-flushes
+    /// whenever a mesh connection to the peer comes up, so a send to an offline
+    /// peer parks here instead of making the caller wait on an unbounded dial.
+    ///
+    /// `temp` is the import's temp tag. It keeps the blob alive only as long as
+    /// it is held, so its durable per-offer tag has to be in place
+    /// before it drops. The sender's copy is
+    /// reclaimed when the peer finishes pulling it (see `note_send_completed`),
+    /// not here: the offer can sit undelivered for days, and the bytes have to
+    /// outlive that wait.
+    async fn queue_offer(
+        self: &Arc<Self>,
+        peer_id: EndpointId,
+        peer: &str,
+        filename: String,
+        temp: iroh_blobs::api::TempTag,
+    ) -> OpResult<Done> {
+        if self.outbox.lock().unwrap().len() >= MAX_PENDING_FILES {
+            return op_err("file send queue is full; cancel a pending send first");
+        }
+        let hash = temp.hash();
+        let offer_id = control::FileOfferId::new();
+        let blob_tag = blob_tags::send_offer(&hash, &peer_id, offer_id);
+        // Point a persistent tag at the imported blob so GC leaves it alone, and
+        // release the import's temp tag now that something durable holds it.
+        self.transport
+            .blob_store
+            .tags()
+            .set(&blob_tag, temp.hash_and_format())
+            .await
+            .map_err(blob_store_error)?;
+        drop(temp);
+        // The size of what was imported: the file may have changed since the
+        // caller opened it, and the receiver refuses any other size.
+        let size = match self.transport.blob_store.blobs().status(hash).await {
+            Ok(BlobStatus::Complete { size }) => size,
+            status => {
+                self.reclaim_blob(blob_tag);
+                return op_err(format!(
+                    "blob store error: import is not complete: {status:?}"
+                ));
+            }
+        };
+
+        // Register the transfer now, before the peer can possibly learn the hash:
+        // it is only after the import above that the blob exists to be pulled,
+        // and on auto-accept the receiver can fetch the entire blob the moment
+        // the offer lands, so every provider event (Started/Progress/Completed)
+        // must find the entry already registered.
+        let transfer_id = self
+            .transfers
+            .register_send(peer_id, filename.clone(), size, hash);
+
+        let entry = OutboxEntry {
+            offer_id,
+            delivered: false,
+            blob_tag: Some(blob_tag.clone()),
+            transfer_id,
+            id: self.file_id_counter.fetch_add(1, Ordering::Relaxed),
+            offering: false,
+            peer: peer_id,
+            filename: filename.clone(),
+            size,
+            blob_hash: hash.into(),
+        };
+        let offer_id = entry.offer_id;
+        {
+            let mut outbox = self.outbox.lock().unwrap();
+            if outbox.len() >= MAX_PENDING_FILES {
+                drop(outbox);
+                self.transfers.finish(transfer_id, false);
+                self.reclaim_blob(blob_tag);
+                return op_err("file send queue is full; cancel a pending send first");
+            }
+            outbox.push(entry);
+        }
+        if let Err(error) = self.persist_outbox() {
+            self.outbox
+                .lock()
+                .unwrap()
+                .retain(|entry| entry.offer_id != offer_id);
+            self.transfers.finish(transfer_id, false);
+            self.reclaim_blob(blob_tag);
+            return op_err(format!("could not save queued file offer: {error}"));
+        }
+
+        // Kick delivery in the background either way: even a peer with no live
+        // mesh connection may be dialable (fresh mDNS discovery, say), and the
+        // attempt is bounded by OFFER_CONNECT_TIMEOUT.
+        let svc = Arc::clone(self);
+        tokio::spawn(async move { svc.flush_outbox_for(peer_id).await });
+
+        let message = if self.peer_connected(peer_id) {
+            format!("sending {} ({}) to {}", filename, format_size(size), peer)
+        } else {
+            format!(
+                "queued {} ({}) for {}; it delivers when the peer comes online (see `ray files`)",
+                filename,
+                format_size(size),
+                peer
+            )
+        };
+        Ok(Done(message))
+    }
+
+    /// The peer finished pulling a blob we offered it: our copy has done its job,
+    /// so drop this send's tag and let GC reclaim the bytes if nothing else
+    /// points at them. Driven by the provider's `Completed` event, which is the
+    /// blob-read completion signal. Cached receives confirm by offer identity.
+    ///
+    /// Not called on an aborted pull: keep the bytes for the receiver's retry.
+    pub(crate) fn note_send_completed(self: &Arc<Self>, hash: iroh_blobs::Hash, peer: EndpointId) {
+        let removed = self.take_send(|entry| {
+            entry.blob_tag.is_none()
+                && entry.peer == peer
+                && iroh_blobs::Hash::from(entry.blob_hash) == hash
+        });
+        if let Some(entry) = removed {
+            self.save_outbox();
+            self.reclaim_send(&entry);
+        }
+    }
+
+    /// Take the first send that `matches` out of the outbox.
+    fn take_send(&self, mut matches: impl FnMut(&OutboxEntry) -> bool) -> Option<OutboxEntry> {
+        let mut outbox = self.outbox.lock().unwrap();
+        outbox.extract_if(.., |entry| matches(entry)).next()
+    }
+
+    fn reclaim_send(&self, entry: &OutboxEntry) {
+        if let Some(tag) = &entry.blob_tag {
+            self.reclaim_blob(tag.clone());
+        } else {
+            self.reclaim_send_if_unused(entry.blob_hash.into(), entry.peer);
+        }
+    }
+
+    fn reclaim_send_if_unused(&self, hash: iroh_blobs::Hash, peer: EndpointId) {
+        if !self
+            .outbox
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.peer == peer && iroh_blobs::Hash::from(entry.blob_hash) == hash)
+        {
+            self.reclaim_blob(blob_tags::send(&hash, &peer));
+        }
+    }
+
+    /// The recipient settled `offer_id` (completed or declined it): drop the
+    /// send from the outbox and end its transfer with `finish`. A failed save
+    /// puts the send back.
+    pub(super) fn record_remote_outcome(
+        &self,
+        peer: EndpointId,
+        offer_id: control::FileOfferId,
+        finish: impl FnOnce(&transfers::TransferRegistry, u64),
+    ) -> Result<(), String> {
+        let removed = self.take_send(|entry| entry.peer == peer && entry.offer_id == offer_id);
+        if let Some(entry) = removed {
+            if let Err(error) = self.persist_outbox() {
+                self.outbox.lock().unwrap().push(entry);
+                return Err(error);
+            }
+            finish(&self.transfers, entry.transfer_id);
+            self.reclaim_send(&entry);
+        }
+        Ok(())
+    }
+
+    /// Distinct peers with queued sends that hold a live mesh connection right
+    /// now: the periodic sweep's work list (it never dials offline peers).
+    pub(crate) fn outbox_peers(&self) -> Vec<EndpointId> {
+        let mut peers: Vec<EndpointId> =
+            self.outbox.lock().unwrap().iter().map(|e| e.peer).collect();
+        peers.extend(
+            self.declines
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|entry| !entry.delivered)
+                .map(|entry| entry.peer),
+        );
+        peers.sort();
+        peers.dedup();
+        peers.retain(|p| self.peer_connected(*p));
+        peers
+    }
+
+    /// True when any shared network holds a live mesh connection to `peer`.
+    fn peer_connected(&self, peer: EndpointId) -> bool {
+        self.registry.peers.ipv6_for_id(&peer).is_some()
+    }
+
+    /// Deliver every queued offer for `peer`, stopping at the first failure
+    /// (the next peer-connected event or sweep retries). Called from the
+    /// mesh-connection hook, the enqueue path, and the periodic sweep; the
+    /// `flushing` guard collapses concurrent triggers so an offer can't be
+    /// delivered twice.
+    ///
+    /// A collapsed trigger marks the running pass for a rerun, and the pass
+    /// re-reads the outbox before releasing the peer, so an offer queued
+    /// mid-pass is always attempted. Only triggers set the mark, never a
+    /// failed delivery, so reruns are bounded by real events (sends,
+    /// connects, sweeps) and a failing peer costs at most one extra pass per
+    /// pass, however many triggers piled up behind it.
+    pub(crate) async fn flush_outbox_for(self: Arc<Self>, peer: EndpointId) {
+        let Some(mut guard) = FlushGuard::acquire(&self.flushing, peer) else {
+            return;
+        };
+        loop {
+            self.flush_pass(peer).await;
+            if guard.release_unless_rerun() {
+                return;
+            }
+        }
+    }
+
+    /// One pass over `peer`'s queued offers and undelivered decisions, as
+    /// they stand when it starts.
+    async fn flush_pass(&self, peer: EndpointId) {
+        let entries: Vec<_> = self
+            .outbox
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry.peer == peer && !entry.delivered)
+            .cloned()
+            .collect();
+        for entry in entries {
+            // Upgraded outbox entries receive a new identity on load. Save it
+            // before sending so a lost receipt and restart reuse that identity.
+            if let Err(error) = self.persist_outbox() {
+                tracing::warn!(%error, "could not save file offer before delivery");
+                break;
+            }
+            // The pass works on a copy, and the send may have been canceled
+            // since it was taken.
+            if !self.set_offering(entry.offer_id, true) {
+                continue;
+            }
+            let delivery = self.deliver_offer(&entry).await;
+            self.set_offering(entry.offer_id, false);
+            match delivery {
+                Ok(control::FileReply::Received) => {
+                    if let Some(queued) = self
+                        .outbox
+                        .lock()
+                        .unwrap()
+                        .iter_mut()
+                        .find(|queued| queued.offer_id == entry.offer_id)
+                    {
+                        queued.delivered = true;
+                    }
+                    self.save_outbox();
+                    self.transfers.changed();
+                }
+                Ok(control::FileReply::Completed) => {
+                    if let Err(error) =
+                        self.record_remote_outcome(peer, entry.offer_id, |t, id| t.finish(id, true))
+                    {
+                        tracing::warn!(%error, "could not save completed send");
+                        break;
+                    }
+                }
+                Ok(control::FileReply::Declined { reason }) => {
+                    if let Err(error) = self.record_remote_outcome(peer, entry.offer_id, |t, id| {
+                        t.fail_receive(id, reason)
+                    }) {
+                        tracing::warn!(%error, "could not save declined send");
+                        break;
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(%error, peer = %peer.fmt_short(), "file offer delivery failed; will retry");
+                    break;
+                }
+            }
+        }
+        let declines: Vec<_> = self
+            .declines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry.peer == peer && !entry.delivered)
+            .cloned()
+            .collect();
+        for entry in declines {
+            let msg = if entry.accepted {
+                control::ControlMsg::FileCompleted {
+                    offer_id: entry.offer_id,
+                }
+            } else {
+                control::ControlMsg::FileDeclined {
+                    offer_id: entry.offer_id,
+                    reason: "recipient declined the file".into(),
+                }
+            };
+            match self.exchange_file_message(peer, entry.offer_id, &msg).await {
+                Ok(control::FileReply::Received) => {
+                    if let Some(queued) = self
+                        .declines
+                        .lock()
+                        .unwrap()
+                        .iter_mut()
+                        .find(|queued| queued.peer == peer && queued.offer_id == entry.offer_id)
+                    {
+                        queued.delivered = true;
+                    }
+                    if let Err(error) = self.save_declines() {
+                        tracing::warn!(%error, "could not persist file decline delivery");
+                    }
+                }
+                result => {
+                    tracing::debug!(?result, peer = %peer.fmt_short(), "file decline delivery failed; will retry");
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Mark the queued send `offer_id`. `false` when it is no longer queued.
+    fn set_offering(&self, offer_id: control::FileOfferId, offering: bool) -> bool {
+        let mut outbox = self.outbox.lock().unwrap();
+        let queued = outbox.iter_mut().find(|entry| entry.offer_id == offer_id);
+        queued.map(|entry| entry.offering = offering).is_some()
+    }
+
+    /// One bounded delivery attempt: dial `FILES_ALPN`, send the offer, wait
+    /// for the peer to read it. The transfer entry stays Offered afterwards;
+    /// the peer pulling the blob is what moves it (provider events).
+    async fn deliver_offer(&self, entry: &OutboxEntry) -> Result<control::FileReply, String> {
+        let msg = control::ControlMsg::FileOffer {
+            from: self.transport.endpoint.id(),
+            filename: entry.filename.clone(),
+            size: entry.size,
+            mime_type: guess_mime_type(&entry.filename),
+            blob_hash: entry.blob_hash,
+            offer_id: entry.offer_id,
+        };
+        self.exchange_file_message(entry.peer, entry.offer_id, &msg)
+            .await
+    }
+
+    async fn exchange_file_message(
+        &self,
+        peer: EndpointId,
+        offer_id: control::FileOfferId,
+        msg: &control::ControlMsg,
+    ) -> Result<control::FileReply, String> {
+        tokio::time::timeout(
+            OFFER_CONNECT_TIMEOUT,
+            self.exchange_file_message_inner(peer, offer_id, msg),
+        )
+        .await
+        .map_err(|_| "file exchange timed out".to_string())?
+    }
+
+    async fn exchange_file_message_inner(
+        &self,
+        peer: EndpointId,
+        offer_id: control::FileOfferId,
+        msg: &control::ControlMsg,
+    ) -> Result<control::FileReply, String> {
+        let conn = match transport::connect_to_peer_with_alpn(
+            &self.transport.endpoint,
+            peer,
+            transport::FILES_ALPN,
+        )
+        .await
+        {
+            Ok(conn) => conn,
+            Err(error) if transport::is_alpn_mismatch(&format!("{error:#}")) => {
+                return Ok(control::FileReply::Declined {
+                    reason: "peer uses an incompatible file protocol; update the peer".into(),
+                });
+            }
+            Err(error) => return Err(format!("connect failed: {error}")),
+        };
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| format!("failed to open stream: {e}"))?;
+        // File offers ride the separate FILES_ALPN, not the mesh demux, so they
+        // carry no network scope.
+        control::send_msg(&mut send, None, msg)
+            .await
+            .map_err(|e| format!("failed to send offer: {e}"))?;
+        let response = control::recv_msg(&mut recv)
+            .await
+            .map_err(|error| format!("failed to read file reply: {error}"))?;
+        match response {
+            control::ControlMsg::FileOfferReply {
+                offer_id: reply_id,
+                reply,
+            } if reply_id == offer_id => {
+                conn.close(VarInt::from_u32(0), b"file reply received");
+                Ok(reply)
+            }
+            _ => Err("unexpected file reply".to_string()),
+        }
+    }
+
+    /// `ray files cancel <id>`: drop a send that the peer has not confirmed.
+    pub(crate) fn cancel_send(&self, id: u64) -> OpResult<Done> {
+        match self.take_send(|entry| entry.id == id) {
+            Some(entry) => {
+                self.transfers.finish(entry.transfer_id, false);
+                self.save_outbox();
+                self.reclaim_send(&entry);
+                let (kind, note) = if entry.delivered {
+                    ("send", "; the peer already has the offer")
+                } else {
+                    ("queued send", in_flight_note(&entry))
+                };
+                Ok(Done(format!(
+                    "canceled {kind} of {} to {}{note}",
+                    entry.filename,
+                    entry.peer.fmt_short()
+                )))
+            }
+            None => op_err(format!("no queued send with id {id}")),
+        }
+    }
+
+    /// Cancel an outgoing transfer after its offer was delivered. A packet
+    /// already in flight may finish, but this transfer cannot be revived and
+    /// the local blob is released for GC.
+    ///
+    /// For a receive, stops the fetch and any pending retry. The offer goes
+    /// back to the queue with what was downloaded, to accept or reject later.
+    pub(crate) fn cancel_transfer(&self, id: u64) -> OpResult<Done> {
+        if let Some(cancel) = self.receives.lock().unwrap().get(&id) {
+            cancel.cancel();
+            return Ok(Done(format!(
+                "canceled file transfer {id}; the offer stays in `ray files`"
+            )));
+        }
+        match self.transfers.cancel(id) {
+            Some((hash, peer)) => {
+                let removed = self.take_send(|entry| entry.transfer_id == id);
+                self.save_outbox();
+                let mut note = "";
+                if let Some(entry) = removed {
+                    note = in_flight_note(&entry);
+                    self.reclaim_send(&entry);
+                } else {
+                    self.reclaim_send_if_unused(hash, peer);
+                }
+                Ok(Done(format!("canceled file transfer {id}{note}")))
+            }
+            None => op_err(format!("no active transfer with id {id}")),
+        }
+    }
+
+    /// Persist the outbox (atomic write via `config::write_file`). Filenames
+    /// and peers are not secrets in the config-dir threat model, but keep the
+    /// file root-only like the rest of the daemon state.
+    pub(super) fn save_outbox(&self) {
+        if let Err(error) = self.persist_outbox() {
+            tracing::warn!(%error, "could not persist file send outbox");
+        }
+    }
+
+    fn persist_outbox(&self) -> Result<(), String> {
+        let entries = self.outbox.lock().unwrap();
+        save_json_list(state_path(OUTBOX_FILE), &entries)
+    }
+
+    /// List pending file offers awaiting `ray files accept`, tagging each with
+    /// whether it came from one of our own paired devices.
+    pub(crate) fn list_files(&self) -> FileQueues {
+        let pending = self.pending_files.lock().unwrap();
+        let files = pending
+            .iter()
+            .map(|f| ipc::PendingFileInfo {
+                id: f.id,
+                from: f.from.fmt_short().to_string(),
+                filename: f.filename.clone(),
+                size: f.size,
+                mime_type: f.mime_type.clone(),
+                own_device: self.is_own_device_sender(f.from),
+            })
+            .collect();
+        let transfers = self.transfers.list();
+        // A delivered send is listed with the transfers while its transfer is
+        // live. After that only this list shows it, until the peer confirms.
+        let live: HashSet<u64> = transfers
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t.state,
+                    transfers::TransferState::Offered | transfers::TransferState::Transferring
+                )
+            })
+            .map(|t| t.id)
+            .collect();
+        let outbox = self
+            .outbox
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|entry| !entry.delivered || !live.contains(&entry.transfer_id))
+            .map(|e| ipc::OutboxFileInfo {
+                id: e.id,
+                peer: e.peer.fmt_short().to_string(),
+                filename: e.filename.clone(),
+                size: e.size,
+            })
+            .collect();
+        FileQueues {
+            incoming: files,
+            outbox,
+            transfers,
+        }
+    }
+
+    /// Decline a pending file offer: drop it from the queue without fetching the
+    /// blob. Release any data retained from an unsuccessful receive.
+    pub(crate) fn reject_file(self: &Arc<Self>, id: u64) -> OpResult<Done> {
+        let mut pending = self.pending_files.lock().unwrap();
+        let Some(file) = pending.iter().find(|file| file.id == id) else {
+            return op_err(format!("no pending file with id {id}"));
+        };
+        if let Err(error) = self.record_decision(file, false) {
+            return op_err(format!("could not save file decline: {error}"));
+        }
+        let file =
+            take_pending(&mut pending, id).expect("the offer remains locked until it is taken");
+        let active = self.active_files.lock().unwrap();
+        if let Err(error) = save_pending_files(&pending, &active) {
+            tracing::warn!(%error, "could not persist removed incoming file");
+        }
+        drop(active);
+        drop(pending);
+        self.reclaim_blob(blob_tags::recv(&file.blob_hash, file.id));
+        self.transfers.changed();
+        let service = Arc::clone(self);
+        let peer = file.from;
+        tokio::spawn(async move { service.flush_outbox_for(peer).await });
+        Ok(Done(format!(
+            "declined {} from {}",
+            file.filename,
+            peer.fmt_short()
+        )))
+    }
+
+    /// Queue the decision on `file` for its sender and save it. A full queue
+    /// drops a delivered decision, or else the oldest one: a sender that never
+    /// comes back must not stop later decisions. A failed save takes the new
+    /// decision back out.
+    pub(super) fn record_decision(&self, file: &PendingFile, accepted: bool) -> Result<(), String> {
+        {
+            let mut decisions = self.declines.lock().unwrap();
+            if decisions.len() >= MAX_PENDING_FILES {
+                let index = decisions
+                    .iter()
+                    .position(|entry| entry.delivered)
+                    .unwrap_or(0);
+                decisions.remove(index);
+            }
+            decisions.push(FileDecision {
+                peer: file.from,
+                offer_id: file.offer_id,
+                accepted,
+                delivered: false,
+            });
+        }
+        if let Err(error) = self.save_declines() {
+            self.declines
+                .lock()
+                .unwrap()
+                .retain(|entry| entry.peer != file.from || entry.offer_id != file.offer_id);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(super) fn save_declines(&self) -> Result<(), String> {
+        let entries = self.declines.lock().unwrap();
+        save_json_list(state_path(DECISIONS_FILE), &entries)
+    }
+
+    /// Sweep the queued file offers, accepting any that now qualify. Called
+    /// after a peer is trusted or own-device auto-accept is enabled, so earlier
+    /// offers do not wait for the sender to retry.
+    pub(crate) async fn drain_auto_acceptable(self: &Arc<Self>) {
+        let ids: Vec<u64> = self
+            .pending_files
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|f| f.id)
+            .collect();
+        for id in ids {
+            self.try_auto_accept_file(id).await;
+        }
+    }
+
+    /// Mint a pairing ticket for this device. Only a primary (holding no cert of
+    /// its own) may mint device certs; a secondary is refused so a new device
+    /// can't be bound to the wrong identity.
+    pub(crate) fn start_pairing(&self) -> OpResult<String> {
+        if self.registry.current_device_cert().is_some() {
+            return op_err(
+                "this device is already paired; add new devices from your primary device",
+            );
+        }
+
+        let secret: [u8; 32] = rand::random();
+
+        let endpoint_id = self.transport.endpoint.id();
+        let ticket = control::encode_pairing_ticket(endpoint_id, &secret);
+
+        *self.pairing_secret.lock().unwrap() = Some(PairingSession {
+            secret,
+            opened: Instant::now(),
+        });
+
+        tracing::info!("pairing session opened; awaiting a secondary to scan the ticket");
+        Ok(ticket)
+    }
+
+    /// `PAIR_ALPN`: complete a device-pairing handshake. Verifies the dialer's
+    /// secret against the active pairing session and, on match, signs and returns
+    /// a `DeviceCert` binding the new device key to our identity. Also answers a
+    /// paired device's network list request and, over version 3 only, its
+    /// unpair request.
+    pub(crate) async fn accept_pair_request(&self, conn: Connection) {
+        let remote_id = conn.remote_id();
+        let (mut send, request) = match read_pair_request(&conn, PAIR_REQUEST_TIMEOUT).await {
+            Ok(read) => read,
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), peer = %remote_id.fmt_short(), "failed to read pair request");
+                return;
+            }
+        };
+        match request {
+            control::PairMsg::Request {
+                secret,
+                device_pubkey,
+            } => {
+                // Certify the key that actually dialed us. The client
+                // always sends its own endpoint id here (`mesh/files.rs`),
+                // so requiring it costs nothing and removes the question
+                // of what a cert for a third key would mean if a ticket
+                // were ever relayed.
+                if device_pubkey != remote_id {
+                    tracing::warn!(
+                        claimed = %device_pubkey.fmt_short(),
+                        actual = %remote_id.fmt_short(),
+                        "pair request asks to certify a different key; refusing"
+                    );
+                    return;
+                }
+                match self.check_pairing_secret(&secret) {
+                    PairCheck::Accepted => {}
+                    PairCheck::Mismatch => {
+                        tracing::warn!(peer = %remote_id.fmt_short(), "pairing secret mismatch");
+                        return;
+                    }
+                    PairCheck::NoSession => {
+                        tracing::warn!(peer = %remote_id.fmt_short(), "no pairing session active");
+                        return;
+                    }
+                }
+                if let Err(error) = self
+                    .registry
+                    .remember_independent_paired_device(device_pubkey)
+                {
+                    tracing::warn!(%error, "could not record existing memberships before pairing");
+                    return;
+                }
+                // The pairing's generation, one above the device's
+                // last, saved before it gets the cert signed at it,
+                // in the same write that ends the notices `ray
+                // unpair` left it. A notice or request about an
+                // earlier pairing names a lower generation, so
+                // neither undoes this one if it is acted on late.
+                // A deliberate (re-)pair also re-authorizes this
+                // device first, clearing any nullifier for it
+                // (durable seed + every coordinated blob) with
+                // the records published: the device joins the
+                // networks shared below at once, and a record
+                // still nullifying it would end the new pairing.
+                let generation = match self.registry.save_new_pairing(device_pubkey).await {
+                    Ok(generation) => generation,
+                    Err(message) => {
+                        tracing::warn!(device = %device_pubkey.fmt_short(), %message, "could not save the pairing; refusing it");
+                        conn.close(
+                            VarInt::from_u32(0),
+                            b"the primary could not save the pairing; pair again",
+                        );
+                        return;
+                    }
+                };
+                // Sign the device's public key
+                // Share our saved networks so the new device can auto-join them. Only
+                // networks with a known public key (skips freshly created, unsynced ones).
+                let networks = saved_pair_networks().unwrap_or_default();
+                let cert =
+                    control::DeviceCert::create(&self.secret_key, &device_pubkey, generation);
+                let response = control::PairMsg::Response { cert, networks };
+                if let Err(e) = control::send_framed(&mut send, &response).await {
+                    tracing::warn!(error = %e, "failed to send pair response");
+                    return;
+                }
+                // A device on version 3 confirms once the cert is saved, which is
+                // what makes a request about its earlier pairing obsolete.
+                if conn.alpn() == PAIR_ALPN {
+                    await_certificate_saved(&conn, device_pubkey, generation).await;
+                }
+                // Flush before the connection drops: wait (briefly) for the joiner
+                // to close. Returning here drops `conn`, which RSTs the stream:
+                // without this the joiner often sees "connection lost" and never
+                // receives the cert even though we log success below.
+                let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+                tracing::info!(device = %device_pubkey.fmt_short(), "device paired successfully");
+            }
+            control::PairMsg::NetworkListRequest { cert } => {
+                let Ok(cfg) = config::load() else {
+                    return;
+                };
+                if !authorized_network_sync(
+                    &cert,
+                    remote_id,
+                    self.transport.endpoint.id(),
+                    &config::revoked_device_ids(&cfg),
+                ) {
+                    tracing::warn!(device = %remote_id.fmt_short(), "refused paired network sync");
+                    return;
+                }
+                let Ok(networks) = saved_pair_networks() else {
+                    return;
+                };
+                let response = control::PairMsg::NetworkListResponse { networks };
+                if control::send_framed(&mut send, &response).await.is_ok() {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+                }
+            }
+            control::PairMsg::UnpairRequest { cert } => {
+                // New in version 3; a version 2 peer never sends it.
+                if conn.alpn() != PAIR_ALPN {
+                    tracing::warn!(device = %remote_id.fmt_short(), "unpair request over pairing version 2; ignoring");
+                    return;
+                }
+                // The certificate is the evidence of the pairing, checked in
+                // place of the rosters, which a device that left its
+                // networks is no longer on: it must be ours, and for the
+                // key that dialed.
+                if !cert.verify()
+                    || cert.user_identity != self.transport.endpoint.id()
+                    || cert.device_key != remote_id
+                {
+                    tracing::warn!(device = %remote_id.fmt_short(), "refused unpair request without a certificate we issued to it");
+                    return;
+                }
+                // Answered only once the revocation is saved, and again
+                // when it already was, so a lost answer is safe to ask for.
+                // A pairing the device has replaced since, and confirmed
+                // the replacement of, is answered without a revocation,
+                // which would end the new one.
+                match self
+                    .registry
+                    .record_unpair(remote_id, cert.generation)
+                    .await
+                {
+                    Ok(true) => {
+                        tracing::info!(device = %remote_id.fmt_short(), "recorded unpair requested by the device");
+                    }
+                    Ok(false) => {
+                        tracing::info!(device = %remote_id.fmt_short(), "unpair request for a pairing the device has since replaced; nothing to revoke");
+                    }
+                    Err(error) => {
+                        tracing::warn!(device = %remote_id.fmt_short(), %error, "could not record unpair request");
+                        return;
+                    }
+                }
+                if control::send_framed(&mut send, &control::PairMsg::UnpairRecorded)
+                    .await
+                    .is_ok()
+                {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+                }
+            }
+            _ => {
+                tracing::warn!(peer = %remote_id.fmt_short(), "unexpected pair message type");
+            }
+        }
+    }
+
+    /// Compare against the stored pairing secret and consume it only on a match,
+    /// both under one lock. Taking it first meant any dialer that sent the wrong
+    /// bytes (or garbage) closed the user's pairing window from across the
+    /// internet: the ticket names our endpoint and nothing else gates this ALPN.
+    ///
+    /// Leaving the secret in place on a mismatch is what makes the comparison's
+    /// timing matter, so it is constant-time, as `blake3::Hash` equality is. A
+    /// wrong guess no longer ends the session, so guesses are now unlimited for
+    /// as long as the window is open, and an early-exiting `==` over 32 bytes
+    /// would answer how much of the prefix was right.
+    fn check_pairing_secret(&self, secret: &[u8; 32]) -> PairCheck {
+        let mut held = self.pairing_secret.lock().unwrap();
+        match held.as_ref() {
+            // Expired: clear it on the way past, so the state
+            // does not outlive the window the user opened.
+            Some(s) if s.opened.elapsed() >= PAIRING_TTL => {
+                held.take();
+                PairCheck::NoSession
+            }
+            Some(s) if blake3::Hash::from(s.secret) == *secret => {
+                held.take();
+                PairCheck::Accepted
+            }
+            // Keep the window open for the real device.
+            Some(_) => PairCheck::Mismatch,
+            None => PairCheck::NoSession,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::file_service::pairing_session::{PairCheck, PairingSession};
+    use crate::daemon::file_service::saved_offers::{
+        MAX_PENDING_FILES, MAX_PENDING_FILES_PER_SENDER,
+    };
+    #[cfg(unix)]
+    use crate::daemon::file_service::testing::cached_offer;
+    use crate::daemon::file_service::testing::{
+        answer_next, cache_payload, canary, collected, connected_pair, file_endpoint, file_service,
+        gc_store, id, offer, offer_from, outgoing, path_arg, pending, receiver_service, transfer,
+    };
+    use crate::daemon::transfers;
+    use std::time::Instant;
+
+    /// Hand over the first file connection to `receiver` unanswered, and answer
+    /// every later one until the task is aborted.
+    fn hold_first_offer(
+        receiver: &Arc<FileService>,
+    ) -> (
+        tokio::sync::oneshot::Receiver<Connection>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (conn_tx, conn_rx) = tokio::sync::oneshot::channel();
+        let receiver = Arc::clone(receiver);
+        let accept_rest = tokio::spawn(async move {
+            let endpoint = &receiver.transport.endpoint;
+            let first = endpoint.accept().await.unwrap().await.unwrap();
+            conn_tx.send(first).unwrap();
+            while let Some(incoming) = endpoint.accept().await {
+                if let Ok(conn) = incoming.await {
+                    receiver.accept_file_offer(conn).await;
+                }
+            }
+        });
+        (conn_rx, accept_rest)
+    }
+
+    #[tokio::test]
+    async fn file_receipt_deduplicates_and_survives_a_receiver_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (sender, receiver) = connected_pair(tmp.path()).await;
+        let entry = outgoing(&sender, id(&receiver), 1);
+        for _ in 0..2 {
+            let (reply, ()) = tokio::join!(sender.deliver_offer(&entry), answer_next(&receiver));
+            assert!(matches!(reply.unwrap(), control::FileReply::Received));
+        }
+        assert_eq!(receiver.pending_files.lock().unwrap().len(), 1);
+        let restarted = file_service(
+            receiver.transport.endpoint.clone(),
+            &tmp.path().join("restarted"),
+        )
+        .await;
+        assert_eq!(restarted.pending_files.lock().unwrap().len(), 1);
+        let (reply, ()) = tokio::join!(sender.deliver_offer(&entry), answer_next(&restarted));
+        assert!(matches!(reply.unwrap(), control::FileReply::Received));
+        assert_eq!(restarted.pending_files.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_offer_queued_during_a_running_flush_is_delivered_by_that_flush() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (sender, receiver) = connected_pair(tmp.path()).await;
+        let peer = id(&receiver);
+        sender
+            .outbox
+            .lock()
+            .unwrap()
+            .push(outgoing(&sender, peer, 1));
+
+        // The first offer's connection is held unanswered, so the pass is
+        // still in flight when the second offer is queued and its trigger
+        // arrives. Every later connection is answered normally.
+        let (conn_rx, accept_rest) = hold_first_offer(&receiver);
+        let ((), ()) = tokio::join!(Arc::clone(&sender).flush_outbox_for(peer), async {
+            let conn = conn_rx.await.unwrap();
+            sender
+                .outbox
+                .lock()
+                .unwrap()
+                .push(outgoing(&sender, peer, 2));
+            // Collapses into the running pass: the guard is held.
+            Arc::clone(&sender).flush_outbox_for(peer).await;
+            receiver.accept_file_offer(conn).await;
+        });
+        accept_rest.abort();
+
+        let outbox = sender.outbox.lock().unwrap();
+        assert_eq!(outbox.len(), 2);
+        assert!(
+            outbox.iter().all(|entry| entry.delivered),
+            "every queued offer gets a delivery attempt"
+        );
+        assert_eq!(receiver.pending_files.lock().unwrap().len(), 2);
+        assert!(sender.flushing.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_send_canceled_during_a_flush_is_not_offered() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (sender, receiver) = connected_pair(tmp.path()).await;
+        let peer = id(&receiver);
+        for seed in [1, 2] {
+            let entry = outgoing(&sender, peer, seed);
+            sender.outbox.lock().unwrap().push(entry);
+        }
+
+        let (conn_rx, accept_rest) = hold_first_offer(&receiver);
+        let ((), ()) = tokio::join!(Arc::clone(&sender).flush_outbox_for(peer), async {
+            let conn = conn_rx.await.unwrap();
+            // The second offer has not left yet, the first is on its way.
+            let Ok(Done(message)) = sender.cancel_send(2) else {
+                panic!("the waiting send is cancelable");
+            };
+            assert!(!message.contains("may already"), "{message}");
+            let Ok(Done(message)) = sender.cancel_send(1) else {
+                panic!("the send in flight is cancelable");
+            };
+            assert!(message.contains("may already"), "{message}");
+            receiver.accept_file_offer(conn).await;
+        });
+        accept_rest.abort();
+
+        assert!(sender.outbox.lock().unwrap().is_empty());
+        assert_eq!(receiver.pending_files.lock().unwrap().len(), 1);
+    }
+
+    /// The offered size must be what was imported, not what the file held
+    /// when it was looked at. A descriptor that does not start at the
+    /// beginning stands in for a file that changes during the import.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_offered_size_is_that_of_the_imported_bytes() {
+        use std::io::{Seek, SeekFrom};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let service = receiver_service(tmp.path()).await;
+        let peer = crate::membership::test_id(7);
+        crate::daemon::testing::hold_network(
+            &service.registry,
+            "net",
+            NetworkRole::Member,
+            vec![Member::for_test(peer)],
+            vec![],
+        );
+        let path = tmp.path().join("log.txt");
+        std::fs::write(&path, b"0123456789").unwrap();
+        let mut file = File::open(&path).unwrap();
+        file.seek(SeekFrom::Start(4)).unwrap();
+
+        let sent = service
+            .send_file_fd(file.into(), "log.txt", &peer.to_string())
+            .await;
+        assert!(sent.is_ok());
+        assert_eq!(service.outbox.lock().unwrap()[0].size, 6);
+    }
+
+    /// A peer that pulled the file and never answered must not leave a send
+    /// that holds a slot and cannot be seen or canceled.
+    #[tokio::test]
+    async fn a_delivered_send_without_confirmation_can_be_canceled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = receiver_service(tmp.path()).await;
+        let peer = crate::membership::test_id(7);
+        let mut entry = outgoing(&service, peer, 1);
+        entry.delivered = true;
+        service.outbox.lock().unwrap().push(entry);
+        // While the transfer is live it is listed and canceled as a transfer.
+        assert!(service.list_files().outbox.is_empty());
+
+        service
+            .transfers
+            .provider_finished(blake3::hash(b"payload").into(), peer, true);
+        assert_eq!(service.list_files().outbox.len(), 1);
+        let Ok(Done(message)) = service.cancel_send(1) else {
+            panic!("the unconfirmed send is cancelable");
+        };
+        assert!(message.contains("already has the offer"), "{message}");
+        assert!(service.outbox.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_wrong_pairing_secret_keeps_the_session_open_and_the_right_one_ends_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = receiver_service(tmp.path()).await;
+        let secret = [7; 32];
+        *service.pairing_secret.lock().unwrap() = Some(PairingSession {
+            secret,
+            opened: Instant::now(),
+        });
+        for position in [0, 15, 31] {
+            let mut wrong = secret;
+            wrong[position] ^= 1;
+            let check = service.check_pairing_secret(&wrong);
+            assert!(matches!(check, PairCheck::Mismatch), "byte {position}");
+        }
+        let check = service.check_pairing_secret(&secret);
+        assert!(matches!(check, PairCheck::Accepted));
+        let check = service.check_pairing_secret(&secret);
+        assert!(matches!(check, PairCheck::NoSession));
+    }
+
+    #[tokio::test]
+    async fn a_completed_offer_is_acknowledged_without_being_queued_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = receiver_service(tmp.path()).await;
+        let file = pending(1);
+        service.record_decision(&file, true).unwrap();
+        let restarted = file_service(
+            service.transport.endpoint.clone(),
+            &tmp.path().join("restarted"),
+        )
+        .await;
+        let outcome = restarted.queue_incoming_offer(file.from, file).unwrap();
+        assert!(matches!(outcome.reply, control::FileReply::Completed));
+        assert!(outcome.auto_accept.is_none());
+        assert!(restarted.pending_files.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_incompatible_file_protocol_fails_instead_of_retrying() {
+        let tmp = tempfile::tempdir().unwrap();
+        config::set_thread_config_dir(tmp.path().join("config"));
+        let lookup = iroh::address_lookup::memory::MemoryLookup::new();
+        let sender_endpoint = file_endpoint(lookup.clone()).await;
+        let receiver_endpoint = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .alpns(vec![b"rayfish/files/2".to_vec()])
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        lookup.add_endpoint_info(receiver_endpoint.addr());
+        let sender = file_service(sender_endpoint, &tmp.path().join("sender")).await;
+        let entry = outgoing(&sender, receiver_endpoint.id(), 1);
+        let transfer_id = entry.transfer_id;
+        sender.outbox.lock().unwrap().push(entry);
+        let ((), ()) = tokio::join!(
+            Arc::clone(&sender).flush_outbox_for(receiver_endpoint.id()),
+            async {
+                assert!(receiver_endpoint.accept().await.unwrap().await.is_err());
+            }
+        );
+        assert!(sender.outbox.lock().unwrap().is_empty());
+        let transfer = transfer(&sender, transfer_id);
+        assert_eq!(transfer.state, transfers::TransferState::Failed);
+        assert_eq!(
+            transfer.error.as_deref(),
+            Some("peer uses an incompatible file protocol; update the peer")
+        );
+    }
+
+    // Calls the apps' accept, which Windows refuses: it has no caller
+    // token for the chosen directory. Windows accepts through `Recipient::caller`.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_cached_receive_completes_the_sender_without_a_provider_event() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (sender, receiver) = connected_pair(tmp.path()).await;
+        let mut entry = outgoing(&sender, id(&receiver), 1);
+        entry.delivered = true;
+        let transfer_id = entry.transfer_id;
+        let mut file = pending(1);
+        file.from = id(&sender);
+        file.offer_id = entry.offer_id;
+        file.filename = "file.bin".into();
+        file.size = 7;
+        sender.outbox.lock().unwrap().push(entry);
+        cache_payload(&receiver, tmp.path()).await;
+        receiver.queue_incoming_offer(id(&sender), file);
+        let (response, ()) = tokio::join!(
+            receiver.accept_file(1, path_arg(&tmp.path().join("downloads")), None),
+            answer_next(&sender),
+        );
+        assert!(response.is_ok());
+        assert_eq!(
+            std::fs::read(tmp.path().join("downloads/file.bin")).unwrap(),
+            b"payload"
+        );
+        assert!(sender.outbox.lock().unwrap().is_empty());
+        assert_eq!(
+            transfer(&sender, transfer_id).state,
+            transfers::TransferState::Done
+        );
+    }
+
+    #[tokio::test]
+    async fn an_offer_from_a_mismatched_sender_receives_an_explicit_decline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = receiver_service(tmp.path()).await;
+        let from = pending(1).from;
+        assert!(matches!(
+            service.queue_incoming_offer(from, pending(2)),
+            Some(FileOfferOutcome {
+                reply: control::FileReply::Declined { .. },
+                ..
+            })
+        ));
+    }
+
+    fn trust(seeds: &[u8]) {
+        config::update_settings(|cfg| {
+            for seed in seeds {
+                cfg.file_auto_accept_peers
+                    .push(SecretKey::from([*seed; 32]).public());
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_sender_cannot_fill_the_offer_queue() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = receiver_service(tmp.path()).await;
+        let cap = MAX_PENDING_FILES_PER_SENDER as u16;
+        for n in 0..cap {
+            assert!(offer(&service, offer_from(1, n)), "{n}");
+        }
+        let over = offer_from(1, cap);
+        assert!(service.queue_incoming_offer(over.from, over).is_none());
+        assert!(offer(&service, offer_from(2, 0)));
+    }
+
+    #[tokio::test]
+    async fn a_full_queue_makes_way_only_at_the_cost_of_unknown_senders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = receiver_service(tmp.path()).await;
+        trust(&[1, 2, 3, 4, 5]);
+        let per_sender = MAX_PENDING_FILES_PER_SENDER as u16;
+        let strangers = 2;
+        for n in 0..MAX_PENDING_FILES as u16 {
+            let seed = match n {
+                n if n < strangers => 100 + n as u8,
+                n => 1 + ((n - strangers) / per_sender) as u8,
+            };
+            assert!(offer(&service, offer_from(seed, n)), "{n}");
+        }
+        // Each newcomer takes the place of the oldest unknown sender's offer.
+        assert!(offer(&service, offer_from(5, 1000)));
+        assert!(offer(&service, offer_from(102, 1001)));
+        assert!(offer(&service, offer_from(5, 1002)));
+        // Only trusted senders are left, so nobody makes way: no reply.
+        for newcomer in [offer_from(5, 1004), offer_from(103, 1005)] {
+            assert!(
+                service
+                    .queue_incoming_offer(newcomer.from, newcomer)
+                    .is_none()
+            );
+        }
+        let queue = service.pending_files.lock().unwrap();
+        assert_eq!(queue.len(), MAX_PENDING_FILES);
+        assert!(queue.iter().all(|file| {
+            service.is_known_sender(file.from, &config::load().unwrap().file_auto_accept_peers)
+        }));
+    }
+
+    #[tokio::test]
+    async fn undelivered_decisions_do_not_block_new_offers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = receiver_service(tmp.path()).await;
+        for n in 0..MAX_PENDING_FILES as u16 + 1 {
+            let file = offer_from(1, n);
+            service.record_decision(&file, false).unwrap();
+        }
+        assert!(offer(&service, offer_from(2, 0)));
+        let declines = service.declines.lock().unwrap();
+        assert_eq!(declines.len(), MAX_PENDING_FILES);
+        assert_eq!(declines[0].offer_id, offer_from(1, 1).offer_id);
+    }
+
+    /// The sender must keep an offer the recipient has no room for.
+    #[tokio::test]
+    async fn an_offer_there_is_no_room_for_stays_in_the_senders_outbox() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (sender, receiver) = connected_pair(tmp.path()).await;
+        let from = id(&sender);
+        for n in 0..MAX_PENDING_FILES_PER_SENDER as u16 {
+            let mut file = offer_from(1, n);
+            file.from = from;
+            assert!(offer(&receiver, file));
+        }
+        let peer = id(&receiver);
+        sender
+            .outbox
+            .lock()
+            .unwrap()
+            .push(outgoing(&sender, peer, 200));
+        let ((), ()) = tokio::join!(
+            Arc::clone(&sender).flush_outbox_for(peer),
+            answer_next(&receiver)
+        );
+        let outbox = sender.outbox.lock().unwrap();
+        assert_eq!(outbox.len(), 1);
+        assert!(!outbox[0].delivered);
+    }
+
+    #[tokio::test]
+    async fn a_saved_offer_with_a_traversing_name_is_not_exported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = receiver_service(tmp.path()).await;
+        let mut file = pending(1);
+        file.filename = "../escaped.bin".into();
+        file.size = 7;
+        cache_payload(&service, tmp.path()).await;
+        // As if loaded from a queue an older daemon saved without validation.
+        service.pending_files.lock().unwrap().push(file);
+        let response = service
+            .accept_file(1, path_arg(&tmp.path().join("downloads")), None)
+            .await;
+        assert!(response.is_err());
+        assert!(!tmp.path().join("escaped.bin").exists());
+    }
+
+    /// The invariant the whole reclaim design rests on: a tagged blob survives
+    /// garbage collection, and dropping its tag is what frees the bytes. If GC
+    /// ever stopped honoring tags this would delete files mid-transfer; if it
+    /// stopped collecting untagged blobs the store would grow forever, which is
+    /// the bug this replaced.
+    #[tokio::test]
+    async fn dropping_a_tag_is_what_frees_the_blob() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = gc_store(tmp.path()).await;
+
+        // Import past the 16 KiB inline threshold, so this exercises a real
+        // on-disk blob rather than one stored inside the metadata db.
+        let src = tmp.path().join("payload.bin");
+        std::fs::write(&src, vec![7u8; 64 * 1024]).unwrap();
+        let temp = store.blobs().add_path(&src).temp_tag().await.unwrap();
+        let hash = temp.hash();
+        let tag = "send/test".to_string();
+        store
+            .tags()
+            .set(&tag, iroh_blobs::HashAndFormat::raw(hash))
+            .await
+            .unwrap();
+        drop(temp);
+
+        // Added after the tag, so the sweep that takes it is one that already
+        // saw the tag: surviving that sweep is the thing being asserted.
+        let canary = canary(&store, tmp.path(), "canary.bin").await;
+        collected(&store, canary, "the untagged canary").await;
+        assert!(
+            store.blobs().has(hash).await.unwrap(),
+            "a tagged blob must survive gc"
+        );
+
+        store.tags().delete(&tag).await.unwrap();
+        collected(&store, hash, "the blob whose tag was deleted").await;
+    }
+
+    /// `accept_file` tags the blob *before* fetching it, so for a moment the tag
+    /// names a hash the store does not have yet. That must neither error nor
+    /// abort the sweep, or a GC firing mid-fetch would take out unrelated
+    /// in-flight transfers.
+    #[tokio::test]
+    async fn a_tag_for_an_absent_blob_does_not_break_gc() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = gc_store(tmp.path()).await;
+
+        let absent = iroh_blobs::Hash::from_bytes(*blake3::hash(b"never fetched").as_bytes());
+        store
+            .tags()
+            .set("recv/pending", iroh_blobs::HashAndFormat::raw(absent))
+            .await
+            .unwrap();
+
+        // A real, tagged blob alongside it: if the dangling tag aborted the mark
+        // phase, the sweep would either skip everything or collect this.
+        let src = tmp.path().join("payload.bin");
+        std::fs::write(&src, vec![9u8; 64 * 1024]).unwrap();
+        let temp = store.blobs().add_path(&src).temp_tag().await.unwrap();
+        let present = temp.hash();
+        store
+            .tags()
+            .set("send/live", iroh_blobs::HashAndFormat::raw(present))
+            .await
+            .unwrap();
+        drop(temp);
+
+        // An untagged blob, purely so the assertions below can tell "gc ran and
+        // behaved" apart from "gc never ran". Without it every assertion here
+        // would also hold if the sweep had silently aborted.
+        let junk_hash = canary(&store, tmp.path(), "junk.bin").await;
+
+        collected(&store, junk_hash, "the untagged canary").await;
+        assert!(
+            store.blobs().has(present).await.unwrap(),
+            "gc must still protect tagged blobs despite a dangling tag"
+        );
+        assert!(!store.blobs().has(absent).await.unwrap());
+    }
+
+    #[cfg(unix)]
+    fn current_cred() -> (u32, u32) {
+        // SAFETY: getuid and getgid cannot fail and touch no memory.
+        unsafe { (libc::getuid(), libc::getgid()) }
+    }
+
+    /// The daemon writes as root, so an operator naming a directory they do
+    /// not own (`/etc`, another user's home) must be refused, with nothing
+    /// written and the offer left to retry.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_output_dir_the_caller_does_not_own_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = cached_offer(tmp.path()).await;
+        let (uid, gid) = current_cred();
+        let other = (uid.wrapping_add(1).max(1), gid);
+        let downloads = tmp.path().join("downloads");
+        std::fs::create_dir(&downloads).unwrap();
+        let response = service
+            .accept_file(1, path_arg(&downloads.join("sub")), Some(other))
+            .await;
+        let Err(error) = response else {
+            panic!("a directory owned by someone else must be refused");
+        };
+        let message = error.to_string();
+        assert!(message.contains("not owned by uid"), "{message}");
+        assert!(!downloads.join("sub").exists());
+        assert_eq!(service.pending_files.lock().unwrap().len(), 1);
+    }
+
+    /// The apps' accept returns as soon as the receive starts, so a folder
+    /// the file cannot go to has to be refused then, not after the whole
+    /// download. The sender here is unreachable: nothing could be fetched.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn starting_an_accept_into_a_refused_directory_fails_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = receiver_service(tmp.path()).await;
+        let file = pending(1);
+        service.queue_incoming_offer(file.from, file);
+        let (uid, gid) = current_cred();
+        let other = (uid.wrapping_add(1).max(1), gid);
+        let output = path_arg(&tmp.path().join("downloads"));
+        let Err(error) = service.start_accepting_file(1, output, Some(other)).await else {
+            panic!("a directory owned by someone else must be refused before the download");
+        };
+        assert!(error.message().contains("not owned by uid"), "{error}");
+        assert_eq!(service.pending_files.lock().unwrap().len(), 1);
+        assert!(service.transfers.list().is_empty());
+        assert!(!tmp.path().join("downloads").exists());
+    }
+
+    /// A link planted at the file name must not redirect the daemon's write.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symlink_at_the_destination_is_not_followed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = cached_offer(tmp.path()).await;
+        let victim = tmp.path().join("victim");
+        std::fs::write(&victim, b"untouched").unwrap();
+        let downloads = tmp.path().join("downloads");
+        std::fs::create_dir(&downloads).unwrap();
+        std::os::unix::fs::symlink(&victim, downloads.join("file.bin")).unwrap();
+        let response = service
+            .accept_file(1, path_arg(&downloads), Some(current_cred()))
+            .await;
+        let Ok(Done(message)) = response else {
+            panic!("the receive should land next to the link: {response:?}");
+        };
+        assert!(message.contains("file (1).bin"), "{message}");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+        assert!(
+            downloads
+                .join("file.bin")
+                .symlink_metadata()
+                .unwrap()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read(downloads.join("file (1).bin")).unwrap(),
+            b"payload"
+        );
+    }
+
+    /// The ordinary case: the caller's own directory, created if missing, and
+    /// both it and the file end up theirs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_receive_into_the_callers_own_dir_is_theirs() {
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let service = cached_offer(tmp.path()).await;
+        let (uid, gid) = current_cred();
+        let downloads = tmp.path().join("downloads");
+        let response = service
+            .accept_file(1, path_arg(&downloads), Some((uid, gid)))
+            .await;
+        assert!(response.is_ok(), "{response:?}");
+        let saved = downloads.join("file.bin");
+        assert_eq!(std::fs::read(&saved).unwrap(), b"payload");
+        assert_eq!(std::fs::metadata(&saved).unwrap().uid(), uid);
+        assert_eq!(std::fs::metadata(&downloads).unwrap().uid(), uid);
+        assert!(service.pending_files.lock().unwrap().is_empty());
+    }
+
+    mod own_device {
+        use super::super::*;
+        use crate::config::TestConfigDir;
+        use crate::daemon::testing::test_registry;
+
+        /// Pairing or unpairing at runtime changes which file senders count as our
+        /// own devices, without a restart.
+        #[tokio::test]
+        async fn own_device_sender_follows_pairing_at_runtime() {
+            let env = TestConfigDir::new();
+            let (endpoint, registry) = test_registry(env.dir.path()).await;
+            let me = endpoint.id();
+            let files = FileService::new(
+                SecretKey::generate(),
+                Arc::clone(&registry.transport),
+                Arc::clone(&registry),
+                registry.device_user_map.clone(),
+                Arc::new(transfers::TransferRegistry::new()),
+            );
+            let user = SecretKey::from_bytes(&[9u8; 32]);
+            let sibling = SecretKey::generate().public();
+            registry.device_user_map.insert(sibling, user.public());
+            assert!(!files.is_own_device_sender(sibling));
+            crate::identity::store_device_cert(&control::DeviceCert::create(&user, &me, 0))
+                .unwrap();
+            assert!(files.is_own_device_sender(sibling));
+            crate::identity::delete_device_cert().unwrap();
+            assert!(!files.is_own_device_sender(sibling));
+            endpoint.close().await;
+        }
+    }
+}

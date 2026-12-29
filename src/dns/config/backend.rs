@@ -1,3 +1,6 @@
+//! A search domain built from a network name gets its `.ray` suffix exactly
+//! once, because only the `SearchDomain` constructors can make one.
+//!
 //! What every OS DNS backend is written against: the resolver address, the
 //! search domains, and the [`DnsConfigurator`] trait.
 
@@ -30,7 +33,7 @@ pub fn resolver_addr() -> IpAddr {
 /// to produce `homelab.ray.ray`. The constructors are the only way to build
 /// one, so the `.{DNS_DOMAIN}` suffix is applied exactly once, in one place.
 ///
-/// `SmolStr` for the same reason network names use it in `peers.rs`: a search
+/// `SmolStr` for the same reason network names use it in `peers`: a search
 /// domain is short enough to live inline, and the whole list is cloned on every
 /// join and leave.
 #[derive(Clone, Debug, PartialEq, Eq)]

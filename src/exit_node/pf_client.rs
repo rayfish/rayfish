@@ -1,7 +1,28 @@
+//! The macOS exit client filter blocks new flows to public addresses on the
+//! physical uplinks, apart from root's transport and DNS traffic.
+//!
 //! macOS daemon exit-client firewall. NetworkExtension owns its own settings.
 
-use super::*;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+use std::fs;
 use std::net::SocketAddr;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+use std::path::PathBuf;
+#[cfg(target_os = "macos")]
+use std::sync::Mutex;
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+use anyhow::Result;
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+use super::V6_OVERLAY;
+#[cfg(target_os = "macos")]
+use super::loop_prevention::EXCLUDED_IPS;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+use super::sysctl_snapshot::Snapshot;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use super::{NON_INTERNET_V4, NON_INTERNET_V6};
+use super::{ipv4, pf};
 
 const CLIENT_ANCHOR: &str = "com.apple/rayfish_exit_client";
 
@@ -165,4 +186,23 @@ pub(crate) fn remove_client_filter() {
         pf::pf_release(&token);
     }
     let _ = fs::remove_file(path);
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::exit_node::pf_client;
+    use crate::exit_node::testing::strs;
+
+    /// The macOS guard blocks only new flows on the uplinks, after letting the
+    /// non-internet ranges through, and has nothing to block without an uplink.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_pf_guard_blocks_new_flows_on_the_uplinks_only() {
+        assert!(pf_client::guard_rules(&[]).is_empty());
+        let rules = pf_client::guard_rules(&strs(&["en0", "en1"]));
+        let pass = rules.find("pass out quick inet to { 0.0.0.0/8, 10.0.0.0/8");
+        let block = rules.find("block drop out quick on { en0 en1 } proto tcp flags S/SA");
+        assert!(pass.is_some() && block.is_some() && pass < block, "{rules}");
+        assert!(!rules.contains("block drop out quick all"), "{rules}");
+    }
 }

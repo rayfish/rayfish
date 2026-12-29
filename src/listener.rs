@@ -1,8 +1,7 @@
-//! Binding a TCP listener beside one the host already has.
+//! After a failed accept the next attempt waits, up to one second, unless the
+//! client itself gave up.
 //!
-//! Its own module because both users need it and one of them does not exist on
-//! every platform: this used to live in `ssh`, which is Unix-only, so `v4bridge`
-//! reaching into it stopped the Windows build compiling.
+//! Binding a TCP listener beside one the host already has.
 
 #[cfg(feature = "desktop")]
 use std::future::Future;
@@ -71,6 +70,7 @@ impl AcceptBackoff {
     }
 
     /// An accept succeeded: the next failure starts from the shortest wait.
+    #[cfg(any(unix, test))]
     pub(crate) fn reset(&mut self) {
         self.delay = Self::MIN;
     }

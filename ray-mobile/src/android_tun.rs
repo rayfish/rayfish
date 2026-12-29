@@ -1,3 +1,6 @@
+//! A packet is written whole or reported as an error, and a closed tunnel ends
+//! the reader with an error instead of a busy loop.
+//!
 //! `TunRead` / `TunWrite` over an Android `VpnService` file descriptor.
 //!
 //! Kotlin hands us the raw `int` fd returned by `VpnService.Builder.establish()`

@@ -1,3 +1,6 @@
+//! Only routes on the given adapter with the exact overlay prefix are created,
+//! repaired or removed.
+//!
 //! Interface-scoped active routes through the native IP Helper API.
 
 use std::io::Error as IoError;

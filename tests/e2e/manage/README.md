@@ -57,7 +57,7 @@ A delegated join always mints its invite on the controller
 in step 7 the refusal comes from srv-c before anything reaches srv-m: the CLI
 cannot send srv-m a join for a network srv-c does not coordinate. The
 machine-side half of the rule is covered in
-`src/daemon/management_service/scope_tests.rs`:
+`src/daemon/management_service.rs`:
 
 - `controller_cannot_join_a_machine_with_a_foreign_invite`: an invite whose
   coordinator field is not the controller is refused.
