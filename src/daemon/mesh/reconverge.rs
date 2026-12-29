@@ -726,7 +726,7 @@ pub(crate) fn self_is_nullified(
 pub(crate) fn prune_departed_peers(
     peers: &PeerTable,
     device_user_map: &peers::DeviceUserMap,
-    pruned_peers: &Arc<DashSet<(String, EndpointId)>>,
+    pruned_peers: &DashSet<(String, EndpointId)>,
     state: &SharedNetworkState,
     network_name: &str,
     my_identity: EndpointId,
@@ -778,7 +778,7 @@ pub(crate) fn prune_departed_peers(
 /// when no other authorized network still shares it, so the caller can close it.
 pub(crate) fn revoke_peer_network(
     peers: &PeerTable,
-    pruned_peers: &Arc<DashSet<(String, EndpointId)>>,
+    pruned_peers: &DashSet<(String, EndpointId)>,
     network: &str,
     peer_id: EndpointId,
     peer_ip: Ipv6Addr,

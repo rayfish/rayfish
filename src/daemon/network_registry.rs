@@ -1,10 +1,7 @@
 //! `NetworkRegistry`: the service that owns the set of active networks.
 //!
-//! This is the seam that the `Daemon` network methods (create / join /
-//! leave / coordinator / reconverge / …) migrate onto over the course of the
-//! decomposition. It owns the per-network runtime handles keyed by name; during
-//! the transition it shares the same `Arc<DashMap>` the daemon still holds, so
-//! methods can move here one at a time while the tree stays green.
+//! It owns the per-network runtime handles keyed by name. Its methods (create /
+//! join / leave / coordinator / reconverge) live in `daemon/mesh/*.rs`.
 //!
 //! It is a control-plane service: never on the packet path. Membership queries
 //! (like the file auto-accept gate) and the coordinator/member operations live
@@ -149,14 +146,10 @@ pub(crate) struct RosterStanding {
 }
 
 pub(crate) struct NetworkRegistry {
-    /// Per-network runtime handles, keyed by network name. Shared with
-    /// `Daemon` during the transition (same `Arc`), so a method can move to
-    /// the registry without splitting the map.
-    // Fields are `pub(crate)` because the network methods migrating onto the
-    // registry live in their existing `daemon/mesh/*.rs` files (as `impl
-    // NetworkRegistry` blocks), which are sibling modules and so cannot see
-    // module-private fields. Mirrors how `Daemon`'s fields are reached.
-    pub(crate) networks: Arc<DashMap<String, NetworkHandle>>,
+    /// Per-network runtime handles, keyed by network name.
+    // Fields are `pub(crate)` because the `impl NetworkRegistry` blocks in
+    // `daemon/mesh/*.rs` are sibling modules and cannot see private ones.
+    pub(crate) networks: DashMap<String, NetworkHandle>,
     /// Foundation handles (endpoint + blob store) for reseal/publish.
     pub(crate) transport: Arc<Transport>,
     /// Live peer routing table, for severing / notifying peers on roster change.
@@ -200,7 +193,7 @@ pub(crate) struct NetworkRegistry {
     /// connection supervisor would re-dial the removed peer (which still lists it)
     /// and re-form the link. The supervisor consumes an entry here to skip that
     /// one reconnect.
-    pub(crate) pruned_peers: Arc<DashSet<(String, EndpointId)>>,
+    pub(crate) pruned_peers: DashSet<(String, EndpointId)>,
     /// IP -> roster member map (no connection required), so the on-demand data
     /// path can turn a destination IP into the peer to lazily dial. Populated
     /// wherever the roster is applied; queried by the forwarding loop + dialer.
@@ -274,12 +267,12 @@ pub(crate) struct NetworkRegistry {
     /// keyed by network name. `ray status` reports it beside the network so a
     /// failed restore says what went wrong instead of sending the reader to the
     /// daemon log. Cleared when the restore lands or gives up.
-    pub(crate) restore_errors: Arc<DashMap<String, String>>,
+    pub(crate) restore_errors: DashMap<String, String>,
     /// Nudges [`Self::run_restore_supervisor`] to sweep now instead of at its
     /// next tick. Fired when a peer sends a control frame for a network we have
     /// saved but not live: their traffic is proof the network is reachable
     /// again, so recovery shouldn't wait out the tick.
-    pub(crate) restore_nudge: Arc<Notify>,
+    pub(crate) restore_nudge: Notify,
     /// Nudges every network's group poller to resolve now instead of at its next
     /// tick. Fired when the data plane comes up and when the host reports a
     /// network change: a battery-powered node polls on a long interval, so
@@ -323,7 +316,7 @@ pub(crate) struct NetworkRegistry {
     /// Fast-path set of peer device IDs that currently have at least one queued
     /// admin grant in config. Checked in [`Self::register_peer_conn`] with zero
     /// disk I/O so connecting peers with pending grants wake the worker at once.
-    pub(crate) pending_admin_peers: Arc<DashSet<EndpointId>>,
+    pub(crate) pending_admin_peers: DashSet<EndpointId>,
     /// `(network, identity)` pairs currently undergoing admin grant delivery,
     /// collapsing concurrent inline and background delivery attempts.
     pub(crate) admin_grant_in_flight: Arc<DashSet<(String, EndpointId)>>,
@@ -434,7 +427,7 @@ impl NetworkRegistry {
             idle_timeout,
         } = handles;
         Self {
-            networks: Arc::new(DashMap::new()),
+            networks: DashMap::new(),
             transport,
             peers,
             mesh_dialer: MeshDialer::default(),
@@ -446,7 +439,7 @@ impl NetworkRegistry {
             firewall,
             device_user_map,
             tun_tx,
-            pruned_peers: Arc::new(DashSet::new()),
+            pruned_peers: DashSet::new(),
             route_map: peers::RosterRouteMap::new(),
             reachability: peers::Reachability::new(),
             disconnect_tx,
@@ -462,8 +455,8 @@ impl NetworkRegistry {
             restoring: Arc::new(DashSet::new()),
             joining_keys: Arc::new(DashSet::new()),
             pending_join_retries: Arc::new(DashSet::new()),
-            restore_errors: Arc::new(DashMap::new()),
-            restore_nudge: Arc::new(Notify::new()),
+            restore_errors: DashMap::new(),
+            restore_nudge: Notify::new(),
             poll_nudge: Arc::new(Notify::new()),
             unpair_nudge: Arc::new(Notify::new()),
             unpair_lock: AsyncMutex::new(()),
@@ -471,7 +464,7 @@ impl NetworkRegistry {
             revocation_lock: AsyncMutex::new(()),
             records_published: tokio::sync::watch::Sender::default(),
             admin_grant_nudge: Arc::new(Notify::new()),
-            pending_admin_peers: Arc::new(DashSet::new()),
+            pending_admin_peers: DashSet::new(),
             admin_grant_in_flight: Arc::new(DashSet::new()),
         }
     }
