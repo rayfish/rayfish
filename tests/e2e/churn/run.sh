@@ -39,13 +39,7 @@ SERVERS="$DIR/.servers"
 # shellcheck source=../../lib/common.sh
 source "$ROOT/tests/lib/common.sh"
 
-[[ -f "$SERVERS" ]] || { echo "No $SERVERS, run $DIR/provision.sh first"; exit 1; }
-
-A="$(server_ip "$SERVERS" srv-a || true)"
-B="$(server_ip "$SERVERS" srv-b || true)"
-C="$(server_ip "$SERVERS" srv-c || true)"
-D="$(server_ip "$SERVERS" srv-d || true)"
-[[ -n "$A" && -n "$B" && -n "$C" && -n "$D" ]] || { echo "missing srv-a/b/c/d in $SERVERS"; exit 1; }
+load_hosts A=srv-a B=srv-b C=srv-c D=srv-d
 
 NET=churn
 ROUNDS="${ROUNDS:-3}"          # hard-flap rounds in step 2
@@ -91,10 +85,7 @@ wait_unlisted(){ retry_until "$3" "[[ -z \"\$(peer_ip '$1' '$2' '$NET')\" ]]"; }
 
 # ---------------------------------------------------------------------------
 step "0. wait for SSH + deploy on all hosts"
-wait_all_ssh "$A" "$B" "$C" "$D"
-seed_known_hosts "$A" "$B" "$C" "$D"
-reset_state "$A" "$B" "$C" "$D"
-deploy_all "$ROOT" "$A" "$B" "$C" "$D"
+deploy_fleet "$A" "$B" "$C" "$D"
 for h in "$A" "$B" "$C" "$D"; do on "$h" 'ray up' >/dev/null 2>&1 || true; done
 wait_daemons "$A" "$B" "$C" "$D"
 

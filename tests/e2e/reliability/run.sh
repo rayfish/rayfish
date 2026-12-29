@@ -40,7 +40,7 @@ MARGIN="${MARGIN:-0.5}"         # rayfish loss may exceed direct by this many pp
 # shellcheck source=../../lib/common.sh
 source "$ROOT/tests/lib/common.sh"
 
-[[ -f "$SERVERS" ]] || { echo "No $SERVERS — run $DIR/provision.sh first"; exit 1; }
+[[ -f "$SERVERS" ]] || { echo "No $SERVERS, run '$ROOT/tests/e2e.sh reliability provision' first"; exit 1; }
 
 # Resolve the four hosts' public (SSH) IPs from .servers. Parallel indexed
 # arrays (not associative) to stay bash-3.2 friendly like the rest of the suite:
@@ -103,10 +103,7 @@ assert_loss(){
 
 # ---------------------------------------------------------------------------
 step "0. wait for SSH + deploy on all hosts"
-wait_all_ssh "${PUBS[@]}"
-seed_known_hosts "${PUBS[@]}"
-reset_state "${PUBS[@]}"
-deploy_all "$ROOT" "${PUBS[@]}"
+deploy_fleet "${PUBS[@]}"
 step "0b. install iperf3 on all hosts"
 for i in "${!HOSTS[@]}"; do
   on "${PUBS[$i]}" 'command -v iperf3 >/dev/null || (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq iperf3 >/dev/null)' \

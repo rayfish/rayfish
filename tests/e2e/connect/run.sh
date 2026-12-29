@@ -60,18 +60,11 @@ check_unknown_peer(){
   fi
 }
 
-[[ -f "$SERVERS" ]] || { echo "No $SERVERS — run $DIR/provision.sh first"; exit 1; }
-
-A="$(server_ip "$SERVERS" srv-a || true)"
-B="$(server_ip "$SERVERS" srv-b || true)"
-[[ -n "$A" && -n "$B" ]] || { echo "missing srv-a/srv-b in $SERVERS"; exit 1; }
+load_hosts A=srv-a B=srv-b
 
 # ---------------------------------------------------------------------------
 step "0. wait for SSH on both hosts"
-wait_all_ssh "$A" "$B"
-seed_known_hosts "$A" "$B"
-reset_state "$A" "$B"
-deploy_all "$ROOT" "$A" "$B"
+deploy_fleet "$A" "$B"
 # Ensure the VPN is active on both (TUN up). After a
 # `systemctl restart` the daemon boots inactive, so activate explicitly.
 activate_daemons "$A" "$B" || summary

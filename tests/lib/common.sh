@@ -85,6 +85,17 @@ server_ip(){
   return 1
 }
 
+# load_hosts <VAR=label...> : set each VAR to that label's public ip from
+# $SERVERS; abort when the inventory or a label is missing.
+load_hosts(){
+  [[ -f "$SERVERS" ]] || { echo "No $SERVERS, run '$ROOT/tests/e2e.sh $(basename "$DIR") provision' first"; exit 1; }
+  local host address
+  for host in "$@"; do
+    address="$(server_ip "$SERVERS" "${host#*=}")" || { echo "missing ${host#*=} in $SERVERS"; exit 1; }
+    printf -v "${host%%=*}" '%s' "$address"
+  done
+}
+
 # wait_all_ssh <ip...> : block until every host accepts SSH; abort on timeout.
 wait_all_ssh(){
   local ip
@@ -126,6 +137,15 @@ deploy_all(){
     echo ">> just scp $ip"
     if ( cd "$root" && just scp "$ip" ); then pass "deploy $ip"; else fail "deploy $ip"; echo "aborting"; exit 1; fi
   done
+}
+
+# deploy_fleet <ip...> : wait for SSH, clean-slate and deploy this checkout on
+# every host. Leaves activation to the caller: some scenarios never `ray up`.
+deploy_fleet(){
+  wait_all_ssh "$@"
+  seed_known_hosts "$@"
+  reset_state "$@"
+  deploy_all "$ROOT" "$@"
 }
 
 # deploy_old <bin> <ip...> : install a prebuilt `ray` from a local file (an

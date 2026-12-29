@@ -32,11 +32,7 @@ SERVERS="$DIR/.servers"
 # shellcheck source=../../lib/common.sh
 source "$ROOT/tests/lib/common.sh"
 
-[[ -f "$SERVERS" ]] || { echo "No $SERVERS, run '$ROOT/tests/e2e.sh manage provision' first"; exit 1; }
-C="$(server_ip "$SERVERS" srv-c || true)"
-M="$(server_ip "$SERVERS" srv-m || true)"
-Y="$(server_ip "$SERVERS" srv-y || true)"
-[[ -n "$C" && -n "$M" && -n "$Y" ]] || { echo "missing srv-c/srv-m/srv-y in $SERVERS"; exit 1; }
+load_hosts C=srv-c M=srv-m Y=srv-y
 ALL=("$C" "$M" "$Y")
 declare -A NAME=([$C]=srv-c [$M]=srv-m [$Y]=srv-y)
 
@@ -129,10 +125,7 @@ still_present(){
 
 # ---------------------------------------------------------------------------
 step "0. deploy and activate"
-wait_all_ssh "${ALL[@]}"
-seed_known_hosts "${ALL[@]}"
-reset_state "${ALL[@]}"
-deploy_all "$ROOT" "${ALL[@]}"
+deploy_fleet "${ALL[@]}"
 activate_daemons "${ALL[@]}" || summary
 
 declare -A SINCE

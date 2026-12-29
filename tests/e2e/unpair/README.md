@@ -35,6 +35,6 @@ srv-b is unpaired needs another host (add an `srv-d`).
 
 ## Prerequisites & run
 
-Same as the sibling e2e tests (droplets via `provision.sh`, `doctl`/`jq`,
-Docker for the cross build). Provision with `./provision.sh`, then `./run.sh`.
+Same as the sibling e2e tests (droplets, `doctl`/`jq`,
+Docker for the cross build). Run `tests/e2e.sh unpair` from the repository root.
 Reads `.servers`; does not modify infra. Re-runnable.

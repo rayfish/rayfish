@@ -39,13 +39,7 @@ SERVERS="$DIR/.servers"
 # shellcheck source=../../lib/common.sh
 source "$ROOT/tests/lib/common.sh"
 
-[[ -f "$SERVERS" ]] || { echo "No $SERVERS, run '$ROOT/tests/e2e.sh coordinators provision' first"; exit 1; }
-A="$(server_ip "$SERVERS" srv-a || true)"
-B="$(server_ip "$SERVERS" srv-b || true)"
-C="$(server_ip "$SERVERS" srv-c || true)"
-D="$(server_ip "$SERVERS" srv-d || true)"
-E="$(server_ip "$SERVERS" srv-e || true)"
-[[ -n "$A" && -n "$B" && -n "$C" && -n "$D" && -n "$E" ]] || { echo "missing srv-a..srv-e in $SERVERS"; exit 1; }
+load_hosts A=srv-a B=srv-b C=srv-c D=srv-d E=srv-e
 ALL=("$A" "$B" "$C" "$D" "$E")
 declare -A NAME=([$A]=srv-a [$B]=srv-b [$C]=srv-c [$D]=srv-d [$E]=srv-e)
 
@@ -216,10 +210,7 @@ restart_lines(){ on "$1" "journalctl -u rayfish --utc --since '${SINCE[$1]}' --n
 
 # ---------------------------------------------------------------------------
 step "0. deploy, srv-a creates $NET, srv-b/c/d join, srv-b and srv-c become coordinators"
-wait_all_ssh "${ALL[@]}"
-seed_known_hosts "${ALL[@]}"
-reset_state "${ALL[@]}"
-deploy_all "$ROOT" "${ALL[@]}"
+deploy_fleet "${ALL[@]}"
 activate_daemons "${ALL[@]}" || summary
 for h in "${ALL[@]}"; do
   SINCE[$h]="$(host_now "$h")"

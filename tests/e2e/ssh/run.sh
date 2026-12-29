@@ -24,10 +24,7 @@ source "$ROOT/tests/lib/common.sh"
 
 NET=ssh
 
-[[ -f "$SERVERS" ]] || { echo "No $SERVERS — run $DIR/provision.sh first"; exit 1; }
-A="$(server_ip "$SERVERS" srv-a || true)"
-B="$(server_ip "$SERVERS" srv-b || true)"
-[[ -n "$A" && -n "$B" ]] || { echo "missing srv-a/srv-b in $SERVERS"; exit 1; }
+load_hosts A=srv-a B=srv-b
 
 # Run a stock ssh client on <from> targeting <dst>:22 and echo the combined
 # output. none-auth is preferred so an unauthorized peer fails fast at auth
@@ -43,10 +40,7 @@ ssh_try(){ # <from-ip> <dst-mesh-ip> <remote-cmd>
 
 # ---------------------------------------------------------------------------
 step "0. wait for SSH on both hosts, deploy, bring the VPN up"
-wait_all_ssh "$A" "$B"
-seed_known_hosts "$A" "$B"
-reset_state "$A" "$B"
-deploy_all "$ROOT" "$A" "$B"
+deploy_fleet "$A" "$B"
 for h in "$A" "$B"; do on "$h" 'ray up' >/dev/null 2>&1 || true; done
 wait_daemons "$A" "$B"
 

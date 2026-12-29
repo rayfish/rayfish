@@ -30,8 +30,6 @@ SERVERS="$DIR/.servers"
 # shellcheck source=../../lib/common.sh
 source "$ROOT/tests/lib/common.sh"
 
-[[ -f "$SERVERS" ]] || { echo "No $SERVERS, run tests/e2e.sh mixed-version provision first"; exit 1; }
-
 OLD_BIN="${OLD_RAY_BIN:-}"
 if [[ -z "$OLD_BIN" || ! -f "$OLD_BIN" ]]; then
   echo "OLD_RAY_BIN must name a local x86_64 Linux ray binary (got '${OLD_BIN}')." >&2
@@ -40,11 +38,7 @@ if [[ -z "$OLD_BIN" || ! -f "$OLD_BIN" ]]; then
 fi
 NEW_BIN="$ROOT/target/cross/x86_64-unknown-linux-gnu/release/ray"
 
-A="$(server_ip "$SERVERS" srv-a || true)"
-B="$(server_ip "$SERVERS" srv-b || true)"
-C="$(server_ip "$SERVERS" srv-c || true)"
-D="$(server_ip "$SERVERS" srv-d || true)"
-[[ -n "$A" && -n "$B" && -n "$C" && -n "$D" ]] || { echo "missing srv-a/b/c/d in $SERVERS"; exit 1; }
+load_hosts A=srv-a B=srv-b C=srv-c D=srv-d
 ALL=("$A" "$B" "$C" "$D")
 declare -A NAME=([$A]=srv-a [$B]=srv-b [$C]=srv-c [$D]=srv-d)
 

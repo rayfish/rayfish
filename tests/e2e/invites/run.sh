@@ -33,12 +33,7 @@ SERVERS="$DIR/.servers"
 # shellcheck source=../../lib/common.sh
 source "$ROOT/tests/lib/common.sh"
 
-[[ -f "$SERVERS" ]] || { echo "No $SERVERS — run provision first"; exit 1; }
-
-A="$(server_ip "$SERVERS" srv-a || true)"
-B="$(server_ip "$SERVERS" srv-b || true)"
-C="$(server_ip "$SERVERS" srv-c || true)"
-[[ -n "$A" && -n "$B" && -n "$C" ]] || { echo "missing srv-a/b/c in $SERVERS"; exit 1; }
+load_hosts A=srv-a B=srv-b C=srv-c
 
 # The release before invite delivery existed: it has no `rayfish/invite/1` ALPN.
 OLD_VERSION="${OLD_VERSION:-v0.5.9}"
@@ -102,10 +97,7 @@ restart_daemon(){
 
 # ---------------------------------------------------------------------------
 step "0. wait for SSH + deploy on all hosts"
-wait_all_ssh "$A" "$B" "$C"
-seed_known_hosts "$A" "$B" "$C"
-reset_state "$A" "$B" "$C"
-deploy_all "$ROOT" "$A" "$B" "$C"
+deploy_fleet "$A" "$B" "$C"
 on "$A" 'ray up --hostname srv-a' >/dev/null 2>&1 || true
 on "$B" 'ray up --hostname srv-b' >/dev/null 2>&1 || true
 on "$C" 'ray up --hostname srv-c' >/dev/null 2>&1 || true

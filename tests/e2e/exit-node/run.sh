@@ -48,12 +48,7 @@ SERVERS="$DIR/.servers"
 # shellcheck source=../../lib/common.sh
 source "$ROOT/tests/lib/common.sh"
 
-[[ -f "$SERVERS" ]] || { echo "No $SERVERS: run $DIR/provision.sh first"; exit 1; }
-
-A="$(server_ip "$SERVERS" srv-a || true)"
-B="$(server_ip "$SERVERS" srv-b || true)"
-C="$(server_ip "$SERVERS" srv-c || true)"
-[[ -n "$A" && -n "$B" && -n "$C" ]] || { echo "missing srv-a/srv-b/srv-c in $SERVERS"; exit 1; }
+load_hosts A=srv-a B=srv-b C=srv-c
 
 NET=exit
 MARK=0x7261      # exit_node::SOCKET_MARK

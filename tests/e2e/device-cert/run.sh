@@ -19,19 +19,11 @@ SERVERS="$DIR/.servers"
 # shellcheck source=../../lib/common.sh
 source "$ROOT/tests/lib/common.sh"
 
-[[ -f "$SERVERS" ]] || { echo "No $SERVERS — run $DIR/provision.sh first"; exit 1; }
-
-A="$(server_ip "$SERVERS" srv-a || true)"
-B="$(server_ip "$SERVERS" srv-b || true)"
-C="$(server_ip "$SERVERS" srv-c || true)"
-[[ -n "$A" && -n "$B" && -n "$C" ]] || { echo "missing srv-a/b/c in $SERVERS"; exit 1; }
+load_hosts A=srv-a B=srv-b C=srv-c
 
 # ---------------------------------------------------------------------------
 step "0. wait for SSH on all hosts"
-wait_all_ssh "$A" "$B" "$C"
-seed_known_hosts "$A" "$B" "$C"
-reset_state "$A" "$B" "$C"
-deploy_all "$ROOT" "$A" "$B" "$C"
+deploy_fleet "$A" "$B" "$C"
 wait_daemons "$A" "$B" "$C"
 
 # ---------------------------------------------------------------------------

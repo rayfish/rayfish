@@ -40,10 +40,7 @@ SERVERS="$DIR/.servers"
 # shellcheck source=../../lib/common.sh
 source "$ROOT/tests/lib/common.sh"
 
-[[ -f "$SERVERS" ]] || { echo "No $SERVERS, run '$ROOT/tests/e2e.sh files-authz provision' first"; exit 1; }
-A="$(server_ip "$SERVERS" srv-a || true)"
-B="$(server_ip "$SERVERS" srv-b || true)"
-[[ -n "$A" && -n "$B" ]] || { echo "missing srv-a/srv-b in $SERVERS"; exit 1; }
+load_hosts A=srv-a B=srv-b
 
 NET=fauthz
 OP=alice              # the operator on both hosts
@@ -160,10 +157,7 @@ ipc_msg(){ jq -r '(.Ok.message // .Error.message // .HelperError // .) | tostrin
 
 # ---------------------------------------------------------------------------
 step "0. wait for SSH on both hosts, deploy, bring the VPN up"
-wait_all_ssh "$A" "$B"
-seed_known_hosts "$A" "$B"
-reset_state "$A" "$B"
-deploy_all "$ROOT" "$A" "$B"
+deploy_fleet "$A" "$B"
 activate_daemons "$A" "$B" || summary
 
 # ---------------------------------------------------------------------------

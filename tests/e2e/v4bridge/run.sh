@@ -31,11 +31,7 @@ SERVERS="$DIR/.servers"
 # shellcheck source=../../lib/common.sh
 source "$ROOT/tests/lib/common.sh"
 
-[[ -f "$SERVERS" ]] || { echo "No $SERVERS — run $DIR/provision.sh first"; exit 1; }
-
-A="$(server_ip "$SERVERS" srv-a || true)"
-B="$(server_ip "$SERVERS" srv-b || true)"
-[[ -n "$A" && -n "$B" ]] || { echo "missing srv-a/srv-b in $SERVERS"; exit 1; }
+load_hosts A=srv-a B=srv-b
 
 NET=v4br
 # Bound `0.0.0.0` on srv-b: the case the bridge exists for.
@@ -93,10 +89,7 @@ fetch(){ on "$1" "curl -sS -m 8 -o /dev/null -w '%{http_code}' '$2' 2>/dev/null 
 
 # ---------------------------------------------------------------------------
 step "0. wait for SSH + deploy on both hosts"
-wait_all_ssh "$A" "$B"
-seed_known_hosts "$A" "$B"
-reset_state "$A" "$B"
-deploy_all "$ROOT" "$A" "$B"
+deploy_fleet "$A" "$B"
 for h in "$A" "$B"; do on "$h" 'ray up' >/dev/null 2>&1 || true; done
 wait_daemons "$A" "$B"
 

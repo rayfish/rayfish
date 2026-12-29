@@ -38,10 +38,7 @@ SERVERS="$DIR/.servers"
 # shellcheck source=../../lib/common.sh
 source "$ROOT/tests/lib/common.sh"
 
-[[ -f "$SERVERS" ]] || { echo "No $SERVERS, run '$ROOT/tests/e2e.sh file-resume provision' first"; exit 1; }
-A="$(server_ip "$SERVERS" srv-a || true)"
-B="$(server_ip "$SERVERS" srv-b || true)"
-[[ -n "$A" && -n "$B" ]] || { echo "missing srv-a/srv-b in $SERVERS"; exit 1; }
+load_hosts A=srv-a B=srv-b
 
 NET=files
 SIZE_MB="${FR_SIZE_MB:-512}"    # size of the interrupted transfers
@@ -296,10 +293,7 @@ BYTES=$((SIZE_MB * 1048576))
 
 # ---------------------------------------------------------------------------
 step "0. deploy, create the network, srv-b joins"
-wait_all_ssh "$A" "$B"
-seed_known_hosts "$A" "$B"
-reset_state "$A" "$B"
-deploy_all "$ROOT" "$A" "$B"
+deploy_fleet "$A" "$B"
 activate_daemons "$A" "$B" || summary
 on "$A" "ray create --name $NET --hostname srv-a" 2>&1 | strip | sed 's/^/   a| /'
 INV_B="$(mint_invite "$A" "$NET" srv-b)"

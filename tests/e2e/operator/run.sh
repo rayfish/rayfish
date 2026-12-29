@@ -32,10 +32,7 @@ OPUSER=alice          # the user root promotes to operator
 NOUSER=mallory        # the user that is never authorized
 PROBE_PORT=18099      # the port the operator-installed rule opens
 
-[[ -f "$SERVERS" ]] || { echo "No $SERVERS — run $DIR/provision.sh first"; exit 1; }
-A="$(server_ip "$SERVERS" srv-a || true)"
-B="$(server_ip "$SERVERS" srv-b || true)"
-[[ -n "$A" && -n "$B" ]] || { echo "missing srv-a/srv-b in $SERVERS"; exit 1; }
+load_hosts A=srv-a B=srv-b
 
 # as <ip> <user> <command...> : run a command on <ip> as an unprivileged local
 # user, combined output on stdout, the command's own exit status returned.
@@ -55,10 +52,7 @@ denied(){
 
 # ---------------------------------------------------------------------------
 step "0. wait for SSH on both hosts, deploy, bring the VPN up"
-wait_all_ssh "$A" "$B"
-seed_known_hosts "$A" "$B"
-reset_state "$A" "$B"
-deploy_all "$ROOT" "$A" "$B"
+deploy_fleet "$A" "$B"
 for h in "$A" "$B"; do on "$h" 'ray up' >/dev/null 2>&1 || true; done
 wait_daemons "$A" "$B"
 
