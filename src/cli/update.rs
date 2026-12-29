@@ -155,6 +155,13 @@ pub(crate) async fn cmd_update(
         "{}",
         rayfish::update::MACOS_APP_UPDATE_HINT
     );
+    // An AppImage mount is read-only. The copy `up` installs can be updated.
+    #[cfg(target_os = "linux")]
+    anyhow::ensure!(
+        check || list || rayfish::service::appimage::running_from().is_none(),
+        "an AppImage cannot update itself. Download the new one, or update the installed copy with: sudo {} update",
+        rayfish::service::appimage::INSTALLED_EXE
+    );
     let current = env!("CARGO_PKG_VERSION");
     // Fail fast on unsupported platforms before any network I/O.
     let asset = if nightly {

@@ -70,7 +70,20 @@ sudo dnf install https://github.com/rayfish/rayfish/releases/latest/download/ray
 sudo ray up
 ```
 
-The script installs the CLI and background service on Linux and macOS. See the
+On any other distribution, the AppImage is one file with everything in it:
+
+```bash
+curl -fsSLO https://github.com/rayfish/rayfish/releases/latest/download/ray-linux-x86_64.AppImage
+chmod +x ray-linux-x86_64.AppImage
+sudo ./ray-linux-x86_64.AppImage up
+```
+
+`up` copies `ray` to `/usr/local/bin` and starts the service from there, so you
+can delete the AppImage afterwards. Without FUSE, set
+`APPIMAGE_EXTRACT_AND_RUN=1` after `sudo`. There is no Flatpak: its sandbox
+cannot create the network interface or install the service.
+
+`install.sh` works on Linux and macOS and needs no FUSE or package manager. See the
 [installation guide](https://rayfish.xyz/docs/02-getting-started) for platform
 details, updates, and building from source. All binaries and checksums are on the
 [releases page](https://github.com/rayfish/rayfish/releases/latest).

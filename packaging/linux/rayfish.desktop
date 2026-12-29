@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Rayfish
+Comment=P2P mesh VPN
+Exec=ray gui
+Icon=rayfish
+Terminal=true
+Categories=Network;
