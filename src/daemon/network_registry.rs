@@ -329,18 +329,6 @@ pub(crate) struct NetworkRegistry {
     pub(crate) admin_grant_in_flight: Arc<DashSet<(String, EndpointId)>>,
 }
 
-/// One saved network the restore supervisor found missing from the live map,
-/// and how it has to be restored. The two paths differ: a coordinator holds the
-/// network key and restores locally, a member has to reconverge from the signed
-/// record.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct MissingNetwork {
-    pub name: String,
-    /// `None` for a member network (restore needs the pkarr lookup), `Some` for
-    /// a coordinator network (we hold the key, so the restore is local).
-    pub coordinator_mode: Option<GroupMode>,
-}
-
 pub(crate) fn peer_selector_for_network<'a>(network: &str, selector: &'a str) -> Option<&'a str> {
     match selector.strip_suffix(&format!(".{network}.{}", crate::DNS_DOMAIN)) {
         Some(hostname) => Some(hostname),
@@ -391,14 +379,10 @@ pub(crate) fn missing_networks(
     saved: &[config::NetworkConfig],
     is_live: impl Fn(&str) -> bool,
     is_restoring: impl Fn(&str) -> bool,
-) -> Vec<MissingNetwork> {
+) -> Vec<&config::NetworkConfig> {
     saved
         .iter()
         .filter(|n| !is_live(&n.name) && !is_restoring(&n.name))
-        .map(|n| MissingNetwork {
-            name: n.name.clone(),
-            coordinator_mode: n.network_secret_key.as_ref().map(|_| n.group_mode),
-        })
         .collect()
 }
 
@@ -1193,12 +1177,7 @@ impl NetworkRegistry {
         let warning = self.follow_rename(from, to);
         self.restore_errors.remove(from);
         let coordinator = net.network_secret_key.is_some();
-        let restore = if coordinator {
-            self.spawn_coordinator_restore(&net)
-        } else {
-            self.spawn_member_restore(&net)
-        };
-        if let Some(restore) = restore {
+        if let Some(restore) = self.spawn_restore(&net) {
             // The exit-node state moved with the name. Once the network is back,
             // rerun the daemon's exit reconcile too, which resolves an exit
             // selection against the restored roster; a member's restore carries
@@ -2271,13 +2250,8 @@ mod tests {
     fn restores_only_saved_networks_that_are_not_live() {
         let saved = vec![net("homelab"), net("trade")];
         let missing = missing_networks(&saved, |n| n == "trade", |_| false);
-        assert_eq!(
-            missing,
-            vec![MissingNetwork {
-                name: "homelab".to_string(),
-                coordinator_mode: None,
-            }]
-        );
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].name, "homelab");
     }
 
     /// The sweep runs on a timer *and* on peer traffic, so the same network can
@@ -2287,21 +2261,6 @@ mod tests {
     fn skips_a_network_whose_restore_is_already_running() {
         let saved = vec![net("homelab")];
         assert!(missing_networks(&saved, |_| false, |n| n == "homelab").is_empty());
-    }
-
-    /// Holding the network key means the restore is local (no pkarr lookup), so
-    /// the two are dispatched to different restore paths.
-    #[test]
-    fn tags_a_key_holding_network_as_a_coordinator_restore() {
-        let saved = vec![coordinator_net("field")];
-        let missing = missing_networks(&saved, |_| false, |_| false);
-        assert_eq!(
-            missing,
-            vec![MissingNetwork {
-                name: "field".to_string(),
-                coordinator_mode: Some(GroupMode::Restricted),
-            }]
-        );
     }
 
     #[test]

@@ -888,6 +888,20 @@ impl NetworkRegistry {
         true
     }
 
+    /// Start a saved network's restore, unless one is already running for it. A
+    /// coordinator holds the network key and restores locally; a member has to
+    /// reconverge from the signed record.
+    pub(crate) fn spawn_restore(
+        self: &Arc<Self>,
+        net: &config::NetworkConfig,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        if net.network_secret_key.is_some() {
+            self.spawn_coordinator_restore(net)
+        } else {
+            self.spawn_member_restore(net)
+        }
+    }
+
     /// Start a member network's restore loop, unless one is already running for
     /// it. The [`restoring`](NetworkRegistry::restoring) guard is what lets the
     /// startup path and the supervisor's sweep both call this freely. Returns
@@ -979,19 +993,12 @@ impl NetworkRegistry {
             |name| self.networks.contains_key(name),
             |name| self.restoring.contains(name),
         );
-        for m in missing {
-            let Some(net) = app_config.networks.iter().find(|n| n.name == m.name) else {
-                continue;
-            };
+        for net in missing {
             // Debug, not info: this repeats every sweep for as long as a network
             // stays unrestorable. The restore it starts logs its own outcome
             // (info on success, warn on failure), which is the part worth seeing.
-            tracing::debug!(network = %m.name, "saved network is not live, restoring it");
-            if m.coordinator_mode.is_some() {
-                self.spawn_coordinator_restore(net);
-            } else {
-                self.spawn_member_restore(net);
-            }
+            tracing::debug!(network = %net.name, "saved network is not live, restoring it");
+            self.spawn_restore(net);
         }
     }
 
@@ -1021,12 +1028,9 @@ impl NetworkRegistry {
         };
         let mut coordinator_restores = Vec::new();
         for net in &app_config.networks {
+            let restore = self.spawn_restore(net);
             if net.network_secret_key.is_some() {
-                // We hold the secret key, restore as coordinator.
-                coordinator_restores.extend(self.spawn_coordinator_restore(net));
-            } else {
-                // We're a member, rejoin via DHT lookup.
-                self.spawn_member_restore(net);
+                coordinator_restores.extend(restore);
             }
         }
 
