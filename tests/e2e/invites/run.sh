@@ -29,7 +29,6 @@ set -uo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$DIR/../../.." && pwd)"
-SERVERS="$DIR/.servers"
 # shellcheck source=../../lib/common.sh
 source "$ROOT/tests/lib/common.sh"
 

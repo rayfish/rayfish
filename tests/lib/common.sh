@@ -1,5 +1,5 @@
 # Shared helpers for the rayfish e2e / benchmark test orchestrators.
-# Sourced (not executed) by each scenario's run.sh after it sets DIR/ROOT/SERVERS.
+# Sourced (not executed) by each scenario's run.sh after it sets DIR/ROOT.
 # Provides SSH plumbing, PASS/FAIL accounting, and host-lifecycle helpers
 # (wait-for-ssh, state reset, deploy, daemon-up) so the run.sh scripts contain
 # only their scenario-specific steps.
@@ -86,8 +86,9 @@ server_ip(){
 }
 
 # load_hosts <VAR=label...> : set each VAR to that label's public ip from
-# $SERVERS; abort when the inventory or a label is missing.
+# $DIR/.servers; abort when the inventory or a label is missing.
 load_hosts(){
+  SERVERS="$DIR/.servers"
   [[ -f "$SERVERS" ]] || { echo "No $SERVERS, run '$ROOT/tests/e2e.sh $(basename "$DIR") provision' first"; exit 1; }
   local host address
   for host in "$@"; do
