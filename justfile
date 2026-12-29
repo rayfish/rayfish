@@ -20,9 +20,7 @@ build: apk
 
 # Regenerate the UniFFI Kotlin bindings and assemble the Android debug APK.
 apk:
-    cargo -q build -p ray-mobile
-    cargo -q run -p ray-mobile --bin uniffi-bindgen -- generate --library target/debug/libray_mobile.{{lib_ext}} --language kotlin --out-dir android/app/src/main/java --no-format
-    sh scripts/format-generated-kotlin.sh
+    sh scripts/generate-kotlin-bindings.sh
     cd android && ./gradlew :app:assembleDebug
     @echo "APK: android/app/build/outputs/apk/debug/app-debug.apk"
 
@@ -295,26 +293,20 @@ local-dev *args:
     sudo {{binary}} restart
     @echo "Installed /usr/local/bin/{{binary}} and restarted the local daemon"
 
-deploy ip:
-    CARGO_TARGET_DIR={{cross_dir}} cross -q build --release --target {{target}}
-    just scp {{ip}}
+deploy ip: cross (scp ip)
 
-# Copy an already-built release binary to a host + (re)start the daemon. No build.
+# Copy an already-built binary to a host + (re)start the daemon. No build.
 # Use after `just cross` when deploying the same binary to several hosts.
-scp ip:
-    rsync -az --progress {{cross_dir}}/{{target}}/release/{{binary}} {{user}}@{{ if ip =~ ':' { '[' + ip + ']' } else { ip } }}:/tmp/
+scp ip profile="release":
+    rsync -az --progress {{cross_dir}}/{{target}}/{{profile}}/{{binary}} {{user}}@{{ if ip =~ ':' { '[' + ip + ']' } else { ip } }}:/tmp/
     ssh {{user}}@{{ip}} "getent group rayfish >/dev/null || groupadd rayfish && install -m 755 /tmp/{{binary}} /usr/local/bin/{{binary}} && (systemctl restart rayfish 2>/dev/null || {{binary}} up)"
-    @echo "Deployed and installed daemon on {{ip}}"
+    @echo "Deployed and installed daemon on {{ip}} ({{profile}} build)"
 
-deploy-dev ip:
+deploy-dev ip: && (scp ip "debug")
     CARGO_TARGET_DIR={{cross_dir}} cross -q build --target {{target}}
-    just scp-dev {{ip}}
 
 # Debug counterpart of `scp`: copy an already-built debug binary, no build.
-scp-dev ip:
-    rsync -az --progress {{cross_dir}}/{{target}}/debug/{{binary}} {{user}}@{{ if ip =~ ':' { '[' + ip + ']' } else { ip } }}:/tmp/
-    ssh {{user}}@{{ip}} "getent group rayfish >/dev/null || groupadd rayfish && install -m 755 /tmp/{{binary}} /usr/local/bin/{{binary}} && (systemctl restart rayfish 2>/dev/null || {{binary}} up)"
-    @echo "Deployed and installed daemon on {{ip}} (debug build)"
+scp-dev ip: (scp ip "debug")
 
 check:
     cargo -q check

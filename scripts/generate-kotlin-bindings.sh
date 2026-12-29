@@ -1,7 +1,17 @@
 #!/bin/sh
+# Regenerate and format the checked-in UniFFI Kotlin bindings for ray-mobile.
 set -eu
 
 repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$repo_root"
+case "$(uname -s)" in
+    Darwin) library=target/debug/libray_mobile.dylib ;;
+    *) library=target/debug/libray_mobile.so ;;
+esac
+cargo -q build -p ray-mobile
+cargo -q run -p ray-mobile --bin uniffi-bindgen -- generate --library "$library" \
+    --language kotlin --out-dir android/app/src/main/java --no-format
+
 tools_dir="$repo_root/target/tools"
 formatter="$tools_dir/ktlint-1.8.0"
 

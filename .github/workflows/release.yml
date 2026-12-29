@@ -229,18 +229,9 @@ jobs:
           shared-key: "release-x86_64-pc-windows-msvc"
           cache-on-failure: true
 
-      - name: Install WiX 3
+      - name: Install WiX 3 and cargo-wix
         shell: pwsh
-        run: |
-          if (-not (Get-Command candle.exe -ErrorAction SilentlyContinue)) {
-            choco install wixtoolset --version=3.14.1.20250415 -y --no-progress
-          }
-          if (-not (Get-Command candle.exe -ErrorAction SilentlyContinue)) {
-            throw 'WiX candle.exe was not found after installation.'
-          }
-
-      - name: Install cargo-wix
-        run: cargo install cargo-wix --version 0.3.9 --locked
+        run: ./scripts/install-wix.ps1
 
       - name: Build Windows MSI
         shell: pwsh
@@ -413,14 +404,7 @@ jobs:
       # Gradle's cargoNdkBuild task only rebuilds the .so; the Kotlin bindings
       # are generated here so the checked-in copy can never drift from the APK.
       - name: Generate UniFFI bindings
-        run: |
-          cargo build -p ray-mobile
-          cargo run -p ray-mobile --bin uniffi-bindgen -- generate \
-            --library target/debug/libray_mobile.so \
-            --language kotlin \
-            --out-dir android/app/src/main/java \
-            --no-format
-          sh scripts/format-generated-kotlin.sh
+        run: sh scripts/generate-kotlin-bindings.sh
 
       - name: Build and verify signed APK
         env:
