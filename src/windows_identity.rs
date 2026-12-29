@@ -113,7 +113,8 @@ fn token_sid(token: HANDLE) -> Option<String> {
     sid_to_string(user.User.Sid)
 }
 
-fn sid_to_string(sid: windows_sys::Win32::Security::PSID) -> Option<String> {
+/// `sid` as text, such as `S-1-5-18`. It must be null or point to a live SID.
+pub(crate) fn sid_to_string(sid: windows_sys::Win32::Security::PSID) -> Option<String> {
     if sid.is_null() {
         return None;
     }

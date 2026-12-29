@@ -12,7 +12,7 @@ use std::slice;
 use anyhow::{Context, Result, bail, ensure};
 use windows_sys::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_TOKEN, ERROR_PATH_NOT_FOUND,
-    ERROR_SUCCESS, HANDLE, LUID, LocalFree, MAX_PATH,
+    ERROR_SUCCESS, HANDLE, LUID, MAX_PATH,
 };
 use windows_sys::Win32::NetworkManagement::NetManagement::{
     NetApiBufferFree, NetUserGetInfo, UF_ACCOUNTDISABLE, UF_LOCKOUT, UF_NORMAL_ACCOUNT, USER_INFO_1,
@@ -22,7 +22,6 @@ use windows_sys::Win32::Security::Authentication::Identity::{
     LsaLookupAuthenticationPackage, LsaNtStatusToWinError, LsaRegisterLogonProcess,
     MSV1_0_S4U_LOGON, MSV1_0_S4U_LOGON_FLAG_CHECK_LOGONHOURS, MsV1_0S4ULogon, SECURITY_LOGON_TYPE,
 };
-use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
     AllocateLocallyUniqueId, DuplicateTokenEx, EqualSid, GetSidIdentifierAuthority,
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid, IsWellKnownSid,
@@ -155,23 +154,8 @@ impl Sid {
     }
 
     fn to_string(&self) -> Result<String> {
-        let mut text = null_mut();
-        // SAFETY: The account lookup produced this valid owned SID.
-        if unsafe { ConvertSidToStringSidW(self.as_psid(), &mut text) } == 0 {
-            return Err(IoError::last_os_error()).context("formatting the Windows account SID");
-        }
-        ensure!(!text.is_null(), "Windows returned no account SID text.");
-        // SAFETY: ConvertSidToStringSidW returns a terminated LocalAlloc string.
-        let value = unsafe {
-            let mut length = 0;
-            while *text.add(length) != 0 {
-                length += 1;
-            }
-            let value = String::from_utf16(slice::from_raw_parts(text, length));
-            LocalFree(text.cast());
-            value
-        };
-        value.context("reading the Windows account SID text")
+        crate::windows_identity::sid_to_string(self.as_psid())
+            .context("formatting the Windows account SID")
     }
 }
 
@@ -405,12 +389,15 @@ impl Drop for NetBuffer {
     }
 }
 
-struct TokenInformation {
-    words: Vec<u64>,
-    len: usize,
+pub(super) struct TokenInformation {
+    pub(super) words: Vec<u64>,
+    pub(super) len: usize,
 }
 
-fn token_information(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> Result<TokenInformation> {
+pub(super) fn token_information(
+    token: HANDLE,
+    class: TOKEN_INFORMATION_CLASS,
+) -> Result<TokenInformation> {
     let mut bytes = 0;
     // SAFETY: A null buffer probes the required information size.
     let probed = unsafe { GetTokenInformation(token, class, null_mut(), 0, &mut bytes) };

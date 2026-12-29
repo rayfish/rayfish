@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, c_void};
 use std::io::Error as IoError;
-use std::mem::{size_of, size_of_val, zeroed};
+use std::mem::{size_of, size_of_val};
 use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::abort;
@@ -30,10 +30,10 @@ use windows_sys::Win32::Foundation::{
     WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::{
-    AdjustTokenPrivileges, GetTokenInformation, ImpersonateSelf, IsWellKnownSid,
-    LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, RevertToSelf, SE_BACKUP_NAME, SE_PRIVILEGE_ENABLED,
-    SE_RESTORE_NAME, SECURITY_ATTRIBUTES, SecurityImpersonation, TOKEN_ADJUST_PRIVILEGES,
-    TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, TokenUser, WinLocalSystemSid,
+    AdjustTokenPrivileges, ImpersonateSelf, IsWellKnownSid, LUID_AND_ATTRIBUTES,
+    LookupPrivilegeValueW, RevertToSelf, SE_BACKUP_NAME, SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME,
+    SECURITY_ATTRIBUTES, SecurityImpersonation, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+    TOKEN_QUERY, TOKEN_USER, TokenUser, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_ATTRIBUTE_NORMAL, OPEN_EXISTING};
 use windows_sys::Win32::System::Console::{
@@ -41,10 +41,8 @@ use windows_sys::Win32::System::Console::{
 };
 use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
-    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+    AssignProcessToJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    JobObjectBasicAccountingInformation, QueryInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Pipes::DisconnectNamedPipe;
 use windows_sys::Win32::System::Threading::{
@@ -57,7 +55,8 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Shell::{LoadUserProfileW, PROFILEINFOW, UnloadUserProfile};
 
-use super::login::LoginInfo;
+use super::login::{LoginInfo, token_information};
+use crate::windows_process::kill_on_close_job;
 use crate::windows_security::wide;
 
 const PIPE_BUFFER: u32 = 64 * 1024;
@@ -277,31 +276,14 @@ impl Drop for ProfilePrivileges {
 }
 
 fn reject_system(token: HANDLE) -> Result<()> {
-    let mut size = 0;
-    // SAFETY: The first call obtains the required TOKEN_USER buffer length.
-    unsafe {
-        GetTokenInformation(token, TokenUser, null_mut(), 0, &mut size);
-    }
+    let information = token_information(token, TokenUser)?;
     ensure!(
-        size >= u32::try_from(size_of::<TOKEN_USER>())?,
+        information.len >= size_of::<TOKEN_USER>(),
         "Could not inspect the SSH login token."
     );
-    let mut storage = vec![0_usize; usize::try_from(size)?.div_ceil(size_of::<usize>())];
-    // SAFETY: The aligned storage is writable for the queried size.
-    if unsafe {
-        GetTokenInformation(
-            token,
-            TokenUser,
-            storage.as_mut_ptr().cast(),
-            size,
-            &mut size,
-        )
-    } == 0
-    {
-        return Err(IoError::last_os_error()).context("inspecting the SSH login token");
-    }
-    // SAFETY: GetTokenInformation initialized TOKEN_USER and its SID in storage.
-    let user = unsafe { &*storage.as_ptr().cast::<TOKEN_USER>() };
+    // SAFETY: GetTokenInformation initialized TOKEN_USER and its SID in the
+    // aligned buffer.
+    let user = unsafe { &*information.words.as_ptr().cast::<TOKEN_USER>() };
     // SAFETY: The SID belongs to the initialized token buffer.
     ensure!(
         unsafe { IsWellKnownSid(user.User.Sid, WinLocalSystemSid) } == 0,
@@ -495,30 +477,7 @@ impl Process {
         } else {
             command_line(program, spec.command.as_deref(), spec.terminal.is_some())?
         };
-        // SAFETY: Null names/security create an unnamed, owned job.
-        let job = unsafe { CreateJobObjectW(null(), null()) };
-        ensure!(
-            !job.is_null(),
-            "Could not create the SSH process job: {}",
-            IoError::last_os_error()
-        );
-        // SAFETY: CreateJobObjectW succeeded, so `job` is a handle nothing else owns.
-        let job = unsafe { OwnedHandle::from_raw_handle(job) };
-        // SAFETY: This POD limit structure accepts zero initialization.
-        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        // SAFETY: The job and correctly sized limit structure are live.
-        if unsafe {
-            SetInformationJobObject(
-                job.as_raw_handle(),
-                JobObjectExtendedLimitInformation,
-                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                u32::try_from(size_of_val(&limits))?,
-            )
-        } == 0
-        {
-            return Err(IoError::last_os_error()).context("configuring the SSH process job");
-        }
+        let job = kill_on_close_job().context("creating the SSH process job")?;
         let console = if let Some(size) = spec.terminal {
             let control = controls[1]
                 .try_clone()

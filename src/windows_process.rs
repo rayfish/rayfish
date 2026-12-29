@@ -30,32 +30,37 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 /// Closing the last job handle terminates the full assigned process tree.
 struct KillOnCloseJob(OwnedHandle);
 
+/// An unnamed job that terminates its processes when the last handle closes.
+pub(crate) fn kill_on_close_job() -> Result<OwnedHandle> {
+    // SAFETY: null security/name creates an unnamed job.
+    let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if handle.is_null() {
+        return Err(std::io::Error::last_os_error()).context("create Windows Job Object");
+    }
+    // SAFETY: CreateJobObjectW succeeded, so the handle is ours alone.
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    // SAFETY: the zeroed structure is a valid baseline and the API reads
+    // exactly the size supplied below.
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let configured = unsafe {
+        SetInformationJobObject(
+            handle.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            std::ptr::from_ref(&limits).cast(),
+            std::mem::size_of_val(&limits) as u32,
+        )
+    };
+    if configured == 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("configure kill-on-close Windows Job Object");
+    }
+    Ok(handle)
+}
+
 impl KillOnCloseJob {
     fn new() -> Result<Self> {
-        // SAFETY: null security/name creates an unnamed job.
-        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-        if handle.is_null() {
-            return Err(std::io::Error::last_os_error()).context("create Windows Job Object");
-        }
-        // SAFETY: CreateJobObjectW succeeded, so the handle is ours alone.
-        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-        // SAFETY: the zeroed structure is a valid baseline and the API reads
-        // exactly the size supplied below.
-        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let configured = unsafe {
-            SetInformationJobObject(
-                handle.as_raw_handle(),
-                JobObjectExtendedLimitInformation,
-                std::ptr::from_ref(&limits).cast(),
-                std::mem::size_of_val(&limits) as u32,
-            )
-        };
-        if configured == 0 {
-            return Err(std::io::Error::last_os_error())
-                .context("configure kill-on-close Windows Job Object");
-        }
-        Ok(Self(handle))
+        kill_on_close_job().map(Self)
     }
 
     fn assign(&self, child: &tokio::process::Child) -> Result<()> {

@@ -15,7 +15,7 @@ use windows_sys::Win32::Foundation::{
     GetLastError, INVALID_HANDLE_VALUE, LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
+    ConvertSecurityDescriptorToStringSecurityDescriptorW,
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SE_FILE_OBJECT,
     SetSecurityInfo,
 };
@@ -513,35 +513,14 @@ fn handle_trusted_owner(handle: std::os::windows::io::RawHandle) -> Result<Optio
         result == 0 && !descriptor.is_null() && !owner.is_null(),
         "failed to read config owner: {result}"
     );
-    let mut text = std::ptr::null_mut();
-    let converted = unsafe { ConvertSidToStringSidW(owner, &mut text) };
-    let parsed = (|| -> Result<Option<TrustedOwner>> {
-        anyhow::ensure!(
-            converted != 0 && !text.is_null(),
-            "failed to render config owner SID"
-        );
-        let mut len = 0;
-        unsafe {
-            while *text.add(len) != 0 {
-                len += 1;
-            }
-        }
-        let sid = OsString::from_wide(unsafe { std::slice::from_raw_parts(text, len) })
-            .to_string_lossy()
-            .into_owned();
-        Ok(match sid.as_str() {
-            "S-1-5-18" => Some(TrustedOwner::LocalSystem),
-            "S-1-5-32-544" => Some(TrustedOwner::Administrators),
-            _ => None,
-        })
-    })();
-    unsafe {
-        if !text.is_null() {
-            LocalFree(text.cast());
-        }
-        LocalFree(descriptor.cast());
-    }
-    parsed
+    let sid = crate::windows_identity::sid_to_string(owner);
+    unsafe { LocalFree(descriptor.cast()) };
+    let sid = sid.context("failed to render config owner SID")?;
+    Ok(match sid.as_str() {
+        "S-1-5-18" => Some(TrustedOwner::LocalSystem),
+        "S-1-5-32-544" => Some(TrustedOwner::Administrators),
+        _ => None,
+    })
 }
 
 fn verify_handle_security(file: &File, path: &Path, directory: bool) -> Result<()> {
