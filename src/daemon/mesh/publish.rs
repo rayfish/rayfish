@@ -201,7 +201,6 @@ fn configured_group_hash(network: &str) -> Option<blake3::Hash> {
 fn group_hash_needing_persistence(
     state: &SharedNetworkState,
     network: &str,
-    published: bool,
 ) -> Option<blake3::Hash> {
     let (converged, durability_pending) = {
         let state = state.read().unwrap();
@@ -209,9 +208,9 @@ fn group_hash_needing_persistence(
     };
     let configured = config::load_network(network).ok().flatten();
     let needs_write = durability_pending.is_some()
-        || configured.as_ref().is_none_or(|net| {
-            net.last_group_hash != Some(converged) || published && !net.last_group_hash_published
-        });
+        || configured
+            .as_ref()
+            .is_none_or(|net| net.last_group_hash != Some(converged));
     needs_write.then_some(converged)
 }
 
@@ -309,7 +308,7 @@ pub(crate) fn spawn_network_publisher(
         let mut failures = PublishRetries::default();
         loop {
             let now = Instant::now();
-            let needs_persistence = group_hash_needing_persistence(&state, &network_name, false);
+            let needs_persistence = group_hash_needing_persistence(&state, &network_name);
             let configured = configured_group_hash(&network_name);
             let target = needs_persistence.or(configured);
             let due = target.is_some_and(|hash| {
@@ -365,7 +364,7 @@ pub(crate) fn spawn_network_publisher(
                     break;
                 }
                 let mut persistence_ready = true;
-                if let Some(hash) = group_hash_needing_persistence(&state, &network_name, false) {
+                if let Some(hash) = group_hash_needing_persistence(&state, &network_name) {
                     persistence_ready =
                         persist_group_hash_locked(&state, &blob_store, &network_name, hash, false)
                             .await;
@@ -430,7 +429,7 @@ pub(crate) fn spawn_network_publisher(
             }
 
             let now = Instant::now();
-            let target = group_hash_needing_persistence(&state, &network_name, false)
+            let target = group_hash_needing_persistence(&state, &network_name)
                 .or_else(|| configured_group_hash(&network_name));
             let deadline = next_attempt_deadline(target, last_publish, retry, now);
             tokio::select! {
@@ -755,23 +754,7 @@ pub(crate) async fn commit_current_snapshot(
             tracing::warn!(error = %e, "failed to store complete group snapshot");
             break false;
         }
-        let outcome = match network.as_deref() {
-            Some(network) => persist_current_snapshot_hash(state, network, hash),
-            None => {
-                if state
-                    .read()
-                    .unwrap()
-                    .snapshot
-                    .as_ref()
-                    .is_some_and(|snapshot| snapshot.hash == hash)
-                {
-                    SnapshotPersist::Persisted
-                } else {
-                    SnapshotPersist::Superseded
-                }
-            }
-        };
-        match outcome {
+        match persist_current_snapshot_hash(state, &network, hash) {
             SnapshotPersist::Persisted => break true,
             SnapshotPersist::Superseded => continue,
             SnapshotPersist::Failed => break false,
@@ -986,16 +969,15 @@ mod tests {
         assert_eq!(retries.failed(next, now).1 - now, Duration::from_secs(5));
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)] // serializes this process-global env override
     async fn authored_snapshot_remains_converged_after_commit() {
+        let _config = config::TestConfigDir::new();
+        config::save_network(&config::empty_network_config("test")).unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let store = FsStore::load(tmp.path()).await.unwrap();
         let state = state_with_snapshot(blake3::hash(b"stale"));
-        {
-            let mut s = state.write().unwrap();
-            s.network_name = None;
-            s.network_secret_key = Some(SecretKey::generate());
-        }
+        state.write().unwrap().network_secret_key = Some(SecretKey::generate());
 
         assert!(commit_current_snapshot(&state, &store, &None).await);
 

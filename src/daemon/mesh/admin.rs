@@ -903,7 +903,7 @@ mod tests {
             let mut s = handle.state.write().unwrap();
             // The recovery pointer goes to a network with no config, so the
             // snapshot commit fails while "home" itself stays writable.
-            s.network_name = Some("elsewhere".to_string());
+            s.network_name = "elsewhere".to_string();
         }
 
         let reply = daemon.registry.record_admin_grant("home", grantee).await;

@@ -20,7 +20,7 @@ fn local_network_alias_never_rewrites_the_signed_group_name() {
     let state = make_network_state();
     let bytes = {
         let mut state = state.write().unwrap();
-        state.network_name = Some("my-local-alias".to_string());
+        state.network_name = "my-local-alias".to_string();
         state.group.name = Some("signed-network-name".to_string());
         state.refresh_snapshot();
         state.snapshot.as_ref().unwrap().msgpack_bytes.clone()
@@ -2915,7 +2915,7 @@ async fn demux_handles_frames_for_different_networks_side_by_side() {
     {
         let mut s = state_b.write().unwrap();
         s.network_public_key = net_b;
-        s.network_name = Some("net-b".to_string());
+        s.network_name = "net-b".to_string();
     }
 
     let accept = serve_coordinator(
@@ -3034,7 +3034,7 @@ impl RevokedElsewhere {
         {
             let mut s = state_b.write().unwrap();
             s.network_public_key = net_b;
-            s.network_name = Some("net-b".to_string());
+            s.network_name = "net-b".to_string();
             if seated_on_b {
                 s.group.members.add(seated(device_ep.id()));
             }

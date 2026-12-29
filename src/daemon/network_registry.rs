@@ -1730,7 +1730,7 @@ impl NetworkRegistry {
         } else {
             format!("{name}{suffix}")
         };
-        if let Some(v6) = self.dns.resolve(&qualified, &suffix).await {
+        if let Some(v6) = self.dns.resolve(&qualified).await {
             if let Some(route) = self.peers.lookup_v6(&v6) {
                 return Some(route.endpoint_id);
             }

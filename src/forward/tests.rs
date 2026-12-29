@@ -902,13 +902,10 @@ fn ssh_nat_rewrites_port_and_keeps_checksum_valid() {
     // (e.g. the headless daemon build) may seed it first, making our
     // `init_ssh_nat` a no-op. Read the addresses the NAT actually holds and
     // build the packet from those, so the test is independent of run order.
-    init_ssh_nat(Ipv6Addr::LOCALHOST, 41384);
+    init_ssh_nat(Ipv6Addr::LOCALHOST);
     set_ssh_nat_port(2222);
     set_ssh_nat_active(true);
-    let (our_v6, listen_port) = {
-        let nat = ssh_nat().expect("nat active");
-        (nat.v6, nat.listen_port)
-    };
+    let our_v6 = ssh_nat().expect("nat active").v6;
 
     // IPv6 TCP packet from a peer to our configured mesh port.
     let mut pkt = vec![0u8; 60];
@@ -931,7 +928,7 @@ fn ssh_nat_rewrites_port_and_keeps_checksum_valid() {
     );
     let info2 = firewall::parse_packet_info(&pkt).unwrap();
     assert_eq!(
-        info2.dst_port, listen_port,
+        info2.dst_port, SSH_LISTEN_PORT,
         "dest port rewritten from the configured port to listen"
     );
     // The incrementally-updated checksum must equal a freshly computed one.
@@ -944,7 +941,7 @@ fn ssh_nat_rewrites_port_and_keeps_checksum_valid() {
 
     pkt[8..24].copy_from_slice(&our_v6.octets());
     pkt[24..40].copy_from_slice(&Ipv6Addr::new(0x0200, 0, 0, 0, 0, 0, 0, 9).octets());
-    pkt[40..42].copy_from_slice(&listen_port.to_be_bytes());
+    pkt[40..42].copy_from_slice(&SSH_LISTEN_PORT.to_be_bytes());
     pkt[42..44].copy_from_slice(&5000u16.to_be_bytes());
     let reply_ck = tcp_csum_v6(&pkt);
     pkt[56..58].copy_from_slice(&reply_ck.to_be_bytes());
@@ -986,7 +983,7 @@ fn ssh_nat_rewrites_port_and_keeps_checksum_valid() {
     assert_eq!(ext[40..48], hop_by_hop, "extension header untouched");
     assert_eq!(
         firewall::parse_packet_info(&ext).unwrap().dst_port,
-        listen_port
+        SSH_LISTEN_PORT
     );
     assert_eq!(
         u16::from_be_bytes([ext[64], ext[65]]),

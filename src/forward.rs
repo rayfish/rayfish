@@ -107,19 +107,17 @@ pub(crate) const SSH_LISTEN_PORT: u16 = 30022;
 struct SshNat {
     active: AtomicBool,
     v6: Ipv6Addr,
-    listen_port: u16,
     mesh_port: AtomicU16,
 }
 
 static SSH_NAT: OnceLock<SshNat> = OnceLock::new();
 
-/// Register this node's mesh addresses + SSH listen port. Called once at daemon
+/// Register this node's mesh address. Called once at daemon
 /// start; the NAT stays inactive until [`set_ssh_nat_active`].
-pub fn init_ssh_nat(v6: Ipv6Addr, listen_port: u16) {
+pub fn init_ssh_nat(v6: Ipv6Addr) {
     let _ = SSH_NAT.set(SshNat {
         active: AtomicBool::new(false),
         v6,
-        listen_port,
         mesh_port: AtomicU16::new(SSH_PORT),
     });
 }
@@ -178,8 +176,8 @@ enum SshRewrite {
 }
 
 /// Rewrite a TCP port in place for the SSH NAT, fixing the TCP checksum. When
-/// `inbound`, maps the configured mesh port to `listen_port`;
-/// otherwise maps source `listen_port` to the mesh port. `info` is the
+/// `inbound`, maps the configured mesh port to [`SSH_LISTEN_PORT`];
+/// otherwise maps source `SSH_LISTEN_PORT` to the mesh port. `info` is the
 /// already-parsed header, so the common case (no match) costs nothing.
 fn rewrite_ssh_port(pkt: &mut [u8], info: &firewall::PacketInfo, inbound: bool) -> SshRewrite {
     let Some(nat) = ssh_nat() else {
@@ -196,12 +194,12 @@ fn rewrite_ssh_port(pkt: &mut [u8], info: &firewall::PacketInfo, inbound: bool) 
         if !nat.is_ours(info.dst_ip) || info.dst_port != mesh_port {
             return SshRewrite::Untouched;
         }
-        (ihl + 2, mesh_port, nat.listen_port)
+        (ihl + 2, mesh_port, SSH_LISTEN_PORT)
     } else {
-        if !nat.is_ours(info.src_ip) || info.src_port != nat.listen_port {
+        if !nat.is_ours(info.src_ip) || info.src_port != SSH_LISTEN_PORT {
             return SshRewrite::Untouched;
         }
-        (ihl, nat.listen_port, mesh_port)
+        (ihl, SSH_LISTEN_PORT, mesh_port)
     };
     if pkt.len() < ihl + 18 {
         return SshRewrite::Truncated;
@@ -1083,7 +1081,7 @@ async fn prepare_datagrams(
     // The cheap pre-check (TCP + source port == listen port)
     // gates the copy; `rewrite_ssh_port` still confirms the source IP is ours and
     // no-ops otherwise, so ordinary traffic is untouched.
-    let pkt = if ssh_nat().is_some_and(|s| info.protocol == 6 && info.src_port == s.listen_port) {
+    let pkt = if info.protocol == 6 && info.src_port == SSH_LISTEN_PORT && ssh_nat().is_some() {
         let mut v = pkt.to_vec();
         if rewrite_ssh_port(&mut v, info, false) == SshRewrite::Truncated {
             ctx.stats.record_drop(DropReason::Malformed);

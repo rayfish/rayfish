@@ -452,7 +452,7 @@ pub(crate) struct NetworkState {
     network_secret_key: Option<SecretKey>,
     network_public_key: EndpointId,
     /// Local config/runtime alias used to index this network on this device.
-    network_name: Option<String>,
+    network_name: String,
     /// Access mode (open auto-admits; restricted gates unknown joiners). Only the
     /// coordinator's accept path consults this; members default to `Restricted`.
     mode: GroupMode,
@@ -566,7 +566,7 @@ impl NetworkState {
             unconfirmed_durable_hash: None,
             network_secret_key: None,
             network_public_key,
-            network_name: Some(name.to_string()),
+            network_name: name.to_string(),
             mode: GroupMode::Restricted,
             pending_suggestions: Vec::new(),
             pending: HashMap::new(),

@@ -264,7 +264,7 @@ pub(crate) async fn handle_query_with_short_names(
         // come back NXDOMAIN carrying the root's SOA and its 86400 negative TTL.
         // Trading our own 60s SOA for that turns a roster still filling in at
         // startup into a name the OS caches as dead for a day.
-        let Some(v6) = resolve_name(&name_lower, &format!(".{DNS_DOMAIN}"), table).await else {
+        let Some(v6) = resolve_name(&name_lower, table).await else {
             tracing::info!(name = %name_lower, "DNS query NXDOMAIN");
             return Some(make_nxdomain(&packet));
         };
@@ -365,12 +365,8 @@ fn parse_ptr_name(name: &str) -> Option<Ipv6Addr> {
     Some(Ipv6Addr::from(octets))
 }
 
-pub async fn resolve_name(
-    name: &str,
-    suffix: &str,
-    table: &HostnameTable,
-) -> Option<HostnameEntry> {
-    let stripped = name.strip_suffix(suffix)?;
+pub async fn resolve_name(name: &str, table: &HostnameTable) -> Option<HostnameEntry> {
+    let stripped = name.strip_suffix(DNS_DOMAIN)?.strip_suffix('.')?;
     let table_guard = table.read().await;
 
     // Try <hostname>.<network>.ray
@@ -516,11 +512,9 @@ mod tests {
             let reverse = new_reverse_table();
             update_hostname(&table, &reverse, "work", "nas", first).await;
             update_hostname(&table, &reverse, "other", "nas", second).await;
-            assert_eq!(resolve_name("nas.ray", ".ray", &table).await, Some(second));
+            assert_eq!(resolve_name("nas.ray", &table).await, Some(second));
         }
     }
-
-    const SUFFIX: &str = ".ray";
 
     /// A mesh address in `200::/7`, distinct per `n`.
     fn v6(n: u16) -> Ipv6Addr {
@@ -540,7 +534,7 @@ mod tests {
             hosts.insert("alice".to_string(), entry(v6(5)));
             t.insert("gaming".to_string(), hosts);
         }
-        let result = resolve_name("alice.gaming.ray", SUFFIX, &table).await;
+        let result = resolve_name("alice.gaming.ray", &table).await;
         assert_eq!(result, Some(v6(5)));
     }
 
@@ -554,15 +548,9 @@ mod tests {
         update_hostname(&table, &reverse, "home", "old", v6(1)).await;
         update_hostname(&table, &reverse, "home", "other", v6(2)).await;
         update_hostname(&table, &reverse, "home", "new", v6(1)).await;
-        assert_eq!(resolve_name("old.home.ray", SUFFIX, &table).await, None);
-        assert_eq!(
-            resolve_name("new.home.ray", SUFFIX, &table).await,
-            Some(v6(1))
-        );
-        assert_eq!(
-            resolve_name("other.home.ray", SUFFIX, &table).await,
-            Some(v6(2))
-        );
+        assert_eq!(resolve_name("old.home.ray", &table).await, None);
+        assert_eq!(resolve_name("new.home.ray", &table).await, Some(v6(1)));
+        assert_eq!(resolve_name("other.home.ray", &table).await, Some(v6(2)));
     }
 
     /// A member named `web.prod` on one network must not answer for host
@@ -574,7 +562,7 @@ mod tests {
         let v6 = |n: u16| Ipv6Addr::new(0x0200, 0, 0, 0, 0, 0, 0, n);
         update_hostname(&table, &reverse, "home", "web.prod", v6(1)).await;
         sync_network_hostnames(&table, &reverse, "lab", &[("web.prod".to_string(), v6(2))]).await;
-        assert_eq!(resolve_name("web.prod.ray", SUFFIX, &table).await, None);
+        assert_eq!(resolve_name("web.prod.ray", &table).await, None);
         assert!(reverse.get(&v6(1)).is_none());
         assert!(reverse.get(&v6(2)).is_none());
     }
@@ -593,10 +581,7 @@ mod tests {
             &[("alice".to_string(), v6(1)), ("bob".to_string(), v6(2))],
         )
         .await;
-        assert_eq!(
-            resolve_name("alice.net.ray", SUFFIX, &table).await,
-            Some(v6(1))
-        );
+        assert_eq!(resolve_name("alice.net.ray", &table).await, Some(v6(1)));
         assert_eq!(
             reverse.get(&v6(1)).map(|e| e.0.clone()),
             Some("alice".to_string())
@@ -604,13 +589,10 @@ mod tests {
 
         // alice renames to laptop; bob leaves.
         sync_network_hostnames(&table, &reverse, "net", &[("laptop".to_string(), v6(1))]).await;
-        assert_eq!(
-            resolve_name("laptop.net.ray", SUFFIX, &table).await,
-            Some(v6(1))
-        );
+        assert_eq!(resolve_name("laptop.net.ray", &table).await, Some(v6(1)));
         // Old name and departed peer no longer resolve; reverse is rebuilt.
-        assert_eq!(resolve_name("alice.net.ray", SUFFIX, &table).await, None);
-        assert_eq!(resolve_name("bob.net.ray", SUFFIX, &table).await, None);
+        assert_eq!(resolve_name("alice.net.ray", &table).await, None);
+        assert_eq!(resolve_name("bob.net.ray", &table).await, None);
         assert_eq!(reverse.get(&v6(2)).map(|e| e.0.clone()), None);
         assert_eq!(
             reverse.get(&v6(1)).map(|e| e.0.clone()),
@@ -628,7 +610,7 @@ mod tests {
         assert!(reverse.get(&v6(1)).is_some());
 
         sync_network_hostnames(&table, &reverse, "net", &[("web.prod".to_string(), v6(1))]).await;
-        assert_eq!(resolve_name("alice.net.ray", SUFFIX, &table).await, None);
+        assert_eq!(resolve_name("alice.net.ray", &table).await, None);
         assert!(reverse.get(&v6(1)).is_none());
     }
 
@@ -675,14 +657,14 @@ mod tests {
             hosts.insert("bob".to_string(), entry(v6(3)));
             t.insert("work".to_string(), hosts);
         }
-        let result = resolve_name("bob.ray", SUFFIX, &table).await;
+        let result = resolve_name("bob.ray", &table).await;
         assert_eq!(result, Some(v6(3)));
     }
 
     #[tokio::test]
     async fn test_resolve_unknown() {
         let table = new_hostname_table();
-        let result = resolve_name("nobody.ray", SUFFIX, &table).await;
+        let result = resolve_name("nobody.ray", &table).await;
         assert_eq!(result, None);
     }
 
@@ -882,7 +864,7 @@ mod tests {
         update_hostname(&table, &reverse, "gaming", "alice", v6).await;
 
         // Forward lookup works
-        let result = resolve_name("alice.gaming.ray", SUFFIX, &table).await;
+        let result = resolve_name("alice.gaming.ray", &table).await;
         assert_eq!(result, Some(v6));
 
         // Reverse lookup works

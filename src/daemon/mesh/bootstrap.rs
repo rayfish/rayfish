@@ -307,7 +307,7 @@ async fn build_daemon_inner(
     let my_ip = identity.local_ipv6();
     // Register our mesh address for the userspace SSH port NAT (configured port
     // <-> the embedded server's listen port). Stays inactive until `ssh on`.
-    forward::init_ssh_nat(my_ip, crate::forward::SSH_LISTEN_PORT);
+    forward::init_ssh_nat(my_ip);
 
     // --- iroh endpoint (one ALPN per saved network + the blobs ALPN) ---
     let app_config = tokio::task::spawn_blocking(crate::endpoint_hints::load_for_startup)

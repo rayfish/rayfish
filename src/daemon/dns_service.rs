@@ -104,8 +104,8 @@ impl DnsService {
 
     /// Resolve a fully-qualified `.ray` name against the forward table. Reader
     /// side (packet path); returns `None` for names outside the mesh.
-    pub(crate) async fn resolve(&self, name: &str, suffix: &str) -> Option<dns::HostnameEntry> {
-        dns::resolve_name(name, suffix, &self.hostname_table).await
+    pub(crate) async fn resolve(&self, name: &str) -> Option<dns::HostnameEntry> {
+        dns::resolve_name(name, &self.hostname_table).await
     }
 
     /// Point system DNS at the in-daemon Magic DNS resolver: detect the OS DNS

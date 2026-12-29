@@ -726,7 +726,7 @@ impl NetworkRegistry {
 
         let joined = self.finalize_join(ctx, mesh, None).await;
         drop(registration);
-        joined
+        joined.map(TryJoin::Joined)
     }
 
     /// Claim `name` for a fresh join, or refuse while a create, restore or
@@ -1100,12 +1100,7 @@ impl NetworkRegistry {
         let dial = MemberDial {
             my_hostname: Some(my_hostname.clone()),
         };
-        if matches!(
-            self.finalize_join(ctx, mesh, Some(dial)).await?,
-            TryJoin::Pending
-        ) {
-            return Ok(false);
-        }
+        self.finalize_join(ctx, mesh, Some(dial)).await?;
         self.seed_absent_members(name, &data.members);
         tracing::info!(network = %name, %group_hash, "warm-resumed member network from cached verified roster");
         Ok(true)
@@ -1185,7 +1180,7 @@ impl NetworkRegistry {
         ctx: JoinContext<'_>,
         mesh: EstablishedMesh,
         dial: Option<MemberDial>,
-    ) -> Result<TryJoin> {
+    ) -> Result<JoinedNetwork> {
         let EstablishedMesh {
             state,
             direct_exact_hash,
@@ -1306,10 +1301,10 @@ impl NetworkRegistry {
 
         tracing::info!(network = %display_name, key = %net_pubkey.fmt_short(), "joined network");
 
-        Ok(TryJoin::Joined(JoinedNetwork {
+        Ok(JoinedNetwork {
             name: display_name.to_string(),
             my_ipv6: derive_ipv6(&self.transport.identity.local_identity()),
-        }))
+        })
     }
 
     /// Fetch the complete GroupBlob used to restore a coordinated network. A
