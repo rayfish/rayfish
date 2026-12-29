@@ -1346,22 +1346,15 @@ impl NetworkRegistry {
                 None
             }
         };
-        let resolution_error = resolved
-            .is_none()
-            .then(|| "signed network record was unavailable".to_string());
         let target =
             select_restore_target(resolved, cached_hash, cached_is_published, persisted_peers)
-                .with_context(|| {
-                    resolution_error
-                        .clone()
-                        .unwrap_or_else(|| "no roster hash available".into())
-                })?;
+                .context("signed network record was unavailable")?;
         let target_was_published = target.source != RestoreHashSource::LocalPending;
         match target.source {
             RestoreHashSource::Cached => {
                 tracing::warn!(
                     network = %net_pubkey.fmt_short(),
-                    error = resolution_error.as_deref().unwrap_or("record unavailable"),
+                    error = "signed network record was unavailable",
                     hash = %target.hash,
                     "network record unavailable; restoring its last complete local snapshot"
                 );
@@ -1381,12 +1374,9 @@ impl NetworkRegistry {
 
         // Local blob store first: snapshots are permanently retained when they
         // are authored or fetched, so the normal restart has no network trip.
-        if let Ok(bytes) = self.transport.blob_store.blobs().get_bytes(blob_hash).await
-            && let Ok(data) = verify_group_blob(&bytes, &expected_hash)
-        {
-            retain_group_blob(&self.transport.blob_store, &bytes).await?;
+        if let Some(blob) = self.stored_group_blob(expected_hash).await? {
             return Ok(RestoredGroupBlob {
-                blob: data,
+                blob,
                 hash: expected_hash,
                 published: target_was_published,
             });
@@ -1409,18 +1399,30 @@ impl NetworkRegistry {
             {
                 continue;
             }
-            if let Ok(bytes) = self.transport.blob_store.blobs().get_bytes(blob_hash).await
-                && let Ok(data) = verify_group_blob(&bytes, &expected_hash)
-            {
-                retain_group_blob(&self.transport.blob_store, &bytes).await?;
+            if let Some(blob) = self.stored_group_blob(expected_hash).await? {
                 return Ok(RestoredGroupBlob {
-                    blob: data,
+                    blob,
                     hash: expected_hash,
                     published: target_was_published,
                 });
             }
         }
         anyhow::bail!("group blob {expected_hash} not found locally or at any known peer");
+    }
+
+    /// The local blob `hash` names, verified and kept from garbage collection.
+    /// `None` when the store has no valid copy.
+    async fn stored_group_blob(&self, hash: blake3::Hash) -> Result<Option<GroupBlob>> {
+        let blob_store = &self.transport.blob_store;
+        let blob_hash = iroh_blobs::Hash::from_bytes(*hash.as_bytes());
+        let Ok(bytes) = blob_store.blobs().get_bytes(blob_hash).await else {
+            return Ok(None);
+        };
+        let Ok(blob) = verify_group_blob(&bytes, &hash) else {
+            return Ok(None);
+        };
+        retain_group_blob(blob_store, &bytes).await?;
+        Ok(Some(blob))
     }
 
     pub(crate) async fn try_fetch_group_blob(
