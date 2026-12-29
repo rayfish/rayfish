@@ -157,11 +157,15 @@ pub(crate) async fn cmd_update(
     );
     // An AppImage mount is read-only. The copy `up` installs can be updated.
     #[cfg(target_os = "linux")]
-    anyhow::ensure!(
-        check || list || rayfish::service::appimage::running_from().is_none(),
-        "an AppImage cannot update itself. Download the new one, or update the installed copy with: sudo {} update",
-        rayfish::service::appimage::INSTALLED_EXE
-    );
+    if !check && !list && rayfish::service::appimage::running_from().is_some() {
+        let installed = rayfish::service::appimage::INSTALLED_EXE;
+        if std::path::Path::new(installed).exists() {
+            anyhow::bail!(
+                "an AppImage cannot update itself. Update the installed copy with: sudo {installed} update"
+            );
+        }
+        anyhow::bail!("an AppImage cannot update itself. Download the new one instead");
+    }
     let current = env!("CARGO_PKG_VERSION");
     // Fail fast on unsupported platforms before any network I/O.
     let asset = if nightly {

@@ -79,7 +79,8 @@ sudo ./ray-linux-x86_64.AppImage up
 ```
 
 `up` copies `ray` to `/usr/local/bin` and starts the service from there, so you
-can delete the AppImage afterwards. Without FUSE, set
+can delete the AppImage afterwards. Update with `sudo ray update`, or run
+`install` instead of `up` from a newer AppImage. Without FUSE, set
 `APPIMAGE_EXTRACT_AND_RUN=1` after `sudo`. There is no Flatpak: its sandbox
 cannot create the network interface or install the service.
 
