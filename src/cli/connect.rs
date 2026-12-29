@@ -5,28 +5,7 @@ use crate::*;
 #[derive(serde::Serialize)]
 struct LanPeersOutput {
     mdns_enabled: bool,
-    peers: Vec<LanPeerOutput>,
-}
-
-#[derive(serde::Serialize)]
-struct LanPeerOutput {
-    endpoint_id: String,
-    short_id: String,
-    addrs: Vec<String>,
-    last_seen_secs: u64,
-    shared_network: Option<String>,
-}
-
-impl From<ipc::LanPeerInfo> for LanPeerOutput {
-    fn from(peer: ipc::LanPeerInfo) -> Self {
-        Self {
-            endpoint_id: peer.endpoint_id.to_string(),
-            short_id: peer.short_id,
-            addrs: peer.addrs,
-            last_seen_secs: peer.last_seen_secs,
-            shared_network: peer.shared_network,
-        }
-    }
+    peers: Vec<ipc::LanPeerInfo>,
 }
 
 impl DisplayOut for LanPeersOutput {
@@ -384,7 +363,7 @@ pub(crate) async fn ipc_lan_peers() -> Result<()> {
             mdns_enabled,
         } => printout(&LanPeersOutput {
             mdns_enabled,
-            peers: peers.into_iter().map(LanPeerOutput::from).collect(),
+            peers,
         }),
         other => fail_reply("error", other),
     }
@@ -594,5 +573,37 @@ mod ping_tests {
         assert!(!summary.contains("loss"));
         output.received = 2;
         assert!(output.probe_summary().contains("33% unanswered"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Scripts read these keys, so a change to the IPC type must not change them
+    /// unnoticed.
+    #[test]
+    fn lan_peers_json_keeps_its_keys() {
+        let id = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        let output = LanPeersOutput {
+            mdns_enabled: true,
+            peers: vec![ipc::LanPeerInfo {
+                endpoint_id: id,
+                short_id: "short".into(),
+                addrs: vec!["192.0.2.1:1".into()],
+                last_seen_secs: 3,
+                shared_network: None,
+            }],
+        };
+        assert_eq!(
+            serde_json::to_value(output).unwrap(),
+            serde_json::json!({"mdns_enabled": true, "peers": [{
+                "endpoint_id": id.to_string(),
+                "short_id": "short",
+                "addrs": ["192.0.2.1:1"],
+                "last_seen_secs": 3,
+                "shared_network": null,
+            }]})
+        );
     }
 }

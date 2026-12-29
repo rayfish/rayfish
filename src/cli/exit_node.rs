@@ -6,45 +6,25 @@ use crate::*;
 #[derive(serde::Serialize)]
 struct ExitNodeOutput<'a> {
     networks: Vec<ExitNodeRow<'a>>,
-    #[serde(skip)]
-    status: &'a [ipc::ExitNodeStatusView],
 }
 
 #[derive(serde::Serialize)]
 struct ExitNodeRow<'a> {
-    network: &'a str,
     offering: bool,
-    allow: &'a [String],
-    using: &'a Option<String>,
-    available: &'a [String],
-    available_v6: &'a [String],
-    available_v4: &'a [String],
-    refused: &'a [String],
-    not_in_effect: &'a Option<String>,
-    tunnel_v4: bool,
-    tunnel_v6: bool,
+    #[serde(flatten)]
+    status: &'a ipc::ExitNodeStatusView,
 }
 
 impl<'a> ExitNodeOutput<'a> {
-    fn new(status: &'a [ipc::ExitNodeStatusView]) -> Self {
+    fn new(networks: &'a [ipc::ExitNodeStatusView]) -> Self {
         Self {
-            networks: status
+            networks: networks
                 .iter()
-                .map(|n| ExitNodeRow {
-                    network: &n.network,
-                    offering: !n.allow.is_empty(),
-                    allow: &n.allow,
-                    using: &n.using,
-                    available: &n.available,
-                    available_v6: &n.available_v6,
-                    available_v4: &n.available_v4,
-                    refused: &n.refused,
-                    not_in_effect: &n.not_in_effect,
-                    tunnel_v4: n.tunnel_v4,
-                    tunnel_v6: n.tunnel_v6,
+                .map(|status| ExitNodeRow {
+                    offering: !status.allow.is_empty(),
+                    status,
                 })
                 .collect(),
-            status,
         }
     }
 }
@@ -136,11 +116,11 @@ async fn clear_all_exit_selections() -> Result<()> {
 
 impl DisplayOut for ExitNodeOutput<'_> {
     fn print_human(&self) {
-        if self.status.is_empty() {
+        if self.networks.is_empty() {
             println!("(no networks)");
             return;
         }
-        for n in self.status {
+        for ExitNodeRow { status: n, .. } in &self.networks {
             println!("{}:", n.network);
             if n.allow.is_empty() {
                 println!("  offering: no");
@@ -230,5 +210,39 @@ mod tests {
         ] {
             assert_eq!(available_gateway(&status, peer), expected);
         }
+    }
+
+    /// Scripts read these keys, so a change to the IPC type must not change them
+    /// unnoticed.
+    #[test]
+    fn status_json_keeps_its_keys() {
+        let status = [ipc::ExitNodeStatusView {
+            network: "example".into(),
+            allow: vec!["*".into()],
+            using: None,
+            available: vec![],
+            available_v4: vec![],
+            available_v6: vec![],
+            refused: vec![],
+            not_in_effect: None,
+            tunnel_v4: false,
+            tunnel_v6: false,
+        }];
+        assert_eq!(
+            serde_json::to_value(ExitNodeOutput::new(&status)).unwrap(),
+            serde_json::json!({"networks": [{
+                "network": "example",
+                "offering": true,
+                "allow": ["*"],
+                "using": null,
+                "available": [],
+                "available_v6": [],
+                "available_v4": [],
+                "refused": [],
+                "not_in_effect": null,
+                "tunnel_v4": false,
+                "tunnel_v6": false,
+            }]})
+        );
     }
 }
