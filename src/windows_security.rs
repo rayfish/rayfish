@@ -19,6 +19,86 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SE_FILE_OBJECT,
     SetSecurityInfo,
 };
+
+pub(crate) struct RestorePrivilegeGuard;
+
+impl RestorePrivilegeGuard {
+    /// Enables `SeRestorePrivilege` on a private thread impersonation token so
+    /// an elevated Administrator can create objects with an `O:SY` owner without
+    /// altering process-wide privileges. Reverts automatically on drop.
+    pub(crate) fn acquire() -> Result<Self> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::Foundation::{GetLastError, LUID};
+        use windows_sys::Win32::Security::{
+            AdjustTokenPrivileges, ImpersonateSelf, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
+            SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME, SecurityImpersonation, TOKEN_ADJUST_PRIVILEGES,
+            TOKEN_PRIVILEGES, TOKEN_QUERY,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+
+        if unsafe { ImpersonateSelf(SecurityImpersonation) } == 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("ImpersonateSelf for SeRestorePrivilege");
+        }
+        let guard = Self;
+
+        let mut token = std::ptr::null_mut();
+        if unsafe {
+            OpenThreadToken(
+                GetCurrentThread(),
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                1,
+                &mut token,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error())
+                .context("OpenThreadToken for SeRestorePrivilege");
+        }
+        let token = unsafe { OwnedHandle::from_raw_handle(token) };
+
+        let mut luid = LUID::default();
+        if unsafe { LookupPrivilegeValueW(std::ptr::null(), SE_RESTORE_NAME, &mut luid) } == 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("LookupPrivilegeValueW(SeRestorePrivilege)");
+        }
+
+        let privileges = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+
+        let ok = unsafe {
+            AdjustTokenPrivileges(
+                token.as_raw_handle(),
+                0,
+                &privileges,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        let last_err = unsafe { GetLastError() };
+        if ok == 0 || last_err != 0 {
+            return Err(std::io::Error::from_raw_os_error(last_err as i32))
+                .context("AdjustTokenPrivileges(SeRestorePrivilege)");
+        }
+
+        Ok(guard)
+    }
+}
+
+impl Drop for RestorePrivilegeGuard {
+    fn drop(&mut self) {
+        if unsafe { windows_sys::Win32::Security::RevertToSelf() } == 0 {
+            std::process::abort();
+        }
+    }
+}
+
 #[cfg(test)]
 use windows_sys::Win32::Security::UNPROTECTED_DACL_SECURITY_INFORMATION;
 use windows_sys::Win32::Security::{

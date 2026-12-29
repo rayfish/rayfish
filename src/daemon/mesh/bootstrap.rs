@@ -1968,6 +1968,11 @@ fn create_named_pipe(name: &str, first: bool) -> Result<NamedPipeServer> {
     let mut attributes = descriptor.attributes();
     let mut options = ServerOptions::new();
     options.first_pipe_instance(first);
+    let _priv_guard = if crate::windows_identity::is_current_process_elevated_admin() {
+        crate::windows_security::RestorePrivilegeGuard::acquire().ok()
+    } else {
+        None
+    };
     unsafe {
         options.create_with_security_attributes_raw(
             name,
