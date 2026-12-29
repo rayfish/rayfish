@@ -221,14 +221,15 @@ impl InviteStore {
     }
 
     fn from_path(path: PathBuf) -> Result<Self> {
-        let invites = if path.exists() {
-            let contents = std::fs::read_to_string(&path)
-                .with_context(|| format!("reading {}", path.display()))?;
-            let file: InviteFile =
-                toml::from_str(&contents).with_context(|| format!("parsing {}", path.display()))?;
-            file.invites
-        } else {
-            Vec::new()
+        let contents = crate::config::if_exists(std::fs::read_to_string(&path))
+            .with_context(|| format!("reading {}", path.display()))?;
+        let invites = match contents {
+            Some(contents) => {
+                toml::from_str::<InviteFile>(&contents)
+                    .with_context(|| format!("parsing {}", path.display()))?
+                    .invites
+            }
+            None => Vec::new(),
         };
         Ok(Self { path, invites })
     }
@@ -775,6 +776,17 @@ mod tests {
         // Reload from disk and redeem.
         let mut reloaded = InviteStore::from_path(path).unwrap();
         reloaded.redeem(&secret, test_id(7)).unwrap();
+    }
+
+    /// An empty ledger here would drop every invite at the next save.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_ledger_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("invites.toml");
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+
+        assert!(InviteStore::from_path(path).is_err());
     }
 
     #[test]

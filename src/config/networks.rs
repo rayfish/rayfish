@@ -129,11 +129,11 @@ pub fn load_network(name: &str) -> Result<Option<NetworkConfig>> {
 pub(super) fn load_network_unlocked(dir: &Path, name: &str) -> Result<Option<NetworkConfig>> {
     validate_net_name(name)?;
     let path = network_path(dir, name);
-    if !path.exists() {
+    let Some(s) = if_exists(std::fs::read_to_string(&path))
+        .with_context(|| format!("reading {}", path.display()))?
+    else {
         return Ok(None);
-    }
-    let s =
-        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    };
     Ok(Some(
         toml::from_str(&s).with_context(|| format!("parsing {}", path.display()))?,
     ))
@@ -258,6 +258,18 @@ mod tests {
     use super::*;
     use crate::config::global_settings::{load_in, save_settings_in};
     use crate::config::testing::net;
+
+    /// "No config" lets an update save a fresh one over the stored record.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_network_config_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = network_path(tmp.path(), "homelab");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+
+        assert!(load_network_unlocked(tmp.path(), "homelab").is_err());
+    }
 
     #[test]
     fn per_network_roundtrip_and_delete() {

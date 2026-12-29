@@ -23,11 +23,12 @@ fn key_path() -> Result<PathBuf> {
 /// one first, or it ends up asking the user for permission to overwrite a key it
 /// created a line earlier.
 pub fn load_existing() -> Result<Option<SecretKey>> {
-    let path = key_path()?;
-    if !path.exists() {
+    // Only a missing file means "no key". `Path::exists` is also false when the
+    // file is there but cannot be read, and the key would then be replaced.
+    let Some(bytes) = if_exists(std::fs::read(key_path()?)).context("read secret key")? else {
         return Ok(None);
-    }
-    let bytes: [u8; 32] = std::fs::read(&path)?
+    };
+    let bytes: [u8; 32] = bytes
         .try_into()
         .map_err(|_| anyhow::anyhow!("corrupt secret key file"))?;
     Ok(Some(SecretKey::from_bytes(&bytes)))
@@ -106,6 +107,19 @@ mod tests {
         let created = load_or_create().unwrap();
         let found = load_existing().unwrap().expect("present after create");
         assert_eq!(found.to_bytes(), created.to_bytes());
+    }
+
+    /// A key that is there but cannot be read must not be replaced by a new one.
+    /// A symlink to itself fails every stat and read, also for root.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_key_is_an_error_and_is_kept() {
+        let _dir = TestConfigDir::new();
+        let path = key_path().unwrap();
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+
+        assert!(load_or_create().is_err());
+        assert!(path.is_symlink());
     }
 
     #[test]
