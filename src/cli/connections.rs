@@ -458,125 +458,6 @@ pub(crate) async fn ipc_admin(network: &str, action: AdminAction) -> Result<()> 
 }
 
 #[cfg(test)]
-mod ping_tests {
-    use super::*;
-
-    fn path(conn_type: ipc::ConnType, remote_addr: &str) -> Option<ipc::PingSelectedPath> {
-        Some(ipc::PingSelectedPath {
-            conn_type,
-            remote_addr: remote_addr.into(),
-        })
-    }
-
-    fn detail(selected: Option<ipc::PingSelectedPath>) -> ipc::PingProbeDetails {
-        ipc::PingProbeDetails {
-            outcome: ipc::PingProbeOutcome::Reply,
-            selected_path_before: selected.clone(),
-            selected_path_after: selected,
-            selection_changed: false,
-            path_history_incomplete: false,
-            connection_changed: false,
-        }
-    }
-
-    fn output(details: Vec<ipc::PingProbeDetails>) -> PingOutput {
-        PingOutput {
-            peer: "dual-a10".into(),
-            network: "net".into(),
-            conn_type: "relay",
-            remote_addr: Some("relay:https://final-relay.example/".into()),
-            summary_path_scope: "end_of_run",
-            sent: 3,
-            received: 3,
-            rtts_ms: vec![Some(7.0), Some(550.0), Some(78.0)],
-            probe_details: details,
-        }
-    }
-
-    #[test]
-    fn ping_does_not_relabel_earlier_replies_with_the_final_path() {
-        let output = output(vec![
-            detail(path(ipc::ConnType::Direct, "ip:192.0.2.1:41383")),
-            detail(path(
-                ipc::ConnType::Relay,
-                "relay:https://middle-relay.example/",
-            )),
-            detail(path(ipc::ConnType::Direct, "ip:[2001:db8::1]:41383")),
-        ]);
-        let first = output.probe_line(0, output.rtts_ms[0]);
-        let second = output.probe_line(1, output.rtts_ms[1]);
-        let third = output.probe_line(2, output.rtts_ms[2]);
-        assert!(first.contains("selected=direct ip:192.0.2.1:41383"));
-        assert!(second.contains("selected=relay relay:https://middle-relay.example/"));
-        assert!(third.contains("selected=direct ip:[2001:db8::1]:41383"));
-        for line in [&first, &second, &third] {
-            assert!(!line.contains("final-relay.example"));
-            assert!(!line.contains(" via "));
-        }
-        let json = serde_json::to_value(&output).unwrap();
-        assert_eq!(json["summary_path_scope"], "end_of_run");
-        assert_eq!(json["rtts_ms"], serde_json::json!([7.0, 550.0, 78.0]));
-        assert_eq!(
-            json["probe_details"][0]["selected_path_after"]["remote_addr"],
-            "ip:192.0.2.1:41383"
-        );
-    }
-
-    #[test]
-    fn ping_with_an_old_daemon_reports_path_unknown_instead_of_reusing_final_state() {
-        let output = output(vec![]);
-        let line = output.probe_line(0, Some(7.0));
-        assert!(line.contains("selected path not reported by daemon"));
-        assert!(!line.contains("final-relay.example"));
-        assert!(!line.contains("selected=relay"));
-    }
-
-    #[test]
-    fn ping_marks_changes_and_incomplete_history_even_for_equal_snapshots() {
-        let mut changed = detail(path(ipc::ConnType::Direct, "ip:192.0.2.1:41383"));
-        changed.selection_changed = true;
-        changed.connection_changed = true;
-        let label = probe_path_text(Some(&changed));
-        assert!(label.contains("selected path changed during probe"));
-        assert!(label.contains("connection changed"));
-        changed.path_history_incomplete = true;
-        assert!(probe_path_text(Some(&changed)).contains("history incomplete"));
-        assert_eq!(probe_path_text(Some(&detail(None))), "selected=unknown");
-    }
-
-    #[test]
-    fn ping_reports_closed_missing_and_failed_sends_without_calling_them_timeouts() {
-        for (outcome, expected) in [
-            (ipc::PingProbeOutcome::ConnectionClosed, "connection closed"),
-            (ipc::PingProbeOutcome::NoConnection, "no live connection"),
-            (ipc::PingProbeOutcome::SendFailed, "send failed"),
-            (ipc::PingProbeOutcome::ReplyWaitFailed, "reply wait failed"),
-            (ipc::PingProbeOutcome::Timeout, "probe timed out"),
-        ] {
-            let mut details = detail(None);
-            details.outcome = outcome;
-            let line = output(vec![details]).probe_line(0, None);
-            assert!(line.contains(expected), "{line}");
-        }
-    }
-
-    #[test]
-    fn ping_counts_unanswered_probe_attempts_without_claiming_packet_loss() {
-        let mut missing = detail(None);
-        missing.outcome = ipc::PingProbeOutcome::NoConnection;
-        let mut output = output(vec![missing; 3]);
-        output.received = 0;
-        output.rtts_ms = vec![None; 3];
-        let summary = output.probe_summary();
-        assert!(summary.contains("3 probes attempted, 0 answered, 100% unanswered"));
-        assert!(!summary.contains(" sent"));
-        assert!(!summary.contains("loss"));
-        output.received = 2;
-        assert!(output.probe_summary().contains("33% unanswered"));
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -605,5 +486,123 @@ mod tests {
                 "shared_network": null,
             }]})
         );
+    }
+
+    mod ping {
+        use super::super::*;
+
+        fn path(conn_type: ipc::ConnType, remote_addr: &str) -> Option<ipc::PingSelectedPath> {
+            Some(ipc::PingSelectedPath {
+                conn_type,
+                remote_addr: remote_addr.into(),
+            })
+        }
+
+        fn detail(selected: Option<ipc::PingSelectedPath>) -> ipc::PingProbeDetails {
+            ipc::PingProbeDetails {
+                outcome: ipc::PingProbeOutcome::Reply,
+                selected_path_before: selected.clone(),
+                selected_path_after: selected,
+                selection_changed: false,
+                path_history_incomplete: false,
+                connection_changed: false,
+            }
+        }
+
+        fn output(details: Vec<ipc::PingProbeDetails>) -> PingOutput {
+            PingOutput {
+                peer: "dual-a10".into(),
+                network: "net".into(),
+                conn_type: "relay",
+                remote_addr: Some("relay:https://final-relay.example/".into()),
+                summary_path_scope: "end_of_run",
+                sent: 3,
+                received: 3,
+                rtts_ms: vec![Some(7.0), Some(550.0), Some(78.0)],
+                probe_details: details,
+            }
+        }
+
+        #[test]
+        fn ping_does_not_relabel_earlier_replies_with_the_final_path() {
+            let output = output(vec![
+                detail(path(ipc::ConnType::Direct, "ip:192.0.2.1:41383")),
+                detail(path(
+                    ipc::ConnType::Relay,
+                    "relay:https://middle-relay.example/",
+                )),
+                detail(path(ipc::ConnType::Direct, "ip:[2001:db8::1]:41383")),
+            ]);
+            let first = output.probe_line(0, output.rtts_ms[0]);
+            let second = output.probe_line(1, output.rtts_ms[1]);
+            let third = output.probe_line(2, output.rtts_ms[2]);
+            assert!(first.contains("selected=direct ip:192.0.2.1:41383"));
+            assert!(second.contains("selected=relay relay:https://middle-relay.example/"));
+            assert!(third.contains("selected=direct ip:[2001:db8::1]:41383"));
+            for line in [&first, &second, &third] {
+                assert!(!line.contains("final-relay.example"));
+                assert!(!line.contains(" via "));
+            }
+            let json = serde_json::to_value(&output).unwrap();
+            assert_eq!(json["summary_path_scope"], "end_of_run");
+            assert_eq!(json["rtts_ms"], serde_json::json!([7.0, 550.0, 78.0]));
+            assert_eq!(
+                json["probe_details"][0]["selected_path_after"]["remote_addr"],
+                "ip:192.0.2.1:41383"
+            );
+        }
+
+        #[test]
+        fn ping_with_an_old_daemon_reports_path_unknown_instead_of_reusing_final_state() {
+            let output = output(vec![]);
+            let line = output.probe_line(0, Some(7.0));
+            assert!(line.contains("selected path not reported by daemon"));
+            assert!(!line.contains("final-relay.example"));
+            assert!(!line.contains("selected=relay"));
+        }
+
+        #[test]
+        fn ping_marks_changes_and_incomplete_history_even_for_equal_snapshots() {
+            let mut changed = detail(path(ipc::ConnType::Direct, "ip:192.0.2.1:41383"));
+            changed.selection_changed = true;
+            changed.connection_changed = true;
+            let label = probe_path_text(Some(&changed));
+            assert!(label.contains("selected path changed during probe"));
+            assert!(label.contains("connection changed"));
+            changed.path_history_incomplete = true;
+            assert!(probe_path_text(Some(&changed)).contains("history incomplete"));
+            assert_eq!(probe_path_text(Some(&detail(None))), "selected=unknown");
+        }
+
+        #[test]
+        fn ping_reports_closed_missing_and_failed_sends_without_calling_them_timeouts() {
+            for (outcome, expected) in [
+                (ipc::PingProbeOutcome::ConnectionClosed, "connection closed"),
+                (ipc::PingProbeOutcome::NoConnection, "no live connection"),
+                (ipc::PingProbeOutcome::SendFailed, "send failed"),
+                (ipc::PingProbeOutcome::ReplyWaitFailed, "reply wait failed"),
+                (ipc::PingProbeOutcome::Timeout, "probe timed out"),
+            ] {
+                let mut details = detail(None);
+                details.outcome = outcome;
+                let line = output(vec![details]).probe_line(0, None);
+                assert!(line.contains(expected), "{line}");
+            }
+        }
+
+        #[test]
+        fn ping_counts_unanswered_probe_attempts_without_claiming_packet_loss() {
+            let mut missing = detail(None);
+            missing.outcome = ipc::PingProbeOutcome::NoConnection;
+            let mut output = output(vec![missing; 3]);
+            output.received = 0;
+            output.rtts_ms = vec![None; 3];
+            let summary = output.probe_summary();
+            assert!(summary.contains("3 probes attempted, 0 answered, 100% unanswered"));
+            assert!(!summary.contains(" sent"));
+            assert!(!summary.contains("loss"));
+            output.received = 2;
+            assert!(output.probe_summary().contains("33% unanswered"));
+        }
     }
 }

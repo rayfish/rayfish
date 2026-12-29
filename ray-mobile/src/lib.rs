@@ -1826,394 +1826,397 @@ impl Node {
 static CONFIG_DIR_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
-mod device_name_tests {
-    use super::*;
+mod tests {
+    mod device_name {
+        use super::super::*;
 
-    #[test]
-    fn error_message_is_sentence_case() {
-        assert_eq!(
-            error_message(RayError::BadBackup),
-            "Wrong password, or the backup is damaged"
-        );
-        assert_eq!(error_message(RayError::Network(String::new())), "");
-    }
-
-    #[test]
-    fn stopped_status_does_not_create_an_identity() {
-        let _dir_lock = CONFIG_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-
-        let dir = std::env::temp_dir().join(format!("rayfish-noid-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let node = Node::new(dir.to_string_lossy().to_string());
-
-        let status = node.status();
-        assert!(!status.running);
-        assert!(status.node_id.is_empty());
-        assert!(
-            identity::load_existing().unwrap().is_none(),
-            "reading status minted an identity"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn set_default_hostname_persists_and_rejects_invalid() {
-        // Serialize against the other test that builds a Node, so its config
-        // directory cannot bleed into the reads below.
-        let _dir_lock = CONFIG_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-
-        // Isolated config dir; Node::new points the config override at it.
-        let dir = std::env::temp_dir().join(format!("rayfish-dn-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let node = Node::new(dir.to_string_lossy().to_string());
-
-        #[cfg(not(windows))]
-        {
-            node.seed_default_hostname("iPhone 15 Pro".into()).unwrap();
-            assert_eq!(node.default_hostname(), "iphone-15-pro");
-
-            node.set_default_hostname("my-phone".into()).unwrap();
-            assert_eq!(node.default_hostname(), "my-phone");
+        #[test]
+        fn error_message_is_sentence_case() {
             assert_eq!(
-                rayfish::config::load().unwrap().default_hostname.as_deref(),
-                Some("my-phone")
+                error_message(RayError::BadBackup),
+                "Wrong password, or the backup is damaged"
             );
-
-            // Invalid name is rejected and does not overwrite the stored value.
-            assert!(node.set_default_hostname("BAD NAME".into()).is_err());
-            assert_eq!(node.default_hostname(), "my-phone");
-
-            // A name the user chose is never replaced by the model.
-            node.seed_default_hostname("Pixel 9".into()).unwrap();
-            assert_eq!(node.default_hostname(), "my-phone");
-
-            assert_eq!(node.quic_engine().unwrap(), QuicEngine::Standalone);
-            node.set_quic_engine(QuicEngine::FqCodel).unwrap();
-            assert_eq!(node.quic_engine().unwrap(), QuicEngine::FqCodel);
-            assert_eq!(config::load().unwrap().quic_engine, CoreQuicEngine::FqCodel);
-            node.set_quic_engine(QuicEngine::Standalone).unwrap();
-            assert_eq!(node.quic_engine().unwrap(), QuicEngine::Standalone);
-            assert_eq!(node.default_hostname(), "my-phone");
+            assert_eq!(error_message(RayError::Network(String::new())), "");
         }
 
-        assert!(node.up(-1).is_err());
-        assert!(node.down().is_err());
-    }
-}
+        #[test]
+        fn stopped_status_does_not_create_an_identity() {
+            let _dir_lock = CONFIG_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-#[cfg(all(test, target_os = "android"))]
-mod tun_fd_ownership_tests {
-    use super::*;
-    use std::os::fd::RawFd;
-    use std::time::Duration;
+            let dir = std::env::temp_dir().join(format!("rayfish-noid-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let node = Node::new(dir.to_string_lossy().to_string());
 
-    /// A connected socket pair standing in for the `VpnService` tun fd: one end
-    /// is handed to `up()` (as Kotlin hands over the fd it detached), the other
-    /// is kept here to observe whether that end was closed. Watching the peer
-    /// rather than the fd number itself makes the assertion immune to another
-    /// thread reopening the same number.
-    fn socket_pair() -> (RawFd, RawFd) {
-        let mut fds = [0 as RawFd; 2];
-        assert_eq!(
-            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) },
-            0,
-            "socketpair should succeed"
-        );
-        // The observer end must not block when the other end is still open.
-        let flags = unsafe { libc::fcntl(fds[1], libc::F_GETFL) };
-        assert_ne!(flags, -1);
-        assert_ne!(
-            unsafe { libc::fcntl(fds[1], libc::F_SETFL, flags | libc::O_NONBLOCK) },
-            -1
-        );
-        (fds[0], fds[1])
-    }
+            let status = node.status();
+            assert!(!status.running);
+            assert!(status.node_id.is_empty());
+            assert!(
+                identity::load_existing().unwrap().is_none(),
+                "reading status minted an identity"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
 
-    /// True once `peer`'s counterpart has been closed: a read on a socket whose
-    /// peer is gone returns 0 (EOF), where a live peer with no data pending
-    /// returns -1/EAGAIN. Polled briefly because the close can land on a runtime
-    /// worker thread rather than the calling one.
-    fn peer_closed(peer: RawFd) -> bool {
-        let mut byte = 0u8;
-        for _ in 0..200 {
-            let n = unsafe { libc::read(peer, (&raw mut byte).cast::<libc::c_void>(), 1) };
-            if n == 0 {
-                return true;
+        #[test]
+        fn set_default_hostname_persists_and_rejects_invalid() {
+            // Serialize against the other test that builds a Node, so its config
+            // directory cannot bleed into the reads below.
+            let _dir_lock = CONFIG_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+            // Isolated config dir; Node::new points the config override at it.
+            let dir = std::env::temp_dir().join(format!("rayfish-dn-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let node = Node::new(dir.to_string_lossy().to_string());
+
+            #[cfg(not(windows))]
+            {
+                node.seed_default_hostname("iPhone 15 Pro".into()).unwrap();
+                assert_eq!(node.default_hostname(), "iphone-15-pro");
+
+                node.set_default_hostname("my-phone".into()).unwrap();
+                assert_eq!(node.default_hostname(), "my-phone");
+                assert_eq!(
+                    rayfish::config::load().unwrap().default_hostname.as_deref(),
+                    Some("my-phone")
+                );
+
+                // Invalid name is rejected and does not overwrite the stored value.
+                assert!(node.set_default_hostname("BAD NAME".into()).is_err());
+                assert_eq!(node.default_hostname(), "my-phone");
+
+                // A name the user chose is never replaced by the model.
+                node.seed_default_hostname("Pixel 9".into()).unwrap();
+                assert_eq!(node.default_hostname(), "my-phone");
+
+                assert_eq!(node.quic_engine().unwrap(), QuicEngine::Standalone);
+                node.set_quic_engine(QuicEngine::FqCodel).unwrap();
+                assert_eq!(node.quic_engine().unwrap(), QuicEngine::FqCodel);
+                assert_eq!(config::load().unwrap().quic_engine, CoreQuicEngine::FqCodel);
+                node.set_quic_engine(QuicEngine::Standalone).unwrap();
+                assert_eq!(node.quic_engine().unwrap(), QuicEngine::Standalone);
+                assert_eq!(node.default_hostname(), "my-phone");
             }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        false
-    }
 
-    /// Kotlin calls `up(pfd.detachFd())`, so the fd is already detached by the
-    /// time `up` is entered: it owns that descriptor on every path out,
-    /// including the failures. Leaking it leaves the `VpnService` interface
-    /// established with nobody able to close it, so Android keeps showing a
-    /// connected VPN while the app believes the tunnel is off (issue #116).
-    #[test]
-    fn up_closes_the_detached_fd_when_the_node_is_not_started() {
-        // Held for the whole test: Node::new below moves the config override,
-        // which another test's config reads would otherwise pick up.
-        let _dir_lock = CONFIG_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-
-        let dir = std::env::temp_dir().join(format!("rayfish-updfd-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let node = Node::new(dir.to_string_lossy().to_string());
-
-        let (tun, observer) = socket_pair();
-        // Never started, so this is the `NotStarted` early return.
-        assert!(node.up(tun).is_err(), "up() should fail on a stopped node");
-        assert!(
-            peer_closed(observer),
-            "up() must close the fd it was handed when it fails, or the tunnel lingers"
-        );
-        unsafe { libc::close(observer) };
-    }
-}
-
-#[cfg(test)]
-mod network_state_tests {
-    use std::collections::BTreeMap;
-    use std::net::Ipv6Addr;
-
-    use rayfish::ipc::{InactiveNetwork, NetworkRole, NetworkStatus, PeerState, PeerStatus};
-
-    use super::*;
-
-    fn peer(hostname: &str) -> PeerStatus {
-        PeerStatus {
-            endpoint_id: iroh::SecretKey::generate().public(),
-            ipv6: Ipv6Addr::LOCALHOST,
-            hostname: Some(hostname.to_string()),
-            user_identity: None,
-            is_own_device: false,
-            incompatible: false,
-            connection: None,
-            rtt_high: false,
-            // The daemon projects a saved network's roster with every peer
-            // offline: it is not registered, so there is no link to any of them.
-            state: PeerState::Offline,
-            exit_node: false,
-            exit_in_use: false,
-            is_coordinator: false,
+            assert!(node.up(-1).is_err());
+            assert!(node.down().is_err());
         }
     }
 
-    fn saved(name: &str, peers: Vec<PeerStatus>) -> NetworkStatus {
-        NetworkStatus {
-            name: name.to_string(),
-            role: NetworkRole::Member,
-            mode: None,
-            my_ipv6: Ipv6Addr::LOCALHOST,
-            my_hostname: Some("phone".to_string()),
-            network_key: None,
-            member_count: peers.len(),
-            peers,
-            pending_suggestions: 0,
-            pending_requests: 0,
-            aliases: BTreeMap::new(),
-            ephemeral_ttl_secs: None,
-            my_exit_node: None,
-            exit_offering: false,
-            incompatible: None,
-            group: None,
-            created_at: None,
+    #[cfg(target_os = "android")]
+    mod tun_fd_ownership {
+        use super::super::*;
+        use std::os::fd::RawFd;
+        use std::time::Duration;
+
+        /// A connected socket pair standing in for the `VpnService` tun fd: one end
+        /// is handed to `up()` (as Kotlin hands over the fd it detached), the other
+        /// is kept here to observe whether that end was closed. Watching the peer
+        /// rather than the fd number itself makes the assertion immune to another
+        /// thread reopening the same number.
+        fn socket_pair() -> (RawFd, RawFd) {
+            let mut fds = [0 as RawFd; 2];
+            assert_eq!(
+                unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) },
+                0,
+                "socketpair should succeed"
+            );
+            // The observer end must not block when the other end is still open.
+            let flags = unsafe { libc::fcntl(fds[1], libc::F_GETFL) };
+            assert_ne!(flags, -1);
+            assert_ne!(
+                unsafe { libc::fcntl(fds[1], libc::F_SETFL, flags | libc::O_NONBLOCK) },
+                -1
+            );
+            (fds[0], fds[1])
+        }
+
+        /// True once `peer`'s counterpart has been closed: a read on a socket whose
+        /// peer is gone returns 0 (EOF), where a live peer with no data pending
+        /// returns -1/EAGAIN. Polled briefly because the close can land on a runtime
+        /// worker thread rather than the calling one.
+        fn peer_closed(peer: RawFd) -> bool {
+            let mut byte = 0u8;
+            for _ in 0..200 {
+                let n = unsafe { libc::read(peer, (&raw mut byte).cast::<libc::c_void>(), 1) };
+                if n == 0 {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            false
+        }
+
+        /// Kotlin calls `up(pfd.detachFd())`, so the fd is already detached by the
+        /// time `up` is entered: it owns that descriptor on every path out,
+        /// including the failures. Leaking it leaves the `VpnService` interface
+        /// established with nobody able to close it, so Android keeps showing a
+        /// connected VPN while the app believes the tunnel is off (issue #116).
+        #[test]
+        fn up_closes_the_detached_fd_when_the_node_is_not_started() {
+            // Held for the whole test: Node::new below moves the config override,
+            // which another test's config reads would otherwise pick up.
+            let _dir_lock = CONFIG_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+            let dir = std::env::temp_dir().join(format!("rayfish-updfd-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let node = Node::new(dir.to_string_lossy().to_string());
+
+            let (tun, observer) = socket_pair();
+            // Never started, so this is the `NotStarted` early return.
+            assert!(node.up(tun).is_err(), "up() should fail on a stopped node");
+            assert!(
+                peer_closed(observer),
+                "up() must close the fd it was handed when it fails, or the tunnel lingers"
+            );
+            unsafe { libc::close(observer) };
         }
     }
 
-    fn live(name: &str) -> NetworkDetail {
-        NetworkDetail {
-            name: name.to_string(),
-            ipv6: "200::1".to_string(),
-            hostname: "phone".to_string(),
-            is_coordinator: false,
-            peers: Vec::new(),
-            state: NetworkConnState::Connected,
-            reason: None,
-            pending_suggestions: 0,
-            auto_accept_firewall: false,
-            group: None,
-            created_at: None,
+    mod network_state {
+        use std::collections::BTreeMap;
+        use std::net::Ipv6Addr;
+
+        use rayfish::ipc::{InactiveNetwork, NetworkRole, NetworkStatus, PeerState, PeerStatus};
+
+        use super::super::*;
+
+        fn peer(hostname: &str) -> PeerStatus {
+            PeerStatus {
+                endpoint_id: iroh::SecretKey::generate().public(),
+                ipv6: Ipv6Addr::LOCALHOST,
+                hostname: Some(hostname.to_string()),
+                user_identity: None,
+                is_own_device: false,
+                incompatible: false,
+                connection: None,
+                rtt_high: false,
+                // The daemon projects a saved network's roster with every peer
+                // offline: it is not registered, so there is no link to any of them.
+                state: PeerState::Offline,
+                exit_node: false,
+                exit_in_use: false,
+                is_coordinator: false,
+            }
         }
-    }
 
-    /// A cold start has every saved network unregistered for the seconds its
-    /// restore takes. Nothing has failed yet, so the row reads as in progress,
-    /// not as an error, and above all not as absent.
-    #[test]
-    fn a_restore_that_has_not_failed_yet_reads_as_connecting() {
-        let net = InactiveNetwork {
-            name: "field".to_string(),
-            reason: None,
-            saved: Some(saved("field", vec![])),
-        };
-        let detail = inactive_network_detail(&net, "200::9", false);
-        assert_eq!(detail.state, NetworkConnState::Connecting);
-        assert_eq!(detail.reason, None);
-    }
+        fn saved(name: &str, peers: Vec<PeerStatus>) -> NetworkStatus {
+            NetworkStatus {
+                name: name.to_string(),
+                role: NetworkRole::Member,
+                mode: None,
+                my_ipv6: Ipv6Addr::LOCALHOST,
+                my_hostname: Some("phone".to_string()),
+                network_key: None,
+                member_count: peers.len(),
+                peers,
+                pending_suggestions: 0,
+                pending_requests: 0,
+                aliases: BTreeMap::new(),
+                ephemeral_ttl_secs: None,
+                my_exit_node: None,
+                exit_offering: false,
+                incompatible: None,
+                group: None,
+                created_at: None,
+            }
+        }
 
-    /// Once an attempt has actually failed, the daemon has a one-line reason and
-    /// the row has to carry it: it is the only place the user can see why, short
-    /// of reading the log off the device.
-    #[test]
-    fn a_failed_restore_reads_as_not_connected_and_keeps_the_reason() {
-        let net = InactiveNetwork {
-            name: "dgrr-peer".to_string(),
-            reason: Some("could not fetch group blob from any peer".to_string()),
-            saved: Some(saved("dgrr-peer", vec![])),
-        };
-        let detail = inactive_network_detail(&net, "200::9", true);
-        assert_eq!(detail.state, NetworkConnState::NotConnected);
-        assert!(detail.auto_accept_firewall);
-        assert_eq!(
-            detail.reason.as_deref(),
-            Some("could not fetch group blob from any peer")
-        );
-    }
-
-    /// The saved projection is what makes the row worth opening: its roster,
-    /// hostname and address come from the daemon's config, so a network that is
-    /// still connecting shows its members rather than an empty card.
-    #[test]
-    fn an_unregistered_network_carries_its_saved_roster_offline() {
-        let net = InactiveNetwork {
-            name: "field".to_string(),
-            reason: None,
-            saved: Some(saved("field", vec![peer("laptop"), peer("desktop")])),
-        };
-        let detail = inactive_network_detail(&net, "200::9", false);
-        assert_eq!(detail.hostname, "phone");
-        assert_eq!(detail.ipv6, Ipv6Addr::LOCALHOST.to_string());
-        assert_eq!(detail.peers.len(), 2);
-        assert!(
-            detail
-                .peers
-                .iter()
-                .all(|p| p.state == PeerConnState::Offline),
-            "an unregistered network has no link to any of its peers"
-        );
-    }
-
-    /// A daemon predating the `saved` projection sends the name alone. The row
-    /// still has to appear, addressed with this device's own mesh address.
-    #[test]
-    fn a_network_without_a_saved_projection_degrades_to_a_name_only_row() {
-        let net = InactiveNetwork {
-            name: "homelab".to_string(),
-            reason: Some("runs mesh protocol v2".to_string()),
-            saved: None,
-        };
-        let detail = inactive_network_detail(&net, "200::9", false);
-        assert_eq!(detail.name, "homelab");
-        assert_eq!(detail.ipv6, "200::9");
-        assert!(detail.peers.is_empty());
-        assert_eq!(detail.state, NetworkConnState::NotConnected);
-    }
-
-    /// Live and unregistered networks share one alphabetically sorted list, so a
-    /// network does not jump position when its restore lands.
-    #[test]
-    fn merged_networks_are_one_alphabetical_list() {
-        let inactive = [
-            InactiveNetwork {
-                name: "alpha".to_string(),
+        fn live(name: &str) -> NetworkDetail {
+            NetworkDetail {
+                name: name.to_string(),
+                ipv6: "200::1".to_string(),
+                hostname: "phone".to_string(),
+                is_coordinator: false,
+                peers: Vec::new(),
+                state: NetworkConnState::Connected,
                 reason: None,
-                saved: Some(saved("alpha", vec![])),
-            },
-            InactiveNetwork {
-                name: "zulu".to_string(),
+                pending_suggestions: 0,
+                auto_accept_firewall: false,
+                group: None,
+                created_at: None,
+            }
+        }
+
+        /// A cold start has every saved network unregistered for the seconds its
+        /// restore takes. Nothing has failed yet, so the row reads as in progress,
+        /// not as an error, and above all not as absent.
+        #[test]
+        fn a_restore_that_has_not_failed_yet_reads_as_connecting() {
+            let net = InactiveNetwork {
+                name: "field".to_string(),
                 reason: None,
-                saved: Some(saved("zulu", vec![])),
-            },
-        ];
-        let merged = merge_networks(vec![live("Mike"), live("bravo")], &inactive, "200::9", None);
-        let names: Vec<&str> = merged.iter().map(|n| n.name.as_str()).collect();
-        assert_eq!(names, ["alpha", "bravo", "Mike", "zulu"]);
-        assert_eq!(merged[1].state, NetworkConnState::Connected);
-        assert_eq!(merged[3].state, NetworkConnState::Connecting);
-    }
+                saved: Some(saved("field", vec![])),
+            };
+            let detail = inactive_network_detail(&net, "200::9", false);
+            assert_eq!(detail.state, NetworkConnState::Connecting);
+            assert_eq!(detail.reason, None);
+        }
 
-    #[test]
-    fn merged_networks_respect_created_at_order() {
-        let mut zulu = saved("zulu", vec![]);
-        zulu.created_at = Some(rayfish::ipc::UnixTimestampSecs::from_secs(100));
-        let mut alpha = saved("alpha", vec![]);
-        alpha.created_at = Some(rayfish::ipc::UnixTimestampSecs::from_secs(300));
-        let mut mike = live("mike");
-        mike.created_at = Some(200);
-        let legacy = live("legacy");
+        /// Once an attempt has actually failed, the daemon has a one-line reason and
+        /// the row has to carry it: it is the only place the user can see why, short
+        /// of reading the log off the device.
+        #[test]
+        fn a_failed_restore_reads_as_not_connected_and_keeps_the_reason() {
+            let net = InactiveNetwork {
+                name: "dgrr-peer".to_string(),
+                reason: Some("could not fetch group blob from any peer".to_string()),
+                saved: Some(saved("dgrr-peer", vec![])),
+            };
+            let detail = inactive_network_detail(&net, "200::9", true);
+            assert_eq!(detail.state, NetworkConnState::NotConnected);
+            assert!(detail.auto_accept_firewall);
+            assert_eq!(
+                detail.reason.as_deref(),
+                Some("could not fetch group blob from any peer")
+            );
+        }
 
-        let inactive = [
-            InactiveNetwork {
-                name: "alpha".to_string(),
+        /// The saved projection is what makes the row worth opening: its roster,
+        /// hostname and address come from the daemon's config, so a network that is
+        /// still connecting shows its members rather than an empty card.
+        #[test]
+        fn an_unregistered_network_carries_its_saved_roster_offline() {
+            let net = InactiveNetwork {
+                name: "field".to_string(),
                 reason: None,
-                saved: Some(alpha),
-            },
-            InactiveNetwork {
-                name: "zulu".to_string(),
-                reason: None,
-                saved: Some(zulu),
-            },
-        ];
-        let merged = merge_networks(vec![mike, legacy], &inactive, "200::9", None);
-        let names: Vec<&str> = merged.iter().map(|n| n.name.as_str()).collect();
-        assert_eq!(names, ["legacy", "zulu", "mike", "alpha"]);
-    }
+                saved: Some(saved("field", vec![peer("laptop"), peer("desktop")])),
+            };
+            let detail = inactive_network_detail(&net, "200::9", false);
+            assert_eq!(detail.hostname, "phone");
+            assert_eq!(detail.ipv6, Ipv6Addr::LOCALHOST.to_string());
+            assert_eq!(detail.peers.len(), 2);
+            assert!(
+                detail
+                    .peers
+                    .iter()
+                    .all(|p| p.state == PeerConnState::Offline),
+                "an unregistered network has no link to any of its peers"
+            );
+        }
 
-    #[test]
-    fn firewall_methods_require_started_node_and_map_rule_views() {
-        let _dir_lock = CONFIG_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("rayfish-fw-mobile-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let node = Node::new(dir.to_string_lossy().to_string());
+        /// A daemon predating the `saved` projection sends the name alone. The row
+        /// still has to appear, addressed with this device's own mesh address.
+        #[test]
+        fn a_network_without_a_saved_projection_degrades_to_a_name_only_row() {
+            let net = InactiveNetwork {
+                name: "homelab".to_string(),
+                reason: Some("runs mesh protocol v2".to_string()),
+                saved: None,
+            };
+            let detail = inactive_network_detail(&net, "200::9", false);
+            assert_eq!(detail.name, "homelab");
+            assert_eq!(detail.ipv6, "200::9");
+            assert!(detail.peers.is_empty());
+            assert_eq!(detail.state, NetworkConnState::NotConnected);
+        }
 
-        assert!(matches!(node.firewall_show(), Err(RayError::NotStarted)));
-        assert!(matches!(
-            node.firewall_set_default_outbound("deny".into()),
-            Err(RayError::NotStarted)
-        ));
-        assert!(matches!(
-            node.firewall_set_enabled(false),
-            Err(RayError::NotStarted)
-        ));
-        assert!(matches!(
-            node.firewall_set_reject(true),
-            Err(RayError::NotStarted)
-        ));
-        assert!(matches!(
-            node.firewall_accept_suggestions("alpha".into()),
-            Err(RayError::NotStarted)
-        ));
-        assert!(matches!(
-            node.firewall_deny_suggestions("alpha".into()),
-            Err(RayError::NotStarted)
-        ));
-        assert!(matches!(
-            node.set_network_firewall_auto_accept("alpha".into(), true),
-            Err(RayError::NotStarted)
-        ));
+        /// Live and unregistered networks share one alphabetically sorted list, so a
+        /// network does not jump position when its restore lands.
+        #[test]
+        fn merged_networks_are_one_alphabetical_list() {
+            let inactive = [
+                InactiveNetwork {
+                    name: "alpha".to_string(),
+                    reason: None,
+                    saved: Some(saved("alpha", vec![])),
+                },
+                InactiveNetwork {
+                    name: "zulu".to_string(),
+                    reason: None,
+                    saved: Some(saved("zulu", vec![])),
+                },
+            ];
+            let merged =
+                merge_networks(vec![live("Mike"), live("bravo")], &inactive, "200::9", None);
+            let names: Vec<&str> = merged.iter().map(|n| n.name.as_str()).collect();
+            assert_eq!(names, ["alpha", "bravo", "Mike", "zulu"]);
+            assert_eq!(merged[1].state, NetworkConnState::Connected);
+            assert_eq!(merged[3].state, NetworkConnState::Connecting);
+        }
 
-        let mapped = firewall_rule_info(ipc::FirewallRuleView {
-            direction: Direction::In,
-            action: Action::Allow,
-            protocol: Protocol::Tcp,
-            port: "443".into(),
-            peer: "build-box".into(),
-            network: "alpha".into(),
-            suggested_by: Some("coord-1".into()),
-        });
-        assert_eq!(mapped.direction, "in");
-        assert_eq!(mapped.action, "allow");
-        assert_eq!(mapped.protocol, "tcp");
-        assert_eq!(mapped.port, "443");
-        assert_eq!(mapped.peer, "build-box");
-        assert_eq!(mapped.network, "alpha");
-        assert_eq!(mapped.suggested_by.as_deref(), Some("coord-1"));
+        #[test]
+        fn merged_networks_respect_created_at_order() {
+            let mut zulu = saved("zulu", vec![]);
+            zulu.created_at = Some(rayfish::ipc::UnixTimestampSecs::from_secs(100));
+            let mut alpha = saved("alpha", vec![]);
+            alpha.created_at = Some(rayfish::ipc::UnixTimestampSecs::from_secs(300));
+            let mut mike = live("mike");
+            mike.created_at = Some(200);
+            let legacy = live("legacy");
 
-        let _ = std::fs::remove_dir_all(&dir);
+            let inactive = [
+                InactiveNetwork {
+                    name: "alpha".to_string(),
+                    reason: None,
+                    saved: Some(alpha),
+                },
+                InactiveNetwork {
+                    name: "zulu".to_string(),
+                    reason: None,
+                    saved: Some(zulu),
+                },
+            ];
+            let merged = merge_networks(vec![mike, legacy], &inactive, "200::9", None);
+            let names: Vec<&str> = merged.iter().map(|n| n.name.as_str()).collect();
+            assert_eq!(names, ["legacy", "zulu", "mike", "alpha"]);
+        }
+
+        #[test]
+        fn firewall_methods_require_started_node_and_map_rule_views() {
+            let _dir_lock = CONFIG_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let dir =
+                std::env::temp_dir().join(format!("rayfish-fw-mobile-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let node = Node::new(dir.to_string_lossy().to_string());
+
+            assert!(matches!(node.firewall_show(), Err(RayError::NotStarted)));
+            assert!(matches!(
+                node.firewall_set_default_outbound("deny".into()),
+                Err(RayError::NotStarted)
+            ));
+            assert!(matches!(
+                node.firewall_set_enabled(false),
+                Err(RayError::NotStarted)
+            ));
+            assert!(matches!(
+                node.firewall_set_reject(true),
+                Err(RayError::NotStarted)
+            ));
+            assert!(matches!(
+                node.firewall_accept_suggestions("alpha".into()),
+                Err(RayError::NotStarted)
+            ));
+            assert!(matches!(
+                node.firewall_deny_suggestions("alpha".into()),
+                Err(RayError::NotStarted)
+            ));
+            assert!(matches!(
+                node.set_network_firewall_auto_accept("alpha".into(), true),
+                Err(RayError::NotStarted)
+            ));
+
+            let mapped = firewall_rule_info(ipc::FirewallRuleView {
+                direction: Direction::In,
+                action: Action::Allow,
+                protocol: Protocol::Tcp,
+                port: "443".into(),
+                peer: "build-box".into(),
+                network: "alpha".into(),
+                suggested_by: Some("coord-1".into()),
+            });
+            assert_eq!(mapped.direction, "in");
+            assert_eq!(mapped.action, "allow");
+            assert_eq!(mapped.protocol, "tcp");
+            assert_eq!(mapped.port, "443");
+            assert_eq!(mapped.peer, "build-box");
+            assert_eq!(mapped.network, "alpha");
+            assert_eq!(mapped.suggested_by.as_deref(), Some("coord-1"));
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

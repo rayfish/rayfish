@@ -2402,333 +2402,469 @@ fn peer_underlay_ips(conn: &Connection) -> Vec<IpAddr> {
 }
 
 #[cfg(test)]
-mod coordinator_restore_tests {
-    use super::*;
-    use crate::membership::test_id as id;
+mod tests {
+    mod coordinator_restore {
+        use super::super::*;
+        use crate::membership::test_id as id;
 
-    fn member(identity: EndpointId, coordinator: bool) -> Member {
-        Member {
-            is_coordinator: coordinator,
-            last_seen: Some(42),
-            ..Member::for_test(identity)
+        fn member(identity: EndpointId, coordinator: bool) -> Member {
+            Member {
+                is_coordinator: coordinator,
+                last_seen: Some(42),
+                ..Member::for_test(identity)
+            }
+        }
+
+        fn blob(members: Vec<Member>) -> crate::membership::GroupBlob {
+            crate::membership::GroupBlob {
+                members: members.into(),
+                approved: Default::default(),
+                name: Some("signed-name".to_string()),
+                ..Default::default()
+            }
+        }
+
+        fn restored(blob: crate::membership::GroupBlob) -> RestoredGroupBlob {
+            RestoredGroupBlob {
+                blob,
+                hash: blake3::hash(b"source"),
+                published: true,
+            }
+        }
+
+        #[test]
+        fn restore_repairs_an_existing_key_holder() {
+            let me = id(1);
+            let mut existing = member(me, false);
+            existing.hostname = Some("signed-host".to_string());
+            existing.exit_node = true;
+            existing.exit_families = ExitFamilies::V6;
+
+            let restored = materialize_coordinator_roster(restored(blob(vec![existing])), me, None);
+            let mine = restored.blob.members.get(&me).unwrap();
+
+            assert!(mine.is_coordinator);
+            assert_eq!(mine.hostname.as_deref(), Some("signed-host"));
+            assert!(mine.exit_node);
+            assert_eq!(mine.exit_families, ExitFamilies::V6);
+            assert_eq!(mine.last_seen, None);
+        }
+
+        #[test]
+        fn restore_inserts_an_absent_key_holder_without_dropping_the_roster() {
+            let me = id(1);
+            let peer = id(2);
+
+            let restored = materialize_coordinator_roster(
+                restored(blob(vec![member(peer, true)])),
+                me,
+                Some("local-host".to_string()),
+            );
+
+            assert_eq!(restored.blob.members.iter().len(), 2);
+            assert!(restored.blob.members.get(&peer).is_some());
+            let mine = restored.blob.members.get(&me).unwrap();
+            assert!(mine.is_coordinator);
+            assert_eq!(mine.hostname.as_deref(), Some("local-host"));
+        }
+
+        #[test]
+        fn restore_preserves_complete_blob_policy_state() {
+            let me = id(1);
+            let approved_id = id(2);
+            let nullified = id(3);
+            let (key_hash, key) = crate::membership::ReusableKey::from_secret(b"key", 10, 20);
+            let approved = ApprovedEntry {
+                hostname: Some("waiting".to_string()),
+                ..ApprovedEntry::for_test(approved_id)
+            };
+            let mut source = blob(vec![member(me, true)]);
+            source.approved.approve(approved.clone());
+            source.reusable_keys.insert(key_hash.clone(), key.clone());
+            source.nullifiers.insert(nullified);
+
+            let restored = materialize_coordinator_roster(restored(source), me, None);
+
+            assert_eq!(
+                restored.blob.approved.iter().collect::<Vec<_>>(),
+                vec![&approved]
+            );
+            assert_eq!(restored.blob.reusable_keys.get(&key_hash), Some(&key));
+            assert_eq!(restored.blob.nullifiers, BTreeSet::from([nullified]));
+        }
+
+        #[test]
+        fn restore_changes_only_blob_derived_config_fields() {
+            let me = id(1);
+            let key = SecretKey::generate();
+            let hash = blake3::hash(b"complete snapshot");
+            let mut members = MemberList::new();
+            members.add(member(me, true));
+            let mut config = config::NetworkConfig {
+                name: "local-name".to_string(),
+                pending_hostname: Some("queued-rename".to_string()),
+                transport: Some(config::TransportMode::Tor),
+                auto_accept_firewall: true,
+                ephemeral_ttl_secs: Some(7_200),
+                exit_allow: vec!["*".to_string()],
+                ..Default::default()
+            };
+
+            apply_coordinator_restore_to_config(
+                &mut config,
+                GroupMode::Restricted,
+                &members,
+                &ApprovedList::new(),
+                &key,
+                Some(hash),
+                true,
+            );
+
+            assert_eq!(config.name, "local-name");
+            assert_eq!(config.transport, Some(config::TransportMode::Tor));
+            assert!(config.auto_accept_firewall);
+            assert_eq!(config.ephemeral_ttl_secs, Some(7_200));
+            assert_eq!(config.exit_allow, vec!["*"]);
+            assert_eq!(config.pending_hostname, None);
+            assert_eq!(config.last_group_hash, Some(hash));
+            assert!(config.last_group_hash_published);
+            assert_eq!(config.network_public_key, Some(key.public()));
+
+            apply_coordinator_restore_to_config(
+                &mut config,
+                GroupMode::Restricted,
+                &members,
+                &ApprovedList::new(),
+                &key,
+                None,
+                false,
+            );
+            assert_eq!(
+                config.last_group_hash,
+                Some(hash),
+                "a failed replacement snapshot write must retain the recovery pointer"
+            );
         }
     }
 
-    fn blob(members: Vec<Member>) -> crate::membership::GroupBlob {
-        crate::membership::GroupBlob {
-            members: members.into(),
-            approved: Default::default(),
-            name: Some("signed-name".to_string()),
-            ..Default::default()
+    mod kick_target {
+        use super::super::*;
+        use crate::membership::test_id as id;
+
+        fn member(identity: EndpointId, user: Option<EndpointId>, hostname: &str) -> Member {
+            Member {
+                hostname: Some(hostname.to_string()),
+                user_identity: user,
+                ..Member::for_test(identity)
+            }
+        }
+
+        /// Laptop (primary, seated in its own right) plus a phone paired to it.
+        fn roster() -> (MemberList, EndpointId, EndpointId) {
+            let laptop = id(1);
+            let phone = id(2);
+            let mut members = MemberList::new();
+            members.add(member(laptop, None, "laptop"));
+            members.add(member(phone, Some(laptop), "phone"));
+            (members, laptop, phone)
+        }
+
+        #[test]
+        fn kicking_a_paired_device_takes_the_whole_user() {
+            let (members, laptop, phone) = roster();
+            // What `ray kick <phone>` resolves to: the phone's id, and the user
+            // identity its cert names, which is the laptop.
+            let (targets, _, display) = kick_targets(&members, phone, laptop).unwrap();
+            assert_eq!(targets.len(), 2, "both devices of the user must be removed");
+            assert!(targets.contains(&laptop) && targets.contains(&phone));
+            assert_eq!(display, "phone", "the message names what the caller typed");
+        }
+
+        #[test]
+        fn kicking_the_primary_takes_its_devices_too() {
+            let (members, laptop, phone) = roster();
+            let (targets, _, display) = kick_targets(&members, laptop, laptop).unwrap();
+            assert!(targets.contains(&laptop) && targets.contains(&phone));
+            assert_eq!(display, "laptop");
+        }
+
+        #[test]
+        fn an_unpaired_row_is_kicked_alone() {
+            // A stale row left by a reinstall: no live pairing, so `resolve` hands
+            // back the device id itself and only that row goes.
+            let (mut members, _laptop, _phone) = roster();
+            let ghost = id(3);
+            members.add(member(ghost, None, "old-phone"));
+            let (targets, _, display) = kick_targets(&members, ghost, ghost).unwrap();
+            assert_eq!(targets, vec![ghost]);
+            assert_eq!(display, "old-phone");
+        }
+
+        #[test]
+        fn a_stranger_matches_nothing() {
+            let (members, _laptop, _phone) = roster();
+            let stranger = id(9);
+            assert!(kick_targets(&members, stranger, stranger).is_none());
         }
     }
 
-    fn restored(blob: crate::membership::GroupBlob) -> RestoredGroupBlob {
-        RestoredGroupBlob {
-            blob,
-            hash: blake3::hash(b"source"),
-            published: true,
+    mod pending_join_resume {
+        use std::sync::atomic::AtomicBool;
+
+        use tokio::sync::{mpsc, oneshot};
+        use tokio::time::advance;
+
+        use super::super::*;
+
+        type Reply = OpResult<JoinOutcome>;
+
+        async fn attempt(replies: mpsc::Sender<oneshot::Sender<Reply>>) -> Reply {
+            let (reply, response) = oneshot::channel();
+            replies.send(reply).await.unwrap();
+            response.await.unwrap()
+        }
+
+        fn queued() -> Reply {
+            Ok(JoinOutcome::Queued(Done("waiting for approval".into())))
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn failed_resume_retries_then_hands_off_once() {
+            let cancel = CancellationToken::new();
+            let (replies, mut attempts) = mpsc::channel(1);
+            let resume = resume_pending_join(
+                "test-network",
+                &cancel,
+                || Ok(true),
+                || attempt(replies.clone()),
+            );
+            tokio::pin!(resume);
+            assert!(futures::poll!(&mut resume).is_pending());
+            attempts
+                .try_recv()
+                .unwrap()
+                .send(Err(OpError::msg("temporary discovery failure")))
+                .unwrap();
+            assert!(futures::poll!(&mut resume).is_pending());
+
+            advance(BACKOFF_INITIAL - Duration::from_nanos(1)).await;
+            assert!(futures::poll!(&mut resume).is_pending());
+            assert!(attempts.try_recv().is_err());
+            advance(Duration::from_nanos(1)).await;
+            assert!(futures::poll!(&mut resume).is_pending());
+            attempts.try_recv().unwrap().send(queued()).unwrap();
+            assert!(futures::poll!(&mut resume).is_ready());
+            assert!(attempts.try_recv().is_err());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn removed_pending_marker_stops_retries() {
+            let saved = AtomicBool::new(true);
+            let cancel = CancellationToken::new();
+            let (replies, mut attempts) = mpsc::channel(1);
+            let resume = resume_pending_join(
+                "test-network",
+                &cancel,
+                || Ok(saved.load(Ordering::Relaxed)),
+                || attempt(replies.clone()),
+            );
+            tokio::pin!(resume);
+            assert!(futures::poll!(&mut resume).is_pending());
+            attempts
+                .try_recv()
+                .unwrap()
+                .send(Err(OpError::msg("coordinator denied the join")))
+                .unwrap();
+            assert!(futures::poll!(&mut resume).is_pending());
+            saved.store(false, Ordering::Relaxed);
+            advance(BACKOFF_INITIAL).await;
+            assert!(futures::poll!(&mut resume).is_ready());
+            assert!(attempts.try_recv().is_err());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn unreadable_config_is_retried_without_a_blind_join() {
+            let readable = AtomicBool::new(false);
+            let cancel = CancellationToken::new();
+            let (replies, mut attempts) = mpsc::channel(1);
+            let resume = resume_pending_join(
+                "test-network",
+                &cancel,
+                || {
+                    anyhow::ensure!(
+                        readable.load(Ordering::Relaxed),
+                        "config is temporarily unavailable"
+                    );
+                    Ok(true)
+                },
+                || attempt(replies.clone()),
+            );
+            tokio::pin!(resume);
+            assert!(futures::poll!(&mut resume).is_pending());
+            assert!(attempts.try_recv().is_err());
+            readable.store(true, Ordering::Relaxed);
+            advance(BACKOFF_INITIAL).await;
+            assert!(futures::poll!(&mut resume).is_pending());
+            attempts.try_recv().unwrap().send(queued()).unwrap();
+            assert!(futures::poll!(&mut resume).is_ready());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn shutdown_cancels_an_inflight_resume() {
+            let cancel = CancellationToken::new();
+            let (replies, mut attempts) = mpsc::channel(1);
+            let resume = resume_pending_join(
+                "test-network",
+                &cancel,
+                || Ok(true),
+                || attempt(replies.clone()),
+            );
+            tokio::pin!(resume);
+            assert!(futures::poll!(&mut resume).is_pending());
+            let reply = attempts.try_recv().unwrap();
+            cancel.cancel();
+            assert!(futures::poll!(&mut resume).is_ready());
+            assert!(reply.is_closed());
         }
     }
 
-    #[test]
-    fn restore_repairs_an_existing_key_holder() {
-        let me = id(1);
-        let mut existing = member(me, false);
-        existing.hostname = Some("signed-host".to_string());
-        existing.exit_node = true;
-        existing.exit_families = ExitFamilies::V6;
+    mod activation {
+        use tokio::sync::oneshot;
 
-        let restored = materialize_coordinator_roster(restored(blob(vec![existing])), me, None);
-        let mine = restored.blob.members.get(&me).unwrap();
+        use super::super::*;
 
-        assert!(mine.is_coordinator);
-        assert_eq!(mine.hostname.as_deref(), Some("signed-host"));
-        assert!(mine.exit_node);
-        assert_eq!(mine.exit_families, ExitFamilies::V6);
-        assert_eq!(mine.last_seen, None);
-    }
+        #[tokio::test]
+        async fn required_peer_route_failure_closes_forwarding_before_cleanup_and_returns_error() {
+            let active = AtomicBool::new(true);
+            let cleaned = AtomicBool::new(false);
+            let (entered, mut started) = oneshot::channel();
+            let (release, blocked) = oneshot::channel();
+            let result = require_tun_setup(
+                &active,
+                Err(anyhow::anyhow!("controlled peer-route failure")),
+                "failed to route IPv6 peer range into TUN",
+                async {
+                    assert!(!active.load(Ordering::SeqCst));
+                    entered.send(()).unwrap();
+                    blocked.await.unwrap();
+                    cleaned.store(true, Ordering::SeqCst);
+                    IpcMessage::Ok {
+                        message: "standby".into(),
+                    }
+                },
+            );
+            tokio::pin!(result);
+            assert!(futures::poll!(&mut result).is_pending());
+            started.try_recv().unwrap();
+            assert!(!active.load(Ordering::SeqCst));
+            assert!(!cleaned.load(Ordering::SeqCst));
+            release.send(()).unwrap();
+            assert!(matches!(result.await, Err(message)
+                if message.contains("failed to route IPv6 peer range into TUN")
+                    && message.contains("controlled peer-route failure")));
+            assert!(cleaned.load(Ordering::SeqCst));
+            assert!(!active.load(Ordering::SeqCst));
+        }
 
-    #[test]
-    fn restore_inserts_an_absent_key_holder_without_dropping_the_roster() {
-        let me = id(1);
-        let peer = id(2);
+        #[tokio::test]
+        async fn required_peer_route_success_does_not_run_standby_cleanup() {
+            let active = AtomicBool::new(true);
+            let result = require_tun_setup(&active, Ok(()), "peer-route setup", async {
+                panic!("successful setup must not run standby cleanup")
+            })
+            .await;
+            assert!(result.is_ok());
+            assert!(active.load(Ordering::SeqCst));
+        }
 
-        let restored = materialize_coordinator_roster(
-            restored(blob(vec![member(peer, true)])),
-            me,
-            Some("local-host".to_string()),
-        );
+        #[tokio::test]
+        async fn windows_activation_publishes_connected_only_after_setup_finishes() {
+            let active = AtomicBool::new(false);
+            let (complete, setup) = oneshot::channel();
+            let activation = publish_activation(&active, async {
+                setup.await.unwrap();
+                IpcMessage::Ok {
+                    message: "VPN up".into(),
+                }
+            });
+            tokio::pin!(activation);
+            assert!(futures::poll!(&mut activation).is_pending());
+            assert!(!active.load(Ordering::SeqCst));
+            complete.send(()).unwrap();
+            assert!(matches!(activation.await, IpcMessage::Ok { .. }));
+            assert!(active.load(Ordering::SeqCst));
+        }
 
-        assert_eq!(restored.blob.members.iter().len(), 2);
-        assert!(restored.blob.members.get(&peer).is_some());
-        let mine = restored.blob.members.get(&me).unwrap();
-        assert!(mine.is_coordinator);
-        assert_eq!(mine.hostname.as_deref(), Some("local-host"));
-    }
+        #[tokio::test]
+        async fn windows_route_failure_cannot_publish_connected_even_after_cleanup() {
+            let active = AtomicBool::new(false);
+            let cleaned = AtomicBool::new(false);
+            let response = publish_activation(&active, async {
+                match require_tun_setup(
+                    &active,
+                    Err(anyhow::anyhow!("controlled native route error")),
+                    "failed to route IPv6 peer range into TUN",
+                    async {
+                        cleaned.store(true, Ordering::SeqCst);
+                        IpcMessage::Ok {
+                            message: "standby".into(),
+                        }
+                    },
+                )
+                .await
+                {
+                    Ok(()) => IpcMessage::Ok {
+                        message: "VPN up".into(),
+                    },
+                    Err(error) => ipc_err(error),
+                }
+            })
+            .await;
+            assert!(
+                matches!(response, IpcMessage::Error { message } if message.contains("controlled native route error"))
+            );
+            assert!(cleaned.load(Ordering::SeqCst));
+            assert!(!active.load(Ordering::SeqCst));
+        }
 
-    #[test]
-    fn restore_preserves_complete_blob_policy_state() {
-        let me = id(1);
-        let approved_id = id(2);
-        let nullified = id(3);
-        let (key_hash, key) = crate::membership::ReusableKey::from_secret(b"key", 10, 20);
-        let approved = ApprovedEntry {
-            hostname: Some("waiting".to_string()),
-            ..ApprovedEntry::for_test(approved_id)
-        };
-        let mut source = blob(vec![member(me, true)]);
-        source.approved.approve(approved.clone());
-        source.reusable_keys.insert(key_hash.clone(), key.clone());
-        source.nullifiers.insert(nullified);
+        /// `down` must wait for an `up` in progress, or the rest of the activation
+        /// installs DNS and listeners on a daemon that says it is on standby.
+        #[allow(clippy::await_holding_lock)]
+        #[tokio::test]
+        async fn up_and_down_wait_for_the_one_in_progress() {
+            let _env = config::TestConfigDir::new();
+            let daemon = build_headless(false).await.unwrap();
 
-        let restored = materialize_coordinator_roster(restored(source), me, None);
+            let in_progress = daemon.data_plane_lifecycle.lock().await;
+            let up = daemon.activate(None);
+            tokio::pin!(up);
+            assert!(futures::poll!(&mut up).is_pending());
+            assert!(!daemon.active.load(Ordering::SeqCst));
 
-        assert_eq!(
-            restored.blob.approved.iter().collect::<Vec<_>>(),
-            vec![&approved]
-        );
-        assert_eq!(restored.blob.reusable_keys.get(&key_hash), Some(&key));
-        assert_eq!(restored.blob.nullifiers, BTreeSet::from([nullified]));
-    }
+            daemon.active.store(true, Ordering::SeqCst);
+            let down = daemon.deactivate();
+            tokio::pin!(down);
+            assert!(futures::poll!(&mut down).is_pending());
+            assert!(daemon.active.load(Ordering::SeqCst));
+            daemon.active.store(false, Ordering::SeqCst);
+            drop(in_progress);
+            daemon.shutdown_and_close().await;
+        }
 
-    #[test]
-    fn restore_changes_only_blob_derived_config_fields() {
-        let me = id(1);
-        let key = SecretKey::generate();
-        let hash = blake3::hash(b"complete snapshot");
-        let mut members = MemberList::new();
-        members.add(member(me, true));
-        let mut config = config::NetworkConfig {
-            name: "local-name".to_string(),
-            pending_hostname: Some("queued-rename".to_string()),
-            transport: Some(config::TransportMode::Tor),
-            auto_accept_firewall: true,
-            ephemeral_ttl_secs: Some(7_200),
-            exit_allow: vec!["*".to_string()],
-            ..Default::default()
-        };
+        #[allow(clippy::await_holding_lock)]
+        #[tokio::test]
+        async fn shutdown_does_not_wait_forever_for_a_hung_activation() {
+            let _env = config::TestConfigDir::new();
+            let daemon = build_headless(false).await.unwrap();
 
-        apply_coordinator_restore_to_config(
-            &mut config,
-            GroupMode::Restricted,
-            &members,
-            &ApprovedList::new(),
-            &key,
-            Some(hash),
-            true,
-        );
+            let _hung = daemon.data_plane_lifecycle.lock().await;
+            daemon.active.store(true, Ordering::SeqCst);
+            tokio::time::pause();
+            daemon.deactivate_for_shutdown().await;
 
-        assert_eq!(config.name, "local-name");
-        assert_eq!(config.transport, Some(config::TransportMode::Tor));
-        assert!(config.auto_accept_firewall);
-        assert_eq!(config.ephemeral_ttl_secs, Some(7_200));
-        assert_eq!(config.exit_allow, vec!["*"]);
-        assert_eq!(config.pending_hostname, None);
-        assert_eq!(config.last_group_hash, Some(hash));
-        assert!(config.last_group_hash_published);
-        assert_eq!(config.network_public_key, Some(key.public()));
-
-        apply_coordinator_restore_to_config(
-            &mut config,
-            GroupMode::Restricted,
-            &members,
-            &ApprovedList::new(),
-            &key,
-            None,
-            false,
-        );
-        assert_eq!(
-            config.last_group_hash,
-            Some(hash),
-            "a failed replacement snapshot write must retain the recovery pointer"
-        );
+            assert!(!daemon.active.load(Ordering::SeqCst));
+            tokio::time::resume();
+            daemon.shutdown_and_close().await;
+        }
     }
 }
-
-#[cfg(test)]
-mod kick_target_tests {
-    use super::*;
-    use crate::membership::test_id as id;
-
-    fn member(identity: EndpointId, user: Option<EndpointId>, hostname: &str) -> Member {
-        Member {
-            hostname: Some(hostname.to_string()),
-            user_identity: user,
-            ..Member::for_test(identity)
-        }
-    }
-
-    /// Laptop (primary, seated in its own right) plus a phone paired to it.
-    fn roster() -> (MemberList, EndpointId, EndpointId) {
-        let laptop = id(1);
-        let phone = id(2);
-        let mut members = MemberList::new();
-        members.add(member(laptop, None, "laptop"));
-        members.add(member(phone, Some(laptop), "phone"));
-        (members, laptop, phone)
-    }
-
-    #[test]
-    fn kicking_a_paired_device_takes_the_whole_user() {
-        let (members, laptop, phone) = roster();
-        // What `ray kick <phone>` resolves to: the phone's id, and the user
-        // identity its cert names, which is the laptop.
-        let (targets, _, display) = kick_targets(&members, phone, laptop).unwrap();
-        assert_eq!(targets.len(), 2, "both devices of the user must be removed");
-        assert!(targets.contains(&laptop) && targets.contains(&phone));
-        assert_eq!(display, "phone", "the message names what the caller typed");
-    }
-
-    #[test]
-    fn kicking_the_primary_takes_its_devices_too() {
-        let (members, laptop, phone) = roster();
-        let (targets, _, display) = kick_targets(&members, laptop, laptop).unwrap();
-        assert!(targets.contains(&laptop) && targets.contains(&phone));
-        assert_eq!(display, "laptop");
-    }
-
-    #[test]
-    fn an_unpaired_row_is_kicked_alone() {
-        // A stale row left by a reinstall: no live pairing, so `resolve` hands
-        // back the device id itself and only that row goes.
-        let (mut members, _laptop, _phone) = roster();
-        let ghost = id(3);
-        members.add(member(ghost, None, "old-phone"));
-        let (targets, _, display) = kick_targets(&members, ghost, ghost).unwrap();
-        assert_eq!(targets, vec![ghost]);
-        assert_eq!(display, "old-phone");
-    }
-
-    #[test]
-    fn a_stranger_matches_nothing() {
-        let (members, _laptop, _phone) = roster();
-        let stranger = id(9);
-        assert!(kick_targets(&members, stranger, stranger).is_none());
-    }
-}
-
-#[cfg(test)]
-mod pending_join_resume_tests {
-    use std::sync::atomic::AtomicBool;
-
-    use tokio::sync::{mpsc, oneshot};
-    use tokio::time::advance;
-
-    use super::*;
-
-    type Reply = OpResult<JoinOutcome>;
-
-    async fn attempt(replies: mpsc::Sender<oneshot::Sender<Reply>>) -> Reply {
-        let (reply, response) = oneshot::channel();
-        replies.send(reply).await.unwrap();
-        response.await.unwrap()
-    }
-
-    fn queued() -> Reply {
-        Ok(JoinOutcome::Queued(Done("waiting for approval".into())))
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn failed_resume_retries_then_hands_off_once() {
-        let cancel = CancellationToken::new();
-        let (replies, mut attempts) = mpsc::channel(1);
-        let resume = resume_pending_join(
-            "test-network",
-            &cancel,
-            || Ok(true),
-            || attempt(replies.clone()),
-        );
-        tokio::pin!(resume);
-        assert!(futures::poll!(&mut resume).is_pending());
-        attempts
-            .try_recv()
-            .unwrap()
-            .send(Err(OpError::msg("temporary discovery failure")))
-            .unwrap();
-        assert!(futures::poll!(&mut resume).is_pending());
-
-        advance(BACKOFF_INITIAL - Duration::from_nanos(1)).await;
-        assert!(futures::poll!(&mut resume).is_pending());
-        assert!(attempts.try_recv().is_err());
-        advance(Duration::from_nanos(1)).await;
-        assert!(futures::poll!(&mut resume).is_pending());
-        attempts.try_recv().unwrap().send(queued()).unwrap();
-        assert!(futures::poll!(&mut resume).is_ready());
-        assert!(attempts.try_recv().is_err());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn removed_pending_marker_stops_retries() {
-        let saved = AtomicBool::new(true);
-        let cancel = CancellationToken::new();
-        let (replies, mut attempts) = mpsc::channel(1);
-        let resume = resume_pending_join(
-            "test-network",
-            &cancel,
-            || Ok(saved.load(Ordering::Relaxed)),
-            || attempt(replies.clone()),
-        );
-        tokio::pin!(resume);
-        assert!(futures::poll!(&mut resume).is_pending());
-        attempts
-            .try_recv()
-            .unwrap()
-            .send(Err(OpError::msg("coordinator denied the join")))
-            .unwrap();
-        assert!(futures::poll!(&mut resume).is_pending());
-        saved.store(false, Ordering::Relaxed);
-        advance(BACKOFF_INITIAL).await;
-        assert!(futures::poll!(&mut resume).is_ready());
-        assert!(attempts.try_recv().is_err());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn unreadable_config_is_retried_without_a_blind_join() {
-        let readable = AtomicBool::new(false);
-        let cancel = CancellationToken::new();
-        let (replies, mut attempts) = mpsc::channel(1);
-        let resume = resume_pending_join(
-            "test-network",
-            &cancel,
-            || {
-                anyhow::ensure!(
-                    readable.load(Ordering::Relaxed),
-                    "config is temporarily unavailable"
-                );
-                Ok(true)
-            },
-            || attempt(replies.clone()),
-        );
-        tokio::pin!(resume);
-        assert!(futures::poll!(&mut resume).is_pending());
-        assert!(attempts.try_recv().is_err());
-        readable.store(true, Ordering::Relaxed);
-        advance(BACKOFF_INITIAL).await;
-        assert!(futures::poll!(&mut resume).is_pending());
-        attempts.try_recv().unwrap().send(queued()).unwrap();
-        assert!(futures::poll!(&mut resume).is_ready());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn shutdown_cancels_an_inflight_resume() {
-        let cancel = CancellationToken::new();
-        let (replies, mut attempts) = mpsc::channel(1);
-        let resume = resume_pending_join(
-            "test-network",
-            &cancel,
-            || Ok(true),
-            || attempt(replies.clone()),
-        );
-        tokio::pin!(resume);
-        assert!(futures::poll!(&mut resume).is_pending());
-        let reply = attempts.try_recv().unwrap();
-        cancel.cancel();
-        assert!(futures::poll!(&mut resume).is_ready());
-        assert!(reply.is_closed());
-    }
-}
-
-#[cfg(test)]
-#[path = "activation_tests.rs"]
-mod activation_tests;

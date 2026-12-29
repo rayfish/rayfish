@@ -239,127 +239,12 @@ impl ConnectionHistory {
     }
 }
 
-#[cfg(test)]
-mod connection_history_tests {
-    use super::*;
-
-    #[test]
-    fn compares_against_preceding_peer_samples() {
-        let peer = SecretKey::generate().public();
-        let other = SecretKey::generate().public();
-        let mut history = ConnectionHistory::default();
-        for i in 0..RTT_MIN_SAMPLES {
-            assert!(!history.observe(peer, if i % 2 == 0 { 165.0 } else { 185.0 }));
-            assert!(!history.observe(other, 300.0));
-        }
-        let mut above = history.clone();
-        assert!(!history.observe(peer, 185.0));
-        assert!(above.observe(peer, 186.0));
-        assert!(!history.observe(other, 300.0));
-    }
-
-    #[test]
-    fn ignores_invalid_samples_and_adapts_with_bounded_history() {
-        let peer = SecretKey::generate().public();
-        let mut history = ConnectionHistory::default();
-        assert!(!history.observe(peer, f64::NAN));
-        assert!(!history.observe(peer, f64::INFINITY));
-        assert!(!history.observe(peer, -1.0));
-        assert!(!history.rtt.contains_key(&peer));
-        for _ in 0..RTT_WINDOW {
-            assert!(!history.observe(peer, 175.0));
-        }
-        assert!(history.observe(peer, 225.0));
-        for _ in 0..RTT_WINDOW {
-            history.observe(peer, 225.0);
-        }
-        assert_eq!(history.rtt[&peer].samples.len(), RTT_WINDOW);
-        assert!(!history.observe(peer, 225.0));
-    }
-
-    #[test]
-    fn packet_loss_uses_a_recent_connection_scoped_window() {
-        let peer = SecretKey::generate().public();
-        let start = Instant::now();
-        let mut history = ConnectionHistory::default();
-
-        assert!(!history.observe_loss_at(peer, 1, 100, 20, start));
-        assert!(history.observe_loss_at(peer, 1, 200, 22, start + Duration::from_secs(1)));
-        assert!(!history.observe_loss_at(
-            peer,
-            1,
-            1_200,
-            22,
-            start + LOSS_WINDOW + Duration::from_secs(1)
-        ));
-        assert!(!history.observe_loss_at(
-            peer,
-            2,
-            100,
-            50,
-            start + LOSS_WINDOW + Duration::from_secs(2)
-        ));
-        for sent in 101..(101 + LOSS_MAX_SAMPLES as u64 * 2) {
-            history.observe_loss_at(
-                peer,
-                2,
-                sent,
-                50,
-                start + LOSS_WINDOW + Duration::from_secs(3),
-            );
-        }
-        assert_eq!(history.loss[&peer].samples.len(), LOSS_MAX_SAMPLES);
-    }
-
-    #[test]
-    fn packet_loss_ignores_a_stale_baseline() {
-        let peer = SecretKey::generate().public();
-        let start = Instant::now();
-        let mut history = ConnectionHistory::default();
-
-        assert!(!history.observe_loss_at(peer, 1, 100, 0, start));
-        let later = start + LOSS_WINDOW * 10;
-        assert!(!history.observe_loss_at(peer, 1, 1_100, 100, later));
-        assert!(!history.observe_loss_at(peer, 1, 1_200, 100, later + Duration::from_secs(1)));
-    }
-}
-
 /// A network key as it may be written to a log or a report bundle.
 pub(crate) fn short_network_key(key: &str) -> String {
     key.parse::<EndpointId>().map_or_else(
         |_| key.chars().take(10).collect(),
         |key| key.fmt_short().to_string(),
     )
-}
-
-#[cfg(test)]
-mod connection_quality_tests {
-    use super::*;
-
-    #[test]
-    fn reports_queue_pressure() {
-        assert_eq!(
-            connection_quality(CONGESTED_QUEUE_BYTES),
-            (
-                ipc::ConnectionQuality::Congested,
-                Some(ipc::ConnectionIssue::SendQueue)
-            )
-        );
-        assert_eq!(
-            connection_quality(DEGRADED_QUEUE_BYTES),
-            (
-                ipc::ConnectionQuality::Degraded,
-                Some(ipc::ConnectionIssue::SendQueue)
-            )
-        );
-    }
-
-    #[test]
-    fn high_latency_needs_a_spike_above_the_floor() {
-        assert!(is_high_latency(HIGH_RTT_MS, true));
-        assert!(!is_high_latency(HIGH_RTT_MS, false));
-        assert!(!is_high_latency(HIGH_RTT_MS - 1.0, true));
-    }
 }
 
 impl Daemon {
@@ -1483,477 +1368,591 @@ pub(crate) fn saved_network_status(
 }
 
 #[cfg(test)]
-mod log_tests {
-    use super::*;
+mod tests {
+    mod connection_history {
+        use super::super::*;
 
-    /// A client cannot ask for a ping that sleeps without bound between probes.
-    #[test]
-    fn ping_plan_clamps_count_and_interval() {
-        assert_eq!(
-            PingPlan::new(5, 250),
-            PingPlan {
-                count: 5,
-                interval: Duration::from_millis(250),
+        #[test]
+        fn compares_against_preceding_peer_samples() {
+            let peer = SecretKey::generate().public();
+            let other = SecretKey::generate().public();
+            let mut history = ConnectionHistory::default();
+            for i in 0..RTT_MIN_SAMPLES {
+                assert!(!history.observe(peer, if i % 2 == 0 { 165.0 } else { 185.0 }));
+                assert!(!history.observe(other, 300.0));
             }
-        );
-        assert_eq!(
-            PingPlan::new(u32::MAX, u64::MAX),
-            PingPlan {
-                count: PING_MAX_COUNT,
-                interval: PING_MAX_INTERVAL,
-            }
-        );
-        assert_eq!(PingPlan::new(0, 0).count, 1);
-    }
-
-    const CUTOFF: &str = "2026-08-15T12:00:00.000000Z";
-
-    fn touch(dir: &Path, name: &str) {
-        std::fs::write(dir.join(name), b"").unwrap();
-    }
-
-    #[test]
-    fn no_cutoff_selects_only_todays_file() {
-        let dir = tempfile::tempdir().unwrap();
-        touch(dir.path(), "rayfish.log.2026-08-13");
-        touch(dir.path(), "rayfish.log.2026-08-15");
-
-        let files = select_log_files(dir.path(), None, "2026-08-15");
-        assert_eq!(files, vec![dir.path().join("rayfish.log.2026-08-15")]);
-    }
-
-    #[test]
-    fn no_cutoff_and_no_file_today_selects_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        touch(dir.path(), "rayfish.log.2026-08-13");
-
-        assert!(select_log_files(dir.path(), None, "2026-08-15").is_empty());
-    }
-
-    #[test]
-    fn a_cutoff_selects_its_day_and_newer_oldest_first() {
-        let dir = tempfile::tempdir().unwrap();
-        for day in ["2026-08-12", "2026-08-14", "2026-08-15", "2026-08-16"] {
-            touch(dir.path(), &format!("rayfish.log.{day}"));
+            let mut above = history.clone();
+            assert!(!history.observe(peer, 185.0));
+            assert!(above.observe(peer, 186.0));
+            assert!(!history.observe(other, 300.0));
         }
-        // The daemon may have crashed mid-write, and a report bundle may sit
-        // alongside; neither is a rolling log file.
-        touch(dir.path(), "panic.log");
-        touch(dir.path(), "rayfish-report-1.tgz");
 
-        let files = select_log_files(
-            dir.path(),
-            Some("2026-08-14T09:30:00.000000Z"),
-            "2026-08-16",
-        );
-        let names: Vec<&str> = files
-            .iter()
-            .map(|p| p.file_name().unwrap().to_str().unwrap())
-            .collect();
-        assert_eq!(
-            names,
-            [
-                "rayfish.log.2026-08-14",
-                "rayfish.log.2026-08-15",
-                "rayfish.log.2026-08-16"
-            ]
-        );
-    }
+        #[test]
+        fn ignores_invalid_samples_and_adapts_with_bounded_history() {
+            let peer = SecretKey::generate().public();
+            let mut history = ConnectionHistory::default();
+            assert!(!history.observe(peer, f64::NAN));
+            assert!(!history.observe(peer, f64::INFINITY));
+            assert!(!history.observe(peer, -1.0));
+            assert!(!history.rtt.contains_key(&peer));
+            for _ in 0..RTT_WINDOW {
+                assert!(!history.observe(peer, 175.0));
+            }
+            assert!(history.observe(peer, 225.0));
+            for _ in 0..RTT_WINDOW {
+                history.observe(peer, 225.0);
+            }
+            assert_eq!(history.rtt[&peer].samples.len(), RTT_WINDOW);
+            assert!(!history.observe(peer, 225.0));
+        }
 
-    #[test]
-    fn a_missing_directory_selects_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let gone = dir.path().join("nope");
-        assert!(select_log_files(&gone, Some(CUTOFF), "2026-08-15").is_empty());
-        assert!(select_log_files(&gone, None, "2026-08-15").is_empty());
-    }
+        #[test]
+        fn packet_loss_uses_a_recent_connection_scoped_window() {
+            let peer = SecretKey::generate().public();
+            let start = Instant::now();
+            let mut history = ConnectionHistory::default();
 
-    #[test]
-    fn a_leading_timestamp_is_recognized_by_shape() {
-        assert_eq!(
-            line_timestamp(b"2026-08-15T12:00:00.000000Z  INFO rayfish: hi\n"),
-            Some(CUTOFF)
-        );
-        // Local time, a missing `Z`, a short fraction, a bare backtrace frame:
-        // none of these is the appender's format, so none is a timestamp.
-        assert_eq!(line_timestamp(b"2026-08-15 12:00:00.000000Z INFO\n"), None);
-        assert_eq!(line_timestamp(b"2026-08-15T12:00:00.000000+ INFO\n"), None);
-        assert_eq!(line_timestamp(b"2026-08-15T12:00:00.00Z INFO\n"), None);
-        assert_eq!(line_timestamp(b"   1: rayfish::forward::run\n"), None);
-        assert_eq!(line_timestamp(b"short\n"), None);
-    }
+            assert!(!history.observe_loss_at(peer, 1, 100, 20, start));
+            assert!(history.observe_loss_at(peer, 1, 200, 22, start + Duration::from_secs(1)));
+            assert!(!history.observe_loss_at(
+                peer,
+                1,
+                1_200,
+                22,
+                start + LOSS_WINDOW + Duration::from_secs(1)
+            ));
+            assert!(!history.observe_loss_at(
+                peer,
+                2,
+                100,
+                50,
+                start + LOSS_WINDOW + Duration::from_secs(2)
+            ));
+            for sent in 101..(101 + LOSS_MAX_SAMPLES as u64 * 2) {
+                history.observe_loss_at(
+                    peer,
+                    2,
+                    sent,
+                    50,
+                    start + LOSS_WINDOW + Duration::from_secs(3),
+                );
+            }
+            assert_eq!(history.loss[&peer].samples.len(), LOSS_MAX_SAMPLES);
+        }
 
-    #[test]
-    fn the_cutoff_line_itself_is_kept() {
-        let at = b"2026-08-15T12:00:00.000000Z  INFO rayfish: at the cutoff\n";
-        let just_before = b"2026-08-15T11:59:59.999999Z  INFO rayfish: before\n";
-        let just_after = b"2026-08-15T12:00:00.000001Z  INFO rayfish: after\n";
+        #[test]
+        fn packet_loss_ignores_a_stale_baseline() {
+            let peer = SecretKey::generate().public();
+            let start = Instant::now();
+            let mut history = ConnectionHistory::default();
 
-        assert!(keep_line(at, CUTOFF, false));
-        assert!(!keep_line(just_before, CUTOFF, true));
-        assert!(keep_line(just_after, CUTOFF, false));
-    }
-
-    #[test]
-    fn a_continuation_line_inherits_the_line_above_it() {
-        let frame = b"   1: rayfish::forward::run\n";
-        assert!(keep_line(frame, CUTOFF, true));
-        assert!(!keep_line(frame, CUTOFF, false));
-    }
-}
-
-/// The streaming half of `ray logs`, driven over a real socket pair: the
-/// filtering and file-selection units above say what *should* go out, these
-/// say what actually comes back on the wire.
-///
-/// Unix only, for want of a `NamedPipeServer::pair()`: naming a pipe would make
-/// these tests share process-wide state with anything else running.
-#[cfg(all(test, unix))]
-mod log_stream_tests {
-    use super::*;
-
-    /// Ample for a 500ms poll, short enough that a hang fails the run instead
-    /// of stalling it.
-    const PATIENCE: Duration = Duration::from_secs(10);
-
-    /// A log line stamped `ago` before now, in the appender's format.
-    fn line(ago: Duration, msg: &str) -> String {
-        let at = SystemTime::now().checked_sub(ago).unwrap();
-        format!("{}  INFO rayfish: {msg}\n", rfc3339_micros(at))
-    }
-
-    fn today_log(dir: &Path) -> PathBuf {
-        dir.join(format!("{LOG_PREFIX}{}", day_of(SystemTime::now())))
-    }
-
-    /// The text of one `LogChunk` frame.
-    fn chunk(msg: IpcMessage) -> String {
-        match msg {
-            IpcMessage::LogChunk { data } => String::from_utf8(data).unwrap(),
-            other => panic!("expected a LogChunk, got {other:?}"),
+            assert!(!history.observe_loss_at(peer, 1, 100, 0, start));
+            let later = start + LOSS_WINDOW * 10;
+            assert!(!history.observe_loss_at(peer, 1, 1_100, 100, later));
+            assert!(!history.observe_loss_at(peer, 1, 1_200, 100, later + Duration::from_secs(1)));
         }
     }
 
-    /// Read the next frame off the client end, failing rather than hanging.
-    async fn next_chunk(framed: &mut crate::ipc::IpcFramed) -> String {
-        let msg = tokio::time::timeout(PATIENCE, ipc::recv(framed))
-            .await
-            .expect("no frame arrived")
-            .unwrap();
-        chunk(msg)
-    }
+    mod connection_quality {
+        use super::super::*;
 
-    /// Drain the client end until the `Ok` sentinel and return what the chunks
-    /// concatenate to. `None` for `Error`, which is a different answer.
-    async fn drain(framed: &mut crate::ipc::IpcFramed) -> Option<String> {
-        let mut out = Vec::new();
-        loop {
-            match ipc::recv(framed).await.unwrap() {
-                IpcMessage::LogChunk { data } => out.extend_from_slice(&data),
-                IpcMessage::Ok { .. } => return Some(String::from_utf8(out).unwrap()),
-                IpcMessage::Error { .. } => return None,
-                other => panic!("unexpected frame: {other:?}"),
-            }
+        #[test]
+        fn reports_queue_pressure() {
+            assert_eq!(
+                connection_quality(CONGESTED_QUEUE_BYTES),
+                (
+                    ipc::ConnectionQuality::Congested,
+                    Some(ipc::ConnectionIssue::SendQueue)
+                )
+            );
+            assert_eq!(
+                connection_quality(DEGRADED_QUEUE_BYTES),
+                (
+                    ipc::ConnectionQuality::Degraded,
+                    Some(ipc::ConnectionIssue::SendQueue)
+                )
+            );
+        }
+
+        #[test]
+        fn high_latency_needs_a_spike_above_the_floor() {
+            assert!(is_high_latency(HIGH_RTT_MS, true));
+            assert!(!is_high_latency(HIGH_RTT_MS, false));
+            assert!(!is_high_latency(HIGH_RTT_MS - 1.0, true));
         }
     }
 
-    async fn serve(
-        dir: &Path,
-        since: Option<Duration>,
-        follow: bool,
-    ) -> (crate::ipc::IpcFramed, tokio::task::JoinHandle<Result<()>>) {
-        let (client, server) = tokio::net::UnixStream::pair().unwrap();
-        let dir = dir.to_path_buf();
-        let task = tokio::spawn(async move {
-            let mut framed = ipc::framed(server);
-            stream_logs(&dir, &mut framed, since, follow, &CancellationToken::new()).await
-        });
-        (ipc::framed(client), task)
+    mod log {
+        use super::super::*;
+
+        /// A client cannot ask for a ping that sleeps without bound between probes.
+        #[test]
+        fn ping_plan_clamps_count_and_interval() {
+            assert_eq!(
+                PingPlan::new(5, 250),
+                PingPlan {
+                    count: 5,
+                    interval: Duration::from_millis(250),
+                }
+            );
+            assert_eq!(
+                PingPlan::new(u32::MAX, u64::MAX),
+                PingPlan {
+                    count: PING_MAX_COUNT,
+                    interval: PING_MAX_INTERVAL,
+                }
+            );
+            assert_eq!(PingPlan::new(0, 0).count, 1);
+        }
+
+        const CUTOFF: &str = "2026-08-15T12:00:00.000000Z";
+
+        fn touch(dir: &Path, name: &str) {
+            std::fs::write(dir.join(name), b"").unwrap();
+        }
+
+        #[test]
+        fn no_cutoff_selects_only_todays_file() {
+            let dir = tempfile::tempdir().unwrap();
+            touch(dir.path(), "rayfish.log.2026-08-13");
+            touch(dir.path(), "rayfish.log.2026-08-15");
+
+            let files = select_log_files(dir.path(), None, "2026-08-15");
+            assert_eq!(files, vec![dir.path().join("rayfish.log.2026-08-15")]);
+        }
+
+        #[test]
+        fn no_cutoff_and_no_file_today_selects_nothing() {
+            let dir = tempfile::tempdir().unwrap();
+            touch(dir.path(), "rayfish.log.2026-08-13");
+
+            assert!(select_log_files(dir.path(), None, "2026-08-15").is_empty());
+        }
+
+        #[test]
+        fn a_cutoff_selects_its_day_and_newer_oldest_first() {
+            let dir = tempfile::tempdir().unwrap();
+            for day in ["2026-08-12", "2026-08-14", "2026-08-15", "2026-08-16"] {
+                touch(dir.path(), &format!("rayfish.log.{day}"));
+            }
+            // The daemon may have crashed mid-write, and a report bundle may sit
+            // alongside; neither is a rolling log file.
+            touch(dir.path(), "panic.log");
+            touch(dir.path(), "rayfish-report-1.tgz");
+
+            let files = select_log_files(
+                dir.path(),
+                Some("2026-08-14T09:30:00.000000Z"),
+                "2026-08-16",
+            );
+            let names: Vec<&str> = files
+                .iter()
+                .map(|p| p.file_name().unwrap().to_str().unwrap())
+                .collect();
+            assert_eq!(
+                names,
+                [
+                    "rayfish.log.2026-08-14",
+                    "rayfish.log.2026-08-15",
+                    "rayfish.log.2026-08-16"
+                ]
+            );
+        }
+
+        #[test]
+        fn a_missing_directory_selects_nothing() {
+            let dir = tempfile::tempdir().unwrap();
+            let gone = dir.path().join("nope");
+            assert!(select_log_files(&gone, Some(CUTOFF), "2026-08-15").is_empty());
+            assert!(select_log_files(&gone, None, "2026-08-15").is_empty());
+        }
+
+        #[test]
+        fn a_leading_timestamp_is_recognized_by_shape() {
+            assert_eq!(
+                line_timestamp(b"2026-08-15T12:00:00.000000Z  INFO rayfish: hi\n"),
+                Some(CUTOFF)
+            );
+            // Local time, a missing `Z`, a short fraction, a bare backtrace frame:
+            // none of these is the appender's format, so none is a timestamp.
+            assert_eq!(line_timestamp(b"2026-08-15 12:00:00.000000Z INFO\n"), None);
+            assert_eq!(line_timestamp(b"2026-08-15T12:00:00.000000+ INFO\n"), None);
+            assert_eq!(line_timestamp(b"2026-08-15T12:00:00.00Z INFO\n"), None);
+            assert_eq!(line_timestamp(b"   1: rayfish::forward::run\n"), None);
+            assert_eq!(line_timestamp(b"short\n"), None);
+        }
+
+        #[test]
+        fn the_cutoff_line_itself_is_kept() {
+            let at = b"2026-08-15T12:00:00.000000Z  INFO rayfish: at the cutoff\n";
+            let just_before = b"2026-08-15T11:59:59.999999Z  INFO rayfish: before\n";
+            let just_after = b"2026-08-15T12:00:00.000001Z  INFO rayfish: after\n";
+
+            assert!(keep_line(at, CUTOFF, false));
+            assert!(!keep_line(just_before, CUTOFF, true));
+            assert!(keep_line(just_after, CUTOFF, false));
+        }
+
+        #[test]
+        fn a_continuation_line_inherits_the_line_above_it() {
+            let frame = b"   1: rayfish::forward::run\n";
+            assert!(keep_line(frame, CUTOFF, true));
+            assert!(!keep_line(frame, CUTOFF, false));
+        }
     }
 
-    #[tokio::test]
-    async fn a_bare_read_returns_todays_whole_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let body = format!(
-            "{}{}",
-            line(Duration::from_secs(7200), "early"),
-            line(Duration::from_secs(60), "late")
-        );
-        std::fs::write(today_log(dir.path()), &body).unwrap();
+    /// The streaming half of `ray logs`, driven over a real socket pair: the
+    /// filtering and file-selection units above say what *should* go out, these
+    /// say what actually comes back on the wire.
+    ///
+    /// Unix only, for want of a `NamedPipeServer::pair()`: naming a pipe would make
+    /// these tests share process-wide state with anything else running.
+    #[cfg(unix)]
+    mod log_stream {
+        use super::super::*;
 
-        let (mut client, task) = serve(dir.path(), None, false).await;
-        let got = tokio::time::timeout(PATIENCE, drain(&mut client))
-            .await
+        /// Ample for a 500ms poll, short enough that a hang fails the run instead
+        /// of stalling it.
+        const PATIENCE: Duration = Duration::from_secs(10);
+
+        /// A log line stamped `ago` before now, in the appender's format.
+        fn line(ago: Duration, msg: &str) -> String {
+            let at = SystemTime::now().checked_sub(ago).unwrap();
+            format!("{}  INFO rayfish: {msg}\n", rfc3339_micros(at))
+        }
+
+        fn today_log(dir: &Path) -> PathBuf {
+            dir.join(format!("{LOG_PREFIX}{}", day_of(SystemTime::now())))
+        }
+
+        /// The text of one `LogChunk` frame.
+        fn chunk(msg: IpcMessage) -> String {
+            match msg {
+                IpcMessage::LogChunk { data } => String::from_utf8(data).unwrap(),
+                other => panic!("expected a LogChunk, got {other:?}"),
+            }
+        }
+
+        /// Read the next frame off the client end, failing rather than hanging.
+        async fn next_chunk(framed: &mut crate::ipc::IpcFramed) -> String {
+            let msg = tokio::time::timeout(PATIENCE, ipc::recv(framed))
+                .await
+                .expect("no frame arrived")
+                .unwrap();
+            chunk(msg)
+        }
+
+        /// Drain the client end until the `Ok` sentinel and return what the chunks
+        /// concatenate to. `None` for `Error`, which is a different answer.
+        async fn drain(framed: &mut crate::ipc::IpcFramed) -> Option<String> {
+            let mut out = Vec::new();
+            loop {
+                match ipc::recv(framed).await.unwrap() {
+                    IpcMessage::LogChunk { data } => out.extend_from_slice(&data),
+                    IpcMessage::Ok { .. } => return Some(String::from_utf8(out).unwrap()),
+                    IpcMessage::Error { .. } => return None,
+                    other => panic!("unexpected frame: {other:?}"),
+                }
+            }
+        }
+
+        async fn serve(
+            dir: &Path,
+            since: Option<Duration>,
+            follow: bool,
+        ) -> (crate::ipc::IpcFramed, tokio::task::JoinHandle<Result<()>>) {
+            let (client, server) = tokio::net::UnixStream::pair().unwrap();
+            let dir = dir.to_path_buf();
+            let task = tokio::spawn(async move {
+                let mut framed = ipc::framed(server);
+                stream_logs(&dir, &mut framed, since, follow, &CancellationToken::new()).await
+            });
+            (ipc::framed(client), task)
+        }
+
+        #[tokio::test]
+        async fn a_bare_read_returns_todays_whole_file() {
+            let dir = tempfile::tempdir().unwrap();
+            let body = format!(
+                "{}{}",
+                line(Duration::from_secs(7200), "early"),
+                line(Duration::from_secs(60), "late")
+            );
+            std::fs::write(today_log(dir.path()), &body).unwrap();
+
+            let (mut client, task) = serve(dir.path(), None, false).await;
+            let got = tokio::time::timeout(PATIENCE, drain(&mut client))
+                .await
+                .unwrap();
+            assert_eq!(got.unwrap(), body);
+            task.await.unwrap().unwrap();
+        }
+
+        #[tokio::test]
+        async fn since_drops_older_lines_and_keeps_their_continuations_out() {
+            let dir = tempfile::tempdir().unwrap();
+            let old = line(Duration::from_secs(7200), "early");
+            let recent = line(Duration::from_secs(60), "late");
+            std::fs::write(
+                today_log(dir.path()),
+                format!("{old}   1: an old backtrace frame\n{recent}   1: a recent one\n"),
+            )
             .unwrap();
-        assert_eq!(got.unwrap(), body);
-        task.await.unwrap().unwrap();
-    }
 
-    #[tokio::test]
-    async fn since_drops_older_lines_and_keeps_their_continuations_out() {
-        let dir = tempfile::tempdir().unwrap();
-        let old = line(Duration::from_secs(7200), "early");
-        let recent = line(Duration::from_secs(60), "late");
-        std::fs::write(
-            today_log(dir.path()),
-            format!("{old}   1: an old backtrace frame\n{recent}   1: a recent one\n"),
-        )
-        .unwrap();
-
-        let (mut client, task) = serve(dir.path(), Some(Duration::from_secs(3600)), false).await;
-        let got = tokio::time::timeout(PATIENCE, drain(&mut client))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(got, format!("{recent}   1: a recent one\n"));
-        task.await.unwrap().unwrap();
-    }
-
-    /// A read lands mid-write often enough that it has to be handled: the
-    /// partial line stays put and arrives whole once its newline does.
-    #[tokio::test]
-    async fn follow_sends_appended_lines_and_holds_a_partial_one_back() {
-        use std::io::Write;
-
-        let dir = tempfile::tempdir().unwrap();
-        let first = line(Duration::from_secs(1), "already there");
-        std::fs::write(today_log(dir.path()), &first).unwrap();
-
-        let (mut client, task) = serve(dir.path(), None, true).await;
-        assert_eq!(next_chunk(&mut client).await, first);
-
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(today_log(dir.path()))
-            .unwrap();
-        let second = line(Duration::ZERO, "appended");
-        write!(file, "{}", &second[..10]).unwrap();
-        file.flush().unwrap();
-        // Past a poll, so the half-written line really is what the follow loop
-        // finds rather than something the timing happened to skip over.
-        tokio::time::sleep(FOLLOW_POLL * 2).await;
-        write!(file, "{}", &second[10..]).unwrap();
-        file.flush().unwrap();
-
-        assert_eq!(next_chunk(&mut client).await, second);
-
-        // Hanging up is how a follow ends; the daemon must not be left polling
-        // a file for a client that is gone.
-        drop(client);
-        tokio::time::timeout(PATIENCE, task)
-            .await
-            .expect("follow outlived its client")
-            .unwrap()
-            .unwrap();
-    }
-
-    /// A client that asks for logs and then stops reading is dropped once a
-    /// frame stalls, rather than holding its stream slot for good.
-    #[tokio::test]
-    async fn a_client_that_stops_reading_is_dropped() {
-        let dir = tempfile::tempdir().unwrap();
-        let body = line(Duration::from_secs(1), &"x".repeat(1000)).repeat(16 * 1024);
-        std::fs::write(today_log(dir.path()), &body).unwrap();
-
-        let (client, task) = serve(dir.path(), None, true).await;
-        let result = tokio::time::timeout(LOG_SEND_TIMEOUT * 5, task)
-            .await
-            .expect("the stream outlived the send timeout")
-            .unwrap();
-        assert!(result.is_err(), "a stalled send ends the stream");
-        drop(client);
-    }
-
-    #[tokio::test]
-    async fn a_missing_log_directory_is_an_error_not_an_empty_read() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut client, task) = serve(&dir.path().join("nope"), None, false).await;
-        assert!(
-            tokio::time::timeout(PATIENCE, drain(&mut client))
+            let (mut client, task) =
+                serve(dir.path(), Some(Duration::from_secs(3600)), false).await;
+            let got = tokio::time::timeout(PATIENCE, drain(&mut client))
                 .await
                 .unwrap()
-                .is_none()
-        );
-        task.await.unwrap().unwrap();
-    }
-}
+                .unwrap();
+            assert_eq!(got, format!("{recent}   1: a recent one\n"));
+            task.await.unwrap().unwrap();
+        }
 
-#[cfg(test)]
-mod saved_network_tests {
-    use super::*;
+        /// A read lands mid-write often enough that it has to be handled: the
+        /// partial line stays put and arrives whole once its newline does.
+        #[tokio::test]
+        async fn follow_sends_appended_lines_and_holds_a_partial_one_back() {
+            use std::io::Write;
 
-    fn member(id: EndpointId, host: &str, coordinator: bool) -> config::MemberEntry {
-        config::MemberEntry {
-            identity: id,
-            is_coordinator: coordinator,
-            hostname: Some(host.to_string()),
+            let dir = tempfile::tempdir().unwrap();
+            let first = line(Duration::from_secs(1), "already there");
+            std::fs::write(today_log(dir.path()), &first).unwrap();
+
+            let (mut client, task) = serve(dir.path(), None, true).await;
+            assert_eq!(next_chunk(&mut client).await, first);
+
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(today_log(dir.path()))
+                .unwrap();
+            let second = line(Duration::ZERO, "appended");
+            write!(file, "{}", &second[..10]).unwrap();
+            file.flush().unwrap();
+            // Past a poll, so the half-written line really is what the follow loop
+            // finds rather than something the timing happened to skip over.
+            tokio::time::sleep(FOLLOW_POLL * 2).await;
+            write!(file, "{}", &second[10..]).unwrap();
+            file.flush().unwrap();
+
+            assert_eq!(next_chunk(&mut client).await, second);
+
+            // Hanging up is how a follow ends; the daemon must not be left polling
+            // a file for a client that is gone.
+            drop(client);
+            tokio::time::timeout(PATIENCE, task)
+                .await
+                .expect("follow outlived its client")
+                .unwrap()
+                .unwrap();
+        }
+
+        /// A client that asks for logs and then stops reading is dropped once a
+        /// frame stalls, rather than holding its stream slot for good.
+        #[tokio::test]
+        async fn a_client_that_stops_reading_is_dropped() {
+            let dir = tempfile::tempdir().unwrap();
+            let body = line(Duration::from_secs(1), &"x".repeat(1000)).repeat(16 * 1024);
+            std::fs::write(today_log(dir.path()), &body).unwrap();
+
+            let (client, task) = serve(dir.path(), None, true).await;
+            let result = tokio::time::timeout(LOG_SEND_TIMEOUT * 5, task)
+                .await
+                .expect("the stream outlived the send timeout")
+                .unwrap();
+            assert!(result.is_err(), "a stalled send ends the stream");
+            drop(client);
+        }
+
+        #[tokio::test]
+        async fn a_missing_log_directory_is_an_error_not_an_empty_read() {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut client, task) = serve(&dir.path().join("nope"), None, false).await;
+            assert!(
+                tokio::time::timeout(PATIENCE, drain(&mut client))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            task.await.unwrap().unwrap();
         }
     }
 
-    /// The roster on disk is the whole point of the projection: a group the
-    /// daemon has not registered yet still knows who is on it, and every one of
-    /// them is unreachable until the restore lands.
-    #[test]
-    fn projects_the_saved_roster_with_every_peer_offline() {
-        let me = iroh::SecretKey::generate().public();
-        let them = iroh::SecretKey::generate().public();
-        let cfg = config::NetworkConfig {
-            name: "homelab".to_string(),
-            my_hostname: Some("laptop".to_string()),
-            members: vec![member(me, "laptop", false), member(them, "desktop", true)],
-            ..Default::default()
-        };
+    mod saved_network {
+        use super::super::*;
 
-        let status = saved_network_status(&cfg, me);
-
-        assert_eq!(status.name, "homelab");
-        assert_eq!(status.mode, None);
-        assert_eq!(status.my_ipv6, derive_ipv6(&me));
-        // Self is not a peer of itself.
-        assert_eq!(status.peers.len(), 1);
-        let peer = &status.peers[0];
-        assert_eq!(peer.endpoint_id, them);
-        assert_eq!(peer.hostname.as_deref(), Some("desktop"));
-        assert_eq!(peer.ipv6, derive_ipv6(&them));
-        assert!(peer.connection.is_none());
-        assert!(peer.state.is_offline());
-    }
-
-    /// Holding the network secret key is what makes this node the coordinator,
-    /// and the header says so before any coordinator has been reached.
-    #[test]
-    fn a_key_holder_projects_as_the_coordinator() {
-        let me = iroh::SecretKey::generate().public();
-        let cfg = config::NetworkConfig {
-            name: "homelab".to_string(),
-            group_mode: GroupMode::Open,
-            network_secret_key: Some(iroh::SecretKey::generate()),
-            ..Default::default()
-        };
-        let status = saved_network_status(&cfg, me);
-        assert!(status.role.is_coordinator());
-        assert_eq!(status.mode, Some(GroupMode::Open));
-    }
-
-    /// A `ray connect` link is tagged `direct` wherever it renders, including
-    /// here, so its (non-shareable) room id stays suppressed.
-    #[test]
-    fn a_direct_link_projects_as_direct() {
-        let me = iroh::SecretKey::generate().public();
-        let cfg = config::NetworkConfig {
-            name: "peer".to_string(),
-            direct: true,
-            network_secret_key: Some(iroh::SecretKey::generate()),
-            ..Default::default()
-        };
-        assert!(saved_network_status(&cfg, me).role.is_direct());
-    }
-}
-
-#[cfg(test)]
-mod report_redaction_tests {
-    use std::io::{Read, Write};
-    use std::sync::{Arc, Mutex};
-
-    use tracing_subscriber::fmt::format::FmtSpan;
-
-    use super::*;
-    use crate::daemon::mesh::destruction::tests::{Relay, create};
-
-    /// The `status.txt` of a freshly written report bundle.
-    async fn status_txt(daemon: &Daemon) -> String {
-        let IpcMessage::ReportBundle { path, .. } = daemon.build_report(None).await else {
-            panic!("report failed");
-        };
-        let file = std::fs::File::open(&path).unwrap();
-        let mut bundle = tar::Archive::new(flate2::read::GzDecoder::new(file));
-        let mut status = String::new();
-        for entry in bundle.entries().unwrap() {
-            let mut entry = entry.unwrap();
-            if entry.path().unwrap().ends_with("status.txt") {
-                entry.read_to_string(&mut status).unwrap();
+        fn member(id: EndpointId, host: &str, coordinator: bool) -> config::MemberEntry {
+            config::MemberEntry {
+                identity: id,
+                is_coordinator: coordinator,
+                hostname: Some(host.to_string()),
             }
         }
-        std::fs::remove_file(path).unwrap();
-        status
-    }
 
-    /// A network key is enough to join an open network, and the bundle is meant
-    /// for a public issue.
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn status_in_the_report_holds_no_full_network_key() {
-        let _env = config::TestConfigDir::new();
-        let relay = Relay::start().await;
-        relay.configure();
-        let daemon = build_headless(false).await.unwrap();
-        create(&daemon, "home").await;
-        let live = daemon.registry.networks.get("home").unwrap().network_key;
-        let pending = SecretKey::generate().public();
-        config::add_pending_join(config::PendingJoinEntry {
-            network_key: pending.to_string(),
-            name: None,
-            transport: None,
-        })
-        .unwrap();
+        /// The roster on disk is the whole point of the projection: a group the
+        /// daemon has not registered yet still knows who is on it, and every one of
+        /// them is unreachable until the restore lands.
+        #[test]
+        fn projects_the_saved_roster_with_every_peer_offline() {
+            let me = iroh::SecretKey::generate().public();
+            let them = iroh::SecretKey::generate().public();
+            let cfg = config::NetworkConfig {
+                name: "homelab".to_string(),
+                my_hostname: Some("laptop".to_string()),
+                members: vec![member(me, "laptop", false), member(them, "desktop", true)],
+                ..Default::default()
+            };
 
-        let status = status_txt(&daemon).await;
+            let status = saved_network_status(&cfg, me);
 
-        for key in [live, pending] {
-            assert!(!status.contains(&key.to_string()), "{status}");
-            assert!(status.contains(&key.fmt_short().to_string()), "{status}");
-        }
-        daemon.shutdown_and_close().await;
-    }
-
-    #[derive(Clone, Default)]
-    struct Captured(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for Captured {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().write(bytes)
+            assert_eq!(status.name, "homelab");
+            assert_eq!(status.mode, None);
+            assert_eq!(status.my_ipv6, derive_ipv6(&me));
+            // Self is not a peer of itself.
+            assert_eq!(status.peers.len(), 1);
+            let peer = &status.peers[0];
+            assert_eq!(peer.endpoint_id, them);
+            assert_eq!(peer.hostname.as_deref(), Some("desktop"));
+            assert_eq!(peer.ipv6, derive_ipv6(&them));
+            assert!(peer.connection.is_none());
+            assert!(peer.state.is_offline());
         }
 
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
+        /// Holding the network secret key is what makes this node the coordinator,
+        /// and the header says so before any coordinator has been reached.
+        #[test]
+        fn a_key_holder_projects_as_the_coordinator() {
+            let me = iroh::SecretKey::generate().public();
+            let cfg = config::NetworkConfig {
+                name: "homelab".to_string(),
+                group_mode: GroupMode::Open,
+                network_secret_key: Some(iroh::SecretKey::generate()),
+                ..Default::default()
+            };
+            let status = saved_network_status(&cfg, me);
+            assert!(status.role.is_coordinator());
+            assert_eq!(status.mode, Some(GroupMode::Open));
+        }
+
+        /// A `ray connect` link is tagged `direct` wherever it renders, including
+        /// here, so its (non-shareable) room id stays suppressed.
+        #[test]
+        fn a_direct_link_projects_as_direct() {
+            let me = iroh::SecretKey::generate().public();
+            let cfg = config::NetworkConfig {
+                name: "peer".to_string(),
+                direct: true,
+                network_secret_key: Some(iroh::SecretKey::generate()),
+                ..Default::default()
+            };
+            assert!(saved_network_status(&cfg, me).role.is_direct());
         }
     }
 
-    /// The daemon's log files go into the same bundle.
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn join_span_holds_no_full_network_key() {
-        let _env = config::TestConfigDir::new();
-        let daemon = build_headless(false).await.unwrap();
-        let key = SecretKey::generate().public();
-        let captured = Captured::default();
-        let writer = captured.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_span_events(FmtSpan::NEW)
-            .with_writer(move || writer.clone())
-            .finish();
-        let guard = tracing::subscriber::set_default(subscriber);
+    mod report_redaction {
+        use std::io::{Read, Write};
+        use std::sync::{Arc, Mutex};
 
-        // Refused for its hostname, which is after the span opens.
-        let refused = daemon
-            .registry
-            .join_network(
-                &key.to_string(),
-                None,
-                Some("not a hostname".into()),
-                None,
-                None,
-                false,
-                false,
-                None,
-            )
-            .await;
-        drop(guard);
+        use tracing_subscriber::fmt::format::FmtSpan;
 
-        assert!(refused.is_err());
-        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
-        assert!(log.contains("join_network"), "{log}");
-        assert!(!log.contains(&key.to_string()), "{log}");
-        daemon.shutdown_and_close().await;
+        use super::super::*;
+        use crate::daemon::mesh::destruction::tests::{Relay, create};
+
+        /// The `status.txt` of a freshly written report bundle.
+        async fn status_txt(daemon: &Daemon) -> String {
+            let IpcMessage::ReportBundle { path, .. } = daemon.build_report(None).await else {
+                panic!("report failed");
+            };
+            let file = std::fs::File::open(&path).unwrap();
+            let mut bundle = tar::Archive::new(flate2::read::GzDecoder::new(file));
+            let mut status = String::new();
+            for entry in bundle.entries().unwrap() {
+                let mut entry = entry.unwrap();
+                if entry.path().unwrap().ends_with("status.txt") {
+                    entry.read_to_string(&mut status).unwrap();
+                }
+            }
+            std::fs::remove_file(path).unwrap();
+            status
+        }
+
+        /// A network key is enough to join an open network, and the bundle is meant
+        /// for a public issue.
+        #[tokio::test]
+        #[allow(clippy::await_holding_lock)]
+        async fn status_in_the_report_holds_no_full_network_key() {
+            let _env = config::TestConfigDir::new();
+            let relay = Relay::start().await;
+            relay.configure();
+            let daemon = build_headless(false).await.unwrap();
+            create(&daemon, "home").await;
+            let live = daemon.registry.networks.get("home").unwrap().network_key;
+            let pending = SecretKey::generate().public();
+            config::add_pending_join(config::PendingJoinEntry {
+                network_key: pending.to_string(),
+                name: None,
+                transport: None,
+            })
+            .unwrap();
+
+            let status = status_txt(&daemon).await;
+
+            for key in [live, pending] {
+                assert!(!status.contains(&key.to_string()), "{status}");
+                assert!(status.contains(&key.fmt_short().to_string()), "{status}");
+            }
+            daemon.shutdown_and_close().await;
+        }
+
+        #[derive(Clone, Default)]
+        struct Captured(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Captured {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        /// The daemon's log files go into the same bundle.
+        #[tokio::test]
+        #[allow(clippy::await_holding_lock)]
+        async fn join_span_holds_no_full_network_key() {
+            let _env = config::TestConfigDir::new();
+            let daemon = build_headless(false).await.unwrap();
+            let key = SecretKey::generate().public();
+            let captured = Captured::default();
+            let writer = captured.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_span_events(FmtSpan::NEW)
+                .with_writer(move || writer.clone())
+                .finish();
+            let guard = tracing::subscriber::set_default(subscriber);
+
+            // Refused for its hostname, which is after the span opens.
+            let refused = daemon
+                .registry
+                .join_network(
+                    &key.to_string(),
+                    None,
+                    Some("not a hostname".into()),
+                    None,
+                    None,
+                    false,
+                    false,
+                    None,
+                )
+                .await;
+            drop(guard);
+
+            assert!(refused.is_err());
+            let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+            assert!(log.contains("join_network"), "{log}");
+            assert!(!log.contains(&key.to_string()), "{log}");
+            daemon.shutdown_and_close().await;
+        }
     }
 }

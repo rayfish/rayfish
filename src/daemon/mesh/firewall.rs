@@ -1068,579 +1068,576 @@ fn apply_ssh_rule(net: &mut config::NetworkConfig, peer: &str, users: Vec<String
 }
 
 #[cfg(test)]
-mod firewall_message_tests {
-    use super::*;
+mod tests {
+    mod firewall_message {
+        use super::super::*;
 
-    /// Pinned byte-for-byte: these strings used to live in `firewall_reject`,
-    /// `firewall_set_enabled` and `firewall_default`, and the settings-registry
-    /// migration was not allowed to change what the user reads. See the matching
-    /// test in `daemon::confirmation_message_tests` for the global keys.
-    fn disabled(v: bool) -> firewall::FirewallConfig {
-        firewall::FirewallConfig {
-            disabled: v,
-            ..Default::default()
-        }
-    }
-
-    fn reject(v: bool) -> firewall::FirewallConfig {
-        firewall::FirewallConfig {
-            reject: v,
-            ..Default::default()
-        }
-    }
-
-    fn default_in(v: firewall::Action) -> firewall::FirewallConfig {
-        firewall::FirewallConfig {
-            default_inbound: v,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn firewall_keys_keep_the_exact_wording_their_handlers_printed() {
-        assert_eq!(
-            firewall_set_message(&disabled(false), FirewallKey::Enabled),
-            "firewall on (enforcing rules and defaults)"
-        );
-        assert_eq!(
-            firewall_set_message(&disabled(true), FirewallKey::Enabled),
-            "firewall off (all packets allowed on this device)"
-        );
-
-        assert_eq!(
-            firewall_set_message(&reject(true), FirewallKey::Reject),
-            "fail-fast reject on"
-        );
-        assert_eq!(
-            firewall_set_message(&reject(false), FirewallKey::Reject),
-            "fail-fast reject off"
-        );
-
-        assert_eq!(
-            firewall_set_message(&default_in(firewall::Action::Deny), FirewallKey::DefaultIn),
-            "inbound default set to deny"
-        );
-        assert_eq!(
-            firewall_set_message(&default_in(firewall::Action::Allow), FirewallKey::DefaultIn),
-            "inbound default set to allow"
-        );
-    }
-
-    /// A firewall edit hot-swaps the `ArcSwap` the packet path reads, so it is
-    /// in force before the reply is written. Telling the user to restart would
-    /// be false, and would also mask a regression back to load/mutate/save.
-    #[test]
-    fn firewall_messages_never_claim_a_restart_is_needed() {
-        let fw = firewall::FirewallConfig::default();
-        for &key in FirewallKey::ALL {
-            let msg = firewall_set_message(&fw, key);
-            assert!(!msg.contains("Restart"), "{key}: {msg}");
-        }
-    }
-}
-
-#[cfg(test)]
-mod ssh_user_tests {
-    use super::*;
-
-    fn v(users: &[&str]) -> Vec<String> {
-        users.iter().map(|s| s.to_string()).collect()
-    }
-
-    /// `*` means "any user, root included", so it must collapse the list
-    /// rather than sit alongside named users: leaving both would let a later
-    /// reader match on a name and miss that everything is already allowed.
-    #[test]
-    fn wildcard_collapses_the_list() {
-        assert_eq!(normalize_ssh_users(v(&["alice", "*", "bob"])), v(&["*"]));
-        assert_eq!(normalize_ssh_users(v(&["*"])), v(&["*"]));
-        assert_eq!(normalize_ssh_users(v(&["*", "*"])), v(&["*"]));
-    }
-
-    /// An empty list is the secure default (any non-root user) and must not
-    /// silently become a wildcard.
-    #[test]
-    fn empty_list_stays_empty() {
-        assert!(normalize_ssh_users(Vec::new()).is_empty());
-    }
-
-    /// Sorted and deduped, so the same allow-list written in any order
-    /// produces the same stored rule.
-    #[test]
-    fn named_users_are_sorted_and_deduped() {
-        assert_eq!(
-            normalize_ssh_users(v(&["carol", "alice", "bob", "alice"])),
-            v(&["alice", "bob", "carol"]),
-        );
-    }
-
-    /// `ssh on` must fail where there is no listener to start, so it never
-    /// seeds a passthrough for nothing. A rootless instance is one such node:
-    /// `start_ssh` returns early there.
-    #[test]
-    fn mesh_ssh_is_unavailable_where_no_listener_can_start() {
-        assert!(mesh_ssh_unavailable(true).is_some());
-        let expected = !cfg!(feature = "desktop");
-        assert_eq!(mesh_ssh_unavailable(false).is_some(), expected);
-    }
-
-    /// A name that merely contains an asterisk is not the wildcard.
-    #[test]
-    fn only_a_bare_asterisk_is_the_wildcard() {
-        let got = normalize_ssh_users(v(&["ro*t", "alice"]));
-        assert_eq!(got, v(&["alice", "ro*t"]));
-    }
-
-    #[test]
-    fn managed_only_ssh_grants_cannot_be_edited_locally() {
-        let mut network = config::empty_network_config("example");
-        let managed = config::SshRule {
-            peer: "example-peer".into(),
-            users: v(&["example-user"]),
-        };
-        network.managed_ssh_allow.push(managed.clone());
-        let error = apply_ssh_rule(&mut network, "example-peer", v(&["another-user"])).unwrap_err();
-        assert!(error.is::<ManagedSshRule>());
-        assert!(network.ssh_allow.is_empty());
-        assert_eq!(network.managed_ssh_allow, [managed]);
-    }
-
-    #[test]
-    fn editing_local_ssh_grants_preserves_controller_policy() {
-        let mut network = config::empty_network_config("example");
-        let managed = config::SshRule {
-            peer: "example-peer".into(),
-            users: v(&["managed-user"]),
-        };
-        network.managed_ssh_allow.push(managed.clone());
-        network.ssh_allow.push(config::SshRule {
-            peer: "example-peer".into(),
-            users: v(&["local-user"]),
-        });
-        apply_ssh_rule(&mut network, "example-peer", v(&["another-user"])).unwrap();
-        assert_eq!(network.ssh_allow[0].users, v(&["another-user"]));
-        assert_eq!(network.managed_ssh_allow, [managed]);
-    }
-}
-
-#[cfg(all(test, windows, feature = "desktop"))]
-mod windows_ssh_config_tests {
-    use std::ffi::OsString;
-    use std::fs;
-    use std::path::Path;
-    use std::slice;
-
-    use tokio::time::timeout;
-
-    use super::*;
-
-    struct ConfigEnvironment {
-        previous: Option<OsString>,
-    }
-
-    impl ConfigEnvironment {
-        fn set(directory: &Path) -> Self {
-            let previous = std::env::var_os("RAYFISH_CONFIG_DIR");
-            // SAFETY: Windows environment updates are thread-safe. The shared
-            // test lock serializes config fixtures, and no daemon is running yet.
-            unsafe {
-                std::env::set_var("RAYFISH_CONFIG_DIR", directory);
+        /// Pinned byte-for-byte: these strings used to live in `firewall_reject`,
+        /// `firewall_set_enabled` and `firewall_default`, and the settings-registry
+        /// migration was not allowed to change what the user reads. See the matching
+        /// test in `daemon::confirmation_message_tests` for the global keys.
+        fn disabled(v: bool) -> firewall::FirewallConfig {
+            firewall::FirewallConfig {
+                disabled: v,
+                ..Default::default()
             }
-            Self { previous }
+        }
+
+        fn reject(v: bool) -> firewall::FirewallConfig {
+            firewall::FirewallConfig {
+                reject: v,
+                ..Default::default()
+            }
+        }
+
+        fn default_in(v: firewall::Action) -> firewall::FirewallConfig {
+            firewall::FirewallConfig {
+                default_inbound: v,
+                ..Default::default()
+            }
+        }
+
+        #[test]
+        fn firewall_keys_keep_the_exact_wording_their_handlers_printed() {
+            assert_eq!(
+                firewall_set_message(&disabled(false), FirewallKey::Enabled),
+                "firewall on (enforcing rules and defaults)"
+            );
+            assert_eq!(
+                firewall_set_message(&disabled(true), FirewallKey::Enabled),
+                "firewall off (all packets allowed on this device)"
+            );
+
+            assert_eq!(
+                firewall_set_message(&reject(true), FirewallKey::Reject),
+                "fail-fast reject on"
+            );
+            assert_eq!(
+                firewall_set_message(&reject(false), FirewallKey::Reject),
+                "fail-fast reject off"
+            );
+
+            assert_eq!(
+                firewall_set_message(&default_in(firewall::Action::Deny), FirewallKey::DefaultIn),
+                "inbound default set to deny"
+            );
+            assert_eq!(
+                firewall_set_message(&default_in(firewall::Action::Allow), FirewallKey::DefaultIn),
+                "inbound default set to allow"
+            );
+        }
+
+        /// A firewall edit hot-swaps the `ArcSwap` the packet path reads, so it is
+        /// in force before the reply is written. Telling the user to restart would
+        /// be false, and would also mask a regression back to load/mutate/save.
+        #[test]
+        fn firewall_messages_never_claim_a_restart_is_needed() {
+            let fw = firewall::FirewallConfig::default();
+            for &key in FirewallKey::ALL {
+                let msg = firewall_set_message(&fw, key);
+                assert!(!msg.contains("Restart"), "{key}: {msg}");
+            }
         }
     }
 
-    impl Drop for ConfigEnvironment {
-        fn drop(&mut self) {
-            // SAFETY: The daemon has shut down before this guard is released,
-            // and the shared fixture lock is still held.
-            unsafe {
-                match &self.previous {
-                    Some(previous) => std::env::set_var("RAYFISH_CONFIG_DIR", previous),
-                    None => std::env::remove_var("RAYFISH_CONFIG_DIR"),
+    mod ssh_user {
+        use super::super::*;
+
+        fn v(users: &[&str]) -> Vec<String> {
+            users.iter().map(|s| s.to_string()).collect()
+        }
+
+        /// `*` means "any user, root included", so it must collapse the list
+        /// rather than sit alongside named users: leaving both would let a later
+        /// reader match on a name and miss that everything is already allowed.
+        #[test]
+        fn wildcard_collapses_the_list() {
+            assert_eq!(normalize_ssh_users(v(&["alice", "*", "bob"])), v(&["*"]));
+            assert_eq!(normalize_ssh_users(v(&["*"])), v(&["*"]));
+            assert_eq!(normalize_ssh_users(v(&["*", "*"])), v(&["*"]));
+        }
+
+        /// An empty list is the secure default (any non-root user) and must not
+        /// silently become a wildcard.
+        #[test]
+        fn empty_list_stays_empty() {
+            assert!(normalize_ssh_users(Vec::new()).is_empty());
+        }
+
+        /// Sorted and deduped, so the same allow-list written in any order
+        /// produces the same stored rule.
+        #[test]
+        fn named_users_are_sorted_and_deduped() {
+            assert_eq!(
+                normalize_ssh_users(v(&["carol", "alice", "bob", "alice"])),
+                v(&["alice", "bob", "carol"]),
+            );
+        }
+
+        /// `ssh on` must fail where there is no listener to start, so it never
+        /// seeds a passthrough for nothing. A rootless instance is one such node:
+        /// `start_ssh` returns early there.
+        #[test]
+        fn mesh_ssh_is_unavailable_where_no_listener_can_start() {
+            assert!(mesh_ssh_unavailable(true).is_some());
+            let expected = !cfg!(feature = "desktop");
+            assert_eq!(mesh_ssh_unavailable(false).is_some(), expected);
+        }
+
+        /// A name that merely contains an asterisk is not the wildcard.
+        #[test]
+        fn only_a_bare_asterisk_is_the_wildcard() {
+            let got = normalize_ssh_users(v(&["ro*t", "alice"]));
+            assert_eq!(got, v(&["alice", "ro*t"]));
+        }
+
+        #[test]
+        fn managed_only_ssh_grants_cannot_be_edited_locally() {
+            let mut network = config::empty_network_config("example");
+            let managed = config::SshRule {
+                peer: "example-peer".into(),
+                users: v(&["example-user"]),
+            };
+            network.managed_ssh_allow.push(managed.clone());
+            let error =
+                apply_ssh_rule(&mut network, "example-peer", v(&["another-user"])).unwrap_err();
+            assert!(error.is::<ManagedSshRule>());
+            assert!(network.ssh_allow.is_empty());
+            assert_eq!(network.managed_ssh_allow, [managed]);
+        }
+
+        #[test]
+        fn editing_local_ssh_grants_preserves_controller_policy() {
+            let mut network = config::empty_network_config("example");
+            let managed = config::SshRule {
+                peer: "example-peer".into(),
+                users: v(&["managed-user"]),
+            };
+            network.managed_ssh_allow.push(managed.clone());
+            network.ssh_allow.push(config::SshRule {
+                peer: "example-peer".into(),
+                users: v(&["local-user"]),
+            });
+            apply_ssh_rule(&mut network, "example-peer", v(&["another-user"])).unwrap();
+            assert_eq!(network.ssh_allow[0].users, v(&["another-user"]));
+            assert_eq!(network.managed_ssh_allow, [managed]);
+        }
+    }
+
+    #[cfg(all(windows, feature = "desktop"))]
+    mod windows_ssh_config {
+        use std::ffi::OsString;
+        use std::fs;
+        use std::path::Path;
+        use std::slice;
+
+        use tokio::time::timeout;
+
+        use super::super::*;
+
+        struct ConfigEnvironment {
+            previous: Option<OsString>,
+        }
+
+        impl ConfigEnvironment {
+            fn set(directory: &Path) -> Self {
+                let previous = std::env::var_os("RAYFISH_CONFIG_DIR");
+                // SAFETY: Windows environment updates are thread-safe. The shared
+                // test lock serializes config fixtures, and no daemon is running yet.
+                unsafe {
+                    std::env::set_var("RAYFISH_CONFIG_DIR", directory);
+                }
+                Self { previous }
+            }
+        }
+
+        impl Drop for ConfigEnvironment {
+            fn drop(&mut self) {
+                // SAFETY: The daemon has shut down before this guard is released,
+                // and the shared fixture lock is still held.
+                unsafe {
+                    match &self.previous {
+                        Some(previous) => std::env::set_var("RAYFISH_CONFIG_DIR", previous),
+                        None => std::env::remove_var("RAYFISH_CONFIG_DIR"),
+                    }
                 }
             }
         }
-    }
 
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn windows_ssh_config_dispatch_enables_and_disables() -> Result<()> {
-        // The lock coordinates the temporary process-wide config override; it
-        // protects no daemon I/O and is never acquired by its background tasks.
-        let _lock = config::CONFIG_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let directory = tempfile::tempdir()?;
-        let _environment = ConfigEnvironment::set(directory.path());
-        anyhow::ensure!(
-            config::config_dir_for_read()? == directory.path(),
-            "The daemon fixture must use its temporary config."
-        );
-        let daemon = timeout(Duration::from_secs(30), build_headless(false)).await??;
-        let result = async {
-            // Stay on standby: this tests real request dispatch and persistence
-            // without starting a host listener or changing Windows networking.
-            anyhow::ensure!(!daemon.active.load(Ordering::SeqCst), "The daemon fixture must start on standby.");
-            for (value, enabled) in [("on", true), ("on", true), ("off", false)] {
-                let response = daemon.handle_authorized_request(
-                    IpcMessage::ConfigSet { key: NodeKey::Global(GlobalKey::Ssh), value: value.into(), replace: false },
-                    None,
-                    Vec::new(),
-                ).await;
-                anyhow::ensure!(matches!(response, IpcMessage::Ok { .. }), "The Windows daemon rejected SSH {value}: {response:?}");
-                anyhow::ensure!(config::load()?.ssh_enabled == enabled, "SSH {value} did not persist its setting.");
-                let state = daemon.handle_authorized_request(IpcMessage::FirewallSshShow, None, Vec::new()).await;
-                anyhow::ensure!(matches!(state, IpcMessage::FirewallSshState { enabled: actual, .. } if actual == enabled), "SSH status does not reflect the settings request.");
-                let managed = |rules: &[firewall::FirewallRule]| rules.iter().filter(|rule| rule.origin == firewall::RuleOrigin::Ssh).count();
-                anyhow::ensure!(managed(&daemon.registry.firewall.get_config().rules) == usize::from(enabled), "SSH {value} did not update its live passthrough rule.");
-                anyhow::ensure!(managed(&firewall::load_firewall()?.rules) == usize::from(enabled), "SSH {value} did not persist its passthrough rule.");
-                anyhow::ensure!(daemon.ssh_token.lock().unwrap_or_else(|error| error.into_inner()).is_none(), "Standby SSH settings must not start a listener.");
-            }
-            let mut network = config::empty_network_config("example");
-            let managed = config::SshRule { peer: "example-peer".into(), users: vec!["example-user".into()] };
-            network.managed_ssh_allow.push(managed.clone());
-            config::save_network(&network)?;
-            for allow in [true, false] {
+        #[tokio::test]
+        #[allow(clippy::await_holding_lock)]
+        async fn windows_ssh_config_dispatch_enables_and_disables() -> Result<()> {
+            // The lock coordinates the temporary process-wide config override; it
+            // protects no daemon I/O and is never acquired by its background tasks.
+            let _lock = config::CONFIG_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let directory = tempfile::tempdir()?;
+            let _environment = ConfigEnvironment::set(directory.path());
+            anyhow::ensure!(
+                config::config_dir_for_read()? == directory.path(),
+                "The daemon fixture must use its temporary config."
+            );
+            let daemon = timeout(Duration::from_secs(30), build_headless(false)).await??;
+            let result = async {
+                // Stay on standby: this tests real request dispatch and persistence
+                // without starting a host listener or changing Windows networking.
+                anyhow::ensure!(!daemon.active.load(Ordering::SeqCst), "The daemon fixture must start on standby.");
+                for (value, enabled) in [("on", true), ("on", true), ("off", false)] {
+                    let response = daemon.handle_authorized_request(
+                        IpcMessage::ConfigSet { key: NodeKey::Global(GlobalKey::Ssh), value: value.into(), replace: false },
+                        None,
+                        Vec::new(),
+                    ).await;
+                    anyhow::ensure!(matches!(response, IpcMessage::Ok { .. }), "The Windows daemon rejected SSH {value}: {response:?}");
+                    anyhow::ensure!(config::load()?.ssh_enabled == enabled, "SSH {value} did not persist its setting.");
+                    let state = daemon.handle_authorized_request(IpcMessage::FirewallSshShow, None, Vec::new()).await;
+                    anyhow::ensure!(matches!(state, IpcMessage::FirewallSshState { enabled: actual, .. } if actual == enabled), "SSH status does not reflect the settings request.");
+                    let managed = |rules: &[firewall::FirewallRule]| rules.iter().filter(|rule| rule.origin == firewall::RuleOrigin::Ssh).count();
+                    anyhow::ensure!(managed(&daemon.registry.firewall.get_config().rules) == usize::from(enabled), "SSH {value} did not update its live passthrough rule.");
+                    anyhow::ensure!(managed(&firewall::load_firewall()?.rules) == usize::from(enabled), "SSH {value} did not persist its passthrough rule.");
+                    anyhow::ensure!(daemon.ssh_token.lock().unwrap_or_else(|error| error.into_inner()).is_none(), "Standby SSH settings must not start a listener.");
+                }
+                let mut network = config::empty_network_config("example");
+                let managed = config::SshRule { peer: "example-peer".into(), users: vec!["example-user".into()] };
+                network.managed_ssh_allow.push(managed.clone());
+                config::save_network(&network)?;
+                for allow in [true, false] {
+                    let response = daemon.handle_authorized_request(IpcMessage::FirewallSshAllow {
+                        network: network.name.clone(), peer: managed.peer.clone(), users: vec!["another-user".into()], allow,
+                    }, None, Vec::new()).await;
+                    anyhow::ensure!(matches!(response, IpcMessage::Error { message } if message.contains("managed by a controller")), "Managed-only SSH edits must report their owner even when the peer is offline.");
+                    let saved = config::load_network(&network.name)?.context("The fixture network must remain saved.")?;
+                    anyhow::ensure!(saved.ssh_allow.is_empty() && saved.managed_ssh_allow.as_slice() == slice::from_ref(&managed), "Rejected SSH edits must preserve controller policy without adding local grants.");
+                }
+                network.ssh_allow.push(config::SshRule { peer: managed.peer.clone(), users: vec!["local-user".into()] });
+                config::save_network(&network)?;
                 let response = daemon.handle_authorized_request(IpcMessage::FirewallSshAllow {
-                    network: network.name.clone(), peer: managed.peer.clone(), users: vec!["another-user".into()], allow,
+                    network: network.name.clone(), peer: managed.peer.clone(), users: Vec::new(), allow: false,
                 }, None, Vec::new()).await;
-                anyhow::ensure!(matches!(response, IpcMessage::Error { message } if message.contains("managed by a controller")), "Managed-only SSH edits must report their owner even when the peer is offline.");
+                anyhow::ensure!(matches!(response, IpcMessage::Ok { message } if message.contains("Controller policy still grants access")), "Removing a local SSH grant must warn when controller policy still grants access.");
                 let saved = config::load_network(&network.name)?.context("The fixture network must remain saved.")?;
-                anyhow::ensure!(saved.ssh_allow.is_empty() && saved.managed_ssh_allow.as_slice() == slice::from_ref(&managed), "Rejected SSH edits must preserve controller policy without adding local grants.");
-            }
-            network.ssh_allow.push(config::SshRule { peer: managed.peer.clone(), users: vec!["local-user".into()] });
-            config::save_network(&network)?;
-            let response = daemon.handle_authorized_request(IpcMessage::FirewallSshAllow {
-                network: network.name.clone(), peer: managed.peer.clone(), users: Vec::new(), allow: false,
-            }, None, Vec::new()).await;
-            anyhow::ensure!(matches!(response, IpcMessage::Ok { message } if message.contains("Controller policy still grants access")), "Removing a local SSH grant must warn when controller policy still grants access.");
-            let saved = config::load_network(&network.name)?.context("The fixture network must remain saved.")?;
-            anyhow::ensure!(saved.ssh_allow.is_empty() && saved.managed_ssh_allow == [managed], "Local SSH removal must preserve controller policy.");
-            let path = directory.path().join("settings.toml");
-            let settings = fs::read(&path)?;
-            fs::write(&path, "ssh_enabled = [")?;
-            let state = daemon.handle_authorized_request(IpcMessage::FirewallSshShow, None, Vec::new()).await;
-            fs::write(&path, settings)?;
-            anyhow::ensure!(matches!(state, IpcMessage::Error { message } if message.contains("failed to load SSH settings")), "An unreadable SSH configuration must not look like disabled SSH with no grants.");
-            Ok::<_, anyhow::Error>(())
-        }.await;
-        daemon.shutdown_and_close().await;
-        result
-    }
-}
-
-#[cfg(test)]
-mod edit_race_tests {
-    use super::*;
-    use crate::daemon::mesh::reconvergence::apply_tests::MemberFixture;
-
-    /// Concurrent removals of the same index each see the list as it is when
-    /// they run. The bound used to be checked before the edit, so two removals
-    /// of the last rule both passed it and the second panicked.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::await_holding_lock)]
-    async fn concurrent_removals_check_the_index_they_remove() {
-        const RULES: usize = 4;
-        const REMOVALS: usize = 16;
-        let fx = MemberFixture::start().await;
-        let registry = Arc::clone(&fx.daemon.registry);
-        registry.firewall.update(firewall::FirewallConfig {
-            rules: vec![firewall::default_icmp_rule(); RULES],
-            ..firewall::FirewallConfig::default()
-        });
-        let start = std::sync::Barrier::new(REMOVALS);
-        let removed = std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..REMOVALS)
-                .map(|_| {
-                    let (registry, start) = (&registry, &start);
-                    scope.spawn(move || {
-                        start.wait();
-                        registry.firewall_remove(0).is_ok()
-                    })
-                })
-                .collect();
-            workers
-                .into_iter()
-                .map(|w| w.join().expect("a removal must not panic"))
-                .filter(|ok| *ok)
-                .count()
-        });
-        assert_eq!(removed, RULES);
-        assert!(registry.firewall.get_config().rules.is_empty());
-        fx.finish().await;
-    }
-}
-
-#[cfg(test)]
-mod suggestion_tests {
-    use super::*;
-    use crate::daemon::mesh::reconvergence::apply_tests::{MemberFixture, NETWORK};
-
-    fn suggested(action: firewall::Action, port: u16) -> firewall::FirewallRule {
-        firewall::FirewallRule {
-            direction: firewall::Direction::In,
-            action,
-            protocol: firewall::Protocol::Tcp,
-            port: Some(firewall::PortRange {
-                start: port,
-                end: port,
-            }),
-            peer: firewall::PeerFilter::Any,
-            network: Some(NETWORK.to_string()),
-            origin: firewall::RuleOrigin::Network(NETWORK.to_string()),
+                anyhow::ensure!(saved.ssh_allow.is_empty() && saved.managed_ssh_allow == [managed], "Local SSH removal must preserve controller policy.");
+                let path = directory.path().join("settings.toml");
+                let settings = fs::read(&path)?;
+                fs::write(&path, "ssh_enabled = [")?;
+                let state = daemon.handle_authorized_request(IpcMessage::FirewallSshShow, None, Vec::new()).await;
+                fs::write(&path, settings)?;
+                anyhow::ensure!(matches!(state, IpcMessage::Error { message } if message.contains("failed to load SSH settings")), "An unreadable SSH configuration must not look like disabled SSH with no grants.");
+                Ok::<_, anyhow::Error>(())
+            }.await;
+            daemon.shutdown_and_close().await;
+            result
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::await_holding_lock)]
-    async fn accept_keeps_the_rules_accepted_before() {
-        let fx = MemberFixture::start().await;
-        let registry = fx.registry();
-        let deny = suggested(firewall::Action::Deny, 22);
-        let allow = suggested(firewall::Action::Allow, 80);
-        registry.firewall.update(firewall::FirewallConfig {
-            rules: vec![deny.clone()],
-            ..firewall::FirewallConfig::default()
-        });
-        fx.state.write().unwrap().pending_suggestions = vec![allow.clone()];
+    mod edit_race {
+        use super::super::*;
+        use crate::daemon::mesh::reconvergence::tests::apply::MemberFixture;
 
-        assert!(registry.firewall_accept(NETWORK).is_ok());
-
-        assert_eq!(registry.firewall.get_config().rules, vec![deny, allow]);
-        fx.finish().await;
+        /// Concurrent removals of the same index each see the list as it is when
+        /// they run. The bound used to be checked before the edit, so two removals
+        /// of the last rule both passed it and the second panicked.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[allow(clippy::await_holding_lock)]
+        async fn concurrent_removals_check_the_index_they_remove() {
+            const RULES: usize = 4;
+            const REMOVALS: usize = 16;
+            let fx = MemberFixture::start().await;
+            let registry = Arc::clone(&fx.daemon.registry);
+            registry.firewall.update(firewall::FirewallConfig {
+                rules: vec![firewall::default_icmp_rule(); RULES],
+                ..firewall::FirewallConfig::default()
+            });
+            let start = std::sync::Barrier::new(REMOVALS);
+            let removed = std::thread::scope(|scope| {
+                let workers: Vec<_> = (0..REMOVALS)
+                    .map(|_| {
+                        let (registry, start) = (&registry, &start);
+                        scope.spawn(move || {
+                            start.wait();
+                            registry.firewall_remove(0).is_ok()
+                        })
+                    })
+                    .collect();
+                workers
+                    .into_iter()
+                    .map(|w| w.join().expect("a removal must not panic"))
+                    .filter(|ok| *ok)
+                    .count()
+            });
+            assert_eq!(removed, RULES);
+            assert!(registry.firewall.get_config().rules.is_empty());
+            fx.finish().await;
+        }
     }
 
-    /// Publish `allows` and `denies` for every node and apply them.
-    fn suggest(fx: &MemberFixture, allows: &[(&str, &str)], denies: &[(&str, &str)]) {
-        let list = |rules: &[(&str, &str)]| {
-            rules
+    mod suggestion {
+        use super::super::*;
+        use crate::daemon::mesh::reconvergence::tests::apply::{MemberFixture, NETWORK};
+
+        fn suggested(action: firewall::Action, port: u16) -> firewall::FirewallRule {
+            firewall::FirewallRule {
+                direction: firewall::Direction::In,
+                action,
+                protocol: firewall::Protocol::Tcp,
+                port: Some(firewall::PortRange {
+                    start: port,
+                    end: port,
+                }),
+                peer: firewall::PeerFilter::Any,
+                network: Some(NETWORK.to_string()),
+                origin: firewall::RuleOrigin::Network(NETWORK.to_string()),
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[allow(clippy::await_holding_lock)]
+        async fn accept_keeps_the_rules_accepted_before() {
+            let fx = MemberFixture::start().await;
+            let registry = fx.registry();
+            let deny = suggested(firewall::Action::Deny, 22);
+            let allow = suggested(firewall::Action::Allow, 80);
+            registry.firewall.update(firewall::FirewallConfig {
+                rules: vec![deny.clone()],
+                ..firewall::FirewallConfig::default()
+            });
+            fx.state.write().unwrap().pending_suggestions = vec![allow.clone()];
+
+            assert!(registry.firewall_accept(NETWORK).is_ok());
+
+            assert_eq!(registry.firewall.get_config().rules, vec![deny, allow]);
+            fx.finish().await;
+        }
+
+        /// Publish `allows` and `denies` for every node and apply them.
+        fn suggest(fx: &MemberFixture, allows: &[(&str, &str)], denies: &[(&str, &str)]) {
+            let list = |rules: &[(&str, &str)]| {
+                rules
+                    .iter()
+                    .map(|(peer, ports)| (peer.to_string(), ports.to_string()))
+                    .collect()
+            };
+            let host = ray_proto::HostSuggestions {
+                allows: list(allows),
+                denies: list(denies),
+            };
+            fx.state.write().unwrap().group.suggested_firewall =
+                SuggestedFirewall::from([("*".to_string(), host)]);
+            fx.registry().reapply_suggested_firewall(NETWORK);
+        }
+
+        fn add_member(fx: &MemberFixture, hostname: Option<&str>, id: EndpointId) {
+            fx.state
+                .write()
+                .unwrap()
+                .group
+                .members
+                .add(crate::membership::Member {
+                    hostname: hostname.map(str::to_string),
+                    ..crate::membership::Member::for_test(id)
+                });
+        }
+
+        /// The installed suggested rules, as (action, port).
+        fn installed(fx: &MemberFixture) -> Vec<(firewall::Action, u16)> {
+            fx.registry()
+                .firewall
+                .get_config()
+                .rules
                 .iter()
-                .map(|(peer, ports)| (peer.to_string(), ports.to_string()))
+                .filter(|r| matches!(r.origin, firewall::RuleOrigin::Network(_)))
+                .map(|r| (r.action, r.port.as_ref().map_or(0, |p| p.start)))
                 .collect()
-        };
-        let host = ray_proto::HostSuggestions {
-            allows: list(allows),
-            denies: list(denies),
-        };
-        fx.state.write().unwrap().group.suggested_firewall =
-            SuggestedFirewall::from([("*".to_string(), host)]);
-        fx.registry().reapply_suggested_firewall(NETWORK);
-    }
+        }
 
-    fn add_member(fx: &MemberFixture, hostname: Option<&str>, id: EndpointId) {
-        fx.state
-            .write()
-            .unwrap()
-            .group
-            .members
-            .add(crate::membership::Member {
-                hostname: hostname.map(str::to_string),
-                ..crate::membership::Member::for_test(id)
-            });
-    }
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[allow(clippy::await_holding_lock)]
+        async fn a_withdrawn_allow_is_removed_and_a_deny_stays() {
+            use firewall::Action::{Allow, Deny};
+            let fx = MemberFixture::start().await;
+            let alice = iroh::SecretKey::generate().public();
+            add_member(&fx, Some("alice"), alice);
+            suggest(
+                &fx,
+                &[("*", "tcp:22"), ("alice", "tcp:80")],
+                &[("*", "tcp:23")],
+            );
+            assert!(fx.registry().firewall_accept(NETWORK).is_ok());
+            assert_eq!(installed(&fx).len(), 3);
 
-    /// The installed suggested rules, as (action, port).
-    fn installed(fx: &MemberFixture) -> Vec<(firewall::Action, u16)> {
-        fx.registry()
-            .firewall
-            .get_config()
-            .rules
-            .iter()
-            .filter(|r| matches!(r.origin, firewall::RuleOrigin::Network(_)))
-            .map(|r| (r.action, r.port.as_ref().map_or(0, |p| p.start)))
-            .collect()
-    }
+            // The peer lost its hostname: that is no withdrawal.
+            add_member(&fx, None, alice);
+            suggest(
+                &fx,
+                &[("*", "tcp:22"), ("alice", "tcp:80")],
+                &[("*", "tcp:23")],
+            );
+            assert_eq!(installed(&fx).len(), 3);
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::await_holding_lock)]
-    async fn a_withdrawn_allow_is_removed_and_a_deny_stays() {
-        use firewall::Action::{Allow, Deny};
-        let fx = MemberFixture::start().await;
-        let alice = iroh::SecretKey::generate().public();
-        add_member(&fx, Some("alice"), alice);
-        suggest(
-            &fx,
-            &[("*", "tcp:22"), ("alice", "tcp:80")],
-            &[("*", "tcp:23")],
-        );
-        assert!(fx.registry().firewall_accept(NETWORK).is_ok());
-        assert_eq!(installed(&fx).len(), 3);
+            add_member(&fx, Some("alice"), alice);
+            suggest(&fx, &[], &[]);
+            assert_eq!(installed(&fx), vec![(Deny, 23)]);
+            assert!(!installed(&fx).contains(&(Allow, 22)));
+            fx.finish().await;
+        }
 
-        // The peer lost its hostname: that is no withdrawal.
-        add_member(&fx, None, alice);
-        suggest(
-            &fx,
-            &[("*", "tcp:22"), ("alice", "tcp:80")],
-            &[("*", "tcp:23")],
-        );
-        assert_eq!(installed(&fx).len(), 3);
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[allow(clippy::await_holding_lock)]
+        async fn an_excluded_peer_that_joins_is_denied_without_an_accept() {
+            let fx = MemberFixture::start().await;
+            let registry = fx.registry();
+            let bob = iroh::SecretKey::generate().public();
+            suggest(&fx, &[("*-bob", "tcp:22")], &[]);
+            assert!(registry.firewall_accept(NETWORK).is_ok());
 
-        add_member(&fx, Some("alice"), alice);
-        suggest(&fx, &[], &[]);
-        assert_eq!(installed(&fx), vec![(Deny, 23)]);
-        assert!(!installed(&fx).contains(&(Allow, 22)));
-        fx.finish().await;
-    }
+            add_member(&fx, Some("bob"), bob);
+            suggest(&fx, &[("*-bob", "tcp:22")], &[]);
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::await_holding_lock)]
-    async fn an_excluded_peer_that_joins_is_denied_without_an_accept() {
-        let fx = MemberFixture::start().await;
-        let registry = fx.registry();
-        let bob = iroh::SecretKey::generate().public();
-        suggest(&fx, &[("*-bob", "tcp:22")], &[]);
-        assert!(registry.firewall_accept(NETWORK).is_ok());
-
-        add_member(&fx, Some("bob"), bob);
-        suggest(&fx, &[("*-bob", "tcp:22")], &[]);
-
-        let syn = firewall::probe_packet(
-            firewall::Direction::In,
-            firewall::Protocol::Tcp,
-            Some(22),
-            derive_ipv6(&registry.transport.endpoint.id()),
-            derive_ipv6(&bob),
-        )
-        .unwrap();
-        let verdict = registry
-            .firewall
-            .explain(firewall::Direction::In, &syn, &bob, |_| true);
-        assert_eq!(verdict.action, firewall::Action::Deny);
-        assert!(fx.state.read().unwrap().pending_suggestions.is_empty());
-        assert_eq!(installed(&fx).len(), 1);
-        fx.finish().await;
-    }
-}
-
-#[cfg(test)]
-mod revoke_tests {
-    use super::*;
-    use crate::daemon::mesh::reconvergence::apply_tests::{MemberFixture, NETWORK};
-
-    /// Put a paired device named `phone` on the roster, as a restarted daemon
-    /// holds it before the device says hello: no entry in the live map. Returns
-    /// its user identity.
-    fn add_offline_phone(fx: &MemberFixture) -> EndpointId {
-        let user = iroh::SecretKey::generate().public();
-        let device = iroh::SecretKey::generate().public();
-        fx.state
-            .write()
-            .unwrap()
-            .group
-            .members
-            .add(crate::membership::Member {
-                hostname: Some("phone".to_string()),
-                user_identity: Some(user),
-                ..crate::membership::Member::for_test(device)
-            });
-        user
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::await_holding_lock)]
-    async fn exit_disallow_removes_an_offline_paired_device() {
-        let fx = MemberFixture::start().await;
-        let registry = fx.registry();
-        let user = add_offline_phone(&fx);
-        config::update_network(NETWORK, |net| {
-            net.exit_allow = vec![user.to_string()];
-            Ok(())
-        })
-        .unwrap();
-
-        let reply = registry.exit_node_allow(NETWORK, "phone", false).await;
-
-        assert!(matches!(reply, IpcMessage::Ok { .. }), "{reply:?}");
-        let saved = config::load_network(NETWORK).unwrap().unwrap();
-        assert!(saved.exit_allow.is_empty());
-        let again = registry.exit_node_allow(NETWORK, "phone", false).await;
-        assert!(matches!(again, IpcMessage::Error { .. }), "{again:?}");
-        fx.finish().await;
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::await_holding_lock)]
-    async fn ssh_deny_removes_an_offline_paired_device() {
-        let fx = MemberFixture::start().await;
-        let user = add_offline_phone(&fx);
-        config::update_network(NETWORK, |net| {
-            net.ssh_allow = vec![config::SshRule {
-                peer: user.to_string(),
-                users: Vec::new(),
-            }];
-            Ok(())
-        })
-        .unwrap();
-        let deny = || {
-            fx.daemon
-                .firewall_ssh_allow(NETWORK, "phone", Vec::new(), false)
-        };
-
-        assert!(deny().await.is_ok());
-
-        let saved = config::load_network(NETWORK).unwrap().unwrap();
-        assert!(saved.ssh_allow.is_empty());
-        assert!(deny().await.is_err());
-        fx.finish().await;
-    }
-}
-
-#[cfg(test)]
-mod leave_tests {
-    use super::*;
-    use crate::daemon::mesh::reconvergence::apply_tests::{MemberFixture, NETWORK};
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::await_holding_lock)]
-    async fn leaving_removes_the_suggested_rules_and_keeps_local_ones() {
-        let fx = MemberFixture::start().await;
-        let registry = fx.registry();
-        let local = firewall::FirewallRule {
-            network: Some(NETWORK.to_string()),
-            ..firewall::default_icmp_rule()
-        };
-        let suggested = firewall::FirewallRule {
-            origin: firewall::RuleOrigin::Network(NETWORK.to_string()),
-            ..local.clone()
-        };
-        registry.firewall.update(firewall::FirewallConfig {
-            rules: vec![local.clone(), suggested],
-            ..firewall::FirewallConfig::default()
-        });
-
-        assert!(registry.leave_network(NETWORK).await.is_ok());
-
-        assert_eq!(registry.firewall.get_config().rules, vec![local]);
-        fx.finish().await;
-    }
-}
-
-#[cfg(test)]
-mod add_tests {
-    use super::*;
-    use crate::daemon::mesh::reconvergence::apply_tests::MemberFixture;
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::await_holding_lock)]
-    async fn a_port_with_icmp_is_refused() {
-        let fx = MemberFixture::start().await;
-        let registry = fx.registry();
-        let before = registry.firewall.get_config().rules.clone();
-
-        let added = registry
-            .firewall_add(
+            let syn = firewall::probe_packet(
                 firewall::Direction::In,
-                firewall::Action::Deny,
-                firewall::Protocol::Icmp,
-                Some("22"),
-                None,
-                None,
+                firewall::Protocol::Tcp,
+                Some(22),
+                derive_ipv6(&registry.transport.endpoint.id()),
+                derive_ipv6(&bob),
             )
-            .await;
+            .unwrap();
+            let verdict = registry
+                .firewall
+                .explain(firewall::Direction::In, &syn, &bob, |_| true);
+            assert_eq!(verdict.action, firewall::Action::Deny);
+            assert!(fx.state.read().unwrap().pending_suggestions.is_empty());
+            assert_eq!(installed(&fx).len(), 1);
+            fx.finish().await;
+        }
+    }
 
-        assert!(added.is_err());
-        assert_eq!(registry.firewall.get_config().rules, before);
-        fx.finish().await;
+    mod revoke {
+        use super::super::*;
+        use crate::daemon::mesh::reconvergence::tests::apply::{MemberFixture, NETWORK};
+
+        /// Put a paired device named `phone` on the roster, as a restarted daemon
+        /// holds it before the device says hello: no entry in the live map. Returns
+        /// its user identity.
+        fn add_offline_phone(fx: &MemberFixture) -> EndpointId {
+            let user = iroh::SecretKey::generate().public();
+            let device = iroh::SecretKey::generate().public();
+            fx.state
+                .write()
+                .unwrap()
+                .group
+                .members
+                .add(crate::membership::Member {
+                    hostname: Some("phone".to_string()),
+                    user_identity: Some(user),
+                    ..crate::membership::Member::for_test(device)
+                });
+            user
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[allow(clippy::await_holding_lock)]
+        async fn exit_disallow_removes_an_offline_paired_device() {
+            let fx = MemberFixture::start().await;
+            let registry = fx.registry();
+            let user = add_offline_phone(&fx);
+            config::update_network(NETWORK, |net| {
+                net.exit_allow = vec![user.to_string()];
+                Ok(())
+            })
+            .unwrap();
+
+            let reply = registry.exit_node_allow(NETWORK, "phone", false).await;
+
+            assert!(matches!(reply, IpcMessage::Ok { .. }), "{reply:?}");
+            let saved = config::load_network(NETWORK).unwrap().unwrap();
+            assert!(saved.exit_allow.is_empty());
+            let again = registry.exit_node_allow(NETWORK, "phone", false).await;
+            assert!(matches!(again, IpcMessage::Error { .. }), "{again:?}");
+            fx.finish().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[allow(clippy::await_holding_lock)]
+        async fn ssh_deny_removes_an_offline_paired_device() {
+            let fx = MemberFixture::start().await;
+            let user = add_offline_phone(&fx);
+            config::update_network(NETWORK, |net| {
+                net.ssh_allow = vec![config::SshRule {
+                    peer: user.to_string(),
+                    users: Vec::new(),
+                }];
+                Ok(())
+            })
+            .unwrap();
+            let deny = || {
+                fx.daemon
+                    .firewall_ssh_allow(NETWORK, "phone", Vec::new(), false)
+            };
+
+            assert!(deny().await.is_ok());
+
+            let saved = config::load_network(NETWORK).unwrap().unwrap();
+            assert!(saved.ssh_allow.is_empty());
+            assert!(deny().await.is_err());
+            fx.finish().await;
+        }
+    }
+
+    mod leave {
+        use super::super::*;
+        use crate::daemon::mesh::reconvergence::tests::apply::{MemberFixture, NETWORK};
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[allow(clippy::await_holding_lock)]
+        async fn leaving_removes_the_suggested_rules_and_keeps_local_ones() {
+            let fx = MemberFixture::start().await;
+            let registry = fx.registry();
+            let local = firewall::FirewallRule {
+                network: Some(NETWORK.to_string()),
+                ..firewall::default_icmp_rule()
+            };
+            let suggested = firewall::FirewallRule {
+                origin: firewall::RuleOrigin::Network(NETWORK.to_string()),
+                ..local.clone()
+            };
+            registry.firewall.update(firewall::FirewallConfig {
+                rules: vec![local.clone(), suggested],
+                ..firewall::FirewallConfig::default()
+            });
+
+            assert!(registry.leave_network(NETWORK).await.is_ok());
+
+            assert_eq!(registry.firewall.get_config().rules, vec![local]);
+            fx.finish().await;
+        }
+    }
+
+    mod add {
+        use super::super::*;
+        use crate::daemon::mesh::reconvergence::tests::apply::MemberFixture;
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[allow(clippy::await_holding_lock)]
+        async fn a_port_with_icmp_is_refused() {
+            let fx = MemberFixture::start().await;
+            let registry = fx.registry();
+            let before = registry.firewall.get_config().rules.clone();
+
+            let added = registry
+                .firewall_add(
+                    firewall::Direction::In,
+                    firewall::Action::Deny,
+                    firewall::Protocol::Icmp,
+                    Some("22"),
+                    None,
+                    None,
+                )
+                .await;
+
+            assert!(added.is_err());
+            assert_eq!(registry.firewall.get_config().rules, before);
+            fx.finish().await;
+        }
     }
 }

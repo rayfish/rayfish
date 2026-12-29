@@ -1391,8 +1391,7 @@ pub(crate) fn open_url(url: &str) -> bool {
 }
 
 #[cfg(test)]
-mod grouping_tests {
-
+mod tests {
     use super::*;
 
     /// Daemon `Ok` messages render as one JSON object under `--json`, with no

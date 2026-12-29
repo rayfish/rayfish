@@ -1171,47 +1171,6 @@ fn open_ipc_dir_to_local_users(parent: &Path) {
     }
 }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "freebsd")))]
-mod ipc_dir_tests {
-    use super::*;
-
-    fn mode(path: &Path) -> u32 {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
-    }
-
-    fn hardened_dir(path: &Path) {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();
-    }
-
-    /// A unit hardened with `UMask=0077` leaves the runtime directory 0700 on
-    /// the first start; the next start must open it so unprivileged `ray`
-    /// clients can reach the 0666 socket inside.
-    #[test]
-    fn ipc_socket_directory_is_traversable_after_a_hardened_umask() {
-        let temp = tempfile::tempdir().unwrap();
-        let system_dir = temp.path().join("rayfish");
-        hardened_dir(&system_dir);
-        prepare_ipc_directory_in(&system_dir.join("rayfish.sock"), Some(&system_dir)).unwrap();
-        assert_eq!(mode(&system_dir), 0o755);
-    }
-
-    /// Only the system daemon's own runtime directory is opened; any other
-    /// parent (tests, a custom socket path, `/var/run` itself) keeps its mode.
-    #[test]
-    fn other_ipc_directories_keep_their_mode() {
-        let temp = tempfile::tempdir().unwrap();
-        let system_dir = temp.path().join("rayfish");
-        let dir = temp.path().join("private");
-        hardened_dir(&system_dir);
-        hardened_dir(&dir);
-        prepare_ipc_directory_in(&dir.join("rayfish.sock"), Some(&system_dir)).unwrap();
-        assert_eq!(mode(&dir), 0o700);
-        assert_eq!(mode(&system_dir), 0o700);
-    }
-}
-
 #[cfg(unix)]
 async fn bind_ipc_socket(path: &Path) -> Result<IpcSocket> {
     use std::io::ErrorKind;
@@ -1324,312 +1283,6 @@ fn set_socket_permissions(path: &Path) {
 
     let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666));
     tracing::info!("IPC socket mode 0666 (per-request authorization via peer creds)");
-}
-
-#[cfg(all(test, unix))]
-mod embedded_ipc_tests {
-    use super::*;
-    use socket2::{Domain, SockAddr, Socket, Type};
-
-    /// Counts accept failures, and stops a loop that spins on them.
-    #[derive(Clone)]
-    struct Failures {
-        count: Arc<std::sync::atomic::AtomicUsize>,
-        stop: CancellationToken,
-    }
-
-    impl std::io::Write for Failures {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if String::from_utf8_lossy(bytes).contains("accept")
-                && self.count.fetch_add(1, Ordering::SeqCst) > 200
-            {
-                self.stop.cancel();
-            }
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    /// A process out of descriptors fails every accept while the client stays
-    /// queued, so an immediate retry spins.
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn ipc_accept_errors_are_retried_with_a_pause() {
-        let _env = config::TestConfigDir::new();
-        let dir = tempfile::tempdir().unwrap();
-        let daemon = build_headless(false).await.unwrap();
-        let mut socket = bind_ipc_socket(&dir.path().join("ray.sock")).await.unwrap();
-        // A readable socket that does not listen, so every accept fails.
-        let (end, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
-        std::io::Write::write_all(&mut peer, b"x").unwrap();
-        end.set_nonblocking(true).unwrap();
-        let end = std::os::fd::OwnedFd::from(end);
-        socket.listener = UnixListener::from_std(end.into()).unwrap();
-        let token = CancellationToken::new();
-        let failures = Failures {
-            count: Default::default(),
-            stop: token.clone(),
-        };
-        let writer = failures.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_env_filter("rayfish=warn")
-            .with_writer(move || writer.clone())
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
-
-        tokio::time::pause();
-        let server = {
-            let daemon = Arc::clone(&daemon);
-            let token = token.clone();
-            tokio::spawn(async move { accept_ipc(socket, &daemon, token, IpcHost::Daemon).await })
-        };
-        tokio::time::sleep(Duration::from_secs(10)).await;
-        token.cancel();
-        server.await.unwrap().unwrap();
-        tokio::time::resume();
-
-        let count = failures.count.load(Ordering::SeqCst);
-        assert!((2..30).contains(&count), "{count} accept attempts");
-        daemon.shutdown_and_close().await;
-    }
-
-    #[cfg(all(target_os = "linux", feature = "desktop"))]
-    #[test]
-    fn rootless_ipc_restricts_reads_and_writes_to_the_owner_and_root() {
-        let host = IpcHost::Rootless { owner_uid: 1001 };
-        for request in [
-            IpcMessage::Status,
-            IpcMessage::Logs {
-                since: None,
-                follow: false,
-            },
-            IpcMessage::Up { hostname: None },
-        ] {
-            for uid in [0, 1001] {
-                assert!(
-                    host.check_authorized(&request, Some(&PeerIdentity::Unix { uid, gid: uid }))
-                        .is_none()
-                );
-            }
-            assert!(
-                host.check_authorized(
-                    &request,
-                    Some(&PeerIdentity::Unix {
-                        uid: 1002,
-                        gid: 1002
-                    })
-                )
-                .is_some()
-            );
-            assert!(host.check_authorized(&request, None).is_some());
-        }
-    }
-
-    #[test]
-    fn packet_tunnel_uses_session_owner_not_daemon_operator() {
-        let host = IpcHost::PacketTunnel { owner_uid: 501 };
-        let owner = PeerIdentity::Unix { uid: 501, gid: 20 };
-        let other = PeerIdentity::Unix { uid: 502, gid: 20 };
-        let root = PeerIdentity::Unix { uid: 0, gid: 0 };
-        for request in [
-            IpcMessage::ApproveConnection { id: "30f07".into() },
-            IpcMessage::ConfigSet {
-                key: NodeKey::Global(GlobalKey::Ssh),
-                value: "on".into(),
-                replace: false,
-            },
-        ] {
-            assert!(host.check_authorized(&request, Some(&owner)).is_none());
-            assert!(host.check_authorized(&request, Some(&root)).is_none());
-            assert!(host.check_authorized(&request, Some(&other)).is_some());
-            assert!(host.check_authorized(&request, None).is_some());
-        }
-        assert!(
-            host.check_authorized(&IpcMessage::Status, Some(&other))
-                .is_none()
-        );
-        assert!(
-            host.check_authorized(&IpcMessage::SetOperator { uid: 502 }, Some(&root))
-                .is_some()
-        );
-    }
-
-    /// `SendFileStaged` names a path just like `SendFile`, so a client must not
-    /// reach it on any host, and a path send stays root's on every host.
-    #[test]
-    fn path_sends_are_root_only_on_every_unix_host() {
-        let staged = IpcMessage::SendFileStaged {
-            path: "/etc/shadow".into(),
-            filename: "x".into(),
-            peer: "peer".into(),
-        };
-        let by_path = IpcMessage::SendFile {
-            path: "/etc/shadow".into(),
-            peer: "peer".into(),
-        };
-        let root = PeerIdentity::Unix { uid: 0, gid: 0 };
-        let owner = PeerIdentity::Unix { uid: 501, gid: 20 };
-        // Only Linux desktop builds have a third host to add.
-        #[cfg_attr(not(all(target_os = "linux", feature = "desktop")), allow(unused_mut))]
-        let mut hosts = vec![IpcHost::Daemon, IpcHost::PacketTunnel { owner_uid: 501 }];
-        #[cfg(all(target_os = "linux", feature = "desktop"))]
-        hosts.push(IpcHost::Rootless { owner_uid: 501 });
-        for host in hosts {
-            for caller in [&root, &owner] {
-                assert!(host.check_authorized(&staged, Some(caller)).is_some());
-            }
-        }
-        let tunnel = IpcHost::PacketTunnel { owner_uid: 501 };
-        assert!(tunnel.check_authorized(&by_path, Some(&owner)).is_some());
-        assert!(tunnel.check_authorized(&by_path, Some(&root)).is_none());
-    }
-
-    #[test]
-    fn daemon_lock_releases_while_an_inherited_descriptor_is_open() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ray.sock");
-        let lock = DaemonLock::try_acquire(&path).unwrap().unwrap();
-        // A duplicate shares the lock just like a descriptor inherited by fork.
-        let inherited = lock.file.try_clone().unwrap();
-        assert!(DaemonLock::try_acquire(&path).unwrap().is_none());
-        drop(lock);
-        let replacement = DaemonLock::try_acquire(&path).unwrap();
-        assert!(replacement.is_some());
-        drop(inherited);
-        assert!(DaemonLock::try_acquire(&path).unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn socket_ownership_and_cleanup() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ray.sock");
-        let socket = bind_ipc_socket(&path).await.unwrap();
-        assert!(bind_ipc_socket(&path).await.is_err());
-        assert!(UnixStream::connect(&path).await.is_ok());
-        drop(socket);
-        assert!(!path.exists());
-
-        // Leave a stale socket path without opening a listener that a concurrent
-        // subprocess could inherit between fork and exec.
-        let stale = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
-        stale.bind(&SockAddr::unix(&path).unwrap()).unwrap();
-        drop(stale);
-        let socket = bind_ipc_socket(&path).await.unwrap();
-        drop(socket);
-        assert!(!path.exists());
-
-        std::fs::write(&path, b"keep").unwrap();
-        assert!(bind_ipc_socket(&path).await.is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), b"keep");
-    }
-
-    #[tokio::test]
-    async fn socket_cleanup_preserves_a_replacement() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ray.sock");
-        let socket = bind_ipc_socket(&path).await.unwrap();
-        std::fs::remove_file(&path).unwrap();
-        // A second daemon is refused by the lock even with the socket gone.
-        let error = bind_ipc_socket(&path).await.err().unwrap();
-        assert!(format!("{error:#}").contains("another rayfish daemon"));
-        // Whatever took the path since is not ours to remove.
-        let replacement = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
-        replacement.bind(&SockAddr::unix(&path).unwrap()).unwrap();
-        drop(socket);
-        assert!(path.exists());
-        drop(replacement);
-        // The lock went with the first socket, so a new daemon can start.
-        std::fs::remove_file(&path).unwrap();
-        assert!(bind_ipc_socket(&path).await.is_ok());
-    }
-
-    // The shared test lock protects process-wide environment for the whole node lifetime.
-    #[allow(clippy::await_holding_lock)]
-    #[tokio::test]
-    async fn cli_reads_embedded_status_and_leaves_tunnel_lifecycle_to_host() {
-        let env = config::TestConfigDir::new();
-        let dir = &env.dir;
-        let daemon = tokio::time::timeout(Duration::from_secs(30), build_headless(true))
-            .await
-            .unwrap()
-            .unwrap();
-        let path = dir.path().join("ray.sock");
-        let socket = bind_ipc_socket(&path).await.unwrap();
-        let server_daemon = Arc::clone(&daemon);
-        let task = tokio::spawn(async move {
-            accept_ipc(
-                socket,
-                &server_daemon,
-                server_daemon.registry.shutdown_token.clone(),
-                IpcHost::PacketTunnel {
-                    owner_uid: unsafe { libc::geteuid() },
-                },
-            )
-            .await
-        });
-
-        async fn request(path: &Path, message: IpcMessage) -> IpcMessage {
-            let mut stream = ipc::framed(UnixStream::connect(path).await.unwrap());
-            ipc::send(&mut stream, message).await.unwrap();
-            tokio::time::timeout(Duration::from_secs(5), ipc::recv(&mut stream))
-                .await
-                .unwrap()
-                .unwrap()
-        }
-
-        let (first, second) = tokio::join!(
-            request(&path, IpcMessage::Status),
-            request(&path, IpcMessage::Status)
-        );
-        for response in [first, second] {
-            assert!(matches!(
-                response,
-                IpcMessage::StatusResponse(NodeStatus { .. })
-            ));
-        }
-        assert_eq!(config::load().unwrap().operator_uid, None);
-        let response = request(
-            &path,
-            IpcMessage::ConfigSet {
-                key: NodeKey::Global(GlobalKey::Ssh),
-                value: "off".into(),
-                replace: false,
-            },
-        )
-        .await;
-        assert!(matches!(response, IpcMessage::Ok { .. }));
-        let response = request(
-            &path,
-            IpcMessage::ApproveConnection {
-                id: "missing".into(),
-            },
-        )
-        .await;
-        assert!(
-            matches!(response, IpcMessage::Error { message } if !message.contains("permission denied"))
-        );
-        for message in [
-            IpcMessage::Up { hostname: None },
-            IpcMessage::Down,
-            IpcMessage::Shutdown,
-        ] {
-            let response = request(&path, message).await;
-            assert!(
-                matches!(response, IpcMessage::Error { message } if message.contains("Rayfish app"))
-            );
-            assert!(!daemon.registry.shutdown_token.is_cancelled());
-        }
-        daemon.shutdown_and_close().await;
-        tokio::time::timeout(Duration::from_secs(5), task)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert!(!path.exists());
-    }
 }
 
 /// Cap on an error reply that quotes the request back. Comfortably fits the
@@ -2312,6 +1965,22 @@ async fn auto_update_once(shutdown: &CancellationToken) -> Result<()> {
     }
 }
 
+#[cfg(windows)]
+async fn recreate_named_pipe(name: &str, token: &CancellationToken) -> Option<NamedPipeServer> {
+    loop {
+        match create_named_pipe(name, false) {
+            Ok(pipe) => return Some(pipe),
+            Err(error) => {
+                tracing::warn!(error = %error, "failed to recreate IPC named pipe; retrying");
+                tokio::select! {
+                    _ = token.cancelled() => return None,
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2371,89 +2040,425 @@ mod tests {
         let kept = out.strip_suffix("... (truncated)").unwrap();
         assert_eq!(kept.len(), MAX_DECODE_ERROR_LEN - MAX_DECODE_ERROR_LEN % 3);
     }
-}
 
-#[cfg(all(test, windows))]
-mod windows_ipc_tests {
-    use std::process;
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    mod ipc_dir {
+        use super::super::*;
 
-    use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+        fn mode(path: &Path) -> u32 {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+        }
 
-    use super::{
-        IpcMessage, PeerIdentity, ipc, is_internal_file_frame, is_ipc_upload_temp_name,
-        read_windows_request, windows_identity,
-    };
+        fn hardened_dir(path: &Path) {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+        }
 
-    #[test]
-    fn only_rayfish_partial_upload_names_are_sweep_candidates() {
-        assert!(is_ipc_upload_temp_name("rayfish-ipc-upload-a.part"));
-        assert!(!is_ipc_upload_temp_name("rayfish-ipc-upload-a"));
-        assert!(!is_ipc_upload_temp_name("unrelated.part"));
+        /// A unit hardened with `UMask=0077` leaves the runtime directory 0700 on
+        /// the first start; the next start must open it so unprivileged `ray`
+        /// clients can reach the 0666 socket inside.
+        #[test]
+        fn ipc_socket_directory_is_traversable_after_a_hardened_umask() {
+            let temp = tempfile::tempdir().unwrap();
+            let system_dir = temp.path().join("rayfish");
+            hardened_dir(&system_dir);
+            prepare_ipc_directory_in(&system_dir.join("rayfish.sock"), Some(&system_dir)).unwrap();
+            assert_eq!(mode(&system_dir), 0o755);
+        }
+
+        /// Only the system daemon's own runtime directory is opened; any other
+        /// parent (tests, a custom socket path, `/var/run` itself) keeps its mode.
+        #[test]
+        fn other_ipc_directories_keep_their_mode() {
+            let temp = tempfile::tempdir().unwrap();
+            let system_dir = temp.path().join("rayfish");
+            let dir = temp.path().join("private");
+            hardened_dir(&system_dir);
+            hardened_dir(&dir);
+            prepare_ipc_directory_in(&dir.join("rayfish.sock"), Some(&system_dir)).unwrap();
+            assert_eq!(mode(&dir), 0o700);
+            assert_eq!(mode(&system_dir), 0o700);
+        }
     }
 
-    #[test]
-    fn staged_and_chunk_frames_are_internal_only() {
-        assert!(is_internal_file_frame(&IpcMessage::SendFileStaged {
-            path: "x".into(),
-            filename: "x".into(),
-            peer: "p".into(),
-        }));
-        assert!(is_internal_file_frame(&IpcMessage::SendFileChunk {
-            data: vec![1],
-            done: false,
-        }));
-        assert!(!is_internal_file_frame(&IpcMessage::Status));
-    }
+    #[cfg(unix)]
+    mod embedded_ipc {
+        use super::super::*;
+        use socket2::{Domain, SockAddr, Socket, Type};
 
-    #[tokio::test]
-    async fn reads_the_request_before_identifying_its_named_pipe_client() {
-        let name = format!(r"\\.\pipe\rayfish-test-auth-order-{}", process::id());
-        let server = ServerOptions::new()
-            .first_pipe_instance(true)
-            .create(&name)
-            .unwrap();
-        // Keep Tokio's default identification-only client token; the server
-        // needs to query identity, not perform work as the client.
-        let client = ClientOptions::new().open(&name).unwrap();
-        server.connect().await.unwrap();
-        let expected_sid = windows_identity::current_user_sid().unwrap();
-        let expected_admin = windows_identity::is_current_process_elevated_admin();
-        let mut server = ipc::framed(server);
-        let receive = read_windows_request(&mut server);
-        tokio::pin!(receive);
-        assert!(futures::poll!(receive.as_mut()).is_pending());
-        let mut client = ipc::framed(client);
-        ipc::send(&mut client, IpcMessage::Status).await.unwrap();
-        let received = receive.await.unwrap();
-        assert!(matches!(received.message, IpcMessage::Status));
-        let PeerIdentity::Windows {
-            sid,
-            is_local_system,
-            is_elevated_admin,
-            token,
-        } = received.peer;
-        assert!(token.is_some(), "the request must carry the client's token");
-        assert!(
-            sid == expected_sid,
-            "The request did not preserve the client's SID."
-        );
-        assert_eq!(is_local_system, expected_sid == "S-1-5-18");
-        assert_eq!(is_elevated_admin, expected_admin);
-    }
-}
+        /// Counts accept failures, and stops a loop that spins on them.
+        #[derive(Clone)]
+        struct Failures {
+            count: Arc<std::sync::atomic::AtomicUsize>,
+            stop: CancellationToken,
+        }
 
-#[cfg(windows)]
-async fn recreate_named_pipe(name: &str, token: &CancellationToken) -> Option<NamedPipeServer> {
-    loop {
-        match create_named_pipe(name, false) {
-            Ok(pipe) => return Some(pipe),
-            Err(error) => {
-                tracing::warn!(error = %error, "failed to recreate IPC named pipe; retrying");
-                tokio::select! {
-                    _ = token.cancelled() => return None,
-                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+        impl std::io::Write for Failures {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if String::from_utf8_lossy(bytes).contains("accept")
+                    && self.count.fetch_add(1, Ordering::SeqCst) > 200
+                {
+                    self.stop.cancel();
+                }
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        /// A process out of descriptors fails every accept while the client stays
+        /// queued, so an immediate retry spins.
+        #[tokio::test]
+        #[allow(clippy::await_holding_lock)]
+        async fn ipc_accept_errors_are_retried_with_a_pause() {
+            let _env = config::TestConfigDir::new();
+            let dir = tempfile::tempdir().unwrap();
+            let daemon = build_headless(false).await.unwrap();
+            let mut socket = bind_ipc_socket(&dir.path().join("ray.sock")).await.unwrap();
+            // A readable socket that does not listen, so every accept fails.
+            let (end, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            std::io::Write::write_all(&mut peer, b"x").unwrap();
+            end.set_nonblocking(true).unwrap();
+            let end = std::os::fd::OwnedFd::from(end);
+            socket.listener = UnixListener::from_std(end.into()).unwrap();
+            let token = CancellationToken::new();
+            let failures = Failures {
+                count: Default::default(),
+                stop: token.clone(),
+            };
+            let writer = failures.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_env_filter("rayfish=warn")
+                .with_writer(move || writer.clone())
+                .finish();
+            let _guard = tracing::subscriber::set_default(subscriber);
+
+            tokio::time::pause();
+            let server = {
+                let daemon = Arc::clone(&daemon);
+                let token = token.clone();
+                tokio::spawn(
+                    async move { accept_ipc(socket, &daemon, token, IpcHost::Daemon).await },
+                )
+            };
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            token.cancel();
+            server.await.unwrap().unwrap();
+            tokio::time::resume();
+
+            let count = failures.count.load(Ordering::SeqCst);
+            assert!((2..30).contains(&count), "{count} accept attempts");
+            daemon.shutdown_and_close().await;
+        }
+
+        #[cfg(all(target_os = "linux", feature = "desktop"))]
+        #[test]
+        fn rootless_ipc_restricts_reads_and_writes_to_the_owner_and_root() {
+            let host = IpcHost::Rootless { owner_uid: 1001 };
+            for request in [
+                IpcMessage::Status,
+                IpcMessage::Logs {
+                    since: None,
+                    follow: false,
+                },
+                IpcMessage::Up { hostname: None },
+            ] {
+                for uid in [0, 1001] {
+                    assert!(
+                        host.check_authorized(
+                            &request,
+                            Some(&PeerIdentity::Unix { uid, gid: uid })
+                        )
+                        .is_none()
+                    );
+                }
+                assert!(
+                    host.check_authorized(
+                        &request,
+                        Some(&PeerIdentity::Unix {
+                            uid: 1002,
+                            gid: 1002
+                        })
+                    )
+                    .is_some()
+                );
+                assert!(host.check_authorized(&request, None).is_some());
+            }
+        }
+
+        #[test]
+        fn packet_tunnel_uses_session_owner_not_daemon_operator() {
+            let host = IpcHost::PacketTunnel { owner_uid: 501 };
+            let owner = PeerIdentity::Unix { uid: 501, gid: 20 };
+            let other = PeerIdentity::Unix { uid: 502, gid: 20 };
+            let root = PeerIdentity::Unix { uid: 0, gid: 0 };
+            for request in [
+                IpcMessage::ApproveConnection { id: "30f07".into() },
+                IpcMessage::ConfigSet {
+                    key: NodeKey::Global(GlobalKey::Ssh),
+                    value: "on".into(),
+                    replace: false,
+                },
+            ] {
+                assert!(host.check_authorized(&request, Some(&owner)).is_none());
+                assert!(host.check_authorized(&request, Some(&root)).is_none());
+                assert!(host.check_authorized(&request, Some(&other)).is_some());
+                assert!(host.check_authorized(&request, None).is_some());
+            }
+            assert!(
+                host.check_authorized(&IpcMessage::Status, Some(&other))
+                    .is_none()
+            );
+            assert!(
+                host.check_authorized(&IpcMessage::SetOperator { uid: 502 }, Some(&root))
+                    .is_some()
+            );
+        }
+
+        /// `SendFileStaged` names a path just like `SendFile`, so a client must not
+        /// reach it on any host, and a path send stays root's on every host.
+        #[test]
+        fn path_sends_are_root_only_on_every_unix_host() {
+            let staged = IpcMessage::SendFileStaged {
+                path: "/etc/shadow".into(),
+                filename: "x".into(),
+                peer: "peer".into(),
+            };
+            let by_path = IpcMessage::SendFile {
+                path: "/etc/shadow".into(),
+                peer: "peer".into(),
+            };
+            let root = PeerIdentity::Unix { uid: 0, gid: 0 };
+            let owner = PeerIdentity::Unix { uid: 501, gid: 20 };
+            // Only Linux desktop builds have a third host to add.
+            #[cfg_attr(not(all(target_os = "linux", feature = "desktop")), allow(unused_mut))]
+            let mut hosts = vec![IpcHost::Daemon, IpcHost::PacketTunnel { owner_uid: 501 }];
+            #[cfg(all(target_os = "linux", feature = "desktop"))]
+            hosts.push(IpcHost::Rootless { owner_uid: 501 });
+            for host in hosts {
+                for caller in [&root, &owner] {
+                    assert!(host.check_authorized(&staged, Some(caller)).is_some());
                 }
             }
+            let tunnel = IpcHost::PacketTunnel { owner_uid: 501 };
+            assert!(tunnel.check_authorized(&by_path, Some(&owner)).is_some());
+            assert!(tunnel.check_authorized(&by_path, Some(&root)).is_none());
+        }
+
+        #[test]
+        fn daemon_lock_releases_while_an_inherited_descriptor_is_open() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("ray.sock");
+            let lock = DaemonLock::try_acquire(&path).unwrap().unwrap();
+            // A duplicate shares the lock just like a descriptor inherited by fork.
+            let inherited = lock.file.try_clone().unwrap();
+            assert!(DaemonLock::try_acquire(&path).unwrap().is_none());
+            drop(lock);
+            let replacement = DaemonLock::try_acquire(&path).unwrap();
+            assert!(replacement.is_some());
+            drop(inherited);
+            assert!(DaemonLock::try_acquire(&path).unwrap().is_none());
+        }
+
+        #[tokio::test]
+        async fn socket_ownership_and_cleanup() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("ray.sock");
+            let socket = bind_ipc_socket(&path).await.unwrap();
+            assert!(bind_ipc_socket(&path).await.is_err());
+            assert!(UnixStream::connect(&path).await.is_ok());
+            drop(socket);
+            assert!(!path.exists());
+
+            // Leave a stale socket path without opening a listener that a concurrent
+            // subprocess could inherit between fork and exec.
+            let stale = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+            stale.bind(&SockAddr::unix(&path).unwrap()).unwrap();
+            drop(stale);
+            let socket = bind_ipc_socket(&path).await.unwrap();
+            drop(socket);
+            assert!(!path.exists());
+
+            std::fs::write(&path, b"keep").unwrap();
+            assert!(bind_ipc_socket(&path).await.is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+        }
+
+        #[tokio::test]
+        async fn socket_cleanup_preserves_a_replacement() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("ray.sock");
+            let socket = bind_ipc_socket(&path).await.unwrap();
+            std::fs::remove_file(&path).unwrap();
+            // A second daemon is refused by the lock even with the socket gone.
+            let error = bind_ipc_socket(&path).await.err().unwrap();
+            assert!(format!("{error:#}").contains("another rayfish daemon"));
+            // Whatever took the path since is not ours to remove.
+            let replacement = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+            replacement.bind(&SockAddr::unix(&path).unwrap()).unwrap();
+            drop(socket);
+            assert!(path.exists());
+            drop(replacement);
+            // The lock went with the first socket, so a new daemon can start.
+            std::fs::remove_file(&path).unwrap();
+            assert!(bind_ipc_socket(&path).await.is_ok());
+        }
+
+        // The shared test lock protects process-wide environment for the whole node lifetime.
+        #[allow(clippy::await_holding_lock)]
+        #[tokio::test]
+        async fn cli_reads_embedded_status_and_leaves_tunnel_lifecycle_to_host() {
+            let env = config::TestConfigDir::new();
+            let dir = &env.dir;
+            let daemon = tokio::time::timeout(Duration::from_secs(30), build_headless(true))
+                .await
+                .unwrap()
+                .unwrap();
+            let path = dir.path().join("ray.sock");
+            let socket = bind_ipc_socket(&path).await.unwrap();
+            let server_daemon = Arc::clone(&daemon);
+            let task = tokio::spawn(async move {
+                accept_ipc(
+                    socket,
+                    &server_daemon,
+                    server_daemon.registry.shutdown_token.clone(),
+                    IpcHost::PacketTunnel {
+                        owner_uid: unsafe { libc::geteuid() },
+                    },
+                )
+                .await
+            });
+
+            async fn request(path: &Path, message: IpcMessage) -> IpcMessage {
+                let mut stream = ipc::framed(UnixStream::connect(path).await.unwrap());
+                ipc::send(&mut stream, message).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(5), ipc::recv(&mut stream))
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+
+            let (first, second) = tokio::join!(
+                request(&path, IpcMessage::Status),
+                request(&path, IpcMessage::Status)
+            );
+            for response in [first, second] {
+                assert!(matches!(
+                    response,
+                    IpcMessage::StatusResponse(NodeStatus { .. })
+                ));
+            }
+            assert_eq!(config::load().unwrap().operator_uid, None);
+            let response = request(
+                &path,
+                IpcMessage::ConfigSet {
+                    key: NodeKey::Global(GlobalKey::Ssh),
+                    value: "off".into(),
+                    replace: false,
+                },
+            )
+            .await;
+            assert!(matches!(response, IpcMessage::Ok { .. }));
+            let response = request(
+                &path,
+                IpcMessage::ApproveConnection {
+                    id: "missing".into(),
+                },
+            )
+            .await;
+            assert!(
+                matches!(response, IpcMessage::Error { message } if !message.contains("permission denied"))
+            );
+            for message in [
+                IpcMessage::Up { hostname: None },
+                IpcMessage::Down,
+                IpcMessage::Shutdown,
+            ] {
+                let response = request(&path, message).await;
+                assert!(
+                    matches!(response, IpcMessage::Error { message } if message.contains("Rayfish app"))
+                );
+                assert!(!daemon.registry.shutdown_token.is_cancelled());
+            }
+            daemon.shutdown_and_close().await;
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(!path.exists());
+        }
+    }
+
+    #[cfg(windows)]
+    mod windows_ipc {
+        use std::process;
+
+        use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+
+        use super::super::{
+            IpcMessage, PeerIdentity, ipc, is_internal_file_frame, is_ipc_upload_temp_name,
+            read_windows_request, windows_identity,
+        };
+
+        #[test]
+        fn only_rayfish_partial_upload_names_are_sweep_candidates() {
+            assert!(is_ipc_upload_temp_name("rayfish-ipc-upload-a.part"));
+            assert!(!is_ipc_upload_temp_name("rayfish-ipc-upload-a"));
+            assert!(!is_ipc_upload_temp_name("unrelated.part"));
+        }
+
+        #[test]
+        fn staged_and_chunk_frames_are_internal_only() {
+            assert!(is_internal_file_frame(&IpcMessage::SendFileStaged {
+                path: "x".into(),
+                filename: "x".into(),
+                peer: "p".into(),
+            }));
+            assert!(is_internal_file_frame(&IpcMessage::SendFileChunk {
+                data: vec![1],
+                done: false,
+            }));
+            assert!(!is_internal_file_frame(&IpcMessage::Status));
+        }
+
+        #[tokio::test]
+        async fn reads_the_request_before_identifying_its_named_pipe_client() {
+            let name = format!(r"\\.\pipe\rayfish-test-auth-order-{}", process::id());
+            let server = ServerOptions::new()
+                .first_pipe_instance(true)
+                .create(&name)
+                .unwrap();
+            // Keep Tokio's default identification-only client token; the server
+            // needs to query identity, not perform work as the client.
+            let client = ClientOptions::new().open(&name).unwrap();
+            server.connect().await.unwrap();
+            let expected_sid = windows_identity::current_user_sid().unwrap();
+            let expected_admin = windows_identity::is_current_process_elevated_admin();
+            let mut server = ipc::framed(server);
+            let receive = read_windows_request(&mut server);
+            tokio::pin!(receive);
+            assert!(futures::poll!(receive.as_mut()).is_pending());
+            let mut client = ipc::framed(client);
+            ipc::send(&mut client, IpcMessage::Status).await.unwrap();
+            let received = receive.await.unwrap();
+            assert!(matches!(received.message, IpcMessage::Status));
+            let PeerIdentity::Windows {
+                sid,
+                is_local_system,
+                is_elevated_admin,
+                token,
+            } = received.peer;
+            assert!(token.is_some(), "the request must carry the client's token");
+            assert!(
+                sid == expected_sid,
+                "The request did not preserve the client's SID."
+            );
+            assert_eq!(is_local_system, expected_sid == "S-1-5-18");
+            assert_eq!(is_elevated_admin, expected_admin);
         }
     }
 }

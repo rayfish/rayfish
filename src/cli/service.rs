@@ -678,7 +678,7 @@ pub(crate) async fn cmd_start() -> Result<()> {
 }
 
 #[cfg(test)]
-mod up_setting_tests {
+mod tests {
     use super::*;
 
     #[test]

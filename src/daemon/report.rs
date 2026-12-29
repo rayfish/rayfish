@@ -330,7 +330,7 @@ pub(super) fn create_report_bundle(
 }
 
 #[cfg(test)]
-mod report_tests {
+mod tests {
     use super::{
         ReportRequester, collect_recent_logs, collect_recent_logs_in, requester_tag,
         sweep_prior_bundles,
@@ -429,170 +429,170 @@ mod report_tests {
         // The log dir may not exist in CI / non-root test runs; must not panic.
         let _ = collect_recent_logs();
     }
-}
 
-/// The rest of the bundle's guarantees are POSIX ones: `O_NOFOLLOW` and
-/// `O_EXCL` on the create, `fchown` to hand it over, and mode bits to keep it
-/// private. Windows reaches the same end through an SDDL DACL on `CreateFileW`
-/// (`windows_security::create_report_file`), which only LocalSystem or an
-/// elevated Administrator may write, so there is nothing here for a test
-/// process on that platform to assert.
-#[cfg(all(test, unix))]
-mod report_permission_tests {
-    use super::report_tests::current_requester;
-    use super::{create_report_bundle, write_bundle};
+    /// The rest of the bundle's guarantees are POSIX ones: `O_NOFOLLOW` and
+    /// `O_EXCL` on the create, `fchown` to hand it over, and mode bits to keep it
+    /// private. Windows reaches the same end through an SDDL DACL on `CreateFileW`
+    /// (`windows_security::create_report_file`), which only LocalSystem or an
+    /// elevated Administrator may write, so there is nothing here for a test
+    /// process on that platform to assert.
+    #[cfg(unix)]
+    mod report_permission {
+        use super::super::{create_report_bundle, write_bundle};
+        use super::current_requester;
 
-    #[test]
-    fn test_write_bundle_is_valid_targz() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("bundle.tgz");
-        let files = vec![
-            ("sysinfo.txt".to_string(), b"rayfish 0.1.0\n".to_vec()),
-            (
-                "logs/rayfish.log.2026-06-23".to_string(),
-                b"hello log\n".to_vec(),
-            ),
-        ];
-        write_bundle(&path, &files, None).unwrap();
+        #[test]
+        fn test_write_bundle_is_valid_targz() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("bundle.tgz");
+            let files = vec![
+                ("sysinfo.txt".to_string(), b"rayfish 0.1.0\n".to_vec()),
+                (
+                    "logs/rayfish.log.2026-06-23".to_string(),
+                    b"hello log\n".to_vec(),
+                ),
+            ];
+            write_bundle(&path, &files, None).unwrap();
 
-        // Re-read it back through the gzip+tar decoders to prove it's well-formed.
-        let f = std::fs::File::open(&path).unwrap();
-        let dec = flate2::read::GzDecoder::new(f);
-        let mut archive = tar::Archive::new(dec);
-        let mut names: Vec<String> = archive
-            .entries()
-            .unwrap()
-            .map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        assert_eq!(names, vec!["logs/rayfish.log.2026-06-23", "sysinfo.txt"]);
-    }
+            // Re-read it back through the gzip+tar decoders to prove it's well-formed.
+            let f = std::fs::File::open(&path).unwrap();
+            let dec = flate2::read::GzDecoder::new(f);
+            let mut archive = tar::Archive::new(dec);
+            let mut names: Vec<String> = archive
+                .entries()
+                .unwrap()
+                .map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            assert_eq!(names, vec!["logs/rayfish.log.2026-06-23", "sysinfo.txt"]);
+        }
 
-    #[test]
-    fn test_write_bundle_refuses_symlink_destination() {
-        use std::os::unix::fs::symlink;
+        #[test]
+        fn test_write_bundle_refuses_symlink_destination() {
+            use std::os::unix::fs::symlink;
 
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("target");
-        let path = dir.path().join("bundle.tgz");
-        std::fs::write(&target, b"do not overwrite").unwrap();
-        symlink(&target, &path).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("target");
+            let path = dir.path().join("bundle.tgz");
+            std::fs::write(&target, b"do not overwrite").unwrap();
+            symlink(&target, &path).unwrap();
 
-        let result = write_bundle(
-            &path,
-            &[("status.txt".to_string(), b"sensitive report".to_vec())],
-            None,
-        );
+            let result = write_bundle(
+                &path,
+                &[("status.txt".to_string(), b"sensitive report".to_vec())],
+                None,
+            );
 
-        assert!(result.is_err(), "a report destination symlink was followed");
-        assert_eq!(std::fs::read(&target).unwrap(), b"do not overwrite");
-    }
+            assert!(result.is_err(), "a report destination symlink was followed");
+            assert_eq!(std::fs::read(&target).unwrap(), b"do not overwrite");
+        }
 
-    /// The bundle used to be widened to 0644 even on the path that chowns it to
-    /// the requester. `Report` is an open read and the archive packs the root
-    /// daemon's debug logs, so that left any other local user free to read them
-    /// out of `/tmp`.
-    #[test]
-    fn a_bundle_handed_to_its_requester_stays_private() {
-        use std::os::unix::fs::PermissionsExt;
+        /// The bundle used to be widened to 0644 even on the path that chowns it to
+        /// the requester. `Report` is an open read and the archive packs the root
+        /// daemon's debug logs, so that left any other local user free to read them
+        /// out of `/tmp`.
+        #[test]
+        fn a_bundle_handed_to_its_requester_stays_private() {
+            use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("bundle.tgz");
-        let files = vec![("status.txt".to_string(), b"peer ids and mesh ips".to_vec())];
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("bundle.tgz");
+            let files = vec![("status.txt".to_string(), b"peer ids and mesh ips".to_vec())];
 
-        write_bundle(&path, &files, Some(&current_requester())).unwrap();
+            write_bundle(&path, &files, Some(&current_requester())).unwrap();
 
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(
-            mode, 0o600,
-            "report bundle is readable by other local users"
-        );
-    }
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "report bundle is readable by other local users"
+            );
+        }
 
-    /// The fallback: with nobody to give it to the bundle stays root-owned, so
-    /// it has to be readable or the caller cannot collect what it asked for.
-    #[test]
-    fn an_unowned_bundle_is_readable() {
-        use std::os::unix::fs::PermissionsExt;
+        /// The fallback: with nobody to give it to the bundle stays root-owned, so
+        /// it has to be readable or the caller cannot collect what it asked for.
+        #[test]
+        fn an_unowned_bundle_is_readable() {
+            use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("bundle.tgz");
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("bundle.tgz");
 
-        write_bundle(&path, &[("status.txt".to_string(), b"x".to_vec())], None).unwrap();
+            write_bundle(&path, &[("status.txt".to_string(), b"x".to_vec())], None).unwrap();
 
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o644);
-    }
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o644);
+        }
 
-    /// The existing symlink test points at a file that exists, which `O_EXCL`
-    /// alone refuses. A dangling link is the case that would let a planted path
-    /// be created at the target, and it must be refused too. Neither test can
-    /// isolate `O_NOFOLLOW` while the open also carries `O_EXCL`, which fails on
-    /// any symlink: the flag is there for a future helper that opens this path
-    /// without it.
-    #[test]
-    fn test_write_bundle_refuses_a_dangling_symlink_destination() {
-        use std::os::unix::fs::symlink;
+        /// The existing symlink test points at a file that exists, which `O_EXCL`
+        /// alone refuses. A dangling link is the case that would let a planted path
+        /// be created at the target, and it must be refused too. Neither test can
+        /// isolate `O_NOFOLLOW` while the open also carries `O_EXCL`, which fails on
+        /// any symlink: the flag is there for a future helper that opens this path
+        /// without it.
+        #[test]
+        fn test_write_bundle_refuses_a_dangling_symlink_destination() {
+            use std::os::unix::fs::symlink;
 
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("not-there-yet");
-        let path = dir.path().join("bundle.tgz");
-        symlink(&target, &path).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("not-there-yet");
+            let path = dir.path().join("bundle.tgz");
+            symlink(&target, &path).unwrap();
 
-        let result = write_bundle(
-            &path,
-            &[("status.txt".to_string(), b"sensitive report".to_vec())],
-            None,
-        );
+            let result = write_bundle(
+                &path,
+                &[("status.txt".to_string(), b"sensitive report".to_vec())],
+                None,
+            );
 
-        assert!(
-            result.is_err(),
-            "a dangling destination symlink was followed"
-        );
-        assert!(!target.exists(), "the symlink target was created");
-    }
+            assert!(
+                result.is_err(),
+                "a dangling destination symlink was followed"
+            );
+            assert!(!target.exists(), "the symlink target was created");
+        }
 
-    /// A random name per call closed the symlink hole but removed the only
-    /// bound on `/tmp`: nothing ever deleted a bundle again, and `Report` is an
-    /// open read, so an unprivileged caller could loop it to fill the disk.
-    #[test]
-    fn a_new_bundle_reclaims_the_requesters_earlier_ones() {
-        use std::os::unix::fs::symlink;
+        /// A random name per call closed the symlink hole but removed the only
+        /// bound on `/tmp`: nothing ever deleted a bundle again, and `Report` is an
+        /// open read, so an unprivileged caller could loop it to fill the disk.
+        #[test]
+        fn a_new_bundle_reclaims_the_requesters_earlier_ones() {
+            use std::os::unix::fs::symlink;
 
-        let dir = tempfile::tempdir().unwrap();
-        // Both names carry the caller's own tag, so the sweep treats them as
-        // candidates and the symlink below is actually tested rather than
-        // filtered out by the name before it gets there.
-        let tag = super::requester_tag(Some(&current_requester()));
-        let stale = dir
-            .path()
-            .join(format!("rayfish-report-{tag}-1-aaaaaaaaaaaaaaaa.tgz"));
-        let unrelated = dir.path().join("someone-elses.tgz");
-        let victim = dir.path().join("victim");
-        let planted = dir
-            .path()
-            .join(format!("rayfish-report-{tag}-2-bbbbbbbbbbbbbbbb.tgz"));
-        std::fs::write(&stale, b"old bundle").unwrap();
-        std::fs::write(&unrelated, b"not ours").unwrap();
-        std::fs::write(&victim, b"do not delete").unwrap();
-        // A symlink wearing the bundle name: /tmp is world-writable and this
-        // runs as root, so the sweep must not follow it.
-        symlink(&victim, &planted).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            // Both names carry the caller's own tag, so the sweep treats them as
+            // candidates and the symlink below is actually tested rather than
+            // filtered out by the name before it gets there.
+            let tag = super::super::requester_tag(Some(&current_requester()));
+            let stale = dir
+                .path()
+                .join(format!("rayfish-report-{tag}-1-aaaaaaaaaaaaaaaa.tgz"));
+            let unrelated = dir.path().join("someone-elses.tgz");
+            let victim = dir.path().join("victim");
+            let planted = dir
+                .path()
+                .join(format!("rayfish-report-{tag}-2-bbbbbbbbbbbbbbbb.tgz"));
+            std::fs::write(&stale, b"old bundle").unwrap();
+            std::fs::write(&unrelated, b"not ours").unwrap();
+            std::fs::write(&victim, b"do not delete").unwrap();
+            // A symlink wearing the bundle name: /tmp is world-writable and this
+            // runs as root, so the sweep must not follow it.
+            symlink(&victim, &planted).unwrap();
 
-        let fresh = create_report_bundle(
-            dir.path(),
-            &[("status.txt".to_string(), b"report".to_vec())],
-            Some(&current_requester()),
-        )
-        .unwrap();
+            let fresh = create_report_bundle(
+                dir.path(),
+                &[("status.txt".to_string(), b"report".to_vec())],
+                Some(&current_requester()),
+            )
+            .unwrap();
 
-        assert!(!stale.exists(), "the caller's previous bundle was kept");
-        assert!(fresh.exists(), "the new bundle is missing");
-        assert!(unrelated.exists(), "an unrelated file was deleted");
-        assert_eq!(
-            std::fs::read(&victim).unwrap(),
-            b"do not delete",
-            "the sweep followed a planted symlink"
-        );
+            assert!(!stale.exists(), "the caller's previous bundle was kept");
+            assert!(fresh.exists(), "the new bundle is missing");
+            assert!(unrelated.exists(), "an unrelated file was deleted");
+            assert_eq!(
+                std::fs::read(&victim).unwrap(),
+                b"do not delete",
+                "the sweep followed a planted symlink"
+            );
+        }
     }
 }

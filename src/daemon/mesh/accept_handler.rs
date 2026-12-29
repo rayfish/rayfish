@@ -2101,697 +2101,695 @@ impl ProtocolRouter {
 }
 
 #[cfg(test)]
-mod welcome_delivery_tests {
-    use super::*;
-    use iroh::RelayMode;
-    use iroh::endpoint::{ConnectionError, presets};
+mod tests {
+    mod welcome_delivery {
+        use super::super::*;
+        use iroh::RelayMode;
+        use iroh::endpoint::{ConnectionError, presets};
 
-    #[tokio::test]
-    async fn welcome_arrives_before_a_duplicate_connection_is_closed() {
-        let alpn = transport::mesh_alpn();
-        let server = Endpoint::builder(presets::N0)
-            .alpns(vec![alpn.clone()])
-            .relay_mode(RelayMode::Disabled)
-            .bind()
-            .await
-            .unwrap();
-        let client = Endpoint::builder(presets::N0)
-            .alpns(vec![alpn.clone()])
-            .relay_mode(RelayMode::Disabled)
-            .bind()
-            .await
-            .unwrap();
-        let mut connections = Vec::new();
-        for _ in 0..2 {
-            let incoming = {
-                let server = server.clone();
-                tokio::spawn(async move { server.accept().await.unwrap().await.unwrap() })
-            };
-            let outgoing = client.connect(server.addr(), &alpn).await.unwrap();
-            connections.push((incoming.await.unwrap(), outgoing));
-        }
-        let session_id = |conn: &Connection| {
-            let mut id = [0u8; 32];
-            conn.export_keying_material(&mut id, b"EXPORTER-rayfish-mesh-selection-v1", b"")
+        #[tokio::test]
+        async fn welcome_arrives_before_a_duplicate_connection_is_closed() {
+            let alpn = transport::mesh_alpn();
+            let server = Endpoint::builder(presets::N0)
+                .alpns(vec![alpn.clone()])
+                .relay_mode(RelayMode::Disabled)
+                .bind()
+                .await
                 .unwrap();
-            id
-        };
-        connections.sort_by_key(|(server_conn, _)| session_id(server_conn));
-        let (old_server, _old_client) = connections.remove(0);
-        let (new_server, new_client) = connections.remove(0);
-        let peers = PeerTable::new();
-        let client_id = client.id();
-        peers.add(derive_ipv6(&client_id), old_server, client_id, "existing");
-        let network_key = SecretKey::generate().public();
-        let server_peers = peers.clone();
-        let join_reply = tokio::spawn(async move {
-            let (mut send, mut recv) = new_server.accept_bi().await.unwrap();
-            assert!(matches!(
-                control::recv_msg(&mut recv).await.unwrap(),
-                ControlMsg::JoinRequest { .. }
-            ));
-            send_welcome(
+            let client = Endpoint::builder(presets::N0)
+                .alpns(vec![alpn.clone()])
+                .relay_mode(RelayMode::Disabled)
+                .bind()
+                .await
+                .unwrap();
+            let mut connections = Vec::new();
+            for _ in 0..2 {
+                let incoming = {
+                    let server = server.clone();
+                    tokio::spawn(async move { server.accept().await.unwrap().await.unwrap() })
+                };
+                let outgoing = client.connect(server.addr(), &alpn).await.unwrap();
+                connections.push((incoming.await.unwrap(), outgoing));
+            }
+            let session_id = |conn: &Connection| {
+                let mut id = [0u8; 32];
+                conn.export_keying_material(&mut id, b"EXPORTER-rayfish-mesh-selection-v1", b"")
+                    .unwrap();
+                id
+            };
+            connections.sort_by_key(|(server_conn, _)| session_id(server_conn));
+            let (old_server, _old_client) = connections.remove(0);
+            let (new_server, new_client) = connections.remove(0);
+            let peers = PeerTable::new();
+            let client_id = client.id();
+            peers.add(derive_ipv6(&client_id), old_server, client_id, "existing");
+            let network_key = SecretKey::generate().public();
+            let server_peers = peers.clone();
+            let join_reply = tokio::spawn(async move {
+                let (mut send, mut recv) = new_server.accept_bi().await.unwrap();
+                assert!(matches!(
+                    control::recv_msg(&mut recv).await.unwrap(),
+                    ControlMsg::JoinRequest { .. }
+                ));
+                send_welcome(
+                    &mut send,
+                    network_key,
+                    &ControlMsg::Welcome {
+                        members: Default::default(),
+                        approved: Default::default(),
+                        direct_key: None,
+                        direct_record: None,
+                        direct_record_published: false,
+                    },
+                )
+                .await
+                .unwrap();
+                server_peers.add(derive_ipv6(&client_id), new_server, client_id, "joined");
+            });
+            let (mut send, mut recv) = new_client.open_bi().await.unwrap();
+            control::send_msg(
                 &mut send,
-                network_key,
-                &ControlMsg::Welcome {
-                    members: Default::default(),
-                    approved: Default::default(),
-                    direct_key: None,
-                    direct_record: None,
-                    direct_record_published: false,
+                Some(network_key),
+                &ControlMsg::JoinRequest {
+                    invite_secret: None,
+                    hostname: None,
+                    device_cert: None,
                 },
             )
             .await
             .unwrap();
-            server_peers.add(derive_ipv6(&client_id), new_server, client_id, "joined");
-        });
-        let (mut send, mut recv) = new_client.open_bi().await.unwrap();
-        control::send_msg(
-            &mut send,
-            Some(network_key),
-            &ControlMsg::JoinRequest {
-                invite_secret: None,
-                hostname: None,
-                device_cert: None,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(5), control::recv_msg(&mut recv))
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(5), control::recv_msg(&mut recv))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                ControlMsg::Welcome { .. }
+            ));
+            recv.stop(VarInt::from_u32(0)).unwrap();
+            drop(recv);
+            join_reply.await.unwrap();
+            let closed = tokio::time::timeout(Duration::from_secs(5), new_client.closed())
                 .await
+                .unwrap();
+            assert!(matches!(
+                closed,
+                ConnectionError::ApplicationClosed(close)
+                    if close.error_code == VarInt::from_u32(forward::REPLACED_CONNECTION_CODE)
+            ));
+            client.close().await;
+            server.close().await;
+        }
+    }
+
+    mod admission_rollback {
+        use super::super::*;
+
+        fn member(identity: EndpointId, hostname: &str) -> Member {
+            Member {
+                hostname: Some(hostname.to_string()),
+                ..Member::for_test(identity)
+            }
+        }
+
+        #[test]
+        fn a_member_claim_that_is_not_one_label_is_dropped() {
+            let peer = SecretKey::generate().public();
+            assert_eq!(
+                valid_claim(peer, Some("laptop".into())),
+                Some("laptop".into())
+            );
+            assert_eq!(valid_claim(peer, Some("web.prod".into())), None);
+            assert_eq!(valid_claim(peer, None), None);
+        }
+
+        #[test]
+        fn durability_pending_admission_keeps_a_single_use_invite_spent() {
+            assert!(AdmissionResult::PendingDurability.keeps_invite_spent());
+            assert!(!AdmissionResult::Denied.keeps_invite_spent());
+        }
+
+        #[test]
+        fn durability_pending_admission_does_not_report_a_joined_ip() {
+            assert_eq!(AdmissionResult::PendingDurability.into_ip(), None);
+        }
+
+        #[test]
+        fn failed_readmission_restores_the_displaced_member() {
+            let identity = SecretKey::generate().public();
+            let old = member(identity, "old-name");
+            let tentative = member(identity, "new-name");
+            let mut members = MemberList::from(vec![tentative.clone()]);
+
+            assert!(restore_displaced_member(
+                &mut members,
+                &tentative,
+                Some(old.clone())
+            ));
+
+            assert_eq!(members.get(&identity), Some(&old));
+        }
+
+        #[test]
+        fn failed_first_admission_removes_the_tentative_member() {
+            let identity = SecretKey::generate().public();
+            let tentative = member(identity, "new-name");
+            let mut members = MemberList::from(vec![tentative.clone()]);
+
+            assert!(restore_displaced_member(&mut members, &tentative, None));
+
+            assert!(members.get(&identity).is_none());
+        }
+
+        #[test]
+        fn failed_admission_does_not_overwrite_a_concurrent_member_update() {
+            let identity = SecretKey::generate().public();
+            let tentative = member(identity, "tentative-name");
+            let concurrent = member(identity, "concurrent-name");
+            let displaced = member(identity, "old-name");
+            let mut members = MemberList::from(vec![concurrent.clone()]);
+
+            assert!(!restore_displaced_member(
+                &mut members,
+                &tentative,
+                Some(displaced)
+            ));
+
+            assert_eq!(members.get(&identity), Some(&concurrent));
+        }
+    }
+
+    mod record_freshness {
+        use super::super::*;
+
+        /// Nothing applied yet, so there is no rollback to refuse.
+        #[test]
+        fn any_record_passes_an_empty_floor() {
+            assert!(record_is_newer(1, None));
+            assert!(record_is_newer(0, None));
+        }
+
+        /// The replay this guards. A signature says who authored a record, never
+        /// when, so an old record for this network stays valid forever and its hash
+        /// differs from the current one, which is all the previous check compared. It
+        /// would re-seat kicked members, restore devices the blob nullified, and
+        /// revert the suggested firewall.
+        #[test]
+        fn an_older_record_is_refused() {
+            assert!(!record_is_newer(500, Some(1_000)));
+        }
+
+        /// Equal timestamps with different contents give no ordering, so we keep
+        /// what we have and wait for the next republish rather than guess.
+        #[test]
+        fn an_equal_timestamp_is_refused() {
+            assert!(!record_is_newer(1_000, Some(1_000)));
+        }
+
+        #[test]
+        fn a_newer_record_is_taken() {
+            assert!(record_is_newer(1_001, Some(1_000)));
+        }
+    }
+
+    mod stranger_policy {
+        use super::super::*;
+        use crate::membership::test_id as eid;
+
+        /// The three ways a peer our roster does not list may legitimately speak.
+        #[test]
+        fn only_the_pre_membership_messages_pass() {
+            for msg in [
+                ControlMsg::JoinRequest {
+                    invite_secret: None,
+                    hostname: None,
+                    device_cert: None,
+                },
+                ControlMsg::MeshHello {
+                    identity: eid(1),
+                    hostname: None,
+                    device_cert: None,
+                },
+                ControlMsg::SignedRecord { packet: vec![] },
+            ] {
+                assert!(stranger_may_send(&msg), "{msg:?} must reach a coordinator");
+            }
+        }
+
+        /// Everything a member says, a stranger may not. Listed one by one rather
+        /// than by negation so that adding a `ControlMsg` variant is a decision made
+        /// here, not a default inherited silently.
+        #[test]
+        fn member_messages_are_refused_from_a_stranger() {
+            for msg in [
+                // Coordinator authority.
+                ControlMsg::MemberApproved {
+                    identity: eid(1),
+                    hostname: None,
+                    device_cert: None,
+                },
+                ControlMsg::AdminGrant {
+                    network_pubkey: eid(1),
+                    secret_key: [0u8; 32],
+                },
+                ControlMsg::InviteShare {
+                    id: "ab".into(),
+                    secret_hash: vec![],
+                    expires: 0,
+                },
+                ControlMsg::InviteUsed {
+                    secret_hash: vec![],
+                },
+                ControlMsg::KickedFromNetwork,
+                // Triggers: cheap to send, a DHT resolve plus a blob fetch to honor.
+                ControlMsg::MemberSync,
+                ControlMsg::BlobUpdated,
+                // A member's statements about itself, and its departure.
+                ControlMsg::ExitNodeOffer {
+                    enabled: true,
+                    exit_families: ExitFamilies::Dual,
+                },
+                ControlMsg::LeaveNetwork,
+            ] {
+                assert!(!stranger_may_send(&msg), "{msg:?} must need membership");
+            }
+        }
+    }
+
+    mod direct_grant {
+        use super::super::*;
+        use crate::membership::test_id as eid;
+
+        fn state_with_members(ids: &[EndpointId]) -> SharedNetworkState {
+            let mut list = MemberList::new();
+            for (i, id) in ids.iter().enumerate() {
+                list.add(Member {
+                    is_coordinator: i == 0,
+                    ..Member::for_test(*id)
+                });
+            }
+            Arc::new(RwLock::new(NetworkState::new(
+                GroupBlob {
+                    members: list,
+                    name: Some("team-alex".to_string()),
+                    ..Default::default()
+                },
+                eid(200),
+                "team-alex",
+            )))
+        }
+
+        fn direct_net(peer: Option<EndpointId>) -> config::NetworkConfig {
+            let mut net = config::empty_network_config("team-alex");
+            net.direct = true;
+            net.direct_peer = peer;
+            net
+        }
+
+        /// The peer the link was minted for gets the network key: that is the whole
+        /// point of a direct link being symmetric.
+        #[test]
+        fn the_minted_for_peer_is_granted() {
+            let (me, peer) = (eid(1), eid(2));
+            let state = state_with_members(&[me]);
+            assert!(grants_direct_key(&direct_net(Some(peer)), peer, &state));
+        }
+
+        /// The regression. A direct network approving a *second* peer later (via
+        /// `ray requests accept`) used to hand it the network key too, because the
+        /// grant keyed on the network being `direct` rather than on who the link was
+        /// for. Nothing tells the user they just made a stranger a co-coordinator.
+        #[test]
+        fn a_later_approved_peer_is_not_granted() {
+            let (me, peer, third) = (eid(1), eid(2), eid(3));
+            let state = state_with_members(&[me, peer]);
+            assert!(!grants_direct_key(&direct_net(Some(peer)), third, &state));
+        }
+
+        /// An ordinary mesh never grants, approved or not.
+        #[test]
+        fn a_normal_network_never_grants() {
+            let (me, peer) = (eid(1), eid(2));
+            let state = state_with_members(&[me]);
+            let mut net = direct_net(Some(peer));
+            net.direct = false;
+            assert!(!grants_direct_key(&net, peer, &state));
+        }
+
+        #[test]
+        fn legacy_link_replays_the_grant_to_its_seated_coordinator() {
+            let (me, peer) = (eid(1), eid(2));
+            let state = state_with_members(&[me, peer]);
+            state
+                .write()
                 .unwrap()
-                .unwrap(),
-            ControlMsg::Welcome { .. }
-        ));
-        recv.stop(VarInt::from_u32(0)).unwrap();
-        drop(recv);
-        join_reply.await.unwrap();
-        let closed = tokio::time::timeout(Duration::from_secs(5), new_client.closed())
+                .group
+                .members
+                .get_mut(&peer)
+                .unwrap()
+                .is_coordinator = true;
+
+            assert!(grants_direct_key(&direct_net(None), peer, &state));
+        }
+
+        /// Links minted before `direct_peer` was recorded keep working while we are
+        /// still alone on them, which is the state they sit in until their one peer
+        /// arrives.
+        #[test]
+        fn legacy_link_grants_only_while_unformed() {
+            let (me, peer, third) = (eid(1), eid(2), eid(3));
+            let alone = state_with_members(&[me]);
+            assert!(grants_direct_key(&direct_net(None), peer, &alone));
+            // Once the link has both ends, a third peer gets nothing.
+            let formed = state_with_members(&[me, peer]);
+            assert!(!grants_direct_key(&direct_net(None), third, &formed));
+        }
+    }
+
+    mod hello_identity {
+        use super::super::*;
+        use crate::membership::test_key as key;
+
+        /// The regression this whole helper exists for. A peer claiming its own
+        /// transport key used to skip cert verification entirely, and the very next
+        /// line recorded the cert's `user_identity` in the daemon-wide
+        /// `device_user_map`. That map is what the inbound firewall and mesh SSH
+        /// authorize on, so an unsigned cert naming a victim handed the sender the
+        /// victim's rules on this node. An unverifiable cert must buy nothing.
+        #[test]
+        fn unsigned_cert_claiming_own_key_is_refused() {
+            let attacker = key(1).public();
+            let victim = key(2).public();
+            // Signed by the attacker's *own* key but asserting the victim as the
+            // user identity: `verify()` fails because the signature does not check
+            // out against the claimed `user_identity`.
+            let forged = control::DeviceCert {
+                user_identity: victim,
+                device_key: attacker,
+                generation: 0,
+                signature: key(1).sign(attacker.as_bytes()),
+            };
+            assert!(!forged.verify(), "test fixture must be an invalid cert");
+            assert_eq!(
+                check_hello_identity(attacker, attacker, Some(&forged), false),
+                HelloIdentity::Reject,
+            );
+        }
+
+        /// A cert that verifies but names a *different* device is someone else's,
+        /// replayed. Binding it to whoever presented it is the same escalation by
+        /// another route.
+        #[test]
+        fn valid_cert_for_another_device_is_refused() {
+            let user = key(1);
+            let real_device = key(2).public();
+            let attacker = key(3).public();
+            let cert = control::DeviceCert::create(&user, &real_device, 0);
+            assert!(cert.verify());
+            assert_eq!(
+                check_hello_identity(attacker, attacker, Some(&cert), false),
+                HelloIdentity::Reject,
+            );
+        }
+
+        /// The legitimate case: a cert signed by the user over this very device key
+        /// binds it, but does not let the sender claim the user identity.
+        #[test]
+        fn valid_cert_binds_its_own_device() {
+            let user = key(1);
+            let device = key(2).public();
+            let cert = control::DeviceCert::create(&user, &device, 0);
+            // Speaking as itself.
+            assert_eq!(
+                check_hello_identity(device, device, Some(&cert), false),
+                HelloIdentity::Accept(Some(user.public())),
+            );
+            // Speaking as its user identity is refused: the route would be for the
+            // user's address over this device's connection.
+            assert_eq!(
+                check_hello_identity(device, user.public(), Some(&cert), false),
+                HelloIdentity::Reject,
+            );
+        }
+
+        /// No cert at all is fine, it just proves nothing beyond the transport key.
+        /// Claiming another identity without one is not.
+        #[test]
+        fn certless_hello_speaks_only_for_itself() {
+            let peer = key(1).public();
+            let other = key(2).public();
+            assert_eq!(
+                check_hello_identity(peer, peer, None, false),
+                HelloIdentity::Accept(None),
+            );
+            assert_eq!(
+                check_hello_identity(peer, other, None, false),
+                HelloIdentity::Reject,
+            );
+        }
+
+        /// `ray unpair` cannot invalidate a signature, so the nullifier set is the
+        /// only thing standing between a revoked device and the user's rights. A
+        /// still-valid revoked cert earns no binding.
+        #[test]
+        fn nullified_device_earns_no_binding() {
+            let user = key(1);
+            let device = key(2).public();
+            let cert = control::DeviceCert::create(&user, &device, 0);
+            // Asked across every network this node runs, not just the one the hello
+            // arrived on, since the binding it guards is daemon-wide.
+            assert_eq!(
+                check_hello_identity(device, device, Some(&cert), true),
+                HelloIdentity::Accept(None),
+            );
+            assert_eq!(
+                check_hello_identity(device, user.public(), Some(&cert), true),
+                HelloIdentity::Reject,
+            );
+        }
+    }
+
+    mod pending_cap {
+        use super::super::*;
+        use crate::membership::test_id as eid;
+
+        fn pending_at(t: Instant) -> PendingJoin {
+            PendingJoin {
+                denied: false,
+                hostname: None,
+                device_cert: None,
+                requested_at: t,
+            }
+        }
+
+        #[test]
+        fn no_eviction_below_cap() {
+            let mut pending = HashMap::new();
+            pending.insert(eid(1), pending_at(Instant::now()));
+            assert_eq!(evict_oldest_pending(&mut pending, eid(2), 4), None);
+            assert_eq!(pending.len(), 1);
+        }
+
+        #[test]
+        fn member_admits_any_seated_users_device() {
+            let user = iroh::SecretKey::from([7u8; 32]);
+            let user_id = user.public();
+            let device = iroh::SecretKey::from([9u8; 32]).public();
+            let cert = control::DeviceCert::create(&user, &device, 0);
+
+            let mut members = MemberList::new();
+            assert!(
+                !member_admits(Some(&cert), &members),
+                "a device of nobody seated here still needs approval"
+            );
+
+            members.add(Member {
+                hostname: Some("laptop".to_string()),
+                ..Member::for_test(user_id)
+            });
+            assert!(
+                member_admits(Some(&cert), &members),
+                "the laptop is a member, so its paired phone is admitted with it"
+            );
+            assert!(!member_admits(None, &members), "no cert, no shortcut");
+        }
+
+        #[test]
+        fn owner_admits_only_matching_user_identity() {
+            let owner = iroh::SecretKey::from([7u8; 32]);
+            let owner_id = owner.public();
+            let device = iroh::SecretKey::from([9u8; 32]).public();
+            let cert = control::DeviceCert::create(&owner, &device, 0);
+
+            // Cert signed by this owner -> admit.
+            assert!(owner_admits(Some(&cert), owner_id));
+            // No cert -> do not auto-admit.
+            assert!(!owner_admits(None, owner_id));
+            // Cert signed by a different user -> do not auto-admit.
+            let other = iroh::SecretKey::from([11u8; 32]).public();
+            assert!(!owner_admits(Some(&cert), other));
+        }
+
+        #[test]
+        fn repeat_request_from_same_peer_never_evicts() {
+            let mut pending = HashMap::new();
+            for s in 0..4u8 {
+                pending.insert(eid(s), pending_at(Instant::now()));
+            }
+            // eid(1) is already queued: a re-request must not evict anyone.
+            assert_eq!(evict_oldest_pending(&mut pending, eid(1), 4), None);
+            assert_eq!(pending.len(), 4);
+        }
+
+        #[test]
+        fn full_queue_evicts_the_oldest() {
+            let base = Instant::now();
+            let mut pending = HashMap::new();
+            // eid(0) is the oldest; later ids are progressively newer.
+            for s in 0..4u8 {
+                pending.insert(eid(s), pending_at(base + Duration::from_millis(s as u64)));
+            }
+            let evicted = evict_oldest_pending(&mut pending, eid(99), 4);
+            assert_eq!(evicted, Some(eid(0)));
+            assert_eq!(pending.len(), 3);
+            assert!(!pending.contains_key(&eid(0)));
+        }
+    }
+
+    mod signed_record_fast_path {
+        use super::super::*;
+        use crate::daemon::mesh::reconvergence::tests::apply::{MemberFixture, NETWORK};
+
+        /// A record whose blob could not be fetched leaves the floor where it was, so
+        /// the next attempt at the same record is still taken. The fast path used to
+        /// advance the floor first, and a failed fetch then had every later path
+        /// refuse the record as a replay.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[allow(clippy::await_holding_lock)]
+        async fn an_unfetched_record_does_not_advance_the_floor() {
+            let fx = MemberFixture::start().await;
+            let handler = MemberAcceptState {
+                network_name: NETWORK.to_string(),
+                state: Arc::clone(&fx.state),
+                net_pubkey: fx.key.public(),
+                my_identity: fx.daemon.transport.endpoint.id(),
+                registry: Arc::clone(&fx.daemon.registry),
+                invite_lock: Arc::new(AsyncMutex::new(())),
+                reconverge_notify: Arc::new(tokio::sync::Notify::new()),
+            };
+            // No peer or seed can serve this blob.
+            let hash = blake3::hash(b"a blob nobody holds");
+            let packet = dht::encode_network_record(&fx.key, &hash, &[]).unwrap();
+            let floor = fx.state.read().unwrap().last_record_timestamp;
+
+            handler.apply_signed_record(packet.as_bytes()).await;
+
+            assert_eq!(fx.state.read().unwrap().last_record_timestamp, floor);
+            let record = SignedGroupRecord::from_packet(&packet).unwrap();
+            let retry =
+                apply_group_record(&handler.registry, NETWORK, &fx.state, &None, &record).await;
+            assert_eq!(retry, ReconvergeOutcome::Unfetched);
+            fx.finish().await;
+        }
+
+        /// A replay of the current record that is no newer than the floor returns
+        /// before the commit lock. Each one used to take it and then write config
+        /// and send, for anyone who knows the network id. The first sight of the
+        /// record still raises the floor.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[allow(clippy::await_holding_lock)]
+        async fn a_replayed_current_record_does_no_work() {
+            let fx = MemberFixture::start().await;
+            let handler = MemberAcceptState {
+                network_name: NETWORK.to_string(),
+                state: Arc::clone(&fx.state),
+                net_pubkey: fx.key.public(),
+                my_identity: fx.daemon.transport.endpoint.id(),
+                registry: Arc::clone(&fx.daemon.registry),
+                invite_lock: Arc::new(AsyncMutex::new(())),
+                reconverge_notify: Arc::new(tokio::sync::Notify::new()),
+            };
+            let current = fx
+                .state
+                .read()
+                .unwrap()
+                .converged_hash
+                .expect("a resumed member has a converged hash");
+            let packet = dht::encode_network_record(&fx.key, &current, &[]).unwrap();
+
+            handler.apply_signed_record(packet.as_bytes()).await;
+            assert_eq!(
+                fx.state.read().unwrap().last_record_timestamp,
+                Some(packet.timestamp().as_micros())
+            );
+
+            let commit = Arc::clone(&fx.state.read().unwrap().snapshot_commit);
+            let held = commit.lock().await;
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                handler.apply_signed_record(packet.as_bytes()),
+            )
             .await
-            .unwrap();
-        assert!(matches!(
-            closed,
-            ConnectionError::ApplicationClosed(close)
-                if close.error_code == VarInt::from_u32(forward::REPLACED_CONNECTION_CODE)
-        ));
-        client.close().await;
-        server.close().await;
-    }
-}
-
-#[cfg(test)]
-mod admission_rollback_tests {
-    use super::*;
-
-    fn member(identity: EndpointId, hostname: &str) -> Member {
-        Member {
-            hostname: Some(hostname.to_string()),
-            ..Member::for_test(identity)
+            .expect("the replay returns without waiting on the commit lock");
+            drop(held);
+            fx.finish().await;
         }
     }
 
-    #[test]
-    fn a_member_claim_that_is_not_one_label_is_dropped() {
-        let peer = SecretKey::generate().public();
-        assert_eq!(
-            valid_claim(peer, Some("laptop".into())),
-            Some("laptop".into())
-        );
-        assert_eq!(valid_claim(peer, Some("web.prod".into())), None);
-        assert_eq!(valid_claim(peer, None), None);
-    }
-
-    #[test]
-    fn durability_pending_admission_keeps_a_single_use_invite_spent() {
-        assert!(AdmissionResult::PendingDurability.keeps_invite_spent());
-        assert!(!AdmissionResult::Denied.keeps_invite_spent());
-    }
-
-    #[test]
-    fn durability_pending_admission_does_not_report_a_joined_ip() {
-        assert_eq!(AdmissionResult::PendingDurability.into_ip(), None);
-    }
-
-    #[test]
-    fn failed_readmission_restores_the_displaced_member() {
-        let identity = SecretKey::generate().public();
-        let old = member(identity, "old-name");
-        let tentative = member(identity, "new-name");
-        let mut members = MemberList::from(vec![tentative.clone()]);
-
-        assert!(restore_displaced_member(
-            &mut members,
-            &tentative,
-            Some(old.clone())
-        ));
-
-        assert_eq!(members.get(&identity), Some(&old));
-    }
-
-    #[test]
-    fn failed_first_admission_removes_the_tentative_member() {
-        let identity = SecretKey::generate().public();
-        let tentative = member(identity, "new-name");
-        let mut members = MemberList::from(vec![tentative.clone()]);
-
-        assert!(restore_displaced_member(&mut members, &tentative, None));
-
-        assert!(members.get(&identity).is_none());
-    }
-
-    #[test]
-    fn failed_admission_does_not_overwrite_a_concurrent_member_update() {
-        let identity = SecretKey::generate().public();
-        let tentative = member(identity, "tentative-name");
-        let concurrent = member(identity, "concurrent-name");
-        let displaced = member(identity, "old-name");
-        let mut members = MemberList::from(vec![concurrent.clone()]);
-
-        assert!(!restore_displaced_member(
-            &mut members,
-            &tentative,
-            Some(displaced)
-        ));
-
-        assert_eq!(members.get(&identity), Some(&concurrent));
-    }
-}
-
-#[cfg(test)]
-mod record_freshness_tests {
-    use super::*;
-
-    /// Nothing applied yet, so there is no rollback to refuse.
-    #[test]
-    fn any_record_passes_an_empty_floor() {
-        assert!(record_is_newer(1, None));
-        assert!(record_is_newer(0, None));
-    }
-
-    /// The replay this guards. A signature says who authored a record, never
-    /// when, so an old record for this network stays valid forever and its hash
-    /// differs from the current one, which is all the previous check compared. It
-    /// would re-seat kicked members, restore devices the blob nullified, and
-    /// revert the suggested firewall.
-    #[test]
-    fn an_older_record_is_refused() {
-        assert!(!record_is_newer(500, Some(1_000)));
-    }
-
-    /// Equal timestamps with different contents give no ordering, so we keep
-    /// what we have and wait for the next republish rather than guess.
-    #[test]
-    fn an_equal_timestamp_is_refused() {
-        assert!(!record_is_newer(1_000, Some(1_000)));
-    }
-
-    #[test]
-    fn a_newer_record_is_taken() {
-        assert!(record_is_newer(1_001, Some(1_000)));
-    }
-}
-
-#[cfg(test)]
-mod stranger_policy_tests {
-    use super::*;
-    use crate::membership::test_id as eid;
-
-    /// The three ways a peer our roster does not list may legitimately speak.
-    #[test]
-    fn only_the_pre_membership_messages_pass() {
-        for msg in [
-            ControlMsg::JoinRequest {
-                invite_secret: None,
-                hostname: None,
-                device_cert: None,
-            },
-            ControlMsg::MeshHello {
-                identity: eid(1),
-                hostname: None,
-                device_cert: None,
-            },
-            ControlMsg::SignedRecord { packet: vec![] },
-        ] {
-            assert!(stranger_may_send(&msg), "{msg:?} must reach a coordinator");
-        }
-    }
-
-    /// Everything a member says, a stranger may not. Listed one by one rather
-    /// than by negation so that adding a `ControlMsg` variant is a decision made
-    /// here, not a default inherited silently.
-    #[test]
-    fn member_messages_are_refused_from_a_stranger() {
-        for msg in [
-            // Coordinator authority.
-            ControlMsg::MemberApproved {
-                identity: eid(1),
-                hostname: None,
-                device_cert: None,
-            },
-            ControlMsg::AdminGrant {
-                network_pubkey: eid(1),
-                secret_key: [0u8; 32],
-            },
-            ControlMsg::InviteShare {
-                id: "ab".into(),
-                secret_hash: vec![],
-                expires: 0,
-            },
-            ControlMsg::InviteUsed {
-                secret_hash: vec![],
-            },
-            ControlMsg::KickedFromNetwork,
-            // Triggers: cheap to send, a DHT resolve plus a blob fetch to honor.
-            ControlMsg::MemberSync,
-            ControlMsg::BlobUpdated,
-            // A member's statements about itself, and its departure.
-            ControlMsg::ExitNodeOffer {
-                enabled: true,
-                exit_families: ExitFamilies::Dual,
-            },
-            ControlMsg::LeaveNetwork,
-        ] {
-            assert!(!stranger_may_send(&msg), "{msg:?} must need membership");
-        }
-    }
-}
-
-#[cfg(test)]
-mod direct_grant_tests {
-    use super::*;
-    use crate::membership::test_id as eid;
-
-    fn state_with_members(ids: &[EndpointId]) -> SharedNetworkState {
-        let mut list = MemberList::new();
-        for (i, id) in ids.iter().enumerate() {
-            list.add(Member {
-                is_coordinator: i == 0,
-                ..Member::for_test(*id)
-            });
-        }
-        Arc::new(RwLock::new(NetworkState::new(
-            GroupBlob {
-                members: list,
-                name: Some("team-alex".to_string()),
-                ..Default::default()
-            },
-            eid(200),
-            "team-alex",
-        )))
-    }
-
-    fn direct_net(peer: Option<EndpointId>) -> config::NetworkConfig {
-        let mut net = config::empty_network_config("team-alex");
-        net.direct = true;
-        net.direct_peer = peer;
-        net
-    }
-
-    /// The peer the link was minted for gets the network key: that is the whole
-    /// point of a direct link being symmetric.
-    #[test]
-    fn the_minted_for_peer_is_granted() {
-        let (me, peer) = (eid(1), eid(2));
-        let state = state_with_members(&[me]);
-        assert!(grants_direct_key(&direct_net(Some(peer)), peer, &state));
-    }
-
-    /// The regression. A direct network approving a *second* peer later (via
-    /// `ray requests accept`) used to hand it the network key too, because the
-    /// grant keyed on the network being `direct` rather than on who the link was
-    /// for. Nothing tells the user they just made a stranger a co-coordinator.
-    #[test]
-    fn a_later_approved_peer_is_not_granted() {
-        let (me, peer, third) = (eid(1), eid(2), eid(3));
-        let state = state_with_members(&[me, peer]);
-        assert!(!grants_direct_key(&direct_net(Some(peer)), third, &state));
-    }
-
-    /// An ordinary mesh never grants, approved or not.
-    #[test]
-    fn a_normal_network_never_grants() {
-        let (me, peer) = (eid(1), eid(2));
-        let state = state_with_members(&[me]);
-        let mut net = direct_net(Some(peer));
-        net.direct = false;
-        assert!(!grants_direct_key(&net, peer, &state));
-    }
-
-    #[test]
-    fn legacy_link_replays_the_grant_to_its_seated_coordinator() {
-        let (me, peer) = (eid(1), eid(2));
-        let state = state_with_members(&[me, peer]);
-        state
-            .write()
-            .unwrap()
-            .group
-            .members
-            .get_mut(&peer)
-            .unwrap()
-            .is_coordinator = true;
-
-        assert!(grants_direct_key(&direct_net(None), peer, &state));
-    }
-
-    /// Links minted before `direct_peer` was recorded keep working while we are
-    /// still alone on them, which is the state they sit in until their one peer
-    /// arrives.
-    #[test]
-    fn legacy_link_grants_only_while_unformed() {
-        let (me, peer, third) = (eid(1), eid(2), eid(3));
-        let alone = state_with_members(&[me]);
-        assert!(grants_direct_key(&direct_net(None), peer, &alone));
-        // Once the link has both ends, a third peer gets nothing.
-        let formed = state_with_members(&[me, peer]);
-        assert!(!grants_direct_key(&direct_net(None), third, &formed));
-    }
-}
-
-#[cfg(test)]
-mod hello_identity_tests {
-    use super::*;
-    use crate::membership::test_key as key;
-
-    /// The regression this whole helper exists for. A peer claiming its own
-    /// transport key used to skip cert verification entirely, and the very next
-    /// line recorded the cert's `user_identity` in the daemon-wide
-    /// `device_user_map`. That map is what the inbound firewall and mesh SSH
-    /// authorize on, so an unsigned cert naming a victim handed the sender the
-    /// victim's rules on this node. An unverifiable cert must buy nothing.
-    #[test]
-    fn unsigned_cert_claiming_own_key_is_refused() {
-        let attacker = key(1).public();
-        let victim = key(2).public();
-        // Signed by the attacker's *own* key but asserting the victim as the
-        // user identity: `verify()` fails because the signature does not check
-        // out against the claimed `user_identity`.
-        let forged = control::DeviceCert {
-            user_identity: victim,
-            device_key: attacker,
-            generation: 0,
-            signature: key(1).sign(attacker.as_bytes()),
+    mod concurrent_admission {
+        use super::super::*;
+        use crate::daemon::accept_handler_tests::{
+            hold_network, loopback_endpoint_on, test_registry,
         };
-        assert!(!forged.verify(), "test fixture must be an invalid cert");
-        assert_eq!(
-            check_hello_identity(attacker, attacker, Some(&forged), false),
-            HelloIdentity::Reject,
-        );
-    }
 
-    /// A cert that verifies but names a *different* device is someone else's,
-    /// replayed. Binding it to whoever presented it is the same escalation by
-    /// another route.
-    #[test]
-    fn valid_cert_for_another_device_is_refused() {
-        let user = key(1);
-        let real_device = key(2).public();
-        let attacker = key(3).public();
-        let cert = control::DeviceCert::create(&user, &real_device, 0);
-        assert!(cert.verify());
-        assert_eq!(
-            check_hello_identity(attacker, attacker, Some(&cert), false),
-            HelloIdentity::Reject,
-        );
-    }
+        #[allow(clippy::await_holding_lock)]
+        #[tokio::test]
+        async fn admissions_waiting_on_one_commit_get_distinct_hostnames() {
+            let env = crate::config::TestConfigDir::new();
+            let (local, registry) = test_registry(env.dir.path()).await;
+            let state = hold_network(&registry, "home", NetworkRole::Coordinator, vec![], vec![]);
+            let handler = CoordinatorAcceptState {
+                registry,
+                network_name: "home".into(),
+                state: Arc::clone(&state),
+                dht_notify: None,
+                invite_lock: Arc::new(AsyncMutex::new(())),
+            };
+            let alpn = transport::mesh_alpn();
+            let mut joiners = Vec::new();
+            for _ in 0..2 {
+                let remote = loopback_endpoint_on(Default::default(), vec![alpn.clone()]).await;
+                let (conn, remote_conn) =
+                    tokio::join!(local.connect(remote.addr(), &alpn), async {
+                        remote.accept().await.unwrap().await.unwrap()
+                    });
+                let conn = conn.unwrap();
+                let (send, _recv) = conn.open_bi().await.unwrap();
+                joiners.push((conn, send, remote.id(), remote, remote_conn));
+            }
+            let second = joiners.pop().unwrap();
+            let first = joiners.pop().unwrap();
 
-    /// The legitimate case: a cert signed by the user over this very device key
-    /// binds it, but does not let the sender claim the user identity.
-    #[test]
-    fn valid_cert_binds_its_own_device() {
-        let user = key(1);
-        let device = key(2).public();
-        let cert = control::DeviceCert::create(&user, &device, 0);
-        // Speaking as itself.
-        assert_eq!(
-            check_hello_identity(device, device, Some(&cert), false),
-            HelloIdentity::Accept(Some(user.public())),
-        );
-        // Speaking as its user identity is refused: the route would be for the
-        // user's address over this device's connection.
-        assert_eq!(
-            check_hello_identity(device, user.public(), Some(&cert), false),
-            HelloIdentity::Reject,
-        );
-    }
+            let commit = Arc::clone(&state.read().unwrap().snapshot_commit);
+            let guard = commit.lock().await;
+            let admit = |conn, send, id| {
+                handler.admit_peer(conn, send, id, Some("name".into()), None, false, false)
+            };
+            tokio::join!(
+                admit(&first.0, first.1, first.2),
+                admit(&second.0, second.1, second.2),
+                async { drop(guard) },
+            );
 
-    /// No cert at all is fine, it just proves nothing beyond the transport key.
-    /// Claiming another identity without one is not.
-    #[test]
-    fn certless_hello_speaks_only_for_itself() {
-        let peer = key(1).public();
-        let other = key(2).public();
-        assert_eq!(
-            check_hello_identity(peer, peer, None, false),
-            HelloIdentity::Accept(None),
-        );
-        assert_eq!(
-            check_hello_identity(peer, other, None, false),
-            HelloIdentity::Reject,
-        );
-    }
-
-    /// `ray unpair` cannot invalidate a signature, so the nullifier set is the
-    /// only thing standing between a revoked device and the user's rights. A
-    /// still-valid revoked cert earns no binding.
-    #[test]
-    fn nullified_device_earns_no_binding() {
-        let user = key(1);
-        let device = key(2).public();
-        let cert = control::DeviceCert::create(&user, &device, 0);
-        // Asked across every network this node runs, not just the one the hello
-        // arrived on, since the binding it guards is daemon-wide.
-        assert_eq!(
-            check_hello_identity(device, device, Some(&cert), true),
-            HelloIdentity::Accept(None),
-        );
-        assert_eq!(
-            check_hello_identity(device, user.public(), Some(&cert), true),
-            HelloIdentity::Reject,
-        );
-    }
-}
-
-#[cfg(test)]
-mod pending_cap_tests {
-    use super::*;
-    use crate::membership::test_id as eid;
-
-    fn pending_at(t: Instant) -> PendingJoin {
-        PendingJoin {
-            denied: false,
-            hostname: None,
-            device_cert: None,
-            requested_at: t,
+            let mut names: Vec<String> = state
+                .read()
+                .unwrap()
+                .group
+                .members
+                .iter()
+                .filter_map(|m| m.hostname.clone())
+                .collect();
+            names.sort();
+            assert_eq!(names, ["name", "name-1"]);
         }
-    }
-
-    #[test]
-    fn no_eviction_below_cap() {
-        let mut pending = HashMap::new();
-        pending.insert(eid(1), pending_at(Instant::now()));
-        assert_eq!(evict_oldest_pending(&mut pending, eid(2), 4), None);
-        assert_eq!(pending.len(), 1);
-    }
-
-    #[test]
-    fn member_admits_any_seated_users_device() {
-        let user = iroh::SecretKey::from([7u8; 32]);
-        let user_id = user.public();
-        let device = iroh::SecretKey::from([9u8; 32]).public();
-        let cert = control::DeviceCert::create(&user, &device, 0);
-
-        let mut members = MemberList::new();
-        assert!(
-            !member_admits(Some(&cert), &members),
-            "a device of nobody seated here still needs approval"
-        );
-
-        members.add(Member {
-            hostname: Some("laptop".to_string()),
-            ..Member::for_test(user_id)
-        });
-        assert!(
-            member_admits(Some(&cert), &members),
-            "the laptop is a member, so its paired phone is admitted with it"
-        );
-        assert!(!member_admits(None, &members), "no cert, no shortcut");
-    }
-
-    #[test]
-    fn owner_admits_only_matching_user_identity() {
-        let owner = iroh::SecretKey::from([7u8; 32]);
-        let owner_id = owner.public();
-        let device = iroh::SecretKey::from([9u8; 32]).public();
-        let cert = control::DeviceCert::create(&owner, &device, 0);
-
-        // Cert signed by this owner -> admit.
-        assert!(owner_admits(Some(&cert), owner_id));
-        // No cert -> do not auto-admit.
-        assert!(!owner_admits(None, owner_id));
-        // Cert signed by a different user -> do not auto-admit.
-        let other = iroh::SecretKey::from([11u8; 32]).public();
-        assert!(!owner_admits(Some(&cert), other));
-    }
-
-    #[test]
-    fn repeat_request_from_same_peer_never_evicts() {
-        let mut pending = HashMap::new();
-        for s in 0..4u8 {
-            pending.insert(eid(s), pending_at(Instant::now()));
-        }
-        // eid(1) is already queued: a re-request must not evict anyone.
-        assert_eq!(evict_oldest_pending(&mut pending, eid(1), 4), None);
-        assert_eq!(pending.len(), 4);
-    }
-
-    #[test]
-    fn full_queue_evicts_the_oldest() {
-        let base = Instant::now();
-        let mut pending = HashMap::new();
-        // eid(0) is the oldest; later ids are progressively newer.
-        for s in 0..4u8 {
-            pending.insert(eid(s), pending_at(base + Duration::from_millis(s as u64)));
-        }
-        let evicted = evict_oldest_pending(&mut pending, eid(99), 4);
-        assert_eq!(evicted, Some(eid(0)));
-        assert_eq!(pending.len(), 3);
-        assert!(!pending.contains_key(&eid(0)));
-    }
-}
-
-#[cfg(test)]
-mod signed_record_fast_path_tests {
-    use super::*;
-    use crate::daemon::mesh::reconvergence::apply_tests::{MemberFixture, NETWORK};
-
-    /// A record whose blob could not be fetched leaves the floor where it was, so
-    /// the next attempt at the same record is still taken. The fast path used to
-    /// advance the floor first, and a failed fetch then had every later path
-    /// refuse the record as a replay.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::await_holding_lock)]
-    async fn an_unfetched_record_does_not_advance_the_floor() {
-        let fx = MemberFixture::start().await;
-        let handler = MemberAcceptState {
-            network_name: NETWORK.to_string(),
-            state: Arc::clone(&fx.state),
-            net_pubkey: fx.key.public(),
-            my_identity: fx.daemon.transport.endpoint.id(),
-            registry: Arc::clone(&fx.daemon.registry),
-            invite_lock: Arc::new(AsyncMutex::new(())),
-            reconverge_notify: Arc::new(tokio::sync::Notify::new()),
-        };
-        // No peer or seed can serve this blob.
-        let hash = blake3::hash(b"a blob nobody holds");
-        let packet = dht::encode_network_record(&fx.key, &hash, &[]).unwrap();
-        let floor = fx.state.read().unwrap().last_record_timestamp;
-
-        handler.apply_signed_record(packet.as_bytes()).await;
-
-        assert_eq!(fx.state.read().unwrap().last_record_timestamp, floor);
-        let record = SignedGroupRecord::from_packet(&packet).unwrap();
-        let retry = apply_group_record(&handler.registry, NETWORK, &fx.state, &None, &record).await;
-        assert_eq!(retry, ReconvergeOutcome::Unfetched);
-        fx.finish().await;
-    }
-
-    /// A replay of the current record that is no newer than the floor returns
-    /// before the commit lock. Each one used to take it and then write config
-    /// and send, for anyone who knows the network id. The first sight of the
-    /// record still raises the floor.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::await_holding_lock)]
-    async fn a_replayed_current_record_does_no_work() {
-        let fx = MemberFixture::start().await;
-        let handler = MemberAcceptState {
-            network_name: NETWORK.to_string(),
-            state: Arc::clone(&fx.state),
-            net_pubkey: fx.key.public(),
-            my_identity: fx.daemon.transport.endpoint.id(),
-            registry: Arc::clone(&fx.daemon.registry),
-            invite_lock: Arc::new(AsyncMutex::new(())),
-            reconverge_notify: Arc::new(tokio::sync::Notify::new()),
-        };
-        let current = fx
-            .state
-            .read()
-            .unwrap()
-            .converged_hash
-            .expect("a resumed member has a converged hash");
-        let packet = dht::encode_network_record(&fx.key, &current, &[]).unwrap();
-
-        handler.apply_signed_record(packet.as_bytes()).await;
-        assert_eq!(
-            fx.state.read().unwrap().last_record_timestamp,
-            Some(packet.timestamp().as_micros())
-        );
-
-        let commit = Arc::clone(&fx.state.read().unwrap().snapshot_commit);
-        let held = commit.lock().await;
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            handler.apply_signed_record(packet.as_bytes()),
-        )
-        .await
-        .expect("the replay returns without waiting on the commit lock");
-        drop(held);
-        fx.finish().await;
-    }
-}
-
-#[cfg(test)]
-mod concurrent_admission_tests {
-    use super::*;
-    use crate::daemon::accept_handler_tests::{hold_network, loopback_endpoint_on, test_registry};
-
-    #[allow(clippy::await_holding_lock)]
-    #[tokio::test]
-    async fn admissions_waiting_on_one_commit_get_distinct_hostnames() {
-        let env = crate::config::TestConfigDir::new();
-        let (local, registry) = test_registry(env.dir.path()).await;
-        let state = hold_network(&registry, "home", NetworkRole::Coordinator, vec![], vec![]);
-        let handler = CoordinatorAcceptState {
-            registry,
-            network_name: "home".into(),
-            state: Arc::clone(&state),
-            dht_notify: None,
-            invite_lock: Arc::new(AsyncMutex::new(())),
-        };
-        let alpn = transport::mesh_alpn();
-        let mut joiners = Vec::new();
-        for _ in 0..2 {
-            let remote = loopback_endpoint_on(Default::default(), vec![alpn.clone()]).await;
-            let (conn, remote_conn) = tokio::join!(local.connect(remote.addr(), &alpn), async {
-                remote.accept().await.unwrap().await.unwrap()
-            });
-            let conn = conn.unwrap();
-            let (send, _recv) = conn.open_bi().await.unwrap();
-            joiners.push((conn, send, remote.id(), remote, remote_conn));
-        }
-        let second = joiners.pop().unwrap();
-        let first = joiners.pop().unwrap();
-
-        let commit = Arc::clone(&state.read().unwrap().snapshot_commit);
-        let guard = commit.lock().await;
-        let admit = |conn, send, id| {
-            handler.admit_peer(conn, send, id, Some("name".into()), None, false, false)
-        };
-        tokio::join!(
-            admit(&first.0, first.1, first.2),
-            admit(&second.0, second.1, second.2),
-            async { drop(guard) },
-        );
-
-        let mut names: Vec<String> = state
-            .read()
-            .unwrap()
-            .group
-            .members
-            .iter()
-            .filter_map(|m| m.hostname.clone())
-            .collect();
-        names.sort();
-        assert_eq!(names, ["name", "name-1"]);
     }
 }

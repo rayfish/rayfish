@@ -25,13 +25,6 @@ const MANAGEMENT_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROLLER_HELLO_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const CONTROLLER_HELLO_TIMEOUT: Duration = Duration::from_secs(15);
 
-#[cfg(test)]
-mod compatibility_tests;
-#[cfg(test)]
-mod recovery_tests;
-#[cfg(test)]
-mod scope_tests;
-
 impl Daemon {
     /// Inventory for embedders, including machines outside the local networks.
     pub async fn list_managed_machines(
@@ -1474,5 +1467,1167 @@ mod tests {
         settings.controllers.clear();
         assert!(confirm_controller_grant(&mut settings, key.public(), machine, receipt).is_err());
         assert!(settings.controllers.is_empty());
+    }
+
+    mod compatibility {
+        use super::super::*;
+        use super::recovery::{peer, test_config};
+        use crate::management::{ALPN, LEGACY_ALPN};
+        use serde::{Deserialize, Serialize};
+
+        // Frozen v1 shapes. In particular, Enrolled must remain a unit variant and
+        // Request must never contain one of the receipt-only actions on this ALPN.
+        #[derive(Debug, Serialize, Deserialize)]
+        pub(super) enum V1Message {
+            Enroll {
+                secret: EnrollmentSecret,
+                hostname: MachineHostname,
+            },
+            Enrolled,
+            EnrollmentRejected {
+                message: String,
+            },
+            ProtocolError {
+                message: String,
+            },
+            Request {
+                request_id: ManagementRequestId,
+                action: V1Action,
+            },
+            Response {
+                request_id: ManagementRequestId,
+                result: ManagementResult,
+            },
+        }
+
+        #[derive(Debug, Serialize, Deserialize)]
+        pub(super) enum V1Action {
+            Status,
+            Join {
+                invite: NetworkInvite,
+                network_name: NetworkName,
+                hostname: MachineHostname,
+                auto_accept_firewall: bool,
+                auto_accept_files: bool,
+            },
+            Leave {
+                network_name: NetworkName,
+            },
+        }
+
+        pub(super) async fn exchange_v1<M: Serialize>(
+            peer: &Endpoint,
+            server: &Endpoint,
+            message: &M,
+        ) -> V1Message {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let connection = peer.connect(server.addr(), LEGACY_ALPN).await.unwrap();
+                let (mut send, mut recv) = connection.open_bi().await.unwrap();
+                control::send_framed(&mut send, message).await.unwrap();
+                let reply = control::recv_framed(&mut recv).await.unwrap();
+                connection.close(0u32.into(), b"test received v1 reply");
+                reply
+            })
+            .await
+            .unwrap()
+        }
+
+        #[allow(clippy::await_holding_lock)]
+        #[tokio::test]
+        async fn old_peers_can_enroll_and_manage_new_nodes_but_cannot_use_receipts_on_v1() {
+            let key = SecretKey::generate();
+            let remote = peer(&key).await;
+            let _config = test_config(&remote);
+            let daemon = build_headless(true).await.unwrap();
+            let server = &daemon.transport.endpoint;
+            let preferred = connect_management(&remote, server.addr()).await.unwrap();
+            assert_eq!(preferred.alpn(), ALPN, "updated peers must prefer receipts");
+            preferred.close(0u32.into(), b"negotiation checked");
+            let IpcMessage::MachineEnrollmentCreated { ticket, .. } = daemon
+                .management
+                .create_enrollment(Duration::from_secs(60), false)
+            else {
+                panic!("expected ticket");
+            };
+            let enrolled = exchange_v1(
+                &remote,
+                server,
+                &V1Message::Enroll {
+                    secret: EnrollmentSecret::from_bytes(*ticket.secret()),
+                    hostname: "old-machine".parse().unwrap(),
+                },
+            )
+            .await;
+            assert!(matches!(enrolled, V1Message::Enrolled), "{enrolled:?}");
+            assert_eq!(
+                config::load().unwrap().managed_machines[0].identity,
+                remote.id()
+            );
+            let status = V1Message::Request {
+                request_id: ManagementRequestId::generate(),
+                action: V1Action::Status,
+            };
+            assert!(matches!(
+                exchange_v1(&remote, server, &status).await,
+                V1Message::Response {
+                    result: ManagementResult::Unauthorized,
+                    ..
+                }
+            ));
+            config::update_settings(|settings| {
+                settings.controllers.push(config::ControllerGrant {
+                    identity: remote.id(),
+                    enrolled_at: now(),
+                    receipt: None,
+                });
+                Ok(())
+            })
+            .unwrap();
+            assert!(matches!(
+                exchange_v1(&remote, server, &status).await,
+                V1Message::Response {
+                    result: ManagementResult::Status { .. },
+                    ..
+                }
+            ));
+            // Invalid input reaches the existing handlers, rather than failing to decode.
+            for action in [
+                V1Action::Join {
+                    invite: NetworkInvite::new("invalid".to_string()),
+                    network_name: NetworkName::new("missing".to_string()),
+                    hostname: "old-machine".parse().unwrap(),
+                    auto_accept_firewall: false,
+                    auto_accept_files: false,
+                },
+                V1Action::Leave {
+                    network_name: NetworkName::new("missing".to_string()),
+                },
+            ] {
+                let request = V1Message::Request {
+                    request_id: ManagementRequestId::generate(),
+                    action,
+                };
+                assert!(matches!(
+                    exchange_v1(&remote, server, &request).await,
+                    V1Message::Response {
+                        result: ManagementResult::Error { .. },
+                        ..
+                    }
+                ));
+            }
+            let receipt = EnrollmentReceipt::issue(&key, server.id(), now());
+            let confirm = ManagementMsg::Request {
+                request_id: ManagementRequestId::generate(),
+                action: ManagementAction::ConfirmEnrollment { receipt },
+            };
+            assert!(matches!(
+                exchange_v1(&remote, server, &confirm).await,
+                V1Message::ProtocolError { .. }
+            ));
+            assert!(config::load().unwrap().controllers[0].receipt.is_none());
+            let receipt =
+                EnrollmentReceipt::issue(&daemon.management.secret_key, remote.id(), now());
+            let hello = ManagementMsg::ControllerHello {
+                receipt,
+                hostname: "changed".parse().unwrap(),
+            };
+            assert!(matches!(
+                exchange_v1(&remote, server, &hello).await,
+                V1Message::ProtocolError { .. }
+            ));
+            assert_eq!(
+                config::load().unwrap().managed_machines[0]
+                    .hostname
+                    .as_ref(),
+                "old-machine"
+            );
+            daemon.shutdown_and_close().await;
+            remote.close().await;
+        }
+
+        #[allow(clippy::await_holding_lock)]
+        #[tokio::test]
+        async fn new_nodes_negotiate_v1_for_old_peers_without_claiming_receipt_support() {
+            let remote = peer(&SecretKey::generate()).await;
+            remote.set_alpns(vec![LEGACY_ALPN.to_vec()]);
+            let _config = test_config(&remote);
+            let daemon = build_headless(true).await.unwrap();
+            let secret = EnrollmentSecret::generate();
+            let ticket = ipc::EnrollmentTicket::new(remote.addr(), secret.to_bytes());
+            let old_controller = async {
+                let connection = remote.accept().await.unwrap().await.unwrap();
+                assert_eq!(connection.alpn(), LEGACY_ALPN);
+                let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+                let V1Message::Enroll {
+                    secret: received, ..
+                } = control::recv_framed(&mut recv).await.unwrap()
+                else {
+                    panic!("expected v1 enrollment");
+                };
+                assert_eq!(received.hash(), secret.hash());
+                control::send_framed(&mut send, &V1Message::Enrolled)
+                    .await
+                    .unwrap();
+                let _ = tokio::time::timeout(Duration::from_secs(5), connection.closed()).await;
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+                tokio::join!(
+                    daemon.management.enroll_with_ticket(&ticket),
+                    old_controller
+                )
+            })
+            .await
+            .unwrap();
+            assert!(matches!(result, IpcMessage::Ok { .. }), "{result:?}");
+            let grants = config::load().unwrap().controllers;
+            assert_eq!(grants.len(), 1);
+            assert!(grants[0].receipt.is_none());
+
+            for action in [
+                ManagementAction::Status,
+                ManagementAction::Join {
+                    invite: NetworkInvite::new("test-invite".to_string()),
+                    network_name: NetworkName::new("test-net".to_string()),
+                    hostname: "old-machine".parse().unwrap(),
+                    auto_accept_firewall: true,
+                    auto_accept_files: false,
+                },
+                ManagementAction::Leave {
+                    network_name: NetworkName::new("test-net".to_string()),
+                },
+            ] {
+                let old_machine = async {
+                    let connection = remote.accept().await.unwrap().await.unwrap();
+                    assert_eq!(connection.alpn(), LEGACY_ALPN);
+                    let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+                    let V1Message::Request { request_id, action } =
+                        control::recv_framed(&mut recv).await.unwrap()
+                    else {
+                        panic!("expected v1 request");
+                    };
+                    let result = match action {
+                        V1Action::Status => ManagementResult::Status {
+                            hostname: "old-machine".parse().unwrap(),
+                            networks: Vec::new(),
+                        },
+                        V1Action::Join { .. } | V1Action::Leave { .. } => {
+                            ManagementResult::Applied {
+                                message: "applied".to_string(),
+                            }
+                        }
+                    };
+                    control::send_framed(&mut send, &V1Message::Response { request_id, result })
+                        .await
+                        .unwrap();
+                    let _ = tokio::time::timeout(Duration::from_secs(5), connection.closed()).await;
+                };
+                let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+                    tokio::join!(
+                        daemon.management.send_request(remote.id(), action),
+                        old_machine
+                    )
+                })
+                .await
+                .unwrap();
+                assert!(
+                    matches!(
+                        result,
+                        Ok(ManagementResult::Status { .. } | ManagementResult::Applied { .. })
+                    ),
+                    "{result:?}"
+                );
+            }
+            let no_confirmation = async {
+                let connection = remote.accept().await.unwrap().await.unwrap();
+                assert_eq!(connection.alpn(), LEGACY_ALPN);
+                assert!(
+                    connection.accept_bi().await.is_err(),
+                    "must not send v2 actions to v1 peers"
+                );
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+                tokio::join!(
+                    daemon.management.confirm_machine(remote.id()),
+                    no_confirmation
+                )
+            })
+            .await
+            .unwrap();
+            assert!(matches!(result, IpcMessage::Error { message } if message.contains("upgrade")));
+            assert!(config::load().unwrap().managed_machines.is_empty());
+            daemon.shutdown_and_close().await;
+            remote.close().await;
+        }
+
+        #[allow(clippy::await_holding_lock)]
+        #[tokio::test]
+        async fn unsigned_v1_acknowledgement_is_not_accepted_on_v2() {
+            let remote = peer(&SecretKey::generate()).await;
+            let _config = test_config(&remote);
+            let daemon = build_headless(true).await.unwrap();
+            let ticket =
+                ipc::EnrollmentTicket::new(remote.addr(), EnrollmentSecret::generate().to_bytes());
+            let unsigned_controller = async {
+                let connection = remote.accept().await.unwrap().await.unwrap();
+                assert_eq!(connection.alpn(), ALPN);
+                let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+                let _: V1Message = control::recv_framed(&mut recv).await.unwrap();
+                control::send_framed(&mut send, &V1Message::Enrolled)
+                    .await
+                    .unwrap();
+                let _ = tokio::time::timeout(Duration::from_secs(5), connection.closed()).await;
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+                tokio::join!(
+                    daemon.management.enroll_with_ticket(&ticket),
+                    unsigned_controller
+                )
+            })
+            .await
+            .unwrap();
+            assert!(matches!(result, IpcMessage::Error { .. }));
+            assert!(config::load().unwrap().controllers.is_empty());
+            daemon.shutdown_and_close().await;
+            remote.close().await;
+        }
+    }
+
+    mod recovery {
+        //! Real QUIC exchanges against the production management handler and worker.
+        //! One daemon per test keeps its process-wide config isolated; the other endpoint
+        //! speaks the wire protocol directly. Neither endpoint needs a TUN or a network.
+
+        use super::super::*;
+        use crate::endpoint_hints::{self, EndpointHint};
+        use iroh::RelayMode;
+        use iroh::endpoint::presets;
+
+        /// A temp config dir holding the settings every management test starts from,
+        /// with `peer` as the only endpoint hint.
+        pub(super) fn test_config(peer: &Endpoint) -> config::TestConfigDir {
+            let env = config::TestConfigDir::new();
+            config::update_settings(|settings| {
+                settings.mdns_enabled = false;
+                settings.dns_mode = config::DnsMode::Off;
+                settings.default_hostname = Some("managed-test".to_string());
+                settings.endpoint_hints = peer
+                    .addr()
+                    .addrs
+                    .into_iter()
+                    .map(|addr| EndpointHint {
+                        peer: peer.id(),
+                        addr,
+                        last_success: endpoint_hints::now().unwrap(),
+                    })
+                    .collect();
+                Ok(())
+            })
+            .unwrap();
+            env
+        }
+
+        pub(super) async fn peer(key: &SecretKey) -> Endpoint {
+            Endpoint::builder(presets::N0)
+                .secret_key(key.clone())
+                .alpns(vec![crate::management::ALPN.to_vec()])
+                .relay_mode(RelayMode::Disabled)
+                .bind()
+                .await
+                .unwrap()
+        }
+
+        pub(super) async fn exchange(
+            peer: &Endpoint,
+            server: &Endpoint,
+            message: ManagementMsg,
+        ) -> ManagementMsg {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let connection = peer
+                    .connect(server.addr(), crate::management::ALPN)
+                    .await
+                    .unwrap();
+                let (mut send, mut recv) = connection.open_bi().await.unwrap();
+                control::send_framed(&mut send, &message).await.unwrap();
+                let reply = control::recv_framed(&mut recv).await.unwrap();
+                connection.close(0u32.into(), b"test received reply");
+                reply
+            })
+            .await
+            .expect("management exchange timed out")
+        }
+
+        async fn receive_hello(peer: &Endpoint, machine: EndpointId) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let connection = peer.accept().await.unwrap().await.unwrap();
+                assert_eq!(connection.remote_id(), machine);
+                let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+                let ManagementMsg::ControllerHello { receipt, hostname } =
+                    control::recv_framed(&mut recv).await.unwrap()
+                else {
+                    panic!("expected automatic controller hello");
+                };
+                assert!(receipt.verify(peer.id(), machine));
+                assert_eq!(hostname.as_ref(), "managed-test");
+                control::send_framed(&mut send, &ManagementMsg::HelloAccepted)
+                    .await
+                    .unwrap();
+                connection.closed().await;
+            })
+            .await
+            .expect("machine did not announce itself")
+        }
+
+        #[allow(clippy::await_holding_lock)]
+        #[tokio::test]
+        async fn enrollment_receipt_recovers_lost_inventory_but_not_forgotten_inventory() {
+            let remote = peer(&SecretKey::generate()).await;
+            let _config = test_config(&remote);
+            let daemon = build_headless(true).await.unwrap();
+            assert!(
+                Daemon::check_authorized(
+                    &IpcMessage::ManagedMachineConfirm {
+                        machine: remote.id()
+                    },
+                    None
+                )
+                .is_some()
+            );
+            let IpcMessage::MachineEnrollmentCreated { ticket, .. } = daemon
+                .management
+                .create_enrollment(Duration::from_secs(60), false)
+            else {
+                panic!("expected enrollment ticket");
+            };
+            let ManagementMsg::EnrolledWithReceipt { receipt } = exchange(
+                &remote,
+                &daemon.transport.endpoint,
+                ManagementMsg::Enroll {
+                    secret: EnrollmentSecret::from_bytes(*ticket.secret()),
+                    hostname: "remote-test".parse().unwrap(),
+                },
+            )
+            .await
+            else {
+                panic!("expected signed enrollment receipt");
+            };
+            assert!(receipt.verify(daemon.transport.endpoint.id(), remote.id()));
+            // Reproduce the reported failure: identity survives, inventory and enrollment
+            // credentials disappear. Recovery must not need the original ticket.
+            config::update_settings(|settings| {
+                settings.managed_machines.clear();
+                settings.enrollment_credentials.clear();
+                Ok(())
+            })
+            .unwrap();
+            let hello = ManagementMsg::ControllerHello {
+                receipt: receipt.clone(),
+                hostname: "remote-test".parse().unwrap(),
+            };
+            let stranger = peer(&SecretKey::generate()).await;
+            assert!(matches!(
+                exchange(&stranger, &daemon.transport.endpoint, hello.clone()).await,
+                ManagementMsg::HelloRejected { .. }
+            ));
+            assert!(config::load().unwrap().managed_machines.is_empty());
+            for _ in 0..2 {
+                assert!(matches!(
+                    exchange(&remote, &daemon.transport.endpoint, hello.clone()).await,
+                    ManagementMsg::HelloAccepted
+                ));
+            }
+            assert_eq!(config::load().unwrap().managed_machines.len(), 1);
+            assert!(matches!(
+                daemon
+                    .management
+                    .forget_machine(&"remote-test".parse().unwrap()),
+                IpcMessage::Ok { .. }
+            ));
+            daemon.shutdown_and_close().await;
+            let daemon = build_headless(true).await.unwrap();
+            assert!(matches!(
+                exchange(&remote, &daemon.transport.endpoint, hello).await,
+                ManagementMsg::HelloRejected { .. }
+            ));
+            assert!(config::load().unwrap().managed_machines.is_empty());
+
+            // The explicit confirmation command can restore a forgotten or legacy entry.
+            let confirm_target = async {
+                let connection = remote.accept().await.unwrap().await.unwrap();
+                let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+                let ManagementMsg::Request {
+                    request_id,
+                    action: ManagementAction::ConfirmEnrollment { receipt },
+                } = control::recv_framed(&mut recv).await.unwrap()
+                else {
+                    panic!("expected explicit enrollment confirmation");
+                };
+                assert!(receipt.verify(connection.remote_id(), remote.id()));
+                control::send_framed(
+                    &mut send,
+                    &ManagementMsg::Response {
+                        request_id,
+                        result: ManagementResult::Status {
+                            hostname: "remote-test".parse().unwrap(),
+                            networks: Vec::new(),
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+                let _ = tokio::time::timeout(Duration::from_secs(5), connection.closed()).await;
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+                tokio::join!(
+                    daemon.management.confirm_machine(remote.id()),
+                    confirm_target
+                )
+            })
+            .await
+            .unwrap();
+            assert!(matches!(result, IpcMessage::Ok { .. }), "{result:?}");
+            let settings = config::load().unwrap();
+            assert!(settings.forgotten_machines.is_empty());
+            assert_eq!(settings.managed_machines.len(), 1);
+            daemon.shutdown_and_close().await;
+            remote.close().await;
+            stranger.close().await;
+        }
+
+        #[allow(clippy::await_holding_lock)]
+        #[tokio::test]
+        async fn legacy_confirmation_announces_on_receipt_reconnect_and_restart() {
+            let controller_key = SecretKey::generate();
+            let remote = peer(&controller_key).await;
+            let _config = test_config(&remote);
+            let daemon = build_headless(true).await.unwrap();
+            let machine = daemon.transport.endpoint.id();
+            let receipt = EnrollmentReceipt::issue(&controller_key, machine, now());
+            let confirm = ManagementMsg::Request {
+                request_id: ManagementRequestId::generate(),
+                action: ManagementAction::ConfirmEnrollment {
+                    receipt: receipt.clone(),
+                },
+            };
+            // A signed receipt alone must never grant its signer control of this machine.
+            assert!(matches!(
+                exchange(&remote, &daemon.transport.endpoint, confirm.clone()).await,
+                ManagementMsg::Response {
+                    result: ManagementResult::Unauthorized,
+                    ..
+                }
+            ));
+            config::update_settings(|settings| {
+                settings.controllers.push(config::ControllerGrant {
+                    identity: remote.id(),
+                    enrolled_at: now(),
+                    receipt: None,
+                });
+                Ok(())
+            })
+            .unwrap();
+            let (reply, ()) = tokio::join!(
+                exchange(&remote, &daemon.transport.endpoint, confirm.clone()),
+                receive_hello(&remote, machine),
+            );
+            assert!(matches!(
+                reply,
+                ManagementMsg::Response {
+                    result: ManagementResult::Status { .. },
+                    ..
+                }
+            ));
+            assert_eq!(
+                config::load().unwrap().controllers[0].receipt.as_ref(),
+                Some(&receipt)
+            );
+
+            daemon.management.connection_established(remote.id());
+            receive_hello(&remote, machine).await;
+            daemon.shutdown_and_close().await;
+            let daemon = build_headless(true).await.unwrap();
+            assert_eq!(daemon.transport.endpoint.id(), machine);
+            receive_hello(&remote, machine).await;
+
+            assert!(matches!(
+                daemon.management.revoke_controller(None).await,
+                IpcMessage::Ok { .. }
+            ));
+            assert!(matches!(
+                exchange(&remote, &daemon.transport.endpoint, confirm).await,
+                ManagementMsg::Response {
+                    result: ManagementResult::Unauthorized,
+                    ..
+                }
+            ));
+            daemon.management.announce_controllers().await.unwrap();
+            assert!(config::load().unwrap().controllers.is_empty());
+            daemon.shutdown_and_close().await;
+            assert!(daemon.management.hello_task.lock().unwrap().is_none());
+            remote.close().await;
+        }
+
+        #[allow(clippy::await_holding_lock)]
+        #[tokio::test]
+        async fn enrollment_persists_only_a_valid_receipt_and_announces_it() {
+            let controller_key = SecretKey::generate();
+            let remote = peer(&controller_key).await;
+            let _config = test_config(&remote);
+            let daemon = build_headless(true).await.unwrap();
+            let machine = daemon.transport.endpoint.id();
+            let secret = EnrollmentSecret::generate();
+            let ticket = ipc::EnrollmentTicket::new(remote.addr(), secret.to_bytes());
+            for valid in [false, true] {
+                let target = if valid {
+                    machine
+                } else {
+                    SecretKey::generate().public()
+                };
+                let receipt = EnrollmentReceipt::issue(&controller_key, target, now());
+                let controller = async {
+                    let connection = remote.accept().await.unwrap().await.unwrap();
+                    assert_eq!(connection.remote_id(), machine);
+                    let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+                    let ManagementMsg::Enroll {
+                        secret: received, ..
+                    } = control::recv_framed(&mut recv).await.unwrap()
+                    else {
+                        panic!("expected enrollment request");
+                    };
+                    assert_eq!(received.hash(), secret.hash());
+                    control::send_framed(
+                        &mut send,
+                        &ManagementMsg::EnrolledWithReceipt {
+                            receipt: receipt.clone(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    let _ = tokio::time::timeout(Duration::from_secs(5), connection.closed()).await;
+                    if valid {
+                        receive_hello(&remote, machine).await;
+                    }
+                };
+                let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+                    tokio::join!(daemon.management.enroll_with_ticket(&ticket), controller)
+                })
+                .await
+                .unwrap();
+                let grants = config::load().unwrap().controllers;
+                if valid {
+                    assert!(matches!(result, IpcMessage::Ok { .. }), "{result:?}");
+                    assert_eq!(grants.len(), 1);
+                    assert_eq!(grants[0].receipt.as_ref(), Some(&receipt));
+                } else {
+                    assert!(matches!(result, IpcMessage::Error { .. }));
+                    assert!(grants.is_empty());
+                }
+            }
+            daemon.shutdown_and_close().await;
+            remote.close().await;
+        }
+
+        #[allow(clippy::await_holding_lock)]
+        #[tokio::test]
+        async fn machine_enrolls_with_multiple_controllers_and_revokes_independently() {
+            let first_key = SecretKey::generate();
+            let second_key = SecretKey::generate();
+            let first = peer(&first_key).await;
+            let second = peer(&second_key).await;
+            let _config = test_config(&first);
+            config::update_settings(|settings| {
+                settings
+                    .endpoint_hints
+                    .extend(second.addr().addrs.into_iter().map(|addr| EndpointHint {
+                        peer: second.id(),
+                        addr,
+                        last_success: endpoint_hints::now().unwrap(),
+                    }));
+                Ok(())
+            })
+            .unwrap();
+
+            let daemon = build_headless(true).await.unwrap();
+            let machine = daemon.transport.endpoint.id();
+            async fn accept_enrollment(
+                controller: &Endpoint,
+                machine: EndpointId,
+                expected_hash: blake3::Hash,
+                receipt: EnrollmentReceipt,
+            ) {
+                let connection = controller.accept().await.unwrap().await.unwrap();
+                assert_eq!(connection.remote_id(), machine);
+                let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+                let ManagementMsg::Enroll {
+                    secret: received, ..
+                } = control::recv_framed(&mut recv).await.unwrap()
+                else {
+                    panic!("expected enrollment request");
+                };
+                assert_eq!(received.hash(), expected_hash);
+                control::send_framed(&mut send, &ManagementMsg::EnrolledWithReceipt { receipt })
+                    .await
+                    .unwrap();
+                let _ = tokio::time::timeout(Duration::from_secs(5), connection.closed()).await;
+            }
+
+            // Enroll first controller and receive its automatic hello.
+            let first_secret = EnrollmentSecret::generate();
+            let first_ticket = ipc::EnrollmentTicket::new(first.addr(), first_secret.to_bytes());
+            let first_receipt = EnrollmentReceipt::issue(&first_key, machine, now());
+            let (first_result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+                tokio::join!(daemon.management.enroll_with_ticket(&first_ticket), async {
+                    accept_enrollment(&first, machine, first_secret.hash(), first_receipt).await;
+                    receive_hello(&first, machine).await;
+                })
+            })
+            .await
+            .unwrap();
+            assert!(
+                matches!(first_result, IpcMessage::Ok { .. }),
+                "{first_result:?}"
+            );
+
+            // Enroll second controller; the background announcer notifies both controllers.
+            let second_secret = EnrollmentSecret::generate();
+            let second_ticket = ipc::EnrollmentTicket::new(second.addr(), second_secret.to_bytes());
+            let second_receipt = EnrollmentReceipt::issue(&second_key, machine, now());
+            let (second_result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+                tokio::join!(
+                    daemon.management.enroll_with_ticket(&second_ticket),
+                    async {
+                        accept_enrollment(&second, machine, second_secret.hash(), second_receipt)
+                            .await;
+                        tokio::join!(
+                            receive_hello(&first, machine),
+                            receive_hello(&second, machine),
+                        );
+                    },
+                )
+            })
+            .await
+            .unwrap();
+            assert!(
+                matches!(second_result, IpcMessage::Ok { .. }),
+                "{second_result:?}"
+            );
+
+            let grants = config::load().unwrap().controllers;
+            assert_eq!(grants.len(), 2);
+            assert!(
+                grants
+                    .iter()
+                    .any(|g| g.identity == first.id() && g.receipt.is_some())
+            );
+            assert!(
+                grants
+                    .iter()
+                    .any(|g| g.identity == second.id() && g.receipt.is_some())
+            );
+
+            // Both controllers are authorized to query status.
+            for controller in [&first, &second] {
+                let reply = exchange(
+                    controller,
+                    &daemon.transport.endpoint,
+                    ManagementMsg::Request {
+                        request_id: ManagementRequestId::generate(),
+                        action: ManagementAction::Status,
+                    },
+                )
+                .await;
+                assert!(
+                    matches!(
+                        reply,
+                        ManagementMsg::Response {
+                            result: ManagementResult::Status { .. },
+                            ..
+                        }
+                    ),
+                    "{reply:?}"
+                );
+            }
+
+            // Revoking the first controller leaves the second authorized.
+            let selector: ControllerSelector = first.id().to_string().parse().unwrap();
+            assert!(matches!(
+                daemon.management.revoke_controller(Some(&selector)).await,
+                IpcMessage::Ok { .. }
+            ));
+            let first_reply = exchange(
+                &first,
+                &daemon.transport.endpoint,
+                ManagementMsg::Request {
+                    request_id: ManagementRequestId::generate(),
+                    action: ManagementAction::Status,
+                },
+            )
+            .await;
+            assert!(matches!(
+                first_reply,
+                ManagementMsg::Response {
+                    result: ManagementResult::Unauthorized,
+                    ..
+                }
+            ));
+            let second_reply = exchange(
+                &second,
+                &daemon.transport.endpoint,
+                ManagementMsg::Request {
+                    request_id: ManagementRequestId::generate(),
+                    action: ManagementAction::Status,
+                },
+            )
+            .await;
+            assert!(matches!(
+                second_reply,
+                ManagementMsg::Response {
+                    result: ManagementResult::Status { .. },
+                    ..
+                }
+            ));
+
+            daemon.shutdown_and_close().await;
+            first.close().await;
+            second.close().await;
+        }
+    }
+
+    mod scope {
+        //! A controller may only make a machine join or leave networks it coordinates.
+        //! Each test drives the production handler over real QUIC, on the current ALPN
+        //! and on v1, which old controllers still speak.
+
+        use std::slice;
+
+        use super::super::*;
+        use super::compatibility::{V1Action, V1Message, exchange_v1};
+        use super::recovery::{exchange, peer, test_config};
+
+        /// Install a live network on the machine whose signed roster holds `members`.
+        fn hold_network(daemon: &Daemon, name: &str, members: &[(EndpointId, bool)]) {
+            let network_key = SecretKey::generate().public();
+            let mut state = NetworkState::new(
+                GroupBlob {
+                    members: roster(members),
+                    name: Some(name.to_string()),
+                    ..Default::default()
+                },
+                network_key,
+                name,
+            );
+            state.refresh_snapshot();
+            daemon.registry.networks.insert(
+                name.to_string(),
+                NetworkHandle {
+                    name: name.to_string(),
+                    network_key,
+                    role: NetworkRole::Member,
+                    state: Arc::new(RwLock::new(state)),
+                    dht_notify: None,
+                    cancel: CancellationToken::new(),
+                    tasks: vec![],
+                    invite_lock: Arc::new(AsyncMutex::new(())),
+                    incompatible: None,
+                },
+            );
+        }
+
+        fn authorize(controller: EndpointId) {
+            config::update_settings(|settings| {
+                settings.controllers.push(config::ControllerGrant {
+                    identity: controller,
+                    enrolled_at: now(),
+                    receipt: None,
+                });
+                Ok(())
+            })
+            .unwrap();
+        }
+
+        fn request(action: ManagementAction) -> ManagementMsg {
+            ManagementMsg::Request {
+                request_id: ManagementRequestId::generate(),
+                action,
+            }
+        }
+
+        fn leave(name: &str) -> ManagementAction {
+            ManagementAction::Leave {
+                network_name: NetworkName::new(name.to_string()),
+            }
+        }
+
+        #[allow(clippy::await_holding_lock)]
+        #[tokio::test]
+        async fn controller_can_only_leave_networks_it_coordinates() {
+            let remote = peer(&SecretKey::generate()).await;
+            let _config = test_config(&remote);
+            let daemon = build_headless(true).await.unwrap();
+            let server = &daemon.transport.endpoint;
+            authorize(remote.id());
+            let other_coordinator = SecretKey::generate().public();
+            // The controller is an ordinary member here, which is not enough.
+            hold_network(
+                &daemon,
+                "foreign",
+                &[(other_coordinator, true), (remote.id(), false)],
+            );
+            hold_network(&daemon, "managed", &[(remote.id(), true)]);
+
+            let reply = exchange(&remote, server, request(leave("foreign"))).await;
+            let ManagementMsg::Response {
+                result: ManagementResult::Error { message },
+                ..
+            } = reply
+            else {
+                panic!("leave of a foreign network was not refused: {reply:?}");
+            };
+            assert!(message.contains("does not coordinate"), "{message}");
+            let v1 = exchange_v1(
+                &remote,
+                server,
+                &V1Message::Request {
+                    request_id: ManagementRequestId::generate(),
+                    action: V1Action::Leave {
+                        network_name: NetworkName::new("foreign".to_string()),
+                    },
+                },
+            )
+            .await;
+            assert!(
+                matches!(
+                    v1,
+                    V1Message::Response {
+                        result: ManagementResult::Error { .. },
+                        ..
+                    }
+                ),
+                "{v1:?}"
+            );
+            assert!(daemon.registry.networks.contains_key("foreign"));
+
+            let reply = exchange(&remote, server, request(leave("managed"))).await;
+            assert!(
+                matches!(
+                    reply,
+                    ManagementMsg::Response {
+                        result: ManagementResult::Applied { .. },
+                        ..
+                    }
+                ),
+                "{reply:?}"
+            );
+            assert!(!daemon.registry.networks.contains_key("managed"));
+            assert!(daemon.registry.networks.contains_key("foreign"));
+            daemon.shutdown_and_close().await;
+            remote.close().await;
+        }
+
+        #[allow(clippy::await_holding_lock)]
+        #[tokio::test]
+        async fn controller_cannot_join_a_machine_with_a_foreign_invite() {
+            let remote = peer(&SecretKey::generate()).await;
+            let _config = test_config(&remote);
+            let daemon = build_headless(true).await.unwrap();
+            let server = &daemon.transport.endpoint;
+            authorize(remote.id());
+            let invite = crate::invite::encode_invite_code(
+                &SecretKey::generate().public(),
+                &SecretKey::generate().public(),
+                &[7; 16],
+            );
+            let join = |invite: &str| ManagementAction::Join {
+                invite: NetworkInvite::new(invite.to_string()),
+                network_name: NetworkName::new("elsewhere".to_string()),
+                hostname: "managed-test".parse().unwrap(),
+                auto_accept_firewall: false,
+                auto_accept_files: false,
+            };
+
+            let reply = exchange(&remote, server, request(join(&invite))).await;
+            let ManagementMsg::Response {
+                result: ManagementResult::Error { message },
+                ..
+            } = reply
+            else {
+                panic!("join with a foreign invite was not refused: {reply:?}");
+            };
+            assert!(
+                message.contains("not issued by this controller"),
+                "{message}"
+            );
+            let v1 = exchange_v1(
+                &remote,
+                server,
+                &V1Message::Request {
+                    request_id: ManagementRequestId::generate(),
+                    action: V1Action::Join {
+                        invite: NetworkInvite::new(invite.clone()),
+                        network_name: NetworkName::new("elsewhere".to_string()),
+                        hostname: "managed-test".parse().unwrap(),
+                        auto_accept_firewall: false,
+                        auto_accept_files: false,
+                    },
+                },
+            )
+            .await;
+            assert!(
+                matches!(
+                    v1,
+                    V1Message::Response {
+                        result: ManagementResult::Error { .. },
+                        ..
+                    }
+                ),
+                "{v1:?}"
+            );
+            let settings = config::load().unwrap();
+            assert!(settings.pending_joins.is_empty());
+            assert!(config::load_network("elsewhere").unwrap().is_none());
+            assert!(daemon.registry.networks.is_empty());
+            daemon.shutdown_and_close().await;
+            remote.close().await;
+        }
+
+        fn roster(members: &[(EndpointId, bool)]) -> MemberList {
+            let mut list = MemberList::new();
+            for &(identity, is_coordinator) in members {
+                list.add(Member {
+                    is_coordinator,
+                    ..Member::for_test(identity)
+                });
+            }
+            list
+        }
+
+        /// A delegated join goes through the controller alone. A controller holding
+        /// another network's invite secret (a reusable key, or an unredeemed invite)
+        /// can write itself into the invite's coordinator field and pass the check in
+        /// the handler. If the dial then fell through to the network's real
+        /// coordinators once the controller refused, they would admit the machine on
+        /// that secret. Reaching the dial from the handler needs the network's signed
+        /// record from discovery, so the dial is covered in `network_setup`'s lifecycle
+        /// tests and this checks the order it dials.
+        #[test]
+        fn a_delegated_join_dials_only_a_controller_the_roster_names_a_coordinator() {
+            let controller = SecretKey::generate().public();
+            let real = SecretKey::generate().public();
+            let me = SecretKey::generate().public();
+            let required = Some(JoinCoordinator::Required(controller));
+
+            for foreign in [
+                roster(&[(real, true), (controller, false)]),
+                roster(&[(real, true)]),
+            ] {
+                let error = fresh_join_dial_order(required, &foreign, me)
+                    .expect_err("a controller that does not coordinate the network");
+                assert!(
+                    error.to_string().contains("is not a coordinator"),
+                    "{error}"
+                );
+                // An ordinary invite join still tries the named coordinator, then
+                // the roster's.
+                assert_eq!(
+                    fresh_join_dial_order(
+                        Some(JoinCoordinator::Preferred(controller)),
+                        &foreign,
+                        me
+                    )
+                    .unwrap(),
+                    vec![controller, real]
+                );
+            }
+
+            let managed = roster(&[(real, true), (controller, true)]);
+            assert_eq!(
+                fresh_join_dial_order(required, &managed, me).unwrap(),
+                vec![controller]
+            );
+        }
+
+        fn managed_grants(name: &str) -> Vec<config::SshRule> {
+            config::load_network(name)
+                .unwrap()
+                .unwrap()
+                .managed_ssh_allow
+        }
+
+        /// Revocation removes what the controller installed, and nothing another one
+        /// did. A grant saved before the controller was recorded goes with the last one.
+        #[allow(clippy::await_holding_lock)]
+        #[tokio::test]
+        async fn revoking_a_controller_removes_its_ssh_grants() {
+            let remote = peer(&SecretKey::generate()).await;
+            let _config = test_config(&remote);
+            let daemon = build_headless(true).await.unwrap();
+            let other = SecretKey::generate().public();
+            authorize(remote.id());
+            authorize(other);
+            hold_network(&daemon, "managed", &[(remote.id(), true)]);
+            config::save_network(&config::empty_network_config("managed")).unwrap();
+            let rule = config::SshRule {
+                peer: "*".into(),
+                users: vec!["root".into()],
+            };
+            let mut unrecorded = config::empty_network_config("unrecorded");
+            unrecorded.managed_ssh_allow.push(rule.clone());
+            config::save_network(&unrecorded).unwrap();
+
+            let apply = ManagementAction::ApplySsh {
+                network_name: NetworkName::new("managed".to_string()),
+                grants: BTreeMap::from([("*".to_string(), vec!["root".to_string()])]),
+            };
+            let reply = exchange(&remote, &daemon.transport.endpoint, request(apply)).await;
+            assert!(
+                matches!(
+                    reply,
+                    ManagementMsg::Response {
+                        result: ManagementResult::Applied { .. },
+                        ..
+                    }
+                ),
+                "{reply:?}"
+            );
+            assert_eq!(managed_grants("managed"), slice::from_ref(&rule));
+
+            let selector = remote.id().to_string().parse().unwrap();
+            daemon.management.revoke_controller(Some(&selector)).await;
+            assert!(managed_grants("managed").is_empty());
+            assert_eq!(managed_grants("unrecorded"), slice::from_ref(&rule));
+            assert!(!daemon.ssh_authz.load().contains_key("managed"));
+
+            daemon.management.revoke_controller(None).await;
+            assert!(managed_grants("unrecorded").is_empty());
+            daemon.shutdown_and_close().await;
+        }
+
+        #[allow(clippy::await_holding_lock)]
+        #[tokio::test]
+        async fn an_exact_machine_hostname_wins_over_an_identity_prefix() {
+            let remote = peer(&SecretKey::generate()).await;
+            let _config = test_config(&remote);
+            let daemon = build_headless(true).await.unwrap();
+            let named = SecretKey::generate().public();
+            let other = SecretKey::generate().public();
+            // A short hex name that the other machine's identity starts with.
+            let name = other.to_string()[..4].to_string();
+            config::update_settings(|settings| {
+                for (identity, hostname) in [(named, name.as_str()), (other, "other")] {
+                    settings.managed_machines.push(config::ManagedMachine {
+                        identity,
+                        hostname: hostname.parse()?,
+                        enrolled_at: now(),
+                        last_seen: None,
+                    });
+                }
+                Ok(())
+            })
+            .unwrap();
+
+            let selector = name.parse().unwrap();
+            let found = daemon.management.resolve_machine(&selector).unwrap();
+            assert_eq!(found.identity, named);
+            daemon.shutdown_and_close().await;
+        }
     }
 }

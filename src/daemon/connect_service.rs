@@ -981,7 +981,7 @@ impl ConnectService {
 }
 
 #[cfg(test)]
-mod pending_connect_cap_tests {
+mod tests {
     use super::*;
     use crate::membership::test_id as eid;
 

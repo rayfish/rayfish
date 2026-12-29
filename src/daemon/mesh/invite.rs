@@ -392,7 +392,7 @@ impl NetworkRegistry {
 }
 
 #[cfg(test)]
-mod unsaved_snapshot_tests {
+mod tests {
     use iroh::SecretKey;
 
     use super::*;

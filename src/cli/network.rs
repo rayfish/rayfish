@@ -363,35 +363,33 @@ mod tests {
         assert!(parse_ephemeral_duration("").is_err());
         assert!(parse_ephemeral_duration("18446744073709551615w").is_err()); // overflows
     }
-}
 
-#[cfg(test)]
-mod kick_name_tests {
-    use super::*;
+    mod kick_name {
+        use super::super::*;
 
-    #[test]
-    fn a_hostile_hostname_is_escaped() {
-        let target = ipc::KickTarget {
-            short_id: "a1b2c3d4e5".to_string(),
-            hostname: Some("\x1b[2K\rok".to_string()),
-            primary: true,
-        };
-        assert_eq!(kick_name(&target), "\\x1b[2K\\x0dok");
+        #[test]
+        fn a_hostile_hostname_is_escaped() {
+            let target = ipc::KickTarget {
+                short_id: "a1b2c3d4e5".to_string(),
+                hostname: Some("\x1b[2K\rok".to_string()),
+                primary: true,
+            };
+            assert_eq!(kick_name(&target), "\\x1b[2K\\x0dok");
+        }
     }
-}
 
-#[cfg(test)]
-mod pending_group_tests {
-    use super::*;
+    mod pending_group {
+        use super::super::*;
 
-    #[test]
-    fn a_pending_join_says_the_group_was_not_assigned() {
-        let warning = pending_group_warning(Some("work")).unwrap();
-        assert!(
-            warning.contains("ray group assign <network> 'work'"),
-            "{warning}"
-        );
-        assert_eq!(pending_group_warning(Some("  ")), None);
-        assert_eq!(pending_group_warning(None), None);
+        #[test]
+        fn a_pending_join_says_the_group_was_not_assigned() {
+            let warning = pending_group_warning(Some("work")).unwrap();
+            assert!(
+                warning.contains("ray group assign <network> 'work'"),
+                "{warning}"
+            );
+            assert_eq!(pending_group_warning(Some("  ")), None);
+            assert_eq!(pending_group_warning(None), None);
+        }
     }
 }

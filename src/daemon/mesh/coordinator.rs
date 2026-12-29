@@ -874,159 +874,160 @@ pub(crate) fn spawn_stale_member_pruner(
 }
 
 #[cfg(test)]
-mod prune_tests {
-    use super::*;
+mod tests {
+    mod prune {
+        use super::super::*;
 
-    fn mk(seed: u8, is_coordinator: bool, last_seen: Option<u64>) -> Member {
-        let mut key_bytes = [0u8; 32];
-        key_bytes[0] = seed;
-        let id = SecretKey::from(key_bytes).public();
-        Member {
-            is_coordinator,
-            last_seen,
-            ..Member::for_test(id)
+        fn mk(seed: u8, is_coordinator: bool, last_seen: Option<u64>) -> Member {
+            let mut key_bytes = [0u8; 32];
+            key_bytes[0] = seed;
+            let id = SecretKey::from(key_bytes).public();
+            Member {
+                is_coordinator,
+                last_seen,
+                ..Member::for_test(id)
+            }
+        }
+
+        const TTL: u64 = 3600;
+        const NOW: u64 = 1_000_000;
+
+        #[test]
+        fn never_prunes_coordinator_self_or_connected() {
+            // coordinator, even if long offline
+            assert!(!should_prune(&mk(1, true, Some(0)), false, false, TTL, NOW));
+            // self
+            assert!(!should_prune(&mk(2, false, Some(0)), false, true, TTL, NOW));
+            // currently connected
+            assert!(!should_prune(&mk(3, false, Some(0)), true, false, TTL, NOW));
+        }
+
+        #[test]
+        fn never_prunes_when_last_seen_none() {
+            assert!(!should_prune(&mk(4, false, None), false, false, TTL, NOW));
+        }
+
+        #[test]
+        fn prunes_only_past_the_ttl_strictly() {
+            // exactly at TTL boundary -> not yet (strict `>`)
+            assert!(!should_prune(
+                &mk(5, false, Some(NOW - TTL)),
+                false,
+                false,
+                TTL,
+                NOW
+            ));
+            // one second past the TTL -> prune
+            assert!(should_prune(
+                &mk(6, false, Some(NOW - TTL - 1)),
+                false,
+                false,
+                TTL,
+                NOW
+            ));
+        }
+
+        #[test]
+        fn backwards_clock_does_not_prune() {
+            // last_seen in the "future" (clock went backwards) -> saturating_sub = 0
+            assert!(!should_prune(
+                &mk(7, false, Some(NOW + 100)),
+                false,
+                false,
+                TTL,
+                NOW
+            ));
         }
     }
 
-    const TTL: u64 = 3600;
-    const NOW: u64 = 1_000_000;
+    mod sender_authority {
+        use super::super::*;
+        use crate::membership::test_id as eid;
 
-    #[test]
-    fn never_prunes_coordinator_self_or_connected() {
-        // coordinator, even if long offline
-        assert!(!should_prune(&mk(1, true, Some(0)), false, false, TTL, NOW));
-        // self
-        assert!(!should_prune(&mk(2, false, Some(0)), false, true, TTL, NOW));
-        // currently connected
-        assert!(!should_prune(&mk(3, false, Some(0)), true, false, TTL, NOW));
-    }
-
-    #[test]
-    fn never_prunes_when_last_seen_none() {
-        assert!(!should_prune(&mk(4, false, None), false, false, TTL, NOW));
-    }
-
-    #[test]
-    fn prunes_only_past_the_ttl_strictly() {
-        // exactly at TTL boundary -> not yet (strict `>`)
-        assert!(!should_prune(
-            &mk(5, false, Some(NOW - TTL)),
-            false,
-            false,
-            TTL,
-            NOW
-        ));
-        // one second past the TTL -> prune
-        assert!(should_prune(
-            &mk(6, false, Some(NOW - TTL - 1)),
-            false,
-            false,
-            TTL,
-            NOW
-        ));
-    }
-
-    #[test]
-    fn backwards_clock_does_not_prune() {
-        // last_seen in the "future" (clock went backwards) -> saturating_sub = 0
-        assert!(!should_prune(
-            &mk(7, false, Some(NOW + 100)),
-            false,
-            false,
-            TTL,
-            NOW
-        ));
-    }
-}
-
-#[cfg(test)]
-mod sender_authority_tests {
-    use super::*;
-    use crate::membership::test_id as eid;
-
-    fn member(id: EndpointId, is_coordinator: bool) -> Member {
-        Member {
-            is_coordinator,
-            ..Member::for_test(id)
+        fn member(id: EndpointId, is_coordinator: bool) -> Member {
+            Member {
+                is_coordinator,
+                ..Member::for_test(id)
+            }
         }
-    }
 
-    fn state_with(members: Vec<Member>) -> SharedNetworkState {
-        let mut list = MemberList::new();
-        for m in members {
-            list.add(m);
+        fn state_with(members: Vec<Member>) -> SharedNetworkState {
+            let mut list = MemberList::new();
+            for m in members {
+                list.add(m);
+            }
+            Arc::new(RwLock::new(NetworkState::new(
+                GroupBlob {
+                    members: list,
+                    name: Some("test-net".to_string()),
+                    ..Default::default()
+                },
+                eid(200),
+                "test-net",
+            )))
         }
-        Arc::new(RwLock::new(NetworkState::new(
-            GroupBlob {
-                members: list,
-                name: Some("test-net".to_string()),
-                ..Default::default()
-            },
-            eid(200),
-            "test-net",
-        )))
-    }
 
-    #[test]
-    fn revocation_keeps_an_independent_member_without_its_certificate() {
-        let primary = SecretKey::generate();
-        let device = eid(7);
-        let mut member = member(device, false);
-        member.user_identity = Some(primary.public());
-        member.device_cert = Some(control::DeviceCert::create(&primary, &device, 0));
-        let mut members = MemberList::new();
-        members.add(member.clone());
+        #[test]
+        fn revocation_keeps_an_independent_member_without_its_certificate() {
+            let primary = SecretKey::generate();
+            let device = eid(7);
+            let mut member = member(device, false);
+            member.user_identity = Some(primary.public());
+            member.device_cert = Some(control::DeviceCert::create(&primary, &device, 0));
+            let mut members = MemberList::new();
+            members.add(member.clone());
 
-        revoke_certificate_from_roster(&mut members, device, true);
-        let kept = members.get(&device).unwrap();
-        assert_eq!(kept.identity, device);
-        assert_eq!(kept.user_identity, None);
-        assert_eq!(kept.device_cert, None);
+            revoke_certificate_from_roster(&mut members, device, true);
+            let kept = members.get(&device).unwrap();
+            assert_eq!(kept.identity, device);
+            assert_eq!(kept.user_identity, None);
+            assert_eq!(kept.device_cert, None);
 
-        let mut paired_only = MemberList::new();
-        paired_only.add(member);
-        revoke_certificate_from_roster(&mut paired_only, device, false);
-        assert!(paired_only.get(&device).is_none());
-    }
+            let mut paired_only = MemberList::new();
+            paired_only.add(member);
+            revoke_certificate_from_roster(&mut paired_only, device, false);
+            assert!(paired_only.get(&device).is_none());
+        }
 
-    #[test]
-    fn coordinator_member_is_recognized() {
-        let coord = eid(1);
-        let state = state_with(vec![member(coord, true), member(eid(2), false)]);
-        assert!(sender_is_coordinator(&state, coord));
-    }
+        #[test]
+        fn coordinator_member_is_recognized() {
+            let coord = eid(1);
+            let state = state_with(vec![member(coord, true), member(eid(2), false)]);
+            assert!(sender_is_coordinator(&state, coord));
+        }
 
-    /// The authority gate: a plain member is not a coordinator, so its
-    /// coordinator-only control messages must not be honored.
-    #[test]
-    fn plain_member_is_not_a_coordinator() {
-        let plain = eid(2);
-        let state = state_with(vec![member(eid(1), true), member(plain, false)]);
-        assert!(!sender_is_coordinator(&state, plain));
-    }
+        /// The authority gate: a plain member is not a coordinator, so its
+        /// coordinator-only control messages must not be honored.
+        #[test]
+        fn plain_member_is_not_a_coordinator() {
+            let plain = eid(2);
+            let state = state_with(vec![member(eid(1), true), member(plain, false)]);
+            assert!(!sender_is_coordinator(&state, plain));
+        }
 
-    /// A peer absent from the roster has no authority at all, even on a
-    /// network whose roster does contain coordinators.
-    #[test]
-    fn non_member_is_not_a_coordinator() {
-        let state = state_with(vec![member(eid(1), true)]);
-        assert!(!sender_is_coordinator(&state, eid(9)));
-    }
+        /// A peer absent from the roster has no authority at all, even on a
+        /// network whose roster does contain coordinators.
+        #[test]
+        fn non_member_is_not_a_coordinator() {
+            let state = state_with(vec![member(eid(1), true)]);
+            assert!(!sender_is_coordinator(&state, eid(9)));
+        }
 
-    #[test]
-    fn empty_roster_grants_no_authority() {
-        let state = state_with(Vec::new());
-        assert!(!sender_is_coordinator(&state, eid(1)));
-    }
+        #[test]
+        fn empty_roster_grants_no_authority() {
+            let state = state_with(Vec::new());
+            assert!(!sender_is_coordinator(&state, eid(1)));
+        }
 
-    /// Several co-coordinators (`ray admin add`) each hold authority
-    /// independently.
-    #[test]
-    fn every_co_coordinator_holds_authority() {
-        let (a, b, plain) = (eid(1), eid(2), eid(3));
-        let state = state_with(vec![member(a, true), member(b, true), member(plain, false)]);
-        assert!(sender_is_coordinator(&state, a));
-        assert!(sender_is_coordinator(&state, b));
-        assert!(!sender_is_coordinator(&state, plain));
+        /// Several co-coordinators (`ray admin add`) each hold authority
+        /// independently.
+        #[test]
+        fn every_co_coordinator_holds_authority() {
+            let (a, b, plain) = (eid(1), eid(2), eid(3));
+            let state = state_with(vec![member(a, true), member(b, true), member(plain, false)]);
+            assert!(sender_is_coordinator(&state, a));
+            assert!(sender_is_coordinator(&state, b));
+            assert!(!sender_is_coordinator(&state, plain));
+        }
     }
 }

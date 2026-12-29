@@ -785,624 +785,629 @@ pub(crate) fn spawn_reconverge_worker(
 }
 
 #[cfg(test)]
-mod mesh_hello_reply_tests {
-    use super::*;
-    use iroh::RelayMode;
-    use iroh::endpoint::{SendStream, presets};
-    use iroh_dns::pkarr::SignedPacket;
+mod tests {
+    mod mesh_hello_reply {
+        use super::super::*;
+        use iroh::RelayMode;
+        use iroh::endpoint::{SendStream, presets};
+        use iroh_dns::pkarr::SignedPacket;
 
-    fn record_at(packet: &SignedPacket, key: &SecretKey, timestamp: u64) -> SignedPacket {
-        let dns = &packet.as_bytes()[104..];
-        let mut signable = format!("3:seqi{timestamp}e1:v{}:", dns.len()).into_bytes();
-        signable.extend_from_slice(dns);
-        let mut bytes = key.public().as_bytes().to_vec();
-        bytes.extend_from_slice(&key.sign(&signable).to_bytes());
-        bytes.extend_from_slice(&timestamp.to_be_bytes());
-        bytes.extend_from_slice(dns);
-        SignedPacket::from_bytes(&bytes).unwrap()
-    }
-
-    #[tokio::test]
-    async fn signed_member_welcome_protects_the_first_roster_poll() {
-        signed_member_welcome_preserves_membership(true).await;
-    }
-
-    #[tokio::test]
-    async fn signed_reconnect_welcome_protects_the_restored_roster() {
-        signed_member_welcome_preserves_membership(false).await;
-    }
-
-    #[allow(clippy::await_holding_lock)] // serializes the process-wide config override
-    async fn signed_member_welcome_preserves_membership(initial: bool) {
-        let _env = config::TestConfigDir::new();
-        let _directory = &_env.dir;
-        let daemon = build_headless(false).await.unwrap();
-        let server = Endpoint::builder(presets::N0)
-            .alpns(vec![transport::mesh_alpn()])
-            .relay_mode(RelayMode::Disabled)
-            .bind()
-            .await
-            .unwrap();
-        let provider = Endpoint::builder(presets::N0)
-            .relay_mode(RelayMode::Disabled)
-            .bind()
-            .await
-            .unwrap();
-        daemon
-            .transport
-            .warm_lookup
-            .add_endpoint_info(provider.addr());
-        let provider_id = provider.id();
-        let router = iroh::protocol::Router::builder(provider)
-            .accept(
-                iroh_blobs::protocol::ALPN,
-                BlobsProtocol::new(&daemon.transport.blob_store, None),
-            )
-            .spawn();
-        let key = SecretKey::generate();
-        let me = daemon.transport.endpoint.id();
-        let coordinator = Member {
-            is_coordinator: true,
-            hostname: Some("coordinator".into()),
-            ..Member::for_test(server.id())
-        };
-        let fallback = crate::membership::GroupBlob {
-            members: MemberList::from(vec![coordinator.clone()]),
-            name: Some("test-network".into()),
-            ..Default::default()
-        };
-        let mut admitted = fallback.clone();
-        admitted.members.add(Member {
-            identity: me,
-            is_coordinator: false,
-            hostname: Some("workstation".into()),
-            ..coordinator
-        });
-        let bytes = crate::membership::canonical_group_bytes(&admitted);
-        daemon
-            .transport
-            .blob_store
-            .blobs()
-            .add_slice(&bytes)
-            .await
-            .unwrap();
-        let admitted_hash = blake3::hash(&bytes);
-        let packet = record_at(
-            &dht::encode_network_record(&key, &admitted_hash, &[provider_id]).unwrap(),
-            &key,
-            100,
-        );
-        let admitted_timestamp = packet.timestamp().as_micros();
-        let network_key = key.public();
-        if !initial {
-            config::save_network(&config::NetworkConfig {
-                network_public_key: Some(network_key),
-                ..config::empty_network_config("test-network")
-            })
-            .unwrap();
+        fn record_at(packet: &SignedPacket, key: &SecretKey, timestamp: u64) -> SignedPacket {
+            let dns = &packet.as_bytes()[104..];
+            let mut signable = format!("3:seqi{timestamp}e1:v{}:", dns.len()).into_bytes();
+            signable.extend_from_slice(dns);
+            let mut bytes = key.public().as_bytes().to_vec();
+            bytes.extend_from_slice(&key.sign(&signable).to_bytes());
+            bytes.extend_from_slice(&timestamp.to_be_bytes());
+            bytes.extend_from_slice(dns);
+            SignedPacket::from_bytes(&bytes).unwrap()
         }
-        let accepting = tokio::spawn({
-            let server = server.clone();
-            async move {
-                let conn = server.accept().await.unwrap().await.unwrap();
-                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
-                let request = control::recv_msg(&mut recv).await.unwrap();
-                assert!(if initial {
-                    matches!(request, ControlMsg::JoinRequest { .. })
-                } else {
-                    matches!(request, ControlMsg::MeshHello { .. })
-                });
+
+        #[tokio::test]
+        async fn signed_member_welcome_protects_the_first_roster_poll() {
+            signed_member_welcome_preserves_membership(true).await;
+        }
+
+        #[tokio::test]
+        async fn signed_reconnect_welcome_protects_the_restored_roster() {
+            signed_member_welcome_preserves_membership(false).await;
+        }
+
+        #[allow(clippy::await_holding_lock)] // serializes the process-wide config override
+        async fn signed_member_welcome_preserves_membership(initial: bool) {
+            let _env = config::TestConfigDir::new();
+            let _directory = &_env.dir;
+            let daemon = build_headless(false).await.unwrap();
+            let server = Endpoint::builder(presets::N0)
+                .alpns(vec![transport::mesh_alpn()])
+                .relay_mode(RelayMode::Disabled)
+                .bind()
+                .await
+                .unwrap();
+            let provider = Endpoint::builder(presets::N0)
+                .relay_mode(RelayMode::Disabled)
+                .bind()
+                .await
+                .unwrap();
+            daemon
+                .transport
+                .warm_lookup
+                .add_endpoint_info(provider.addr());
+            let provider_id = provider.id();
+            let router = iroh::protocol::Router::builder(provider)
+                .accept(
+                    iroh_blobs::protocol::ALPN,
+                    BlobsProtocol::new(&daemon.transport.blob_store, None),
+                )
+                .spawn();
+            let key = SecretKey::generate();
+            let me = daemon.transport.endpoint.id();
+            let coordinator = Member {
+                is_coordinator: true,
+                hostname: Some("coordinator".into()),
+                ..Member::for_test(server.id())
+            };
+            let fallback = crate::membership::GroupBlob {
+                members: MemberList::from(vec![coordinator.clone()]),
+                name: Some("test-network".into()),
+                ..Default::default()
+            };
+            let mut admitted = fallback.clone();
+            admitted.members.add(Member {
+                identity: me,
+                is_coordinator: false,
+                hostname: Some("workstation".into()),
+                ..coordinator
+            });
+            let bytes = crate::membership::canonical_group_bytes(&admitted);
+            daemon
+                .transport
+                .blob_store
+                .blobs()
+                .add_slice(&bytes)
+                .await
+                .unwrap();
+            let admitted_hash = blake3::hash(&bytes);
+            let packet = record_at(
+                &dht::encode_network_record(&key, &admitted_hash, &[provider_id]).unwrap(),
+                &key,
+                100,
+            );
+            let admitted_timestamp = packet.timestamp().as_micros();
+            let network_key = key.public();
+            if !initial {
+                config::save_network(&config::NetworkConfig {
+                    network_public_key: Some(network_key),
+                    ..config::empty_network_config("test-network")
+                })
+                .unwrap();
+            }
+            let accepting = tokio::spawn({
+                let server = server.clone();
+                async move {
+                    let conn = server.accept().await.unwrap().await.unwrap();
+                    let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                    let request = control::recv_msg(&mut recv).await.unwrap();
+                    assert!(if initial {
+                        matches!(request, ControlMsg::JoinRequest { .. })
+                    } else {
+                        matches!(request, ControlMsg::MeshHello { .. })
+                    });
+                    control::send_msg(
+                        &mut send,
+                        Some(network_key),
+                        &ControlMsg::Welcome {
+                            members: admitted.members,
+                            approved: ApprovedList::new(),
+                            direct_key: None,
+                            direct_record: Some(packet.as_bytes().to_vec()),
+                            direct_record_published: true,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    conn
+                }
+            });
+            let outgoing = daemon
+                .transport
+                .endpoint
+                .connect(server.addr(), &transport::mesh_alpn())
+                .await
+                .unwrap();
+            let token = daemon.registry.shutdown_token.child_token();
+            let result = join_mesh_shared(
+                outgoing,
+                "test-network",
+                Arc::clone(&daemon.registry),
+                JoinParams {
+                    my_hostname: Some("workstation".into()),
+                    net_pubkey: network_key,
+                    device_cert: None,
+                    invite_secret: None,
+                    group_blob: fallback.clone(),
+                    auto_accept_firewall: false,
+                    auto_accept_files: false,
+                    initial,
+                    dial_claim: None,
+                },
+                token.clone(),
+                Arc::new(AsyncMutex::new(())),
+                Arc::clone(&daemon.protocol_router),
+            )
+            .await
+            .unwrap();
+            let _coordinator_connection = accepting.await.unwrap();
+            let JoinResult::Joined {
+                state,
+                direct_exact_hash,
+                ..
+            } = result
+            else {
+                panic!("expected admitted membership")
+            };
+            assert_eq!(direct_exact_hash, Some(admitted_hash));
+            assert_eq!(
+                state.read().unwrap().last_record_timestamp,
+                Some(admitted_timestamp)
+            );
+            assert!(state.read().unwrap().network_secret_key.is_none());
+            assert!(state.read().unwrap().group.members.is_member(&me));
+            let old_bytes = crate::membership::canonical_group_bytes(&fallback);
+            daemon
+                .transport
+                .blob_store
+                .blobs()
+                .add_slice(&old_bytes)
+                .await
+                .unwrap();
+            assert_eq!(
+                apply_group_record(
+                    &daemon.registry,
+                    "test-network",
+                    &state,
+                    &None,
+                    &SignedGroupRecord {
+                        hash: blake3::hash(&old_bytes),
+                        seeds: vec![provider_id],
+                        timestamp: admitted_timestamp.checked_sub(1).unwrap(),
+                        packet: None,
+                    },
+                )
+                .await,
+                ReconvergeOutcome::Stale
+            );
+            assert!(state.read().unwrap().group.members.is_member(&me));
+            assert!(config::load_network("test-network").unwrap().is_some());
+
+            let handler = MemberAcceptState {
+                network_name: "test-network".into(),
+                state: Arc::clone(&state),
+                net_pubkey: network_key,
+                my_identity: me,
+                registry: Arc::clone(&daemon.registry),
+                invite_lock: Arc::new(AsyncMutex::new(())),
+                reconverge_notify: Arc::new(tokio::sync::Notify::new()),
+            };
+            let renewed = record_at(
+                &dht::encode_network_record(&key, &admitted_hash, &[provider_id]).unwrap(),
+                &key,
+                300,
+            );
+            handler.apply_signed_record(renewed.as_bytes()).await;
+            let replay = record_at(
+                &dht::encode_network_record(&key, &blake3::hash(&old_bytes), &[provider_id])
+                    .unwrap(),
+                &key,
+                200,
+            );
+            handler.apply_signed_record(replay.as_bytes()).await;
+            assert_eq!(state.read().unwrap().last_record_timestamp, Some(300));
+            assert!(state.read().unwrap().group.members.is_member(&me));
+            assert!(config::load_network("test-network").unwrap().is_some());
+            token.cancel();
+            router.shutdown().await.unwrap();
+            server.close().await;
+            daemon.shutdown_and_close().await;
+        }
+
+        async fn connected_pair() -> (Endpoint, Endpoint, Connection, Connection) {
+            let alpn = transport::mesh_alpn();
+            let server = Endpoint::builder(presets::N0)
+                .alpns(vec![alpn.clone()])
+                .relay_mode(RelayMode::Disabled)
+                .bind()
+                .await
+                .unwrap();
+            let client = Endpoint::builder(presets::N0)
+                .alpns(vec![alpn.clone()])
+                .relay_mode(RelayMode::Disabled)
+                .bind()
+                .await
+                .unwrap();
+            let accepting = {
+                let server = server.clone();
+                tokio::spawn(async move { server.accept().await.unwrap().await.unwrap() })
+            };
+            let outgoing = client.connect(server.addr(), &alpn).await.unwrap();
+            let incoming = accepting.await.unwrap();
+            (server, client, incoming, outgoing)
+        }
+
+        async fn receive_hello(conn: &Connection, network_key: EndpointId) -> SendStream {
+            let (send, mut recv) = conn.accept_bi().await.unwrap();
+            let control::FrameRead::Frame(frame) = control::recv_frame(&mut recv).await.unwrap()
+            else {
+                panic!("expected a known hello frame");
+            };
+            assert_eq!(frame.net, Some(network_key));
+            assert!(matches!(frame.msg, ControlMsg::MeshHello { .. }));
+            send
+        }
+
+        fn hello(identity: EndpointId) -> ControlMsg {
+            ControlMsg::MeshHello {
+                identity,
+                hostname: None,
+                device_cert: None,
+            }
+        }
+
+        #[tokio::test]
+        async fn approved_member_welcome_is_delivered_before_registering_the_route() {
+            let (server, client, incoming, outgoing) = connected_pair().await;
+            let network_key = SecretKey::generate().public();
+            let client_id = client.id();
+            let peers = PeerTable::new();
+            let registered = peers.clone();
+            let replying = tokio::spawn(async move {
+                let mut send = receive_hello(&incoming, network_key).await;
+                // Admission can persist a roster before replying. The receive half
+                // must survive this delay instead of stopping the eventual Welcome.
+                tokio::time::sleep(Duration::from_millis(100)).await;
                 control::send_msg(
                     &mut send,
                     Some(network_key),
                     &ControlMsg::Welcome {
-                        members: admitted.members,
-                        approved: ApprovedList::new(),
+                        members: Default::default(),
+                        approved: Default::default(),
                         direct_key: None,
-                        direct_record: Some(packet.as_bytes().to_vec()),
-                        direct_record_published: true,
+                        direct_record: None,
+                        direct_record_published: false,
                     },
                 )
                 .await
                 .unwrap();
-                conn
-            }
-        });
-        let outgoing = daemon
-            .transport
-            .endpoint
-            .connect(server.addr(), &transport::mesh_alpn())
-            .await
-            .unwrap();
-        let token = daemon.registry.shutdown_token.child_token();
-        let result = join_mesh_shared(
-            outgoing,
-            "test-network",
-            Arc::clone(&daemon.registry),
-            JoinParams {
-                my_hostname: Some("workstation".into()),
-                net_pubkey: network_key,
-                device_cert: None,
-                invite_secret: None,
-                group_blob: fallback.clone(),
-                auto_accept_firewall: false,
-                auto_accept_files: false,
-                initial,
-                dial_claim: None,
-            },
-            token.clone(),
-            Arc::new(AsyncMutex::new(())),
-            Arc::clone(&daemon.protocol_router),
-        )
-        .await
-        .unwrap();
-        let _coordinator_connection = accepting.await.unwrap();
-        let JoinResult::Joined {
-            state,
-            direct_exact_hash,
-            ..
-        } = result
-        else {
-            panic!("expected admitted membership")
-        };
-        assert_eq!(direct_exact_hash, Some(admitted_hash));
-        assert_eq!(
-            state.read().unwrap().last_record_timestamp,
-            Some(admitted_timestamp)
-        );
-        assert!(state.read().unwrap().network_secret_key.is_none());
-        assert!(state.read().unwrap().group.members.is_member(&me));
-        let old_bytes = crate::membership::canonical_group_bytes(&fallback);
-        daemon
-            .transport
-            .blob_store
-            .blobs()
-            .add_slice(&old_bytes)
-            .await
-            .unwrap();
-        assert_eq!(
-            apply_group_record(
-                &daemon.registry,
-                "test-network",
-                &state,
-                &None,
-                &SignedGroupRecord {
-                    hash: blake3::hash(&old_bytes),
-                    seeds: vec![provider_id],
-                    timestamp: admitted_timestamp.checked_sub(1).unwrap(),
-                    packet: None,
-                },
-            )
-            .await,
-            ReconvergeOutcome::Stale
-        );
-        assert!(state.read().unwrap().group.members.is_member(&me));
-        assert!(config::load_network("test-network").unwrap().is_some());
-
-        let handler = MemberAcceptState {
-            network_name: "test-network".into(),
-            state: Arc::clone(&state),
-            net_pubkey: network_key,
-            my_identity: me,
-            registry: Arc::clone(&daemon.registry),
-            invite_lock: Arc::new(AsyncMutex::new(())),
-            reconverge_notify: Arc::new(tokio::sync::Notify::new()),
-        };
-        let renewed = record_at(
-            &dht::encode_network_record(&key, &admitted_hash, &[provider_id]).unwrap(),
-            &key,
-            300,
-        );
-        handler.apply_signed_record(renewed.as_bytes()).await;
-        let replay = record_at(
-            &dht::encode_network_record(&key, &blake3::hash(&old_bytes), &[provider_id]).unwrap(),
-            &key,
-            200,
-        );
-        handler.apply_signed_record(replay.as_bytes()).await;
-        assert_eq!(state.read().unwrap().last_record_timestamp, Some(300));
-        assert!(state.read().unwrap().group.members.is_member(&me));
-        assert!(config::load_network("test-network").unwrap().is_some());
-        token.cancel();
-        router.shutdown().await.unwrap();
-        server.close().await;
-        daemon.shutdown_and_close().await;
-    }
-
-    async fn connected_pair() -> (Endpoint, Endpoint, Connection, Connection) {
-        let alpn = transport::mesh_alpn();
-        let server = Endpoint::builder(presets::N0)
-            .alpns(vec![alpn.clone()])
-            .relay_mode(RelayMode::Disabled)
-            .bind()
-            .await
-            .unwrap();
-        let client = Endpoint::builder(presets::N0)
-            .alpns(vec![alpn.clone()])
-            .relay_mode(RelayMode::Disabled)
-            .bind()
-            .await
-            .unwrap();
-        let accepting = {
-            let server = server.clone();
-            tokio::spawn(async move { server.accept().await.unwrap().await.unwrap() })
-        };
-        let outgoing = client.connect(server.addr(), &alpn).await.unwrap();
-        let incoming = accepting.await.unwrap();
-        (server, client, incoming, outgoing)
-    }
-
-    async fn receive_hello(conn: &Connection, network_key: EndpointId) -> SendStream {
-        let (send, mut recv) = conn.accept_bi().await.unwrap();
-        let control::FrameRead::Frame(frame) = control::recv_frame(&mut recv).await.unwrap() else {
-            panic!("expected a known hello frame");
-        };
-        assert_eq!(frame.net, Some(network_key));
-        assert!(matches!(frame.msg, ControlMsg::MeshHello { .. }));
-        send
-    }
-
-    fn hello(identity: EndpointId) -> ControlMsg {
-        ControlMsg::MeshHello {
-            identity,
-            hostname: None,
-            device_cert: None,
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(5), send.stopped())
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    None,
+                    "the hello reader must consume the reply through FIN"
+                );
+                registered.add(derive_ipv6(&client_id), incoming, client_id, "mesh");
+            });
+            send_mesh_hello(&outgoing, network_key, "test-net", &hello(client_id))
+                .await
+                .unwrap();
+            replying.await.unwrap();
+            assert!(peers.conn_for_ip(&derive_ipv6(&client_id)).is_some());
+            client.close().await;
+            server.close().await;
         }
-    }
 
-    #[tokio::test]
-    async fn approved_member_welcome_is_delivered_before_registering_the_route() {
-        let (server, client, incoming, outgoing) = connected_pair().await;
-        let network_key = SecretKey::generate().public();
-        let client_id = client.id();
-        let peers = PeerTable::new();
-        let registered = peers.clone();
-        let replying = tokio::spawn(async move {
-            let mut send = receive_hello(&incoming, network_key).await;
-            // Admission can persist a roster before replying. The receive half
-            // must survive this delay instead of stopping the eventual Welcome.
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            control::send_msg(
-                &mut send,
-                Some(network_key),
-                &ControlMsg::Welcome {
-                    members: Default::default(),
-                    approved: Default::default(),
-                    direct_key: None,
-                    direct_record: None,
-                    direct_record_published: false,
-                },
-            )
-            .await
-            .unwrap();
-            assert_eq!(
-                tokio::time::timeout(Duration::from_secs(5), send.stopped())
-                    .await
-                    .unwrap()
-                    .unwrap(),
-                None,
-                "the hello reader must consume the reply through FIN"
-            );
-            registered.add(derive_ipv6(&client_id), incoming, client_id, "mesh");
-        });
-        send_mesh_hello(&outgoing, network_key, "test-net", &hello(client_id))
-            .await
-            .unwrap();
-        replying.await.unwrap();
-        assert!(peers.conn_for_ip(&derive_ipv6(&client_id)).is_some());
-        client.close().await;
-        server.close().await;
-    }
-
-    #[tokio::test]
-    async fn known_member_without_a_welcome_completes_the_hello() {
-        let (server, client, incoming, outgoing) = connected_pair().await;
-        let network_key = SecretKey::generate().public();
-        let replying = tokio::spawn(async move {
-            let send = receive_hello(&incoming, network_key).await;
-            // The known-member handler sends no body; dropping its SendStream
-            // finishes that half, which is a valid completion of the hello.
-            drop(send);
-            incoming
-        });
-        send_mesh_hello(&outgoing, network_key, "test-net", &hello(client.id()))
-            .await
-            .unwrap();
-        let _incoming = replying.await.unwrap();
-        client.close().await;
-        server.close().await;
-    }
-
-    #[tokio::test]
-    async fn hello_refusal_and_pending_are_not_successful_registration() {
-        for response in [
-            ControlMsg::JoinDenied {
-                reason: "device certificate has been revoked".to_string(),
-            },
-            ControlMsg::JoinPending,
-            ControlMsg::JoinUnavailable {
-                reason: "network is not active on this peer".to_string(),
-            },
-        ] {
+        #[tokio::test]
+        async fn known_member_without_a_welcome_completes_the_hello() {
             let (server, client, incoming, outgoing) = connected_pair().await;
             let network_key = SecretKey::generate().public();
-            let denied = matches!(response, ControlMsg::JoinDenied { .. });
             let replying = tokio::spawn(async move {
-                let mut send = receive_hello(&incoming, network_key).await;
-                control::send_msg(&mut send, Some(network_key), &response)
-                    .await
-                    .unwrap();
-                send.stopped().await.unwrap();
+                let send = receive_hello(&incoming, network_key).await;
+                // The known-member handler sends no body; dropping its SendStream
+                // finishes that half, which is a valid completion of the hello.
+                drop(send);
                 incoming
             });
-            let error = send_mesh_hello(&outgoing, network_key, "test-net", &hello(client.id()))
+            send_mesh_hello(&outgoing, network_key, "test-net", &hello(client.id()))
                 .await
-                .unwrap_err();
-            assert_eq!(error.is::<JoinDenied>(), denied);
-            if denied {
-                assert_eq!(
-                    error.to_string(),
-                    "coordinator denied joining to test-net: device certificate has been revoked"
-                );
-            } else {
-                assert!(error.to_string().contains("network 'test-net'"));
+                .unwrap();
+            let _incoming = replying.await.unwrap();
+            client.close().await;
+            server.close().await;
+        }
+
+        #[tokio::test]
+        async fn hello_refusal_and_pending_are_not_successful_registration() {
+            for response in [
+                ControlMsg::JoinDenied {
+                    reason: "device certificate has been revoked".to_string(),
+                },
+                ControlMsg::JoinPending,
+                ControlMsg::JoinUnavailable {
+                    reason: "network is not active on this peer".to_string(),
+                },
+            ] {
+                let (server, client, incoming, outgoing) = connected_pair().await;
+                let network_key = SecretKey::generate().public();
+                let denied = matches!(response, ControlMsg::JoinDenied { .. });
+                let replying = tokio::spawn(async move {
+                    let mut send = receive_hello(&incoming, network_key).await;
+                    control::send_msg(&mut send, Some(network_key), &response)
+                        .await
+                        .unwrap();
+                    send.stopped().await.unwrap();
+                    incoming
+                });
+                let error =
+                    send_mesh_hello(&outgoing, network_key, "test-net", &hello(client.id()))
+                        .await
+                        .unwrap_err();
+                assert_eq!(error.is::<JoinDenied>(), denied);
+                if denied {
+                    assert_eq!(
+                        error.to_string(),
+                        "coordinator denied joining to test-net: device certificate has been revoked"
+                    );
+                } else {
+                    assert!(error.to_string().contains("network 'test-net'"));
+                }
+                let _incoming = replying.await.unwrap();
+                client.close().await;
+                server.close().await;
             }
+        }
+
+        #[tokio::test]
+        async fn reset_reply_does_not_complete_the_hello() {
+            let (server, client, incoming, outgoing) = connected_pair().await;
+            let network_key = SecretKey::generate().public();
+            let replying = tokio::spawn(async move {
+                let mut send = receive_hello(&incoming, network_key).await;
+                send.reset(VarInt::from_u32(42)).unwrap();
+                incoming
+            });
+            assert!(
+                send_mesh_hello(&outgoing, network_key, "test-net", &hello(client.id()))
+                    .await
+                    .is_err()
+            );
             let _incoming = replying.await.unwrap();
             client.close().await;
             server.close().await;
         }
     }
 
-    #[tokio::test]
-    async fn reset_reply_does_not_complete_the_hello() {
-        let (server, client, incoming, outgoing) = connected_pair().await;
-        let network_key = SecretKey::generate().public();
-        let replying = tokio::spawn(async move {
-            let mut send = receive_hello(&incoming, network_key).await;
-            send.reset(VarInt::from_u32(42)).unwrap();
-            incoming
-        });
-        assert!(
-            send_mesh_hello(&outgoing, network_key, "test-net", &hello(client.id()))
-                .await
-                .is_err()
-        );
-        let _incoming = replying.await.unwrap();
-        client.close().await;
-        server.close().await;
-    }
-}
+    mod persist_config {
+        use super::super::*;
+        use crate::config::{self, MemberEntry, NetworkConfig};
+        use crate::membership::Member;
+        use crate::membership::test_id as id;
+        use iroh::SecretKey;
 
-#[cfg(test)]
-mod persist_config_tests {
-    use super::*;
-    use crate::config::{self, MemberEntry, NetworkConfig};
-    use crate::membership::Member;
-    use crate::membership::test_id as id;
-    use iroh::SecretKey;
-
-    fn member(seed: u8, coordinator: bool) -> Member {
-        Member {
-            is_coordinator: coordinator,
-            ..Member::for_test(id(seed))
+        fn member(seed: u8, coordinator: bool) -> Member {
+            Member {
+                is_coordinator: coordinator,
+                ..Member::for_test(id(seed))
+            }
         }
-    }
 
-    #[test]
-    fn direct_grant_is_bound_to_its_signed_exact_hash() {
-        let key = SecretKey::generate();
-        let hash = blake3::hash(b"exact admitted group");
-        let packet = dht::encode_network_record(&key, &hash, &[id(3)])
-            .unwrap()
-            .as_bytes()
-            .to_vec();
-
-        let Admission {
-            key: granted,
-            record,
-        } = verify_admission(Some(key.to_bytes()), Some(packet), true, key.public())
-            .unwrap()
-            .expect("a key with its record is a direct admission");
-
-        assert_eq!(granted, Some(key.to_bytes()));
-        assert_eq!(record.hash, hash);
-        assert_eq!(record.seeds, vec![id(3)]);
-        assert!(record.published);
-    }
-
-    #[test]
-    fn direct_grant_without_a_signed_record_is_rejected() {
-        let key = SecretKey::generate();
-        assert!(verify_admission(Some(key.to_bytes()), None, false, key.public()).is_err());
-    }
-
-    #[test]
-    fn legacy_welcome_without_a_record_still_has_no_coordinator_grant() {
-        let key = SecretKey::generate();
-        assert!(
-            verify_admission(None, None, false, key.public())
+        #[test]
+        fn direct_grant_is_bound_to_its_signed_exact_hash() {
+            let key = SecretKey::generate();
+            let hash = blake3::hash(b"exact admitted group");
+            let packet = dht::encode_network_record(&key, &hash, &[id(3)])
                 .unwrap()
-                .is_none()
-        );
-    }
+                .as_bytes()
+                .to_vec();
 
-    #[test]
-    fn ordinary_admission_rejects_a_record_signed_by_another_network() {
-        let key = SecretKey::generate();
-        let foreign_key = SecretKey::generate();
-        let record =
-            dht::encode_network_record(&foreign_key, &blake3::hash(b"roster"), &[]).unwrap();
-        assert!(
-            verify_admission(None, Some(record.as_bytes().to_vec()), true, key.public()).is_err()
-        );
-    }
-
-    /// Regression: a member daemon reconnecting must not erase the node-local
-    /// exit-node policy. `persist_join_config` rewrites the network config from
-    /// the freshly fetched blob roster, which does not carry `exit_allow` /
-    /// `exit_node_use`; before the fix it wrote empty values, so every restart
-    /// silently withdrew the gateway's offer and dropped the client's selection.
-    #[test]
-    fn reconnect_preserves_local_exit_node_policy() {
-        let env = config::TestConfigDir::new();
-        let _tmp = &env.dir;
-
-        let net_pubkey = id(1);
-        let me = id(2);
-
-        // Pre-existing config: this node offers an exit (`*`) and routes its own
-        // traffic through a chosen peer. This is the state a restart must keep.
-        let exit_peer = id(3).to_string();
-        let admin_key = SecretKey::generate();
-        let cached_hash = blake3::hash(b"complete signed roster");
-        config::save_network(&NetworkConfig {
-            name: "homelab".to_string(),
-            my_hostname: Some("new-name".to_string()),
-            pending_hostname: Some("new-name".to_string()),
-            members: vec![MemberEntry {
-                identity: me,
-                is_coordinator: false,
-                hostname: Some("umbrel".to_string()),
-            }],
-            network_secret_key: Some(admin_key.clone()),
-            network_public_key: Some(net_pubkey),
-            last_group_hash: Some(cached_hash),
-            last_group_hash_published: true,
-            auto_accept_firewall: true,
-            auto_accept_files: true,
-            exit_allow: vec!["*".to_string()],
-            exit_node_use: Some(exit_peer.clone()),
-            ..Default::default()
-        })
-        .unwrap();
-
-        // Reconnect: re-persist from a blob roster that carries no exit policy.
-        let roster = MemberList::from(vec![member(2, false), member(4, true)]);
-        persist_join_config(
-            "homelab",
-            &roster,
-            &ApprovedList::new(),
-            me,
-            net_pubkey,
-            &Some("umbrel".to_string()),
-            false,
-            false,
-            false,
-            None,
-        )
-        .unwrap();
-
-        let after = config::load_network("homelab").unwrap().unwrap();
-        assert_eq!(
-            after.exit_allow,
-            vec!["*".to_string()],
-            "exit allow-list must survive a reconnect"
-        );
-        assert_eq!(
-            after.exit_node_use,
-            Some(exit_peer),
-            "selected exit peer must survive a reconnect"
-        );
-        assert_eq!(
-            after.last_group_hash,
-            Some(cached_hash),
-            "the last complete roster hash must survive a partial reconnect write"
-        );
-        assert!(after.auto_accept_firewall);
-        assert!(after.auto_accept_files);
-        assert_eq!(
-            after.network_secret_key.as_ref().map(SecretKey::to_bytes),
-            Some(admin_key.to_bytes()),
-            "a reconnect without a direct key must not demote a saved co-coordinator"
-        );
-        assert_eq!(after.my_hostname.as_deref(), Some("new-name"));
-        assert_eq!(after.pending_hostname.as_deref(), Some("new-name"));
-
-        persist_join_config(
-            "homelab",
-            &MemberList::from(vec![member(2, false), member(4, true)]),
-            &ApprovedList::new(),
-            me,
-            net_pubkey,
-            &Some("umbrel".to_string()),
-            false,
-            false,
-            true,
-            None,
-        )
-        .unwrap();
-        let after_fresh_join = config::load_network("homelab").unwrap().unwrap();
-        assert!(
-            !after_fresh_join.auto_accept_firewall,
-            "a fresh join's firewall-consent flag must replace a saved value"
-        );
-        assert!(
-            after_fresh_join.auto_accept_files,
-            "a fresh join must not turn off an existing file-auto-accept opt-in"
-        );
-        assert!(
-            after_fresh_join.network_secret_key.is_none(),
-            "a fresh member join must clear a stale coordinator key"
-        );
-        assert_eq!(after_fresh_join.join_certificate_issuer, None);
-
-        let primary = id(5);
-        persist_join_config(
-            "paired",
-            &MemberList::from(vec![member(2, false), member(4, true)]),
-            &ApprovedList::new(),
-            me,
-            net_pubkey,
-            &Some("device".to_string()),
-            false,
-            false,
-            true,
-            Some(primary),
-        )
-        .unwrap();
-        persist_join_config(
-            "paired",
-            &MemberList::from(vec![member(2, false), member(4, true)]),
-            &ApprovedList::new(),
-            me,
-            net_pubkey,
-            &Some("device".to_string()),
-            false,
-            false,
-            false,
-            None,
-        )
-        .unwrap();
-        assert_eq!(
-            config::load_network("paired")
+            let Admission {
+                key: granted,
+                record,
+            } = verify_admission(Some(key.to_bytes()), Some(packet), true, key.public())
                 .unwrap()
-                .unwrap()
-                .join_certificate_issuer,
-            Some(primary)
-        );
-    }
+                .expect("a key with its record is a direct admission");
 
-    #[test]
-    fn reconnect_does_not_recreate_a_deleted_network_config() {
-        let env = config::TestConfigDir::new();
-        let _tmp = &env.dir;
+            assert_eq!(granted, Some(key.to_bytes()));
+            assert_eq!(record.hash, hash);
+            assert_eq!(record.seeds, vec![id(3)]);
+            assert!(record.published);
+        }
 
-        let net_pubkey = id(1);
-        let me = id(2);
-        let result = persist_join_config(
-            "homelab",
-            &MemberList::from(vec![member(2, false), member(4, true)]),
-            &ApprovedList::new(),
-            me,
-            net_pubkey,
-            &Some("umbrel".to_string()),
-            false,
-            false,
-            false,
-            None,
-        );
+        #[test]
+        fn direct_grant_without_a_signed_record_is_rejected() {
+            let key = SecretKey::generate();
+            assert!(verify_admission(Some(key.to_bytes()), None, false, key.public()).is_err());
+        }
 
-        assert!(result.is_err());
-        assert!(config::load_network("homelab").unwrap().is_none());
+        #[test]
+        fn legacy_welcome_without_a_record_still_has_no_coordinator_grant() {
+            let key = SecretKey::generate();
+            assert!(
+                verify_admission(None, None, false, key.public())
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        #[test]
+        fn ordinary_admission_rejects_a_record_signed_by_another_network() {
+            let key = SecretKey::generate();
+            let foreign_key = SecretKey::generate();
+            let record =
+                dht::encode_network_record(&foreign_key, &blake3::hash(b"roster"), &[]).unwrap();
+            assert!(
+                verify_admission(None, Some(record.as_bytes().to_vec()), true, key.public())
+                    .is_err()
+            );
+        }
+
+        /// Regression: a member daemon reconnecting must not erase the node-local
+        /// exit-node policy. `persist_join_config` rewrites the network config from
+        /// the freshly fetched blob roster, which does not carry `exit_allow` /
+        /// `exit_node_use`; before the fix it wrote empty values, so every restart
+        /// silently withdrew the gateway's offer and dropped the client's selection.
+        #[test]
+        fn reconnect_preserves_local_exit_node_policy() {
+            let env = config::TestConfigDir::new();
+            let _tmp = &env.dir;
+
+            let net_pubkey = id(1);
+            let me = id(2);
+
+            // Pre-existing config: this node offers an exit (`*`) and routes its own
+            // traffic through a chosen peer. This is the state a restart must keep.
+            let exit_peer = id(3).to_string();
+            let admin_key = SecretKey::generate();
+            let cached_hash = blake3::hash(b"complete signed roster");
+            config::save_network(&NetworkConfig {
+                name: "homelab".to_string(),
+                my_hostname: Some("new-name".to_string()),
+                pending_hostname: Some("new-name".to_string()),
+                members: vec![MemberEntry {
+                    identity: me,
+                    is_coordinator: false,
+                    hostname: Some("umbrel".to_string()),
+                }],
+                network_secret_key: Some(admin_key.clone()),
+                network_public_key: Some(net_pubkey),
+                last_group_hash: Some(cached_hash),
+                last_group_hash_published: true,
+                auto_accept_firewall: true,
+                auto_accept_files: true,
+                exit_allow: vec!["*".to_string()],
+                exit_node_use: Some(exit_peer.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+
+            // Reconnect: re-persist from a blob roster that carries no exit policy.
+            let roster = MemberList::from(vec![member(2, false), member(4, true)]);
+            persist_join_config(
+                "homelab",
+                &roster,
+                &ApprovedList::new(),
+                me,
+                net_pubkey,
+                &Some("umbrel".to_string()),
+                false,
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+
+            let after = config::load_network("homelab").unwrap().unwrap();
+            assert_eq!(
+                after.exit_allow,
+                vec!["*".to_string()],
+                "exit allow-list must survive a reconnect"
+            );
+            assert_eq!(
+                after.exit_node_use,
+                Some(exit_peer),
+                "selected exit peer must survive a reconnect"
+            );
+            assert_eq!(
+                after.last_group_hash,
+                Some(cached_hash),
+                "the last complete roster hash must survive a partial reconnect write"
+            );
+            assert!(after.auto_accept_firewall);
+            assert!(after.auto_accept_files);
+            assert_eq!(
+                after.network_secret_key.as_ref().map(SecretKey::to_bytes),
+                Some(admin_key.to_bytes()),
+                "a reconnect without a direct key must not demote a saved co-coordinator"
+            );
+            assert_eq!(after.my_hostname.as_deref(), Some("new-name"));
+            assert_eq!(after.pending_hostname.as_deref(), Some("new-name"));
+
+            persist_join_config(
+                "homelab",
+                &MemberList::from(vec![member(2, false), member(4, true)]),
+                &ApprovedList::new(),
+                me,
+                net_pubkey,
+                &Some("umbrel".to_string()),
+                false,
+                false,
+                true,
+                None,
+            )
+            .unwrap();
+            let after_fresh_join = config::load_network("homelab").unwrap().unwrap();
+            assert!(
+                !after_fresh_join.auto_accept_firewall,
+                "a fresh join's firewall-consent flag must replace a saved value"
+            );
+            assert!(
+                after_fresh_join.auto_accept_files,
+                "a fresh join must not turn off an existing file-auto-accept opt-in"
+            );
+            assert!(
+                after_fresh_join.network_secret_key.is_none(),
+                "a fresh member join must clear a stale coordinator key"
+            );
+            assert_eq!(after_fresh_join.join_certificate_issuer, None);
+
+            let primary = id(5);
+            persist_join_config(
+                "paired",
+                &MemberList::from(vec![member(2, false), member(4, true)]),
+                &ApprovedList::new(),
+                me,
+                net_pubkey,
+                &Some("device".to_string()),
+                false,
+                false,
+                true,
+                Some(primary),
+            )
+            .unwrap();
+            persist_join_config(
+                "paired",
+                &MemberList::from(vec![member(2, false), member(4, true)]),
+                &ApprovedList::new(),
+                me,
+                net_pubkey,
+                &Some("device".to_string()),
+                false,
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                config::load_network("paired")
+                    .unwrap()
+                    .unwrap()
+                    .join_certificate_issuer,
+                Some(primary)
+            );
+        }
+
+        #[test]
+        fn reconnect_does_not_recreate_a_deleted_network_config() {
+            let env = config::TestConfigDir::new();
+            let _tmp = &env.dir;
+
+            let net_pubkey = id(1);
+            let me = id(2);
+            let result = persist_join_config(
+                "homelab",
+                &MemberList::from(vec![member(2, false), member(4, true)]),
+                &ApprovedList::new(),
+                me,
+                net_pubkey,
+                &Some("umbrel".to_string()),
+                false,
+                false,
+                false,
+                None,
+            );
+
+            assert!(result.is_err());
+            assert!(config::load_network("homelab").unwrap().is_none());
+        }
     }
 }

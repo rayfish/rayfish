@@ -1789,87 +1789,6 @@ pub enum ConnType {
 /// [`IpcMessage::LogChunk`] carries as much as fits and no more.
 pub const MAX_FRAME_LEN: usize = 1_048_576;
 
-#[cfg(test)]
-mod ping_compatibility_tests {
-    use super::*;
-
-    #[derive(Serialize, Deserialize)]
-    enum OldReply {
-        PingResponse {
-            peer_name: String,
-            conn_type: ConnType,
-            remote_addr: Option<String>,
-            network: String,
-            probes: Vec<Option<f64>>,
-        },
-    }
-
-    fn observations() -> Vec<PingProbeDetails> {
-        let direct = PingSelectedPath {
-            conn_type: ConnType::Direct,
-            remote_addr: "ip:192.0.2.1:41383".into(),
-        };
-        let relay = PingSelectedPath {
-            conn_type: ConnType::Relay,
-            remote_addr: "relay:https://relay.example/".into(),
-        };
-        vec![PingProbeDetails {
-            outcome: PingProbeOutcome::Reply,
-            selected_path_before: Some(direct),
-            selected_path_after: Some(relay),
-            selection_changed: true,
-            path_history_incomplete: false,
-            connection_changed: false,
-        }]
-    }
-
-    #[test]
-    fn old_ping_reply_has_no_per_probe_path_evidence() {
-        let old = OldReply::PingResponse {
-            peer_name: "peer".into(),
-            conn_type: ConnType::Relay,
-            remote_addr: Some("relay:https://relay.example/".into()),
-            network: "net".into(),
-            probes: vec![Some(7.0), None],
-        };
-        let encoded = rmp_serde::to_vec_named(&old).unwrap();
-        let IpcMessage::PingResponse {
-            probes,
-            probe_details,
-            ..
-        } = rmp_serde::from_slice(&encoded).unwrap()
-        else {
-            panic!("wrong variant")
-        };
-        assert_eq!(probes, vec![Some(7.0), None]);
-        assert!(probe_details.is_empty());
-    }
-
-    #[test]
-    fn ping_observations_roundtrip_and_old_clients_ignore_them() {
-        let response = IpcMessage::PingResponse {
-            peer_name: "peer".into(),
-            conn_type: ConnType::Relay,
-            remote_addr: Some("relay:https://relay.example/".into()),
-            network: "net".into(),
-            probes: vec![Some(7.0)],
-            probe_details: observations(),
-        };
-        let encoded = rmp_serde::to_vec_named(&response).unwrap();
-        let IpcMessage::PingResponse { probe_details, .. } =
-            rmp_serde::from_slice(&encoded).unwrap()
-        else {
-            panic!("wrong variant")
-        };
-        assert_eq!(probe_details, observations());
-        let OldReply::PingResponse {
-            probes, conn_type, ..
-        } = rmp_serde::from_slice(&encoded).unwrap();
-        assert_eq!(probes, vec![Some(7.0)]);
-        assert_eq!(conn_type, ConnType::Relay);
-    }
-}
-
 /// How many log bytes one [`IpcMessage::LogChunk`] carries.
 ///
 /// A quarter of [`MAX_FRAME_LEN`], not all of it: msgpack writes a `Vec<u8>`
@@ -3291,6 +3210,86 @@ mod tests {
                 assert_eq!(peers[0].shared_network.as_deref(), Some("home"));
             }
             _ => panic!("wrong variant"),
+        }
+    }
+
+    mod ping_compatibility {
+        use super::super::*;
+
+        #[derive(Serialize, Deserialize)]
+        enum OldReply {
+            PingResponse {
+                peer_name: String,
+                conn_type: ConnType,
+                remote_addr: Option<String>,
+                network: String,
+                probes: Vec<Option<f64>>,
+            },
+        }
+
+        fn observations() -> Vec<PingProbeDetails> {
+            let direct = PingSelectedPath {
+                conn_type: ConnType::Direct,
+                remote_addr: "ip:192.0.2.1:41383".into(),
+            };
+            let relay = PingSelectedPath {
+                conn_type: ConnType::Relay,
+                remote_addr: "relay:https://relay.example/".into(),
+            };
+            vec![PingProbeDetails {
+                outcome: PingProbeOutcome::Reply,
+                selected_path_before: Some(direct),
+                selected_path_after: Some(relay),
+                selection_changed: true,
+                path_history_incomplete: false,
+                connection_changed: false,
+            }]
+        }
+
+        #[test]
+        fn old_ping_reply_has_no_per_probe_path_evidence() {
+            let old = OldReply::PingResponse {
+                peer_name: "peer".into(),
+                conn_type: ConnType::Relay,
+                remote_addr: Some("relay:https://relay.example/".into()),
+                network: "net".into(),
+                probes: vec![Some(7.0), None],
+            };
+            let encoded = rmp_serde::to_vec_named(&old).unwrap();
+            let IpcMessage::PingResponse {
+                probes,
+                probe_details,
+                ..
+            } = rmp_serde::from_slice(&encoded).unwrap()
+            else {
+                panic!("wrong variant")
+            };
+            assert_eq!(probes, vec![Some(7.0), None]);
+            assert!(probe_details.is_empty());
+        }
+
+        #[test]
+        fn ping_observations_roundtrip_and_old_clients_ignore_them() {
+            let response = IpcMessage::PingResponse {
+                peer_name: "peer".into(),
+                conn_type: ConnType::Relay,
+                remote_addr: Some("relay:https://relay.example/".into()),
+                network: "net".into(),
+                probes: vec![Some(7.0)],
+                probe_details: observations(),
+            };
+            let encoded = rmp_serde::to_vec_named(&response).unwrap();
+            let IpcMessage::PingResponse { probe_details, .. } =
+                rmp_serde::from_slice(&encoded).unwrap()
+            else {
+                panic!("wrong variant")
+            };
+            assert_eq!(probe_details, observations());
+            let OldReply::PingResponse {
+                probes, conn_type, ..
+            } = rmp_serde::from_slice(&encoded).unwrap();
+            assert_eq!(probes, vec![Some(7.0)]);
+            assert_eq!(conn_type, ConnType::Relay);
         }
     }
 }

@@ -334,393 +334,6 @@ fn nft_line_permits(line: &str, tun: &str, port: u16) -> bool {
     line.contains(&format!("iifname \"{tun}\"")) && !line.contains("dport")
 }
 
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use super::*;
-
-    const BLOCKED_TEST_RULES: &str = "-P INPUT DROP\n";
-    const ALLOWED_TEST_RULES: &str =
-        "-P INPUT DROP\n-A INPUT -i mesh-test -p tcp --dport 4242 -j ACCEPT\n";
-
-    struct TestFirewall {
-        ufw_status: Option<&'static str>,
-        firewalld_active: bool,
-        raw_rule_exists: bool,
-        rules: Option<&'static str>,
-        nft: Option<&'static str>,
-        after_write: Option<&'static str>,
-        fail_write: bool,
-        writes: usize,
-    }
-
-    impl TestFirewall {
-        fn blocked() -> Self {
-            Self {
-                ufw_status: Some("Status: active"),
-                firewalld_active: false,
-                raw_rule_exists: false,
-                rules: Some(BLOCKED_TEST_RULES),
-                nft: None,
-                after_write: Some(ALLOWED_TEST_RULES),
-                fail_write: false,
-                writes: 0,
-            }
-        }
-
-        fn run(&mut self, args: &[&str]) -> Option<String> {
-            match args {
-                ["ufw", "status"] => self.ufw_status.map(str::to_owned),
-                ["firewall-cmd", "--state"] => self.firewalld_active.then(|| "running".into()),
-                ["nft", "list", "ruleset"] => self.nft.map(str::to_owned),
-                ["ip6tables", "-S"] => self.rules.map(str::to_owned),
-                ["ip6tables", "-w", "5", "-C", ..] => {
-                    assert_eq!(args, Self::raw_args("-C"));
-                    if self.raw_rule_exists {
-                        self.rules = self.after_write;
-                        Some(String::new())
-                    } else {
-                        None
-                    }
-                }
-                _ => {
-                    if self.ufw_status == Some("Status: active") {
-                        assert_eq!(
-                            args,
-                            [
-                                "ufw",
-                                "allow",
-                                "in",
-                                "on",
-                                "mesh-test",
-                                "to",
-                                "any",
-                                "port",
-                                "4242",
-                                "proto",
-                                "tcp"
-                            ]
-                        );
-                    } else {
-                        assert_eq!(args, Self::raw_args("-I"));
-                    }
-                    self.writes += 1;
-                    if self.fail_write {
-                        return None;
-                    }
-                    self.rules = self.after_write;
-                    Some("Rule added".into())
-                }
-            }
-        }
-
-        fn ensure(&mut self) -> Verdict {
-            ensure_inbound_tcp_with("mesh-test", 4242, &mut |args| self.run(args))
-        }
-
-        fn raw_args(action: &str) -> [&str; 13] {
-            [
-                "ip6tables",
-                "-w",
-                "5",
-                action,
-                "INPUT",
-                "-i",
-                "mesh-test",
-                "-p",
-                "tcp",
-                "--dport",
-                "4242",
-                "-j",
-                "ACCEPT",
-            ]
-        }
-    }
-
-    #[test]
-    fn blocked_ufw_gets_one_interface_scoped_rule() {
-        let mut firewall = TestFirewall::blocked();
-        assert_eq!(firewall.ensure(), Verdict::Clear);
-        assert_eq!(firewall.writes, 1);
-        assert_eq!(firewall.ensure(), Verdict::Clear);
-        assert_eq!(
-            firewall.writes, 1,
-            "repeated enable must not add another rule"
-        );
-    }
-
-    #[test]
-    fn ufw_failures_keep_the_manual_fix_warning() {
-        let mut failed = TestFirewall::blocked();
-        failed.fail_write = true;
-        let mut still_blocked = TestFirewall::blocked();
-        still_blocked.after_write = Some(BLOCKED_TEST_RULES);
-        let mut unreadable = TestFirewall::blocked();
-        unreadable.after_write = None;
-        for mut firewall in [failed, still_blocked, unreadable] {
-            assert_eq!(
-                firewall.ensure(),
-                would_block(Manager::Ufw, "mesh-test", 4242)
-            );
-            assert_eq!(firewall.writes, 1);
-        }
-    }
-
-    #[test]
-    fn clear_unknown_and_other_managed_firewalls_are_not_modified() {
-        let mut clear = TestFirewall::blocked();
-        clear.rules = Some(ALLOWED_TEST_RULES);
-        let mut unknown = TestFirewall::blocked();
-        unknown.rules = None;
-        let mut firewalld = TestFirewall::blocked();
-        firewalld.ufw_status = None;
-        firewalld.firewalld_active = true;
-        for mut firewall in [clear, unknown, firewalld] {
-            firewall.ensure();
-            assert_eq!(firewall.writes, 0);
-        }
-    }
-
-    #[test]
-    fn missing_or_inactive_ufw_falls_back_to_ip6tables() {
-        for ufw_status in [None, Some("Status: inactive")] {
-            let mut firewall = TestFirewall::blocked();
-            firewall.ufw_status = ufw_status;
-            assert_eq!(firewall.ensure(), Verdict::Clear);
-            assert_eq!(firewall.writes, 1);
-            assert_eq!(firewall.ensure(), Verdict::Clear);
-            assert_eq!(firewall.writes, 1);
-        }
-    }
-
-    #[test]
-    fn ip6tables_does_not_duplicate_an_existing_rule() {
-        let mut firewall = TestFirewall::blocked();
-        firewall.ufw_status = None;
-        firewall.raw_rule_exists = true;
-        assert_eq!(firewall.ensure(), Verdict::Clear);
-        assert_eq!(firewall.writes, 0);
-    }
-
-    #[test]
-    fn ip6tables_failure_keeps_the_manual_fix_warning() {
-        let mut firewall = TestFirewall::blocked();
-        firewall.ufw_status = None;
-        firewall.fail_write = true;
-        assert_eq!(
-            firewall.ensure(),
-            would_block(Manager::Iptables, "mesh-test", 4242)
-        );
-        assert_eq!(firewall.writes, 1);
-    }
-
-    /// iptables-nft beside a native ruleset: `ip6tables -S` shows its own empty
-    /// ACCEPT table, and the native `inet filter` drops the connection anyway.
-    const NATIVE_INET_DROP: &str = "\
-table ip6 filter {
-\tchain INPUT {
-\t\ttype filter hook input priority filter; policy accept;
-\t}
-}
-table inet filter {
-\tchain input {
-\t\ttype filter hook input priority filter; policy drop;
-\t\ttcp dport 22 accept
-\t}
-}
-";
-
-    #[test]
-    fn a_native_nft_drop_is_seen_past_an_accepting_ip6tables() {
-        let mut firewall = TestFirewall::blocked();
-        firewall.ufw_status = None;
-        firewall.rules = Some("-P INPUT ACCEPT\n-P FORWARD ACCEPT\n-P OUTPUT ACCEPT\n");
-        firewall.nft = Some(NATIVE_INET_DROP);
-        assert_eq!(
-            check_inbound_tcp_with("mesh-test", 4242, &mut |a| firewall.run(a)),
-            would_block(Manager::Nftables, "mesh-test", 4242)
-        );
-        // Nothing is written to a ruleset we do not manage, and the warning stays.
-        assert_eq!(
-            firewall.ensure(),
-            would_block(Manager::Nftables, "mesh-test", 4242)
-        );
-        assert_eq!(firewall.writes, 0);
-    }
-
-    #[test]
-    fn an_ip6tables_rule_does_not_hide_a_native_drop_after_ensure() {
-        let mut firewall = TestFirewall::blocked();
-        firewall.ufw_status = None;
-        firewall.nft = Some(NATIVE_INET_DROP);
-        assert_eq!(
-            firewall.ensure(),
-            would_block(Manager::Nftables, "mesh-test", 4242),
-            "the ip6tables rule went in but the native table still drops"
-        );
-        assert_eq!(firewall.writes, 1);
-    }
-
-    #[test]
-    fn iptables_nft_and_v4_tables_are_not_judged_twice() {
-        // ip6tables already said this port is allowed; its nft rendering (whose
-        // rule text the nft parser does not recognise) and an IPv4 table must not
-        // overrule that.
-        let mut firewall = TestFirewall::blocked();
-        firewall.ufw_status = None;
-        firewall.rules = Some(ALLOWED_TEST_RULES);
-        firewall.nft = Some(
-            "table ip6 filter {\n\tchain INPUT {\n\t\ttype filter hook input priority filter; policy drop;\n\t}\n}\n\
-             table ip filter {\n\tchain input {\n\t\ttype filter hook input priority filter; policy drop;\n\t}\n}\n",
-        );
-        assert_eq!(
-            check_inbound_tcp_with("mesh-test", 4242, &mut |a| firewall.run(a)),
-            Verdict::Clear
-        );
-    }
-
-    // The ruleset from the host that prompted this module: ufw active, default
-    // deny inbound, "22/tcp ALLOW" and nothing else. Mesh SSH listens on 30022.
-    const UFW_DENY_ALLOWING_22: &str = "\
--P INPUT DROP
--P FORWARD DROP
--P OUTPUT ACCEPT
--N ufw-user-input
--A INPUT -j ufw-before-input
--A ufw-user-input -p tcp -m tcp --dport 22 -j ACCEPT
-";
-
-    #[test]
-    fn allowing_22_does_not_cover_the_nat_port() {
-        // The exact failure: `ufw allow 22/tcp` is present, the operator
-        // believes SSH is open, and the mesh SSH port is still dropped.
-        assert_eq!(
-            iptables_blocks_port(UFW_DENY_ALLOWING_22, "tun0", 30022),
-            Some(true)
-        );
-        assert_eq!(
-            iptables_blocks_port(UFW_DENY_ALLOWING_22, "tun0", 22),
-            Some(false)
-        );
-    }
-
-    #[test]
-    fn explicit_rule_for_the_nat_port_clears_it() {
-        let rules = format!(
-            "{UFW_DENY_ALLOWING_22}-A ufw-user-input -p tcp -m tcp --dport 30022 -j ACCEPT\n"
-        );
-        assert_eq!(iptables_blocks_port(&rules, "tun0", 30022), Some(false));
-    }
-
-    #[test]
-    fn trusting_the_whole_tun_clears_it() {
-        // `-i tun0 -j ACCEPT` is a decision the operator already made; warning
-        // them anyway would be noise.
-        let rules = format!("{UFW_DENY_ALLOWING_22}-A ufw-user-input -i tun0 -j ACCEPT\n");
-        assert_eq!(iptables_blocks_port(&rules, "tun0", 30022), Some(false));
-        // ...but trusting a *different* interface does not.
-        let other = format!("{UFW_DENY_ALLOWING_22}-A ufw-user-input -i eth0 -j ACCEPT\n");
-        assert_eq!(iptables_blocks_port(&other, "tun0", 30022), Some(true));
-    }
-
-    #[test]
-    fn accept_policy_is_never_a_block() {
-        let rules = "-P INPUT ACCEPT\n-P FORWARD ACCEPT\n-P OUTPUT ACCEPT\n";
-        assert_eq!(iptables_blocks_port(rules, "tun0", 30022), Some(false));
-    }
-
-    #[test]
-    fn no_input_policy_line_is_inconclusive() {
-        // Not "clear": we know nothing, so the caller must try nft instead of
-        // reporting a firewall that lets everything through.
-        assert_eq!(
-            iptables_blocks_port("-P OUTPUT ACCEPT\n", "tun0", 30022),
-            None
-        );
-    }
-
-    #[test]
-    fn a_drop_rule_for_the_port_is_not_an_accept() {
-        let rules = format!(
-            "{UFW_DENY_ALLOWING_22}-A ufw-user-input -p tcp -m tcp --dport 30022 -j DROP\n"
-        );
-        assert_eq!(iptables_blocks_port(&rules, "tun0", 30022), Some(true));
-    }
-
-    #[test]
-    fn nft_deny_policy_without_the_port_blocks() {
-        let ruleset = "\
-table inet filter {
-	chain input {
-		type filter hook input priority filter; policy drop;
-		iifname \"lo\" accept
-		ct state related,established accept
-		tcp dport 22 accept
-	}
-}
-";
-        assert_eq!(nft_blocks_port(ruleset, "tun0", 30022), Some(true));
-        assert_eq!(nft_blocks_port(ruleset, "tun0", 22), Some(false));
-    }
-
-    #[test]
-    fn nft_accept_policy_is_clear() {
-        // ufw disabled leaves the chains in place with an accept policy.
-        let ruleset = "\
-table ip filter {
-	chain ufw-before-input {
-		type filter hook input priority filter; policy accept;
-	}
-}
-";
-        assert_eq!(nft_blocks_port(ruleset, "tun0", 30022), Some(false));
-    }
-
-    #[test]
-    fn nft_tun_wide_accept_clears_it() {
-        let ruleset = "\
-table inet filter {
-	chain input {
-		type filter hook input priority filter; policy drop;
-		iifname \"tun0\" accept
-	}
-}
-";
-        assert_eq!(nft_blocks_port(ruleset, "tun0", 30022), Some(false));
-    }
-
-    #[test]
-    fn nft_without_an_input_chain_is_inconclusive() {
-        let ruleset = "table ip nat {\n\tchain post {\n\t\ttype nat hook postrouting priority srcnat; policy accept;\n\t}\n}\n";
-        assert_eq!(nft_blocks_port(ruleset, "tun0", 30022), None);
-    }
-
-    #[test]
-    fn warning_names_the_port_mapping_and_the_fix() {
-        let v = would_block(Manager::Ufw, "tun0", 30022);
-        let msg = v.warning(30022).expect("blocked verdict warns");
-        assert!(msg.contains("ufw allow in on tun0 to any port 30022 proto tcp"));
-        assert!(msg.contains("30022"));
-        assert_eq!(Verdict::Clear.warning(30022), None);
-        assert_eq!(Verdict::Unknown.warning(30022), None);
-    }
-
-    #[test]
-    fn the_iptables_fix_matches_the_family_ssh_listens_on() {
-        // Mesh SSH binds the v6 address only, so `iptables` is not the ruleset
-        // that can drop the connection and would not be the fix to print.
-        assert!(
-            Manager::Iptables
-                .fix_command("tun0", 30022)
-                .starts_with("ip6tables -I INPUT -i tun0")
-        );
-        // ufw covers both families from one command, so it names neither.
-        assert_eq!(
-            Manager::Ufw.fix_command("tun0", 30022),
-            "ufw allow in on tun0 to any port 30022 proto tcp"
-        );
-    }
-}
-
 // ---------------------------------------------------------------------------
 // macOS: surviving another VPN's default-deny pf ruleset.
 // ---------------------------------------------------------------------------
@@ -831,76 +444,465 @@ pub fn pf_block_warning() -> Option<String> {
 }
 
 #[cfg(test)]
-mod pf_tests {
-    use super::*;
+mod tests {
+    #[cfg(target_os = "linux")]
+    mod netfilter {
+        use super::super::*;
 
-    /// `pfctl -s rules` with Mullvad connected, verbatim. Apple's anchor is
-    /// called first, which is the whole reason a pass rule of ours can win.
-    const MAIN_RULESET_CONNECTED: &str = "\
-scrub-anchor \"com.apple/*\" all fragment reassemble
+        const BLOCKED_TEST_RULES: &str = "-P INPUT DROP\n";
+        const ALLOWED_TEST_RULES: &str =
+            "-P INPUT DROP\n-A INPUT -i mesh-test -p tcp --dport 4242 -j ACCEPT\n";
+
+        struct TestFirewall {
+            ufw_status: Option<&'static str>,
+            firewalld_active: bool,
+            raw_rule_exists: bool,
+            rules: Option<&'static str>,
+            nft: Option<&'static str>,
+            after_write: Option<&'static str>,
+            fail_write: bool,
+            writes: usize,
+        }
+
+        impl TestFirewall {
+            fn blocked() -> Self {
+                Self {
+                    ufw_status: Some("Status: active"),
+                    firewalld_active: false,
+                    raw_rule_exists: false,
+                    rules: Some(BLOCKED_TEST_RULES),
+                    nft: None,
+                    after_write: Some(ALLOWED_TEST_RULES),
+                    fail_write: false,
+                    writes: 0,
+                }
+            }
+
+            fn run(&mut self, args: &[&str]) -> Option<String> {
+                match args {
+                    ["ufw", "status"] => self.ufw_status.map(str::to_owned),
+                    ["firewall-cmd", "--state"] => self.firewalld_active.then(|| "running".into()),
+                    ["nft", "list", "ruleset"] => self.nft.map(str::to_owned),
+                    ["ip6tables", "-S"] => self.rules.map(str::to_owned),
+                    ["ip6tables", "-w", "5", "-C", ..] => {
+                        assert_eq!(args, Self::raw_args("-C"));
+                        if self.raw_rule_exists {
+                            self.rules = self.after_write;
+                            Some(String::new())
+                        } else {
+                            None
+                        }
+                    }
+                    _ => {
+                        if self.ufw_status == Some("Status: active") {
+                            assert_eq!(
+                                args,
+                                [
+                                    "ufw",
+                                    "allow",
+                                    "in",
+                                    "on",
+                                    "mesh-test",
+                                    "to",
+                                    "any",
+                                    "port",
+                                    "4242",
+                                    "proto",
+                                    "tcp"
+                                ]
+                            );
+                        } else {
+                            assert_eq!(args, Self::raw_args("-I"));
+                        }
+                        self.writes += 1;
+                        if self.fail_write {
+                            return None;
+                        }
+                        self.rules = self.after_write;
+                        Some("Rule added".into())
+                    }
+                }
+            }
+
+            fn ensure(&mut self) -> Verdict {
+                ensure_inbound_tcp_with("mesh-test", 4242, &mut |args| self.run(args))
+            }
+
+            fn raw_args(action: &str) -> [&str; 13] {
+                [
+                    "ip6tables",
+                    "-w",
+                    "5",
+                    action,
+                    "INPUT",
+                    "-i",
+                    "mesh-test",
+                    "-p",
+                    "tcp",
+                    "--dport",
+                    "4242",
+                    "-j",
+                    "ACCEPT",
+                ]
+            }
+        }
+
+        #[test]
+        fn blocked_ufw_gets_one_interface_scoped_rule() {
+            let mut firewall = TestFirewall::blocked();
+            assert_eq!(firewall.ensure(), Verdict::Clear);
+            assert_eq!(firewall.writes, 1);
+            assert_eq!(firewall.ensure(), Verdict::Clear);
+            assert_eq!(
+                firewall.writes, 1,
+                "repeated enable must not add another rule"
+            );
+        }
+
+        #[test]
+        fn ufw_failures_keep_the_manual_fix_warning() {
+            let mut failed = TestFirewall::blocked();
+            failed.fail_write = true;
+            let mut still_blocked = TestFirewall::blocked();
+            still_blocked.after_write = Some(BLOCKED_TEST_RULES);
+            let mut unreadable = TestFirewall::blocked();
+            unreadable.after_write = None;
+            for mut firewall in [failed, still_blocked, unreadable] {
+                assert_eq!(
+                    firewall.ensure(),
+                    would_block(Manager::Ufw, "mesh-test", 4242)
+                );
+                assert_eq!(firewall.writes, 1);
+            }
+        }
+
+        #[test]
+        fn clear_unknown_and_other_managed_firewalls_are_not_modified() {
+            let mut clear = TestFirewall::blocked();
+            clear.rules = Some(ALLOWED_TEST_RULES);
+            let mut unknown = TestFirewall::blocked();
+            unknown.rules = None;
+            let mut firewalld = TestFirewall::blocked();
+            firewalld.ufw_status = None;
+            firewalld.firewalld_active = true;
+            for mut firewall in [clear, unknown, firewalld] {
+                firewall.ensure();
+                assert_eq!(firewall.writes, 0);
+            }
+        }
+
+        #[test]
+        fn missing_or_inactive_ufw_falls_back_to_ip6tables() {
+            for ufw_status in [None, Some("Status: inactive")] {
+                let mut firewall = TestFirewall::blocked();
+                firewall.ufw_status = ufw_status;
+                assert_eq!(firewall.ensure(), Verdict::Clear);
+                assert_eq!(firewall.writes, 1);
+                assert_eq!(firewall.ensure(), Verdict::Clear);
+                assert_eq!(firewall.writes, 1);
+            }
+        }
+
+        #[test]
+        fn ip6tables_does_not_duplicate_an_existing_rule() {
+            let mut firewall = TestFirewall::blocked();
+            firewall.ufw_status = None;
+            firewall.raw_rule_exists = true;
+            assert_eq!(firewall.ensure(), Verdict::Clear);
+            assert_eq!(firewall.writes, 0);
+        }
+
+        #[test]
+        fn ip6tables_failure_keeps_the_manual_fix_warning() {
+            let mut firewall = TestFirewall::blocked();
+            firewall.ufw_status = None;
+            firewall.fail_write = true;
+            assert_eq!(
+                firewall.ensure(),
+                would_block(Manager::Iptables, "mesh-test", 4242)
+            );
+            assert_eq!(firewall.writes, 1);
+        }
+
+        /// iptables-nft beside a native ruleset: `ip6tables -S` shows its own empty
+        /// ACCEPT table, and the native `inet filter` drops the connection anyway.
+        const NATIVE_INET_DROP: &str = "\
+        table ip6 filter {
+\tchain INPUT {
+\t\ttype filter hook input priority filter; policy accept;
+\t}
+}
+table inet filter {
+\tchain input {
+\t\ttype filter hook input priority filter; policy drop;
+\t\ttcp dport 22 accept
+\t}
+}
+";
+
+        #[test]
+        fn a_native_nft_drop_is_seen_past_an_accepting_ip6tables() {
+            let mut firewall = TestFirewall::blocked();
+            firewall.ufw_status = None;
+            firewall.rules = Some("-P INPUT ACCEPT\n-P FORWARD ACCEPT\n-P OUTPUT ACCEPT\n");
+            firewall.nft = Some(NATIVE_INET_DROP);
+            assert_eq!(
+                check_inbound_tcp_with("mesh-test", 4242, &mut |a| firewall.run(a)),
+                would_block(Manager::Nftables, "mesh-test", 4242)
+            );
+            // Nothing is written to a ruleset we do not manage, and the warning stays.
+            assert_eq!(
+                firewall.ensure(),
+                would_block(Manager::Nftables, "mesh-test", 4242)
+            );
+            assert_eq!(firewall.writes, 0);
+        }
+
+        #[test]
+        fn an_ip6tables_rule_does_not_hide_a_native_drop_after_ensure() {
+            let mut firewall = TestFirewall::blocked();
+            firewall.ufw_status = None;
+            firewall.nft = Some(NATIVE_INET_DROP);
+            assert_eq!(
+                firewall.ensure(),
+                would_block(Manager::Nftables, "mesh-test", 4242),
+                "the ip6tables rule went in but the native table still drops"
+            );
+            assert_eq!(firewall.writes, 1);
+        }
+
+        #[test]
+        fn iptables_nft_and_v4_tables_are_not_judged_twice() {
+            // ip6tables already said this port is allowed; its nft rendering (whose
+            // rule text the nft parser does not recognise) and an IPv4 table must not
+            // overrule that.
+            let mut firewall = TestFirewall::blocked();
+            firewall.ufw_status = None;
+            firewall.rules = Some(ALLOWED_TEST_RULES);
+            firewall.nft = Some(
+                "table ip6 filter {\n\tchain INPUT {\n\t\ttype filter hook input priority filter; policy drop;\n\t}\n}\n\
+                 table ip filter {\n\tchain input {\n\t\ttype filter hook input priority filter; policy drop;\n\t}\n}\n",
+            );
+            assert_eq!(
+                check_inbound_tcp_with("mesh-test", 4242, &mut |a| firewall.run(a)),
+                Verdict::Clear
+            );
+        }
+
+        // The ruleset from the host that prompted this module: ufw active, default
+        // deny inbound, "22/tcp ALLOW" and nothing else. Mesh SSH listens on 30022.
+        const UFW_DENY_ALLOWING_22: &str = "\
+        -P INPUT DROP
+-P FORWARD DROP
+-P OUTPUT ACCEPT
+-N ufw-user-input
+-A INPUT -j ufw-before-input
+-A ufw-user-input -p tcp -m tcp --dport 22 -j ACCEPT
+";
+
+        #[test]
+        fn allowing_22_does_not_cover_the_nat_port() {
+            // The exact failure: `ufw allow 22/tcp` is present, the operator
+            // believes SSH is open, and the mesh SSH port is still dropped.
+            assert_eq!(
+                iptables_blocks_port(UFW_DENY_ALLOWING_22, "tun0", 30022),
+                Some(true)
+            );
+            assert_eq!(
+                iptables_blocks_port(UFW_DENY_ALLOWING_22, "tun0", 22),
+                Some(false)
+            );
+        }
+
+        #[test]
+        fn explicit_rule_for_the_nat_port_clears_it() {
+            let rules = format!(
+                "{UFW_DENY_ALLOWING_22}-A ufw-user-input -p tcp -m tcp --dport 30022 -j ACCEPT\n"
+            );
+            assert_eq!(iptables_blocks_port(&rules, "tun0", 30022), Some(false));
+        }
+
+        #[test]
+        fn trusting_the_whole_tun_clears_it() {
+            // `-i tun0 -j ACCEPT` is a decision the operator already made; warning
+            // them anyway would be noise.
+            let rules = format!("{UFW_DENY_ALLOWING_22}-A ufw-user-input -i tun0 -j ACCEPT\n");
+            assert_eq!(iptables_blocks_port(&rules, "tun0", 30022), Some(false));
+            // ...but trusting a *different* interface does not.
+            let other = format!("{UFW_DENY_ALLOWING_22}-A ufw-user-input -i eth0 -j ACCEPT\n");
+            assert_eq!(iptables_blocks_port(&other, "tun0", 30022), Some(true));
+        }
+
+        #[test]
+        fn accept_policy_is_never_a_block() {
+            let rules = "-P INPUT ACCEPT\n-P FORWARD ACCEPT\n-P OUTPUT ACCEPT\n";
+            assert_eq!(iptables_blocks_port(rules, "tun0", 30022), Some(false));
+        }
+
+        #[test]
+        fn no_input_policy_line_is_inconclusive() {
+            // Not "clear": we know nothing, so the caller must try nft instead of
+            // reporting a firewall that lets everything through.
+            assert_eq!(
+                iptables_blocks_port("-P OUTPUT ACCEPT\n", "tun0", 30022),
+                None
+            );
+        }
+
+        #[test]
+        fn a_drop_rule_for_the_port_is_not_an_accept() {
+            let rules = format!(
+                "{UFW_DENY_ALLOWING_22}-A ufw-user-input -p tcp -m tcp --dport 30022 -j DROP\n"
+            );
+            assert_eq!(iptables_blocks_port(&rules, "tun0", 30022), Some(true));
+        }
+
+        #[test]
+        fn nft_deny_policy_without_the_port_blocks() {
+            let ruleset = "\
+        table inet filter {
+	chain input {
+		type filter hook input priority filter; policy drop;
+		iifname \"lo\" accept
+		ct state related,established accept
+		tcp dport 22 accept
+	}
+}
+";
+            assert_eq!(nft_blocks_port(ruleset, "tun0", 30022), Some(true));
+            assert_eq!(nft_blocks_port(ruleset, "tun0", 22), Some(false));
+        }
+
+        #[test]
+        fn nft_accept_policy_is_clear() {
+            // ufw disabled leaves the chains in place with an accept policy.
+            let ruleset = "\
+        table ip filter {
+	chain ufw-before-input {
+		type filter hook input priority filter; policy accept;
+	}
+}
+";
+            assert_eq!(nft_blocks_port(ruleset, "tun0", 30022), Some(false));
+        }
+
+        #[test]
+        fn nft_tun_wide_accept_clears_it() {
+            let ruleset = "\
+        table inet filter {
+	chain input {
+		type filter hook input priority filter; policy drop;
+		iifname \"tun0\" accept
+	}
+}
+";
+            assert_eq!(nft_blocks_port(ruleset, "tun0", 30022), Some(false));
+        }
+
+        #[test]
+        fn nft_without_an_input_chain_is_inconclusive() {
+            let ruleset = "table ip nat {\n\tchain post {\n\t\ttype nat hook postrouting priority srcnat; policy accept;\n\t}\n}\n";
+            assert_eq!(nft_blocks_port(ruleset, "tun0", 30022), None);
+        }
+
+        #[test]
+        fn warning_names_the_port_mapping_and_the_fix() {
+            let v = would_block(Manager::Ufw, "tun0", 30022);
+            let msg = v.warning(30022).expect("blocked verdict warns");
+            assert!(msg.contains("ufw allow in on tun0 to any port 30022 proto tcp"));
+            assert!(msg.contains("30022"));
+            assert_eq!(Verdict::Clear.warning(30022), None);
+            assert_eq!(Verdict::Unknown.warning(30022), None);
+        }
+
+        #[test]
+        fn the_iptables_fix_matches_the_family_ssh_listens_on() {
+            // Mesh SSH binds the v6 address only, so `iptables` is not the ruleset
+            // that can drop the connection and would not be the fix to print.
+            assert!(
+                Manager::Iptables
+                    .fix_command("tun0", 30022)
+                    .starts_with("ip6tables -I INPUT -i tun0")
+            );
+            // ufw covers both families from one command, so it names neither.
+            assert_eq!(
+                Manager::Ufw.fix_command("tun0", 30022),
+                "ufw allow in on tun0 to any port 30022 proto tcp"
+            );
+        }
+    }
+
+    mod pf {
+        use super::super::*;
+
+        /// `pfctl -s rules` with Mullvad connected, verbatim. Apple's anchor is
+        /// called first, which is the whole reason a pass rule of ours can win.
+        const MAIN_RULESET_CONNECTED: &str = "\
+        scrub-anchor \"com.apple/*\" all fragment reassemble
 scrub-anchor \"mullvad\" all fragment reassemble
 anchor \"com.apple/*\" all
 anchor \"mullvad\" all
 ";
 
-    /// The same host with the other VPN disconnected: it removes its anchor
-    /// calls from the main ruleset rather than leaving them empty.
-    const MAIN_RULESET_ALONE: &str = "\
-scrub-anchor \"com.apple/*\" all fragment reassemble
+        /// The same host with the other VPN disconnected: it removes its anchor
+        /// calls from the main ruleset rather than leaving them empty.
+        const MAIN_RULESET_ALONE: &str = "\
+        scrub-anchor \"com.apple/*\" all fragment reassemble
 anchor \"com.apple/*\" all
 ";
 
-    /// The tail of that VPN's own anchor, which is what actually drops us.
-    const FOREIGN_ANCHOR: &str = "\
-pass quick on lo0 all flags any keep state
+        /// The tail of that VPN's own anchor, which is what actually drops us.
+        const FOREIGN_ANCHOR: &str = "\
+        pass quick on lo0 all flags any keep state
 pass out quick on utun10 inet proto udp from any to 10.64.0.1 port = 53 no state
 pass quick on utun10 all flags S/SA keep state
 block return out quick all
 block drop quick all
 ";
 
-    #[test]
-    fn the_pass_rule_is_stateless() {
-        // A `keep state` rule (pfctl's default for a bare `pass`) outlives the
-        // anchor flush that is supposed to remove it, so teardown silently does
-        // nothing until the flow goes idle.
-        assert_eq!(pf_pass_rules("utun1"), "pass quick on utun1 all no state\n");
-    }
+        #[test]
+        fn the_pass_rule_is_stateless() {
+            // A `keep state` rule (pfctl's default for a bare `pass`) outlives the
+            // anchor flush that is supposed to remove it, so teardown silently does
+            // nothing until the flow goes idle.
+            assert_eq!(pf_pass_rules("utun1"), "pass quick on utun1 all no state\n");
+        }
 
-    #[test]
-    fn apples_own_anchor_is_not_foreign() {
-        assert!(pf_foreign_anchors(MAIN_RULESET_ALONE).is_empty());
-    }
+        #[test]
+        fn apples_own_anchor_is_not_foreign() {
+            assert!(pf_foreign_anchors(MAIN_RULESET_ALONE).is_empty());
+        }
 
-    #[test]
-    fn a_vpn_that_inserts_an_anchor_is_foreign() {
-        assert_eq!(pf_foreign_anchors(MAIN_RULESET_CONNECTED), ["mullvad"]);
-    }
+        #[test]
+        fn a_vpn_that_inserts_an_anchor_is_foreign() {
+            assert_eq!(pf_foreign_anchors(MAIN_RULESET_CONNECTED), ["mullvad"]);
+        }
 
-    #[test]
-    fn a_catch_all_block_is_what_makes_an_anchor_dangerous() {
-        assert!(pf_anchor_blocks_all(FOREIGN_ANCHOR));
-    }
+        #[test]
+        fn a_catch_all_block_is_what_makes_an_anchor_dangerous() {
+            assert!(pf_anchor_blocks_all(FOREIGN_ANCHOR));
+        }
 
-    #[test]
-    fn an_anchor_that_only_passes_blocks_nothing() {
-        let benign = "pass quick on lo0 all flags any keep state\n";
-        assert!(!pf_anchor_blocks_all(benign));
-    }
+        #[test]
+        fn an_anchor_that_only_passes_blocks_nothing() {
+            let benign = "pass quick on lo0 all flags any keep state\n";
+            assert!(!pf_anchor_blocks_all(benign));
+        }
 
-    /// A block scoped to one interface or protocol is somebody's policy, not a
-    /// default-deny, and must not be reported as the thing killing the mesh.
-    #[test]
-    fn a_scoped_block_is_not_a_catch_all() {
-        let scoped = "block return out quick proto udp from any to any port = 53\n";
-        assert!(!pf_anchor_blocks_all(scoped));
-    }
+        /// A block scoped to one interface or protocol is somebody's policy, not a
+        /// default-deny, and must not be reported as the thing killing the mesh.
+        #[test]
+        fn a_scoped_block_is_not_a_catch_all() {
+            let scoped = "block return out quick proto udp from any to any port = 53\n";
+            assert!(!pf_anchor_blocks_all(scoped));
+        }
 
-    /// `block ... on <iface> all` is one interface's policy, not a host-wide
-    /// default-deny, and the mesh is not on that interface.
-    #[test]
-    fn a_block_scoped_to_an_interface_is_not_a_catch_all() {
-        let scoped = "block drop quick on utun10 all\n";
-        assert!(!pf_anchor_blocks_all(scoped));
+        /// `block ... on <iface> all` is one interface's policy, not a host-wide
+        /// default-deny, and the mesh is not on that interface.
+        #[test]
+        fn a_block_scoped_to_an_interface_is_not_a_catch_all() {
+            let scoped = "block drop quick on utun10 all\n";
+            assert!(!pf_anchor_blocks_all(scoped));
+        }
     }
 }

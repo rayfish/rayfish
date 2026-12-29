@@ -1161,175 +1161,175 @@ mod tests {
             "/usr/share/zsh/vendor-completions"
         )));
     }
-}
 
-/// What the system-wide install does once it has somewhere to install to, which
-/// is a POSIX package layout and nowhere else. Every path here is absolute in
-/// the way only a POSIX host reads as absolute: on Windows `Path::is_absolute`
-/// wants a drive letter or a UNC share, so `/usr/share/...` is a relative path
-/// and there is no equivalent for these three shells to rewrite it to. The
-/// platform side of it is asserted in
-/// [`tests::a_system_install_writes_only_where_a_shell_would_read_it`], which
-/// runs everywhere.
-#[cfg(all(test, unix))]
-mod system_install_tests {
-    use super::*;
+    /// What the system-wide install does once it has somewhere to install to, which
+    /// is a POSIX package layout and nowhere else. Every path here is absolute in
+    /// the way only a POSIX host reads as absolute: on Windows `Path::is_absolute`
+    /// wants a drive letter or a UNC share, so `/usr/share/...` is a relative path
+    /// and there is no equivalent for these three shells to rewrite it to. The
+    /// platform side of it is asserted in
+    /// [`tests::a_system_install_writes_only_where_a_shell_would_read_it`], which
+    /// runs everywhere.
+    #[cfg(unix)]
+    mod system_install {
+        use super::super::*;
 
-    /// The bug this detection exists for: on Debian and Ubuntu,
-    /// `/usr/share/zsh/site-functions` is on no zsh's `fpath`, so the stub that
-    /// was written there was never autoloaded and tab completion did nothing.
-    #[test]
-    fn the_zsh_directory_is_one_zsh_actually_searches() {
-        let dir = zsh_system_dir();
-        assert!(dir.is_absolute(), "{}", dir.display());
-        assert!(is_zsh_site_dir(&dir), "{}", dir.display());
+        /// The bug this detection exists for: on Debian and Ubuntu,
+        /// `/usr/share/zsh/site-functions` is on no zsh's `fpath`, so the stub that
+        /// was written there was never autoloaded and tab completion did nothing.
+        #[test]
+        fn the_zsh_directory_is_one_zsh_actually_searches() {
+            let dir = zsh_system_dir();
+            assert!(dir.is_absolute(), "{}", dir.display());
+            assert!(is_zsh_site_dir(&dir), "{}", dir.display());
 
-        // Only assertable where there is a zsh to ask; CI images without one
-        // take the fallback, which is what the previous code always did.
-        if let Some(searched) = zsh_searches(&dir) {
-            assert!(searched, "zsh does not search {}", dir.display());
+            // Only assertable where there is a zsh to ask; CI images without one
+            // take the fallback, which is what the previous code always did.
+            if let Some(searched) = zsh_searches(&dir) {
+                assert!(searched, "zsh does not search {}", dir.display());
+            }
         }
-    }
 
-    /// A stub left in the directory an older install chose is a file zsh never
-    /// reads, so installing has to take it away rather than add a second copy.
-    #[test]
-    fn installing_clears_a_stub_an_older_install_left_somewhere_zsh_ignores() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let stale = stale_zsh_paths(root.path());
-        assert!(!stale.is_empty());
-        for path in &stale {
-            assert_ne!(
-                Some(path),
-                system_path_under(root.path(), Shell::Zsh).as_ref()
+        /// A stub left in the directory an older install chose is a file zsh never
+        /// reads, so installing has to take it away rather than add a second copy.
+        #[test]
+        fn installing_clears_a_stub_an_older_install_left_somewhere_zsh_ignores() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let stale = stale_zsh_paths(root.path());
+            assert!(!stale.is_empty());
+            for path in &stale {
+                assert_ne!(
+                    Some(path),
+                    system_path_under(root.path(), Shell::Zsh).as_ref()
+                );
+                write_stub(Shell::Zsh, path).expect("seed a stale stub");
+            }
+
+            install_system_under(root.path());
+            for path in &stale {
+                assert!(!path.exists(), "left behind: {}", path.display());
+            }
+            assert!(
+                system_path_under(root.path(), Shell::Zsh)
+                    .expect("zsh path")
+                    .is_file()
             );
-            write_stub(Shell::Zsh, path).expect("seed a stale stub");
         }
 
-        install_system_under(root.path());
-        for path in &stale {
-            assert!(!path.exists(), "left behind: {}", path.display());
-        }
-        assert!(
-            system_path_under(root.path(), Shell::Zsh)
-                .expect("zsh path")
-                .is_file()
-        );
-    }
+        /// Shared directories: a `_ray` this install did not write is not ours.
+        #[test]
+        fn a_foreign_file_in_a_stale_directory_is_left_alone() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let victim = stale_zsh_paths(root.path()).remove(0);
+            std::fs::create_dir_all(victim.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&victim, b"# somebody else's completion\n").expect("write");
 
-    /// Shared directories: a `_ray` this install did not write is not ours.
-    #[test]
-    fn a_foreign_file_in_a_stale_directory_is_left_alone() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let victim = stale_zsh_paths(root.path()).remove(0);
-        std::fs::create_dir_all(victim.parent().expect("parent")).expect("mkdir");
-        std::fs::write(&victim, b"# somebody else's completion\n").expect("write");
-
-        install_system_under(root.path());
-        assert!(victim.is_file(), "deleted: {}", victim.display());
-    }
-
-    #[test]
-    fn every_installable_shell_has_a_system_path() {
-        for shell in INSTALLABLE {
-            let path = system_path(shell).unwrap_or_else(|| panic!("no system path for {shell}"));
-            assert!(path.is_absolute(), "{shell}: {}", path.display());
-        }
-    }
-
-    #[test]
-    fn installing_creates_the_directories_and_uninstalling_takes_the_files_back_out() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let written = install_system_under(root.path());
-        assert_eq!(written.len(), INSTALLABLE.len(), "{written:?}");
-        for path in &written {
-            assert!(path.is_file(), "{}", path.display());
+            install_system_under(root.path());
+            assert!(victim.is_file(), "deleted: {}", victim.display());
         }
 
-        // Second time round there is nothing to do: `sudo ray up` and every
-        // `ray update` come through here, and each one must not rewrite three
-        // identical files.
-        assert!(install_system_under(root.path()).is_empty());
-
-        uninstall_system_under(root.path());
-        for path in &written {
-            assert!(!path.exists(), "left behind: {}", path.display());
+        #[test]
+        fn every_installable_shell_has_a_system_path() {
+            for shell in INSTALLABLE {
+                let path =
+                    system_path(shell).unwrap_or_else(|| panic!("no system path for {shell}"));
+                assert!(path.is_absolute(), "{shell}: {}", path.display());
+            }
         }
-    }
-}
 
-#[cfg(test)]
-mod inert_value_tests {
-    use super::*;
+        #[test]
+        fn installing_creates_the_directories_and_uninstalling_takes_the_files_back_out() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let written = install_system_under(root.path());
+            assert_eq!(written.len(), INSTALLABLE.len(), "{written:?}");
+            for path in &written {
+                assert!(path.is_file(), "{}", path.display());
+            }
 
-    const HOSTILE: &str = "$(x)";
+            // Second time round there is nothing to do: `sudo ray up` and every
+            // `ray update` come through here, and each one must not rewrite three
+            // identical files.
+            assert!(install_system_under(root.path()).is_empty());
 
-    fn values(rows: Vec<(String, String)>) -> Vec<String> {
-        described(OsStr::new(""), rows)
-            .iter()
-            .map(|c| c.get_value().to_string_lossy().into_owned())
-            .collect()
-    }
-
-    fn request(hostname: &str) -> ipc::PendingRequestInfo {
-        ipc::PendingRequestInfo {
-            short_id: "a1b2c3d4e5".to_string(),
-            hostname: Some(hostname.to_string()),
-            waiting_secs: 1,
+            uninstall_system_under(root.path());
+            for path in &written {
+                assert!(!path.exists(), "left behind: {}", path.display());
+            }
         }
     }
 
-    /// Connect requests and join requests share these rows.
-    #[test]
-    fn a_hostile_request_hostname_completes_as_the_short_id() {
-        assert_eq!(values(request_rows(vec![request(HOSTILE)])), ["a1b2c3d4e5"]);
-        assert_eq!(values(request_rows(vec![request("laptop")])), ["laptop"]);
-    }
+    mod inert_value {
+        use super::super::*;
 
-    #[test]
-    fn a_hostile_roster_hostname_completes_as_the_short_id() {
-        let id = iroh::SecretKey::from_bytes(&[7; 32]).public();
-        let network: NetworkStatus = serde_json::from_value(serde_json::json!({
-            "name": "home",
-            "role": "Member",
-            "network_key": null,
-            "my_ipv6": "200::1",
-            "member_count": 1,
-            "my_hostname": null,
-            "peers": [{
-                "endpoint_id": id,
-                "ipv6": "200::2",
-                "hostname": HOSTILE,
-                "user_identity": null,
-                "connection": null,
-            }],
-        }))
-        .unwrap();
-        let rows = peer_rows(&[network], None, PeerFilter::Any);
-        assert_eq!(values(rows), [id.fmt_short().to_string()]);
-    }
+        const HOSTILE: &str = "$(x)";
 
-    #[test]
-    fn the_any_wildcard_is_quoted_for_bash_only() {
-        assert_eq!(any_value(Some(OsStr::new("bash"))), "'*'");
-        assert_eq!(any_value(Some(OsStr::new("fish"))), "*");
-    }
+        fn values(rows: Vec<(String, String)>) -> Vec<String> {
+            described(OsStr::new(""), rows)
+                .iter()
+                .map(|c| c.get_value().to_string_lossy().into_owned())
+                .collect()
+        }
 
-    #[test]
-    fn unsafe_values_are_dropped_and_descriptions_stay_on_one_line() {
-        let found = described(
-            OsStr::new(""),
-            [
-                ("a;b".to_string(), String::new()),
-                ("-rf".to_string(), String::new()),
-                ("*".to_string(), String::new()),
-                ("7".to_string(), "bad\nname\x1b".to_string()),
-            ],
-        );
-        assert_eq!(found.len(), 1);
-        assert_eq!(
-            found[0].get_help().unwrap().to_string(),
-            "bad\\x0aname\\x1b"
-        );
+        fn request(hostname: &str) -> ipc::PendingRequestInfo {
+            ipc::PendingRequestInfo {
+                short_id: "a1b2c3d4e5".to_string(),
+                hostname: Some(hostname.to_string()),
+                waiting_secs: 1,
+            }
+        }
+
+        /// Connect requests and join requests share these rows.
+        #[test]
+        fn a_hostile_request_hostname_completes_as_the_short_id() {
+            assert_eq!(values(request_rows(vec![request(HOSTILE)])), ["a1b2c3d4e5"]);
+            assert_eq!(values(request_rows(vec![request("laptop")])), ["laptop"]);
+        }
+
+        #[test]
+        fn a_hostile_roster_hostname_completes_as_the_short_id() {
+            let id = iroh::SecretKey::from_bytes(&[7; 32]).public();
+            let network: NetworkStatus = serde_json::from_value(serde_json::json!({
+                "name": "home",
+                "role": "Member",
+                "network_key": null,
+                "my_ipv6": "200::1",
+                "member_count": 1,
+                "my_hostname": null,
+                "peers": [{
+                    "endpoint_id": id,
+                    "ipv6": "200::2",
+                    "hostname": HOSTILE,
+                    "user_identity": null,
+                    "connection": null,
+                }],
+            }))
+            .unwrap();
+            let rows = peer_rows(&[network], None, PeerFilter::Any);
+            assert_eq!(values(rows), [id.fmt_short().to_string()]);
+        }
+
+        #[test]
+        fn the_any_wildcard_is_quoted_for_bash_only() {
+            assert_eq!(any_value(Some(OsStr::new("bash"))), "'*'");
+            assert_eq!(any_value(Some(OsStr::new("fish"))), "*");
+        }
+
+        #[test]
+        fn unsafe_values_are_dropped_and_descriptions_stay_on_one_line() {
+            let found = described(
+                OsStr::new(""),
+                [
+                    ("a;b".to_string(), String::new()),
+                    ("-rf".to_string(), String::new()),
+                    ("*".to_string(), String::new()),
+                    ("7".to_string(), "bad\nname\x1b".to_string()),
+                ],
+            );
+            assert_eq!(found.len(), 1);
+            assert_eq!(
+                found[0].get_help().unwrap().to_string(),
+                "bad\\x0aname\\x1b"
+            );
+        }
     }
 }
