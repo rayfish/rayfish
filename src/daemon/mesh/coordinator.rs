@@ -317,7 +317,7 @@ impl NetworkRegistry {
         let _revoking = self.revocation_lock.lock().await;
         self.revoke_device_locked(target, |cfg| {
             if notify {
-                super::unpair::save_unpair_notice(cfg, target);
+                super::unpairing::save_unpair_notice(cfg, target);
             }
         })
         .await?;

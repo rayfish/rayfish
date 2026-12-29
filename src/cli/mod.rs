@@ -10,19 +10,20 @@
 //! re-exported, avoiding a name clash with the `use rayfish::{firewall, …}`
 //! aliases in the crate root.
 //!
-//! `complete` is the one exception: its contents are generic names (`networks`,
+//! `completions` is the one exception: its contents are generic names (`networks`,
 //! `peers`, `aliases`) that would collide the moment they were flattened, and
 //! the clap attributes in `args.rs` read better qualified anyway
-//! (`#[arg(add = complete::networks())]`), so the module itself is what's
+//! (`#[arg(add = completions::networks())]`), so the module itself is what's
 //! exported.
 
 use crate::ipc::{self, IpcMessage};
 
 mod alias;
 mod args;
-mod block;
-pub(crate) mod complete;
-mod connect;
+mod blocked;
+pub(crate) mod completions;
+mod connections;
+mod deep_link;
 mod exit_node;
 mod files;
 mod firewall;
@@ -34,8 +35,7 @@ mod invite;
 mod logs;
 mod management;
 mod network;
-mod open;
-mod pair;
+mod pairing;
 mod service;
 mod startup;
 mod status;
@@ -44,8 +44,9 @@ mod v4_bridge;
 
 pub(crate) use alias::*;
 pub(crate) use args::*;
-pub(crate) use block::*;
-pub(crate) use connect::*;
+pub(crate) use blocked::*;
+pub(crate) use connections::*;
+pub(crate) use deep_link::*;
 pub(crate) use exit_node::*;
 pub(crate) use files::*;
 pub(crate) use firewall::*;
@@ -56,8 +57,7 @@ pub(crate) use invite::*;
 pub(crate) use logs::*;
 pub(crate) use management::*;
 pub(crate) use network::*;
-pub(crate) use open::*;
-pub(crate) use pair::*;
+pub(crate) use pairing::*;
 pub(crate) use service::*;
 pub(crate) use startup::*;
 pub(crate) use status::*;

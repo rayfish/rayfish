@@ -971,7 +971,7 @@ impl Daemon {
         let network = route.network.to_string();
         drop(route);
         let plan = PingPlan::new(count, interval_ms);
-        let run = super::ping::run_probes(
+        let run = super::ping_probe::run_probes(
             plan.count,
             plan.interval,
             self.protocol_router.pending_pongs(),

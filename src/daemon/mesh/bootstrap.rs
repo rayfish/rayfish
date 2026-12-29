@@ -298,7 +298,7 @@ async fn build_daemon_inner(
     let public_key = key.public();
     // Before the device cert is read or any network restored, so that an unpair
     // a restart interrupted leaves neither behind.
-    super::unpair::finish_interrupted_unpair();
+    super::unpairing::finish_interrupted_unpair();
     let device_cert = identity::load_device_cert()?;
     if let Some(ref cert) = device_cert {
         tracing::info!(user = %cert.user_identity.fmt_short(), "loaded device certificate");

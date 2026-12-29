@@ -17,7 +17,7 @@ use tokio::sync::{MutexGuard as AsyncMutexGuard, Semaphore};
 use tokio::time::MissedTickBehavior;
 
 use super::super::network_registry::Claim;
-use super::create_join::{RestoredGroupBlob, mesh_version_is_speakable};
+use super::network_setup::{RestoredGroupBlob, mesh_version_is_speakable};
 
 /// How long `ray exit-node use` waits for the exit peer to answer through the
 /// finished tunnel before returning anyway. Long enough to cover a re-punch after

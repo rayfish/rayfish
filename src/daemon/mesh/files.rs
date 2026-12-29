@@ -312,7 +312,7 @@ impl Daemon {
     /// memberships, and republishes. Independent memberships remain. Other nodes
     /// reject the revoked cert when they receive the signed blob. The device is
     /// told to wipe its own cert until it confirms, after a restart too (see
-    /// `mesh::unpair`). Networks this node does not coordinate rely on that
+    /// `mesh::unpairing`). Networks this node does not coordinate rely on that
     /// local unpair.
     pub(crate) async fn unpair(self: &Arc<Self>, device: &str) -> OpResult<Done> {
         // Only the primary holds the user identity secret that signs both the

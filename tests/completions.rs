@@ -162,7 +162,7 @@ fn a_settings_value_completes_when_the_key_has_a_fixed_domain() {
 /// The rule that matters most: a tab answers, or gives up, but never hangs.
 ///
 /// `ipc::connect` has no timeout of its own, so without the budget in
-/// `cli::complete` a wedged or absent daemon would freeze the user's shell.
+/// `cli::completions` a wedged or absent daemon would freeze the user's shell.
 /// This holds whether or not a daemon happens to be running on the test host.
 #[test]
 fn a_tab_that_needs_the_daemon_still_returns_promptly() {

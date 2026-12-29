@@ -1510,7 +1510,7 @@ pub(crate) fn format_size(bytes: u64) -> String {
 }
 
 // Process bootstrap + IPC server live in `mesh/bootstrap.rs`; background tasks +
-// roster reconvergence in `mesh/background.rs`.
+// roster reconvergence in `mesh/reconvergence.rs`.
 
 // ---------------------------------------------------------------------------
 // Control-message helpers (daemon-initiated, fire-and-forget)

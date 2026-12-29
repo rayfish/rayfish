@@ -211,7 +211,7 @@ fn roster(members: &[(EndpointId, bool)]) -> MemberList {
 /// the handler. If the dial then fell through to the network's real
 /// coordinators once the controller refused, they would admit the machine on
 /// that secret. Reaching the dial from the handler needs the network's signed
-/// record from discovery, so the dial is covered in `create_join`'s lifecycle
+/// record from discovery, so the dial is covered in `network_setup`'s lifecycle
 /// tests and this checks the order it dials.
 #[test]
 fn a_delegated_join_dials_only_a_controller_the_roster_names_a_coordinator() {

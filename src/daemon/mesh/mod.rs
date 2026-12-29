@@ -9,49 +9,49 @@
 //! their own (only `impl Daemon` blocks), so no re-export is needed; the
 //! methods attach to `Daemon` and are called as `self.method()`.
 
-mod accept;
+mod accept_handler;
 mod admin;
 mod alias;
 mod bootstrap;
 mod coordinator;
-mod create_join;
 mod destruction;
 pub(super) mod diagnostics;
+mod dial_order;
 mod exit_node;
 mod files;
 mod firewall;
-mod install;
+mod hostname_rename;
+mod installation;
 mod invite;
-mod join;
-mod ping;
-mod publish;
-mod reconverge;
-mod rename;
+mod join_handshake;
+mod network_setup;
+mod ping_probe;
+mod publisher;
+mod reconvergence;
 mod runtime;
-mod select;
-mod unpair;
+mod unpairing;
 
 // The join handshake (`join`) and the background-task / reconvergence modules
 // (split out of the former `background.rs`: `publish`, `reconverge`,
 // `coordinator`, `select`, `rename`) moved here from `daemon/mod.rs`; re-export
 // their names so the rest of the daemon reaches them (via the daemon-level
 // `pub(crate) use mesh::*`).
-pub(crate) use accept::*;
+pub(crate) use accept_handler::*;
 pub(crate) use coordinator::*;
-pub(crate) use create_join::{ensure_transport_supported, save_network_transport};
+pub(crate) use network_setup::{ensure_transport_supported, save_network_transport};
 // Device-side cert-refresh helper, reached by both control readers.
 pub(crate) use files::{resolve_download_target, store_refreshed_cert};
-pub(crate) use install::*;
-pub(crate) use join::*;
-pub(crate) use publish::*;
-pub(crate) use reconverge::*;
-pub(crate) use rename::*;
+pub(crate) use hostname_rename::*;
+pub(crate) use installation::*;
+pub(crate) use join_handshake::*;
+pub(crate) use publisher::*;
+pub(crate) use reconvergence::*;
 // The pairing's confirmation, saved by the pairing accept arm, and the mesh
 // versions whose unpair notice names none, read by the control demux.
-pub(crate) use unpair::{predates_pairing_generations, save_certificate_saved};
+pub(crate) use unpairing::{predates_pairing_generations, save_certificate_saved};
 // The saved-network parameter group the member-restore loop hands to
-// `warm_resume_member_network` in `create_join`.
-pub(crate) use select::*;
+// `warm_resume_member_network` in `network_setup`.
+pub(crate) use dial_order::*;
 // `run_daemon` is the public process entry point (called by `ray daemon`).
 pub use bootstrap::run_daemon;
 #[cfg(all(target_os = "linux", feature = "desktop"))]

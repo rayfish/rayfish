@@ -1333,7 +1333,7 @@ mod windows_ssh_config_tests {
 #[cfg(test)]
 mod edit_race_tests {
     use super::*;
-    use crate::daemon::mesh::reconverge::apply_tests::MemberFixture;
+    use crate::daemon::mesh::reconvergence::apply_tests::MemberFixture;
 
     /// Concurrent removals of the same index each see the list as it is when
     /// they run. The bound used to be checked before the edit, so two removals
@@ -1375,7 +1375,7 @@ mod edit_race_tests {
 #[cfg(test)]
 mod suggestion_tests {
     use super::*;
-    use crate::daemon::mesh::reconverge::apply_tests::{MemberFixture, NETWORK};
+    use crate::daemon::mesh::reconvergence::apply_tests::{MemberFixture, NETWORK};
 
     fn suggested(action: firewall::Action, port: u16) -> firewall::FirewallRule {
         firewall::FirewallRule {
@@ -1516,7 +1516,7 @@ mod suggestion_tests {
 #[cfg(test)]
 mod revoke_tests {
     use super::*;
-    use crate::daemon::mesh::reconverge::apply_tests::{MemberFixture, NETWORK};
+    use crate::daemon::mesh::reconvergence::apply_tests::{MemberFixture, NETWORK};
 
     /// Put a paired device named `phone` on the roster, as a restarted daemon
     /// holds it before the device says hello: no entry in the live map. Returns
@@ -1589,7 +1589,7 @@ mod revoke_tests {
 #[cfg(test)]
 mod leave_tests {
     use super::*;
-    use crate::daemon::mesh::reconverge::apply_tests::{MemberFixture, NETWORK};
+    use crate::daemon::mesh::reconvergence::apply_tests::{MemberFixture, NETWORK};
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::await_holding_lock)]
@@ -1619,7 +1619,7 @@ mod leave_tests {
 #[cfg(test)]
 mod add_tests {
     use super::*;
-    use crate::daemon::mesh::reconverge::apply_tests::MemberFixture;
+    use crate::daemon::mesh::reconvergence::apply_tests::MemberFixture;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::await_holding_lock)]

@@ -167,7 +167,7 @@ fn main() -> Result<()> {
     // Before anything else: before stdout is touched, before the arguments are
     // parsed (a completion request is not a command line this parser accepts),
     // and outside the runtime, since the completers build one of their own.
-    complete::intercept();
+    completions::intercept();
     run()
 }
 
@@ -363,7 +363,7 @@ async fn run() -> Result<()> {
         Command::Uninstall => cmd_uninstall_service(),
         Command::Install { auto_update } => cmd_install(auto_update).await,
         Command::Restart => cmd_restart().await,
-        Command::Completions { shell, install } => complete::cmd_completions(shell, install),
+        Command::Completions { shell, install } => completions::cmd_completions(shell, install),
         #[cfg(not(all(target_os = "macos", feature = "macos-app")))]
         Command::Gui { port, no_open } => cmd_gui(port, no_open),
         Command::Invite {

@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 /// The dial that fills it is unauthenticated (a stranger needs only our
 /// identity) and every entry is keyed by an endpoint id the requester generates, so
 /// without a bound the map is memory anyone can allocate on this daemon. Same
-/// policy and same size as [`MAX_PENDING_JOINS`](super::mesh::accept::MAX_PENDING_JOINS):
+/// policy and same size as [`MAX_PENDING_JOINS`](super::mesh::accept_handler::MAX_PENDING_JOINS):
 /// at the cap the oldest unanswered request makes way, on the grounds that a
 /// request nobody approved in that long is the one least likely to be waited on.
 pub(crate) const MAX_PENDING_CONNECTS: usize = 256;
@@ -57,7 +57,7 @@ async fn reply_and_linger(
 /// `counts` selects reach `cap`, drop the oldest of them and return its id. A
 /// no-op (returns `None`) when `incoming` is already queued (a re-dial must not
 /// cost anyone their slot) or there is spare capacity. Mirrors
-/// `mesh::accept::evict_oldest_pending`, over a `DashMap`.
+/// `mesh::accept_handler::evict_oldest_pending`, over a `DashMap`.
 ///
 /// The oldest id is bound before the removal so no map reference is alive across
 /// it: `DashMap` is sharded and holding one while mutating can deadlock.

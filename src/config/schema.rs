@@ -889,7 +889,7 @@ pub struct AppConfig {
     /// told apart from the current one. Only a confirmed pairing makes a
     /// request about an earlier one obsolete: the reply carrying a certificate
     /// can be lost. Kept after an unpair, so a later pairing still numbers
-    /// above it. See `daemon::mesh::unpair`.
+    /// above it. See `daemon::mesh::unpairing`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub device_generations: Vec<DeviceGeneration>,
     /// Device keys this user has nullified (hex `EndpointId`), by `ray unpair` or
@@ -906,7 +906,7 @@ pub struct AppConfig {
     /// then the request asking the primary to record the revocation. It is
     /// complete, and removed, only once the primary confirms the revocation is
     /// saved (`PairMsg::UnpairRecorded`), or once a new pairing with that primary
-    /// is saved, which cancels it. See `daemon::mesh::unpair`.
+    /// is saved, which cancels it. See `daemon::mesh::unpairing`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_unpairs: Vec<PendingUnpair>,
     /// Devices `ray unpair` revoked that have not yet confirmed their cleanup,
@@ -914,7 +914,7 @@ pub struct AppConfig {
     /// revocation, before the device is told (`ControlMsg::PairingRevoked`).
     /// The notice is repeated, after a restart too, until the device confirms
     /// by asking this primary to record its unpair (`PairMsg::UnpairRequest`),
-    /// or until it pairs here again. See `daemon::mesh::unpair`.
+    /// or until it pairs here again. See `daemon::mesh::unpairing`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_unpair_notices: Vec<PendingUnpairNotice>,
     /// Remote controllers authorized by this machine.

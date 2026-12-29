@@ -568,7 +568,7 @@ pub(crate) fn cmd_uninstall_service() -> Result<()> {
     // Take the completion stubs with it: `ray up` installed them, so an
     // uninstall that left them behind would leave three files pointing at a
     // binary that may be going away too.
-    complete::uninstall_system();
+    completions::uninstall_system();
 
     #[cfg(target_os = "linux")]
     {

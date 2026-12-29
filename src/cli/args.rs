@@ -96,7 +96,7 @@ pub(crate) enum Command {
     #[command(visible_alias = "rm")]
     Leave {
         /// Three-word network name
-        #[arg(add = complete::networks())]
+        #[arg(add = completions::networks())]
         name: String,
         /// Run the leave on an enrolled machine instead of this one.
         #[arg(long)]
@@ -105,7 +105,7 @@ pub(crate) enum Command {
     /// Leave a network, destroying it if the last coordinator
     Nuke {
         /// Three-word network name
-        #[arg(add = complete::networks())]
+        #[arg(add = completions::networks())]
         name: String,
         /// Proceed even if other members exist
         #[arg(long)]
@@ -117,10 +117,10 @@ pub(crate) enum Command {
     #[command(visible_alias = "boot")]
     Kick {
         /// Network name
-        #[arg(add = complete::networks())]
+        #[arg(add = completions::networks())]
         network: String,
         /// Member to remove: hostname, mesh IP, or short id
-        #[arg(add = complete::peers())]
+        #[arg(add = completions::peers())]
         peer: String,
         /// Skip the confirmation when the member holds more than one device
         #[arg(long, short = 'y')]
@@ -132,10 +132,10 @@ pub(crate) enum Command {
     /// duration.
     Ephemeral {
         /// Network name
-        #[arg(add = complete::networks())]
+        #[arg(add = completions::networks())]
         network: String,
         /// `Nh`/`Nd`/`Nw` to enable, `off` to disable, or `show` to print
-        #[arg(add = complete::ephemeral_args())]
+        #[arg(add = completions::ephemeral_args())]
         arg: String,
     },
     /// Show status of all networks
@@ -245,7 +245,7 @@ pub(crate) enum Command {
                  Uses the same values and restart requirements as `ray config set`.\n\
                  Settings are applied in order; a failure leaves earlier settings applied."
             ),
-            add = complete::node_settings_keys()
+            add = completions::node_settings_keys()
         )]
         settings: Vec<UpSetting>,
         /// Enroll this machine with a controller after bringing the daemon up (repeatable)
@@ -319,7 +319,7 @@ pub(crate) enum Command {
     /// Codes are one-time by default; `--reusable` mints a multi-use key.
     Invite {
         /// Network name to issue/manage invites for
-        #[arg(add = complete::networks())]
+        #[arg(add = completions::networks())]
         network: String,
         #[command(subcommand)]
         action: Option<InviteAction>,
@@ -333,7 +333,7 @@ pub(crate) enum Command {
     /// waiting; `accept <name>` admits one and `deny <name>` turns it away.
     Requests {
         /// Network name
-        #[arg(add = complete::networks())]
+        #[arg(add = completions::networks())]
         network: String,
         #[command(subcommand)]
         action: Option<RequestsAction>,
@@ -345,20 +345,20 @@ pub(crate) enum Command {
     #[command(hide = true)]
     Accept {
         /// Network name
-        #[arg(add = complete::networks())]
+        #[arg(add = completions::networks())]
         network: String,
         /// Hostname or short id of the pending peer
-        #[arg(add = complete::join_requests())]
+        #[arg(add = completions::join_requests())]
         id: String,
     },
     /// The old spelling of `ray requests <network> deny <name>`.
     #[command(hide = true)]
     Deny {
         /// Network name
-        #[arg(add = complete::networks())]
+        #[arg(add = completions::networks())]
         network: String,
         /// Hostname or short id of the pending peer
-        #[arg(add = complete::join_requests())]
+        #[arg(add = completions::join_requests())]
         id: String,
     },
     /// Request a direct link, or review incoming ones
@@ -400,13 +400,13 @@ pub(crate) enum Command {
     /// networks is unaffected; `ray kick` removes a member.
     Block {
         /// Identity or hostname of the peer
-        #[arg(add = complete::peers())]
+        #[arg(add = completions::peers())]
         peer: String,
     },
     /// Let a blocked peer reach you again
     Unblock {
         /// Identity or hostname of the peer
-        #[arg(add = complete::peers())]
+        #[arg(add = completions::peers())]
         peer: String,
     },
     /// List blocked peers
@@ -422,7 +422,7 @@ pub(crate) enum Command {
     /// round-trip end to end.
     Ping {
         /// Peer to probe: hostname, mesh IP, or short id.
-        #[arg(add = complete::peers())]
+        #[arg(add = completions::peers())]
         peer: String,
         /// Number of probes to send.
         #[arg(short, long, default_value_t = 3)]
@@ -449,7 +449,7 @@ pub(crate) enum Command {
     /// signed blob and suggest firewall rules. Trusted-network multi-admin.
     Admin {
         /// Network name
-        #[arg(add = complete::networks())]
+        #[arg(add = completions::networks())]
         network: String,
         #[command(subcommand)]
         action: AdminAction,
@@ -475,7 +475,7 @@ pub(crate) enum Command {
     /// map. Never published to the network.
     Alias {
         /// Network name
-        #[arg(add = complete::networks())]
+        #[arg(add = completions::networks())]
         network: String,
         #[command(subcommand)]
         action: AliasAction,
@@ -548,7 +548,7 @@ pub(crate) enum Command {
     /// Change your hostname on a network
     Hostname {
         /// Network name
-        #[arg(add = complete::networks())]
+        #[arg(add = completions::networks())]
         network: String,
         /// New hostname (e.g. "alice" → alice.network.ray)
         name: String,
@@ -560,7 +560,7 @@ pub(crate) enum Command {
     /// their own name for it. A live network reconnects under the new name.
     Rename {
         /// Network name
-        #[arg(add = complete::networks())]
+        #[arg(add = completions::networks())]
         network: String,
         /// New name (e.g. "lab" → alice.lab.ray)
         new_name: String,
@@ -576,10 +576,10 @@ pub(crate) enum Command {
     #[command(visible_alias = "whois")]
     Identityof {
         /// Hostname to look up across all networks
-        #[arg(add = complete::peers())]
+        #[arg(add = completions::peers())]
         peer: String,
         /// Hostname for a scoped lookup, treating PEER as the network name
-        #[arg(add = complete::peers())]
+        #[arg(add = completions::peers())]
         hostname: Option<String>,
         /// Emit machine-readable JSON instead of styled text
         #[arg(long, global = true)]
@@ -607,7 +607,7 @@ pub(crate) enum Command {
     #[command(name = "auto-update", hide = true)]
     AutoUpdate {
         /// "on" or "off"
-        #[arg(add = complete::words(&ON_OFF))]
+        #[arg(add = completions::words(&ON_OFF))]
         state: String,
     },
     /// View or change daemon settings
@@ -630,7 +630,7 @@ pub(crate) enum Command {
     /// Send one or more files to a peer (queued if the peer is offline)
     Send {
         /// Peer hostname, mesh IP, or short ID
-        #[arg(add = complete::peers())]
+        #[arg(add = completions::peers())]
         peer: String,
         /// File paths to send
         #[arg(required = true, value_hint = clap::ValueHint::AnyPath)]
@@ -660,7 +660,7 @@ pub(crate) enum Command {
     Unpair {
         /// Device to revoke: hostname, mesh IP, short id, or full endpoint id
         /// (see `ray pair list`)
-        #[arg(add = complete::paired_devices())]
+        #[arg(add = completions::paired_devices())]
         device: String,
     },
     /// List and enroll machines controlled by this node
@@ -781,7 +781,7 @@ pub(crate) enum InviteAction {
     #[command(visible_alias = "rm")]
     Revoke {
         /// Invite id (from `ray invite <network> list`)
-        #[arg(add = complete::invite_ids())]
+        #[arg(add = completions::invite_ids())]
         id: String,
     },
 }
@@ -874,14 +874,14 @@ pub(crate) enum AdminAction {
     /// Grant the network key to a member (queues if offline)
     Add {
         /// Member hostname, local alias, mesh IP, short id, or full identity
-        #[arg(add = complete::peers())]
+        #[arg(add = completions::peers())]
         identity: String,
     },
     /// Cancel a queued admin grant before it is delivered
     #[command(visible_aliases = ["rm", "del"])]
     Cancel {
         /// Member hostname, local alias, mesh IP, short id, or full identity
-        #[arg(add = complete::peers())]
+        #[arg(add = completions::peers())]
         identity: String,
     },
     /// List this network's key-holders
@@ -919,7 +919,7 @@ pub(crate) enum GroupAction {
     /// Assign a network to a local group (creating the group if needed)
     Assign {
         /// Network name
-        #[arg(add = complete::networks())]
+        #[arg(add = completions::networks())]
         network: String,
         /// Group name
         group: String,
@@ -927,7 +927,7 @@ pub(crate) enum GroupAction {
     /// Remove a network from its local group
     Unassign {
         /// Network name
-        #[arg(add = complete::networks())]
+        #[arg(add = completions::networks())]
         network: String,
     },
 }
@@ -940,7 +940,7 @@ pub(crate) enum AliasAction {
     /// currently-joined hostname, resolved to its identity.
     Set {
         /// Identity string or a joined hostname
-        #[arg(add = complete::peers())]
+        #[arg(add = completions::peers())]
         key: String,
         /// The alias to assign
         alias: String,
@@ -952,7 +952,7 @@ pub(crate) enum AliasAction {
     #[command(visible_aliases = ["rm", "del"])]
     Remove {
         /// The alias to remove
-        #[arg(add = complete::aliases())]
+        #[arg(add = completions::aliases())]
         alias: String,
     },
 }
@@ -963,13 +963,13 @@ pub(crate) enum RequestsAction {
     #[command(visible_alias = "ok")]
     Accept {
         /// Hostname or short id of the pending peer
-        #[arg(add = complete::join_requests())]
+        #[arg(add = completions::join_requests())]
         id: String,
     },
     /// Reject a peer waiting for approval
     Deny {
         /// Hostname or short id of the pending peer
-        #[arg(add = complete::join_requests())]
+        #[arg(add = completions::join_requests())]
         id: String,
     },
 }
@@ -986,14 +986,14 @@ pub(crate) enum ConnectAction {
     #[command(visible_aliases = ["ok", "accept"])]
     Approve {
         /// Hostname or short id of the requester
-        #[arg(add = complete::connect_requests())]
+        #[arg(add = completions::connect_requests())]
         id: String,
     },
     /// Refuse a pending request and block the requester
     #[command(visible_alias = "reject")]
     Deny {
         /// Hostname or short id of the requester
-        #[arg(add = complete::connect_requests())]
+        #[arg(add = completions::connect_requests())]
         id: String,
     },
     /// Stop retrying a connect request you sent
@@ -1002,7 +1002,7 @@ pub(crate) enum ConnectAction {
     /// across restarts. This drops the request instead.
     Cancel {
         /// Identity of the peer, or the start of it
-        #[arg(add = complete::outgoing_connects())]
+        #[arg(add = completions::outgoing_connects())]
         peer: String,
     },
 }
@@ -1021,7 +1021,7 @@ pub(crate) enum ConfigAction {
         /// A settings key (omit for all)
         #[arg(
             long_help = key_long_help("A settings key (omit for all)."),
-            add = complete::node_settings_keys()
+            add = completions::node_settings_keys()
         )]
         key: Option<String>,
     },
@@ -1033,11 +1033,11 @@ pub(crate) enum ConfigAction {
         /// A settings key
         #[arg(
             long_help = key_long_help("A settings key."),
-            add = complete::node_settings_keys()
+            add = completions::node_settings_keys()
         )]
         key: String,
         /// A comma list of presets / URLs / IPv4s ("n0" or empty resets), or on/off
-        #[arg(add = complete::settings_values())]
+        #[arg(add = completions::settings_values())]
         value: String,
         /// Replace the defaults instead of augmenting them (list keys only)
         #[arg(long)]
@@ -1049,7 +1049,7 @@ pub(crate) enum ConfigAction {
         /// A settings key
         #[arg(
             long_help = key_long_help("A settings key."),
-            add = complete::node_settings_keys()
+            add = completions::node_settings_keys()
         )]
         key: String,
     },
@@ -1092,13 +1092,13 @@ pub(crate) enum FirewallAction {
     #[command(visible_alias = "a")]
     Add {
         /// Direction: in or out
-        #[arg(add = complete::words(&["in", "out"]))]
+        #[arg(add = completions::words(&["in", "out"]))]
         direction: String,
         /// Action: allow or deny
-        #[arg(add = complete::words(&ALLOW_DENY))]
+        #[arg(add = completions::words(&ALLOW_DENY))]
         action: String,
         /// Protocol: tcp, udp, icmp, any
-        #[arg(long, short = 'p', default_value = "any", add = complete::words(&["tcp", "udp", "icmp", "any"]))]
+        #[arg(long, short = 'p', default_value = "any", add = completions::words(&["tcp", "udp", "icmp", "any"]))]
         proto: String,
         /// Port, range, or comma list (e.g. 22, 80-443, 80,443, or * for all).
         /// A comma list adds one rule per item.
@@ -1106,17 +1106,17 @@ pub(crate) enum FirewallAction {
         port: Option<String>,
         /// Peer: hostname, mesh IP, short id, endpoint id, or user identity
         /// (omit for any peer)
-        #[arg(long, add = complete::peers())]
+        #[arg(long, add = completions::peers())]
         peer: Option<String>,
         /// Restrict to a network (omit to match any network the peer is reached through)
-        #[arg(long, add = complete::networks())]
+        #[arg(long, add = completions::networks())]
         network: Option<String>,
     },
     /// Remove a rule by index
     #[command(visible_aliases = ["rm", "del"])]
     Remove {
         /// Rule index (from 'firewall show')
-        #[arg(add = complete::firewall_rules())]
+        #[arg(add = completions::firewall_rules())]
         index: usize,
     },
     /// Show current firewall rules
@@ -1129,16 +1129,16 @@ pub(crate) enum FirewallAction {
     /// packet from the peer, with `--direction out` one to it.
     Test {
         /// Peer: hostname, mesh IP, short id, endpoint id, or user identity
-        #[arg(add = complete::peers())]
+        #[arg(add = completions::peers())]
         peer: String,
         /// Packet to check: tcp:<port>, udp:<port>, or icmp
         #[arg(value_name = "PROTO[:PORT]")]
         spec: String,
         /// Direction: in (from the peer) or out (to the peer)
-        #[arg(long, default_value = "in", add = complete::words(&["in", "out"]))]
+        #[arg(long, default_value = "in", add = completions::words(&["in", "out"]))]
         direction: String,
         /// Look the peer up on this network only
-        #[arg(long, add = complete::networks())]
+        #[arg(long, add = completions::networks())]
         network: Option<String>,
     },
     /// Set the inbound default policy (allow or deny)
@@ -1149,7 +1149,7 @@ pub(crate) enum FirewallAction {
     /// the outbound default is always allow and is unaffected.
     Default {
         /// Default inbound action: allow or deny
-        #[arg(add = complete::words(&ALLOW_DENY))]
+        #[arg(add = completions::words(&ALLOW_DENY))]
         action: String,
     },
     /// Reply RST/unreachable instead of dropping (on|off)
@@ -1160,7 +1160,7 @@ pub(crate) enum FirewallAction {
     /// `off`, denied packets are silently dropped (stealthy, the default).
     Reject {
         /// on or off
-        #[arg(add = complete::words(&ON_OFF))]
+        #[arg(add = completions::words(&ON_OFF))]
         state: String,
     },
     /// Turn the firewall back on
@@ -1182,11 +1182,11 @@ pub(crate) enum FirewallAction {
     /// Distributed in the signed blob; each node takes them per its own consent.
     Suggest {
         /// Network name
-        #[arg(add = complete::networks())]
+        #[arg(add = completions::networks())]
         network: String,
         /// Subject host (the hostname the rules protect). Use `*` to target every
         /// node on the network (e.g. "everyone opens this port").
-        #[arg(long, add = complete::peers_or_any())]
+        #[arg(long, add = completions::peers_or_any())]
         subject: String,
         /// Allow inbound traffic, e.g. `--allow tcp:22` (any peer) or
         /// `--allow earn01:tcp:9000,tcp:8123` (repeatable). The `PEER:` prefix is
@@ -1205,19 +1205,19 @@ pub(crate) enum FirewallAction {
     /// Queued on a node that did not join with `--auto-accept-firewall`.
     Pending {
         /// Network name
-        #[arg(add = complete::networks())]
+        #[arg(add = completions::networks())]
         network: String,
     },
     /// Accept and install a network's queued suggested rules
     Accept {
         /// Network name
-        #[arg(add = complete::networks())]
+        #[arg(add = completions::networks())]
         network: String,
     },
     /// Discard a network's queued suggested rules
     Deny {
         /// Network name
-        #[arg(add = complete::networks())]
+        #[arg(add = completions::networks())]
         network: String,
     },
     /// Take future suggestions without review (on|off)
@@ -1226,10 +1226,10 @@ pub(crate) enum FirewallAction {
     /// stops future auto-install.
     AutoAccept {
         /// Network name
-        #[arg(add = complete::networks())]
+        #[arg(add = completions::networks())]
         network: String,
         /// `on` or `off` (omit to show current)
-        #[arg(add = complete::words(&ON_OFF))]
+        #[arg(add = completions::words(&ON_OFF))]
         state: Option<String>,
     },
     /// Embedded mesh SSH server: SSH in by mesh identity
@@ -1261,10 +1261,10 @@ pub(crate) enum SshAction {
     #[command(visible_alias = "ok")]
     Allow {
         /// Network name, or `*` for all shared networks
-        #[arg(add = complete::networks_or_any())]
+        #[arg(add = completions::networks_or_any())]
         network: String,
         /// Peer (hostname / mesh IP / short id / identity) or `*`
-        #[arg(add = complete::peers_or_any())]
+        #[arg(add = completions::peers_or_any())]
         peer: String,
         /// Local accounts this peer may log in as (comma-separated). Omit for
         /// any unprivileged account; pass `*` for any account including administrators.
@@ -1277,17 +1277,17 @@ pub(crate) enum SshAction {
     #[command(visible_aliases = ["rm", "del"])]
     Deny {
         /// Network name, or `*` for all shared networks
-        #[arg(add = complete::networks_or_any())]
+        #[arg(add = completions::networks_or_any())]
         network: String,
         /// Peer (hostname / mesh IP / short id / identity) or `*`
-        #[arg(add = complete::peers_or_any())]
+        #[arg(add = completions::peers_or_any())]
         peer: String,
     },
     /// Show the server state and allow lists
     #[command(visible_aliases = ["ls", "list"])]
     Show {
         /// Optional network to filter to (`*` for all-networks rules)
-        #[arg(add = complete::networks_or_any())]
+        #[arg(add = completions::networks_or_any())]
         network: Option<String>,
     },
 }
@@ -1302,10 +1302,10 @@ pub(crate) enum ExitNodeAction {
     #[command(visible_alias = "ok")]
     Allow {
         /// Network name
-        #[arg(add = complete::networks())]
+        #[arg(add = completions::networks())]
         network: String,
         /// Peer (hostname / mesh IP / short id) or `*`
-        #[arg(add = complete::peers_or_any())]
+        #[arg(add = completions::peers_or_any())]
         peer: String,
     },
     /// Revoke a peer's exit-node permission
@@ -1315,10 +1315,10 @@ pub(crate) enum ExitNodeAction {
     #[command(visible_aliases = ["rm", "del", "deny"])]
     Disallow {
         /// Network name
-        #[arg(add = complete::networks())]
+        #[arg(add = completions::networks())]
         network: String,
         /// Peer (hostname / mesh IP / short id) or `*`
-        #[arg(add = complete::peers_or_any())]
+        #[arg(add = completions::peers_or_any())]
         peer: String,
     },
     /// Route this node's non-mesh traffic through an exit peer
@@ -1327,10 +1327,10 @@ pub(crate) enum ExitNodeAction {
     /// `ray exit-node status`). Takes effect on the next `ray up`.
     Use {
         /// Network name
-        #[arg(add = complete::networks())]
+        #[arg(add = completions::networks())]
         network: String,
         /// Exit peer (hostname / mesh IP / short id)
-        #[arg(add = complete::exit_peers())]
+        #[arg(add = completions::exit_peers())]
         peer: String,
     },
     /// Stop routing through an exit node
@@ -1340,7 +1340,7 @@ pub(crate) enum ExitNodeAction {
     #[command(visible_aliases = ["off", "disable"])]
     None {
         /// Network name (omit to clear every network's exit selection)
-        #[arg(add = complete::networks())]
+        #[arg(add = completions::networks())]
         network: Option<String>,
     },
     /// Show exit-node state and available peers
@@ -1349,7 +1349,7 @@ pub(crate) enum ExitNodeAction {
     #[command(visible_aliases = ["ls", "list", "show"])]
     Status {
         /// Optional network to filter to
-        #[arg(add = complete::networks())]
+        #[arg(add = completions::networks())]
         network: Option<String>,
     },
 }
@@ -1359,7 +1359,7 @@ pub(crate) enum FilesAction {
     /// Accept a pending file transfer
     Accept {
         /// Transfer ID (from 'ray files')
-        #[arg(add = complete::incoming_files())]
+        #[arg(add = completions::incoming_files())]
         id: u64,
         /// Output directory (default: ~/Downloads)
         #[arg(long, short, value_hint = clap::ValueHint::DirPath)]
@@ -1371,13 +1371,13 @@ pub(crate) enum FilesAction {
     /// told: their offer is simply never pulled.
     Reject {
         /// Transfer ID (from 'ray files')
-        #[arg(add = complete::incoming_files())]
+        #[arg(add = completions::incoming_files())]
         id: u64,
     },
     /// Cancel a queued send that hasn't reached its peer yet
     Cancel {
         /// Queued-send ID (from 'ray files')
-        #[arg(add = complete::queued_sends())]
+        #[arg(add = completions::queued_sends())]
         id: u64,
     },
     /// Cancel a transfer in progress
@@ -1398,10 +1398,10 @@ pub(crate) enum FilesAction {
         #[command(subcommand)]
         action: Option<FilesAutoAcceptAction>,
         /// Network name (own devices only)
-        #[arg(required = true, add = complete::networks())]
+        #[arg(required = true, add = completions::networks())]
         network: Option<String>,
         /// `on` or `off`
-        #[arg(required = true, add = complete::words(&ON_OFF))]
+        #[arg(required = true, add = completions::words(&ON_OFF))]
         state: Option<String>,
     },
     /// Set the directory auto-accepted files are written to
@@ -1434,12 +1434,12 @@ pub(crate) enum FilesAction {
 pub(crate) enum FilesAutoAcceptAction {
     /// Trust this exact peer to send files without approval
     Add {
-        #[arg(add = complete::peers())]
+        #[arg(add = completions::peers())]
         peer: String,
     },
     /// Remove this peer from the trusted senders
     Remove {
-        #[arg(add = complete::peers())]
+        #[arg(add = completions::peers())]
         peer: String,
     },
     /// List trusted sender identities

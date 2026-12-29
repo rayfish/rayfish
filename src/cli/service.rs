@@ -369,7 +369,7 @@ pub(crate) async fn install_and_start_service(hostname: Option<String>) -> Resul
     // the shells already search. Doing it from the service installer is what
     // makes tab completion something you have rather than something you set up,
     // and `ray update` comes back through here, so the stubs stay current.
-    complete::install_with_service();
+    completions::install_with_service();
 
     #[cfg(target_os = "linux")]
     {

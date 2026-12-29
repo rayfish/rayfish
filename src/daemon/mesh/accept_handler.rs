@@ -2663,7 +2663,7 @@ mod pending_cap_tests {
 #[cfg(test)]
 mod signed_record_fast_path_tests {
     use super::*;
-    use crate::daemon::mesh::reconverge::apply_tests::{MemberFixture, NETWORK};
+    use crate::daemon::mesh::reconvergence::apply_tests::{MemberFixture, NETWORK};
 
     /// A record whose blob could not be fetched leaves the floor where it was, so
     /// the next attempt at the same record is still taken. The fast path used to

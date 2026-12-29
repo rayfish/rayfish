@@ -67,7 +67,7 @@ pub fn store_device_cert(cert: &DeviceCert) -> Result<()> {
 }
 
 /// Delete this device's stored cert, as part of unpairing it (see
-/// `daemon::mesh::unpair`). Idempotent: succeeds if the file is already absent.
+/// `daemon::mesh::unpairing`). Idempotent: succeeds if the file is already absent.
 /// The caller makes the deletion durable (`config::sync_deletions`).
 pub fn delete_device_cert() -> Result<()> {
     let path = device_cert_path()?;
