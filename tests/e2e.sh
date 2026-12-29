@@ -100,74 +100,40 @@ docker_supports(){
 }
 
 # scenario_meta <scenario> : set DIR / NAMES / LABELS for a scenario, or return 1.
+# Host `a` is the instance rayfish-<prefix>-a with the label srv-a.
 scenario_meta(){
+  local prefix hosts host
+  DIR="$ROOT/tests/e2e/$1"
   case "$1" in
-    device-cert) DIR="$ROOT/tests/e2e/device-cert"
-                 NAMES=(rayfish-e2e-a rayfish-e2e-b rayfish-e2e-c)
-                 LABELS=(srv-a srv-b srv-c) ;;
-    connect)     DIR="$ROOT/tests/e2e/connect"
-                 NAMES=(rayfish-connect-a rayfish-connect-b)
-                 LABELS=(srv-a srv-b) ;;
-    firewall)    DIR="$ROOT/tests/e2e/firewall"
-                 NAMES=(rayfish-fw-a rayfish-fw-b rayfish-fw-c)
-                 LABELS=(srv-a srv-b srv-c) ;;
-    closed-net)  DIR="$ROOT/tests/e2e/closed-net"
-                 NAMES=(rayfish-closednet-a rayfish-closednet-b rayfish-closednet-c)
-                 LABELS=(srv-a srv-b srv-c) ;;
-    apply)       DIR="$ROOT/tests/e2e/apply"
-                 NAMES=(rayfish-apply-a rayfish-apply-b rayfish-apply-c)
-                 LABELS=(srv-a srv-b srv-c) ;;
-    invites)     DIR="$ROOT/tests/e2e/invites"
-                 NAMES=(rayfish-invites-a rayfish-invites-b rayfish-invites-c)
-                 LABELS=(srv-a srv-b srv-c) ;;
-    dns)         DIR="$ROOT/tests/e2e/dns"
-                 NAMES=(rayfish-dns-a rayfish-dns-b)
-                 LABELS=(srv-a srv-b) ;;
-    ssh)         DIR="$ROOT/tests/e2e/ssh"
-                 NAMES=(rayfish-ssh-a rayfish-ssh-b)
-                 LABELS=(srv-a srv-b) ;;
-    operator)    DIR="$ROOT/tests/e2e/operator"
-                 NAMES=(rayfish-op-a rayfish-op-b)
-                 LABELS=(srv-a srv-b) ;;
-    v4bridge)    DIR="$ROOT/tests/e2e/v4bridge"
-                 NAMES=(rayfish-v4br-a rayfish-v4br-b)
-                 LABELS=(srv-a srv-b) ;;
-    reliability) DIR="$ROOT/tests/e2e/reliability"
-                 NAMES=(rayfish-reli-a rayfish-reli-b rayfish-reli-c rayfish-reli-d)
-                 LABELS=(srv-a srv-b srv-c srv-d) ;;
-    restore-offline) DIR="$ROOT/tests/e2e/restore-offline"
-                 NAMES=(rayfish-restore-a rayfish-restore-b rayfish-restore-c)
-                 LABELS=(srv-a srv-b srv-c) ;;
-    file-resume) DIR="$ROOT/tests/e2e/file-resume"
-                 NAMES=(rayfish-fresume-a rayfish-fresume-b)
-                 LABELS=(srv-a srv-b) ;;
-    manage)      DIR="$ROOT/tests/e2e/manage"
-                 NAMES=(rayfish-manage-c rayfish-manage-m rayfish-manage-y)
-                 LABELS=(srv-c srv-m srv-y) ;;
-    files-authz) DIR="$ROOT/tests/e2e/files-authz"
-                 NAMES=(rayfish-fauthz-a rayfish-fauthz-b)
-                 LABELS=(srv-a srv-b) ;;
-    unpair)      DIR="$ROOT/tests/e2e/unpair"
-                 NAMES=(rayfish-unpair-a rayfish-unpair-b rayfish-unpair-c)
-                 LABELS=(srv-a srv-b srv-c) ;;
-    coordinators) DIR="$ROOT/tests/e2e/coordinators"
-                 NAMES=(rayfish-coord-a rayfish-coord-b rayfish-coord-c rayfish-coord-d rayfish-coord-e)
-                 LABELS=(srv-a srv-b srv-c srv-d srv-e) ;;
-    churn)       DIR="$ROOT/tests/e2e/churn"
-                 NAMES=(rayfish-churn-a rayfish-churn-b rayfish-churn-c rayfish-churn-d)
-                 LABELS=(srv-a srv-b srv-c srv-d) ;;
-    mixed-version) DIR="$ROOT/tests/e2e/mixed-version"
-                 NAMES=(rayfish-mixed-a rayfish-mixed-b rayfish-mixed-c rayfish-mixed-d)
-                 LABELS=(srv-a srv-b srv-c srv-d) ;;
-    exit-node)   DIR="$ROOT/tests/e2e/exit-node"
-                 NAMES=(rayfish-exit-a rayfish-exit-b rayfish-exit-c)
-                 LABELS=(srv-a srv-b srv-c) ;;
-    bench)       DIR="${RAYFISH_BENCHMARKS:-$ROOT/../benchmarks}/cloud"
-                 export RAYFISH_SOURCE="$ROOT"
-                 NAMES=(rayfish-bench-a rayfish-bench-b)
-                 LABELS=(srv-a srv-b) ;;
-    *)           return 1 ;;
+    device-cert)     prefix=e2e hosts="a b c" ;;
+    connect)         prefix=connect hosts="a b" ;;
+    firewall)        prefix=fw hosts="a b c" ;;
+    closed-net)      prefix=closednet hosts="a b c" ;;
+    apply)           prefix=apply hosts="a b c" ;;
+    invites)         prefix=invites hosts="a b c" ;;
+    dns)             prefix=dns hosts="a b" ;;
+    ssh)             prefix=ssh hosts="a b" ;;
+    operator)        prefix=op hosts="a b" ;;
+    v4bridge)        prefix=v4br hosts="a b" ;;
+    reliability)     prefix=reli hosts="a b c d" ;;
+    restore-offline) prefix=restore hosts="a b c" ;;
+    file-resume)     prefix=fresume hosts="a b" ;;
+    manage)          prefix=manage hosts="c m y" ;;
+    files-authz)     prefix=fauthz hosts="a b" ;;
+    unpair)          prefix=unpair hosts="a b c" ;;
+    coordinators)    prefix=coord hosts="a b c d e" ;;
+    churn)           prefix=churn hosts="a b c d" ;;
+    mixed-version)   prefix=mixed hosts="a b c d" ;;
+    exit-node)       prefix=exit hosts="a b c" ;;
+    bench)           prefix=bench hosts="a b"
+                     DIR="${RAYFISH_BENCHMARKS:-$ROOT/../benchmarks}/cloud"
+                     export RAYFISH_SOURCE="$ROOT" ;;
+    *)               return 1 ;;
   esac
+  NAMES=(); LABELS=()
+  for host in $hosts; do
+    NAMES+=("rayfish-$prefix-$host"); LABELS+=("srv-$host")
+  done
 }
 
 scenario="${1:-}"; action="${2:-run}"
