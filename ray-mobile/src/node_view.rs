@@ -2,11 +2,7 @@
 //! state.
 
 use rayfish::config::QuicEngine as CoreQuicEngine;
-#[cfg(any(target_os = "macos", windows, target_os = "freebsd"))]
-use rayfish::daemon::Done;
 use rayfish::{config, ipc};
-#[cfg(any(target_os = "macos", windows, target_os = "freebsd"))]
-use rayfish::{hostname, identity};
 
 /// Snapshot returned by `create` / `join`.
 #[derive(uniffi::Record)]

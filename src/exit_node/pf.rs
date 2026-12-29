@@ -472,8 +472,6 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     use super::*;
     use crate::exit_node::pf;
-    #[cfg(not(target_os = "macos"))]
-    use anyhow::Context as _;
 
     /// The pf rule text is the whole of the BSD gateway, and nothing in CI ever runs
     /// it: pin the syntax here so a typo shows up as a failing test rather than as a

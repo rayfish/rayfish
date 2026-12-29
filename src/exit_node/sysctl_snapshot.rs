@@ -181,8 +181,6 @@ pub(super) fn snapshot_path() -> Option<PathBuf> {
 mod tests {
     #[cfg(target_os = "linux")]
     use super::*;
-    #[cfg(target_os = "freebsd")]
-    use anyhow::Context as _;
     #[cfg(target_os = "linux")]
     use std::fs;
 

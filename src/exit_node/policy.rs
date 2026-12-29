@@ -55,8 +55,6 @@ pub fn is_transitable(destination: IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use crate::exit_node::policy::is_transitable;
-    #[cfg(target_os = "freebsd")]
-    use anyhow::Context as _;
 
     #[test]
     fn only_globally_routable_destinations_transit() {

@@ -1,10 +1,7 @@
 //! Networks that are saved but not running are listed beside the live ones, so
 //! the app never loses one.
 
-#[cfg(any(target_os = "macos", windows, target_os = "freebsd"))]
-use rayfish::hostname;
-use rayfish::membership::{self};
-use rayfish::{config, identity, ipc};
+use rayfish::{config, identity, ipc, membership};
 
 use super::node_view::{
     FirewallRuleInfo, NetworkConnState, NetworkDetail, PeerConnState, PeerInfo, Status,
@@ -208,19 +205,6 @@ pub(super) fn saved_networks_status() -> Status {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(not(target_os = "linux"))]
-    use super::*;
-    #[cfg(not(target_os = "linux"))]
-    use crate::error::RayError;
-    #[cfg(not(target_os = "linux"))]
-    use crate::node::{CONFIG_DIR_LOCK, Node};
-    #[cfg(not(target_os = "linux"))]
-    use crate::node_view::{NetworkConnState, NetworkDetail, PeerConnState};
-    #[cfg(not(target_os = "linux"))]
-    use rayfish::firewall::{Action, Direction, Protocol};
-    #[cfg(not(target_os = "linux"))]
-    use rayfish::{hostname, ipc};
-
     mod network_state {
         use super::super::*;
         use crate::node::CONFIG_DIR_LOCK;

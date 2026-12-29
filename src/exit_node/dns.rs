@@ -61,8 +61,6 @@ mod tests {
     use crate::exit_node::dns::{PUBLIC_FALLBACK_DNS_V6, tunnel_upstreams};
     use crate::exit_node::testing::strs;
     use crate::membership::ExitFamilies;
-    #[cfg(target_os = "freebsd")]
-    use anyhow::Context as _;
     use std::net::{IpAddr, SocketAddr};
 
     /// Our own resolver address is no upstream at all. Kept as the replacement,

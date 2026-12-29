@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
 use bytes::{Bytes, BytesMut};
 
-use crate::firewall::{self};
+use crate::firewall;
 
 /// The default port a stock `ssh` client targets (`ssh user@host.ray`). Defined here in
 /// the always-compiled forward core because the userspace SSH NAT below rewrites
@@ -148,7 +148,7 @@ pub(super) fn is_ssh_fragment(info: &firewall::PacketInfo, mesh_port: u16) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::firewall::{self};
+    use crate::firewall;
     use crate::forward::testing::{SSH_NAT_PORT_TEST, tcp_csum_v6, tcp_csum_v6_at};
     use std::net::Ipv6Addr;
 

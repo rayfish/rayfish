@@ -16,8 +16,6 @@ use rayfish::deeplink::{self, RayfishLink};
 use rayfish::firewall::{Action, Direction, Protocol};
 use rayfish::invite::DecodedInvite;
 use rayfish::membership::GroupMode;
-#[cfg(any(target_os = "macos", windows, target_os = "freebsd"))]
-use rayfish::membership::{self};
 use rayfish::{config, control, hostname, identity, ipc, keybackup};
 use tokio::runtime::Runtime;
 use tokio::time::timeout;
@@ -1141,17 +1139,6 @@ pub(super) static CONFIG_DIR_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod tests {
-    #[cfg(not(target_os = "linux"))]
-    use super::*;
-    #[cfg(not(target_os = "linux"))]
-    use crate::node::{CONFIG_DIR_LOCK, Node};
-    #[cfg(not(target_os = "linux"))]
-    use crate::node_view::QuicEngine;
-    #[cfg(not(target_os = "linux"))]
-    use rayfish::config::QuicEngine as CoreQuicEngine;
-    #[cfg(not(target_os = "linux"))]
-    use rayfish::{config, identity};
-
     #[cfg(target_os = "android")]
     mod tun_fd_ownership {
         use std::io::Read;
@@ -1197,7 +1184,9 @@ mod tests {
 
     mod device_name {
         use super::super::*;
-        use crate::{Node, QuicEngine, error_message};
+        #[cfg(not(windows))]
+        use crate::QuicEngine;
+        use crate::{Node, error_message};
 
         #[test]
         fn error_message_is_sentence_case() {

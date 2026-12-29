@@ -292,8 +292,6 @@ pub fn remove_tunnel_exclusions() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(target_os = "freebsd")]
-    use anyhow::Context as _;
 
     /// A tunnel pins only the families it carries, and says so whenever that
     /// changes.

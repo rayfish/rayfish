@@ -18,7 +18,7 @@ use tracing::{debug, info, warn};
 use super::host_address::{HostV4, host_v4_addrs, pick_host_v4};
 use super::listen_events;
 use super::socket_table::bridgeable_ports;
-use crate::forward::{self};
+use crate::forward;
 use crate::listener::{accept_retrying, bind_listener};
 
 /// How often the host's listening sockets are re-enumerated where nothing

@@ -203,7 +203,7 @@ mod tests {
     use crate::backend::worker::{Update, Work, Worker};
     use ray_proto::ipc::IpcMessage;
     use std::sync::mpsc::{TryRecvError, sync_channel};
-    use std::thread::{self};
+    use std::thread;
 
     #[test]
     fn worker_delivers_failures_and_shuts_down_without_a_daemon() {
