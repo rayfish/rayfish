@@ -208,7 +208,7 @@ async fn kick_drops_the_route_of_an_offline_member() {
         vec![Member::for_test(peer)],
         vec![],
     );
-    registry.seed_route_map("home", &state.read().unwrap().roster());
+    registry.sync_routes("home", &state.read().unwrap().roster());
     let target = IpAddr::V6(derive_ipv6(&peer));
     assert!(registry.resolve_route(target).is_some());
 

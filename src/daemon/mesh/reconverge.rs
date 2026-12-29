@@ -666,13 +666,13 @@ async fn commit_group_blob(
     )
     .await;
     drop(commit_guard);
+    registry.sync_routes(network_name, &roster);
     apply_roster_to_dns(
         &roster,
         network_name,
         my_identity,
         &registry.dns.hostname_table,
         &registry.dns.reverse_table,
-        &registry.route_map,
     )
     .await;
     apply_suggested_firewall(&registry.firewall, my_identity, network_name, state);
@@ -838,20 +838,7 @@ pub(crate) async fn apply_roster_to_dns(
     my_identity: EndpointId,
     hostname_table: &dns::HostnameTable,
     reverse_table: &dns::ReverseLookupTable,
-    route_map: &peers::RosterRouteMap,
 ) {
-    // Refresh the IP -> member map so the on-demand data path can lazily dial any
-    // roster member (self excluded). The roster is the source of truth, so a
-    // shrinking roster drops stale entries via the per-network replace.
-    let routes: Vec<peers::RouteMember> = members
-        .iter()
-        .filter(|m| m.identity != my_identity)
-        .map(|m| peers::RouteMember {
-            endpoint_id: m.identity,
-            ipv6: derive_ipv6(&m.identity),
-        })
-        .collect();
-    route_map.sync_network(network_name, &routes);
     // The roster is the source of truth for DNS. Every member has exactly one
     // address and it is derived, not stored, so the entry is a bare `Ipv6Addr`:
     // there is no A record to hold back and nothing that can be missing.

@@ -929,7 +929,7 @@ impl NetworkRegistry {
         // Seed the route map from the verified blob so the data path can re-dial the
         // coordinator or any member that has since been idle-closed, before the first
         // reconverge poll populates it.
-        self.seed_route_map(ctx.display_name, &data.members);
+        self.sync_routes(ctx.display_name, &data.members);
 
         let mut seed_from_blob = false;
         // A version-incompatible network gets no handshake: the versioned mesh

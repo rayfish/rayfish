@@ -579,20 +579,17 @@ impl NetworkRegistry {
         ok
     }
 
-    /// Seed the route map from a restored roster so the on-demand data path can
-    /// lazily dial members before the first reconverge (self excluded by the
-    /// caller-provided list, which should already omit us).
-    pub(crate) fn seed_route_map(&self, network: &str, members: &MemberList) {
+    /// Set the network's routes to this roster, without ourselves, so the
+    /// on-demand data path can lazily dial any member. Members the roster no
+    /// longer lists lose their route.
+    pub(crate) fn sync_routes(&self, network: &str, members: &MemberList) {
         let my_id = self.transport.identity.local_identity();
-        let routes: Vec<peers::RouteMember> = members
+        let ids: Vec<EndpointId> = members
             .iter()
-            .filter(|m| m.identity != my_id)
-            .map(|m| peers::RouteMember {
-                endpoint_id: m.identity,
-                ipv6: derive_ipv6(&m.identity),
-            })
+            .map(|m| m.identity)
+            .filter(|id| *id != my_id)
             .collect();
-        self.route_map.sync_network(network, &routes);
+        self.route_map.sync_network(network, &ids);
     }
 
     /// Install the inbound QUIC router. Called once at boot after the router is

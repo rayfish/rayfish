@@ -207,7 +207,7 @@ async fn rename_restarts_a_live_network_under_its_new_name() {
         add_member(&mut state, peer.id(), false, "laptop");
         state.roster()
     };
-    daemon.registry.seed_route_map("home", &roster);
+    daemon.registry.sync_routes("home", &roster);
     // The peer's end: complete each `MeshHello`, then report how its link closed.
     let (closed_tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn({
@@ -882,7 +882,7 @@ async fn leave_dials_a_coordinator_with_no_live_link() {
         add_member(&mut state, coordinator.id(), true, "laptop");
         state.roster()
     };
-    daemon.registry.seed_route_map("home", &roster);
+    daemon.registry.sync_routes("home", &roster);
     // No live link, and a recent failed dial: a `MemberSync` would skip it.
     daemon.registry.reachability.note_fail(coordinator.id());
     assert!(

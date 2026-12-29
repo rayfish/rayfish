@@ -23,7 +23,7 @@ mod roster_routes;
 
 pub use device_user_map::DeviceUserMap;
 pub use reachability::Reachability;
-pub use roster_routes::{RosterRouteMap, RouteMember, RouteTarget};
+pub use roster_routes::{RosterRouteMap, RouteTarget};
 
 #[cfg(test)]
 use std::collections::HashSet;
@@ -996,11 +996,12 @@ mod tests {
 
     // ---- RosterRouteMap --------------------------------------------------
 
-    fn member(seed: u8) -> RouteMember {
+    fn member(seed: u8) -> RouteTarget {
         let id = iroh::SecretKey::from_bytes(&[seed; 32]).public();
-        RouteMember {
+        RouteTarget {
             endpoint_id: id,
             ipv6: crate::membership::derive_ipv6(&id),
+            networks: Vec::new(),
         }
     }
 
@@ -1009,7 +1010,7 @@ mod tests {
         let map = RosterRouteMap::new();
         let a = member(1);
         let b = member(2);
-        map.sync_network("net", &[a, b]);
+        map.sync_network("net", &[a.endpoint_id, b.endpoint_id]);
 
         let ta = map.resolve_v6(&a.ipv6).expect("a resolvable");
         assert_eq!(ta.endpoint_id, a.endpoint_id);
@@ -1020,7 +1021,7 @@ mod tests {
         );
 
         // Re-sync with a shrunk roster: b is gone.
-        map.sync_network("net", &[a]);
+        map.sync_network("net", &[a.endpoint_id]);
         assert!(map.resolve_v6(&a.ipv6).is_some());
         assert!(
             map.resolve_v6(&b.ipv6).is_none(),
@@ -1033,8 +1034,8 @@ mod tests {
     fn route_map_multi_network_keeps_entry_until_last_network() {
         let map = RosterRouteMap::new();
         let a = member(7);
-        map.sync_network("dev", &[a]);
-        map.sync_network("db", &[a]);
+        map.sync_network("dev", &[a.endpoint_id]);
+        map.sync_network("db", &[a.endpoint_id]);
         let t = map.resolve_v6(&a.ipv6).expect("resolvable");
         let mut nets = t.networks.clone();
         nets.sort();
@@ -1055,7 +1056,7 @@ mod tests {
         let map = RosterRouteMap::new();
         let a = member(3);
         let b = member(4);
-        map.sync_network("net", &[a]);
+        map.sync_network("net", &[a.endpoint_id]);
         // Incremental add of b must not drop a (unlike a full sync_network).
         map.sync_add("net", b.ipv6, b.endpoint_id);
         assert!(map.resolve_v6(&a.ipv6).is_some());
@@ -1081,7 +1082,7 @@ mod tests {
         // The forwarding loop dedups dials with an in-flight set keyed by peer id.
         let map = RosterRouteMap::new();
         let a = member(11);
-        map.sync_network("net", &[a]);
+        map.sync_network("net", &[a.endpoint_id]);
         let in_flight: HashSet<EndpointId> = HashSet::new();
         let mut in_flight = in_flight;
 

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv6Addr;
 use std::sync::Arc;
 
@@ -6,6 +6,7 @@ use iroh::EndpointId;
 use smol_str::SmolStr;
 
 use super::FastDashMap;
+use crate::membership::derive_ipv6;
 
 /// A known roster member that can be dialed even without a live connection.
 #[derive(Clone, Debug)]
@@ -13,13 +14,6 @@ pub struct RouteTarget {
     pub endpoint_id: EndpointId,
     pub ipv6: Ipv6Addr,
     pub networks: Vec<SmolStr>,
-}
-
-/// The routing fields copied from one roster member.
-#[derive(Clone, Copy, Debug)]
-pub struct RouteMember {
-    pub endpoint_id: EndpointId,
-    pub ipv6: Ipv6Addr,
 }
 
 struct RouteEntry {
@@ -48,20 +42,21 @@ impl RosterRouteMap {
         Self::default()
     }
 
-    pub fn sync_network(&self, network: &str, members: &[RouteMember]) {
+    pub fn sync_network(&self, network: &str, members: &[EndpointId]) {
         let net = SmolStr::new(network);
-        let fresh: HashSet<Ipv6Addr> = members.iter().map(|m| m.ipv6).collect();
+        let fresh: HashMap<Ipv6Addr, EndpointId> =
+            members.iter().map(|id| (derive_ipv6(id), *id)).collect();
         let stale: Vec<Ipv6Addr> = self
             .peers
             .iter()
-            .filter(|e| e.networks.contains(&net) && !fresh.contains(e.key()))
+            .filter(|e| e.networks.contains(&net) && !fresh.contains_key(e.key()))
             .map(|e| *e.key())
             .collect();
         for ipv6 in stale {
             self.drop_network(&ipv6, &net);
         }
-        for member in members {
-            self.upsert(member.ipv6, member.endpoint_id, net.clone());
+        for (ipv6, endpoint_id) in fresh {
+            self.upsert(ipv6, endpoint_id, net.clone());
         }
     }
 

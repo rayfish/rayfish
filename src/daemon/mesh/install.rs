@@ -203,7 +203,7 @@ impl NetworkRegistry {
         if let Some(MemberDial { my_hostname }) = dial {
             // Lets the data path re-dial a member that has since been
             // idle-closed, before the first reconverge.
-            self.seed_route_map(name, &members);
+            self.sync_routes(name, &members);
             let me = Arc::clone(self);
             let network_name = name.to_string();
             let my_identity = self.transport.identity.local_identity();
