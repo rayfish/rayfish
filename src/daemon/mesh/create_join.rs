@@ -1154,7 +1154,6 @@ impl NetworkRegistry {
     ) -> Result<JoinResult> {
         join_mesh_shared(
             conn,
-            &self.transport.endpoint,
             ctx.display_name,
             Arc::clone(self),
             JoinParams {

@@ -449,7 +449,6 @@ async fn sample_member_handler() -> AcceptHandler {
         state: make_network_state(),
         net_pubkey: SecretKey::from_bytes(&[1u8; 32]).public(),
         my_identity: my_id,
-        endpoint,
         registry,
         invite_lock: Arc::new(AsyncMutex::new(())),
         reconverge_notify: Arc::new(tokio::sync::Notify::new()),

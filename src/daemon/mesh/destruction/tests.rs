@@ -736,7 +736,6 @@ async fn both_roles_accept_network_signed_proof_with_stale_roster() {
                 state: Arc::clone(&handle.state),
                 net_pubkey: key.public(),
                 my_identity: daemon.transport.endpoint.id(),
-                endpoint: daemon.transport.endpoint.clone(),
                 registry: Arc::clone(&daemon.registry),
                 invite_lock: Arc::clone(&handle.invite_lock),
                 reconverge_notify: Arc::new(Notify::new()),
@@ -838,7 +837,6 @@ async fn member_poller_learns_destruction_without_a_broadcast() {
         let poller = spawn_group_poller(
             key.public(),
             Arc::clone(&handle.state),
-            daemon.transport.endpoint.clone(),
             Arc::clone(&daemon.registry),
             "missed-notice".to_string(),
             handle.cancel.clone(),

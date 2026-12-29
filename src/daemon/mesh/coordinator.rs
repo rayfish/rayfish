@@ -180,18 +180,11 @@ impl NetworkRegistry {
                     state.read().unwrap().last_record_timestamp,
                 ) =>
             {
-                fetch_verified_blob(
-                    &self.transport.endpoint,
-                    &self.transport.blob_store,
-                    &self.peers,
-                    record.hash,
-                    network,
-                    &record.seeds,
-                )
-                .await
-                .is_some_and(|data| {
-                    !data.members.is_member(&my_id) && !data.approved.is_approved(&my_id)
-                })
+                fetch_verified_blob(self, network, record.hash, &record.seeds)
+                    .await
+                    .is_some_and(|data| {
+                        !data.members.is_member(&my_id) && !data.approved.is_approved(&my_id)
+                    })
             }
             Some(_) => {
                 tracing::debug!(network = %network, "kick not confirmed: the signed record is no newer than the last applied");

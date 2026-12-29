@@ -144,15 +144,7 @@ impl MemberFixture {
 
     /// Apply `record` through the same path the poller and the fast path share.
     async fn apply(&self, record: &SignedGroupRecord) -> ReconvergeOutcome {
-        apply_group_record(
-            &self.daemon.transport.endpoint,
-            &self.registry(),
-            NETWORK,
-            &self.state,
-            &None,
-            record,
-        )
-        .await
+        apply_group_record(&self.registry(), NETWORK, &self.state, &None, record).await
     }
 
     /// Commit the fetched `blob` for `record` against the current generation.
@@ -405,7 +397,6 @@ async fn the_reconverge_worker_follows_a_later_pairing() {
         Arc::new(RwLock::new(held)),
         NETWORK.to_string(),
         Arc::clone(&registry),
-        registry.transport.endpoint.clone(),
         key.public(),
     );
 
@@ -531,7 +522,6 @@ async fn a_mesh_record_cannot_remove_us_before_any_floor() {
     };
 
     let outcome = apply_group_record_from(
-        &fx.daemon.transport.endpoint,
         &registry,
         NETWORK,
         &fx.state,
@@ -777,15 +767,7 @@ async fn a_coordinator_refuses_a_record_older_than_its_own_publish() {
         timestamp: stale.timestamp().as_micros(),
         packet: None,
     };
-    let outcome = apply_group_record(
-        &fx.daemon.transport.endpoint,
-        &registry,
-        NETWORK,
-        &fx.state,
-        &None,
-        &record,
-    )
-    .await;
+    let outcome = apply_group_record(&registry, NETWORK, &fx.state, &None, &record).await;
 
     assert_eq!(outcome, ReconvergeOutcome::Stale);
     assert_eq!(fx.state.read().unwrap().converged_hash, Some(own));
@@ -881,7 +863,6 @@ async fn a_coordinator_hands_out_another_coordinators_later_renewal() {
     assert!(renewal.timestamp() > published.timestamp());
 
     let outcome = apply_group_record(
-        &fx.daemon.transport.endpoint,
         &registry,
         NETWORK,
         &fx.state,
@@ -912,7 +893,6 @@ async fn a_coordinator_hands_out_the_record_of_an_edit_it_adopted() {
     assert!(record_is_newer(edit.timestamp().as_micros(), floor));
 
     let outcome = apply_group_record(
-        &fx.daemon.transport.endpoint,
         &registry,
         NETWORK,
         &fx.state,

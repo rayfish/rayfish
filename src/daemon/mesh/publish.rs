@@ -70,15 +70,7 @@ async fn synchronize_before_renewal(
         return Ok(true);
     }
     let device_cert = crate::identity::load_device_cert().ok().flatten();
-    let outcome = apply_group_record(
-        &registry.transport.endpoint,
-        registry,
-        network,
-        state,
-        &device_cert,
-        &record,
-    )
-    .await;
+    let outcome = apply_group_record(registry, network, state, &device_cert, &record).await;
     Ok(match outcome {
         // Adopted the canonical roster, already held it, or it is older than
         // what this node last published: renew.

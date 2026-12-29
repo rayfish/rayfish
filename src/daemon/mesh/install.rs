@@ -118,7 +118,6 @@ impl NetworkRegistry {
                 tasks.push(spawn_group_poller(
                     network_key,
                     Arc::clone(&state),
-                    self.transport.endpoint.clone(),
                     Arc::clone(self),
                     name.to_string(),
                     cancel.clone(),
@@ -139,7 +138,6 @@ impl NetworkRegistry {
                             Arc::clone(&state),
                             name.to_string(),
                             Arc::clone(self),
-                            self.transport.endpoint.clone(),
                             network_key,
                         ));
                         Some(notify)
@@ -177,7 +175,6 @@ impl NetworkRegistry {
                     state: Arc::clone(&state),
                     net_pubkey: network_key,
                     my_identity: self.transport.identity.local_identity(),
-                    endpoint: self.transport.endpoint.clone(),
                     registry: Arc::clone(self),
                     invite_lock,
                     reconverge_notify,

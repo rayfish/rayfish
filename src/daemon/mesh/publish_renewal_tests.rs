@@ -329,7 +329,6 @@ async fn renewal_scenario(scenario: Scenario) {
             // published, cannot roll the admission back.
             assert_eq!(
                 apply_group_record(
-                    &daemon.transport.endpoint,
                     &daemon.registry,
                     "test",
                     &local,

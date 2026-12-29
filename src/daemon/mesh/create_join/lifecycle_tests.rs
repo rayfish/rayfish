@@ -357,7 +357,6 @@ fn member_handler(registry: &Arc<NetworkRegistry>, name: &str, key: EndpointId) 
         state: empty_state(key, name),
         net_pubkey: key,
         my_identity: registry.transport.endpoint.id(),
-        endpoint: registry.transport.endpoint.clone(),
         registry: Arc::clone(registry),
         invite_lock: Arc::new(AsyncMutex::new(())),
         reconverge_notify: Arc::new(tokio::sync::Notify::new()),

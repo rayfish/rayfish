@@ -217,20 +217,21 @@ pub(crate) async fn fetch_blob_from(
 /// the decode error itself goes in the log rather than being swallowed with the
 /// dial failures.
 pub(crate) async fn fetch_verified_blob(
-    endpoint: &Endpoint,
-    blob_store: &FsStore,
-    peers: &PeerTable,
-    signed: blake3::Hash,
+    registry: &NetworkRegistry,
     network_name: &str,
+    signed: blake3::Hash,
     seeds: &[EndpointId],
 ) -> Option<crate::membership::GroupBlob> {
+    let blob_store = &registry.transport.blob_store;
     let blob_hash = iroh_blobs::Hash::from_bytes(*signed.as_bytes());
-    let mut peer_ids = network_peer_ids(peers, network_name);
+    let mut peer_ids = network_peer_ids(&registry.peers, network_name);
     peer_ids.extend_from_slice(seeds);
     peer_ids.sort();
     peer_ids.dedup();
     for pid in &peer_ids {
-        if let Err(error) = fetch_blob_from(endpoint, blob_store, *pid, blob_hash).await {
+        if let Err(error) =
+            fetch_blob_from(&registry.transport.endpoint, blob_store, *pid, blob_hash).await
+        {
             tracing::debug!(
                 network = %network_name,
                 peer = %pid.fmt_short(),
@@ -351,7 +352,6 @@ impl SignedGroupRecord {
 /// or `BlobUpdated` *hint*: the hint is only a trigger; the roster/firewall come
 /// exclusively from the network-key-signed record, never from the peer message.
 pub(crate) async fn reconverge_and_apply(
-    endpoint: &Endpoint,
     registry: &Arc<NetworkRegistry>,
     net_pubkey: EndpointId,
     network_name: &str,
@@ -368,15 +368,7 @@ pub(crate) async fn reconverge_and_apply(
         tracing::debug!(network = %network_name, "reconverge: signed record unavailable");
         return;
     };
-    apply_group_record(
-        endpoint,
-        registry,
-        network_name,
-        state,
-        device_cert,
-        &record,
-    )
-    .await;
+    apply_group_record(registry, network_name, state, device_cert, &record).await;
 }
 
 /// Outcome of applying a signed group record.
@@ -420,7 +412,6 @@ pub(crate) enum RecordSource {
 /// The hash always comes from a network-key-signed record; the blob itself is
 /// verified in `fetch_verified_blob`.
 pub(crate) async fn apply_group_record(
-    endpoint: &Endpoint,
     registry: &Arc<NetworkRegistry>,
     network_name: &str,
     state: &SharedNetworkState,
@@ -428,7 +419,6 @@ pub(crate) async fn apply_group_record(
     record: &SignedGroupRecord,
 ) -> ReconvergeOutcome {
     apply_group_record_from(
-        endpoint,
         registry,
         network_name,
         state,
@@ -441,7 +431,6 @@ pub(crate) async fn apply_group_record(
 
 /// [`apply_group_record`] for a record from `source`.
 pub(crate) async fn apply_group_record_from(
-    endpoint: &Endpoint,
     registry: &Arc<NetworkRegistry>,
     network_name: &str,
     state: &SharedNetworkState,
@@ -519,15 +508,7 @@ pub(crate) async fn apply_group_record_from(
     // matter: a node that has been isolated (e.g. an unpaired device the
     // coordinator already severed) has no connected peers, so a connected-only
     // fetch could never discover its own removal or nullification.
-    let Some(data) = fetch_verified_blob(
-        endpoint,
-        blob_store,
-        &registry.peers,
-        record.hash,
-        network_name,
-        &record.seeds,
-    )
-    .await
+    let Some(data) = fetch_verified_blob(registry, network_name, record.hash, &record.seeds).await
     else {
         tracing::warn!(network = %network_name, "reconverge: could not fetch verified blob");
         return ReconvergeOutcome::Unfetched;
@@ -937,7 +918,6 @@ pub(crate) async fn apply_roster_to_dns(
 pub(crate) fn spawn_group_poller(
     net_pubkey: EndpointId,
     state: SharedNetworkState,
-    endpoint: Endpoint,
     registry: Arc<NetworkRegistry>,
     network_name: String,
     token: CancellationToken,
@@ -989,15 +969,7 @@ pub(crate) fn spawn_group_poller(
             // Read per tick: the device may have been paired since the poller
             // started.
             let device_cert = crate::identity::load_device_cert().ok().flatten();
-            if apply_group_record(
-                &endpoint,
-                &registry,
-                &network_name,
-                &state,
-                &device_cert,
-                &record,
-            )
-            .await
+            if apply_group_record(&registry, &network_name, &state, &device_cert, &record).await
                 == ReconvergeOutcome::Departed
             {
                 break;

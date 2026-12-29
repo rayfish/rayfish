@@ -1331,8 +1331,6 @@ pub(crate) struct MemberAcceptState {
     pub(crate) net_pubkey: EndpointId,
     /// Our own identity, recorded on the roster when we are promoted.
     pub(crate) my_identity: EndpointId,
-    /// The shared endpoint, used to preflight publisher creation on promotion.
-    pub(crate) endpoint: Endpoint,
     /// The network-owning service. On an `AdminGrant` this reader promotes itself
     /// by calling `registry.promote_to_coordinator` directly (was the `promote_tx`
     /// hand-off to the daemon loop).
@@ -1522,7 +1520,6 @@ impl MemberAcceptState {
         // not fetch must stay acceptable to the next trigger.
         let device_cert = crate::identity::load_device_cert().ok().flatten();
         let outcome = apply_group_record_from(
-            &self.endpoint,
             &self.registry,
             &self.network_name,
             &self.state,
@@ -2713,7 +2710,6 @@ mod signed_record_fast_path_tests {
             state: Arc::clone(&fx.state),
             net_pubkey: fx.key.public(),
             my_identity: fx.daemon.transport.endpoint.id(),
-            endpoint: fx.daemon.transport.endpoint.clone(),
             registry: Arc::clone(&fx.daemon.registry),
             invite_lock: Arc::new(AsyncMutex::new(())),
             reconverge_notify: Arc::new(tokio::sync::Notify::new()),
@@ -2727,15 +2723,7 @@ mod signed_record_fast_path_tests {
 
         assert_eq!(fx.state.read().unwrap().last_record_timestamp, floor);
         let record = SignedGroupRecord::from_packet(&packet).unwrap();
-        let retry = apply_group_record(
-            &fx.daemon.transport.endpoint,
-            &handler.registry,
-            NETWORK,
-            &fx.state,
-            &None,
-            &record,
-        )
-        .await;
+        let retry = apply_group_record(&handler.registry, NETWORK, &fx.state, &None, &record).await;
         assert_eq!(retry, ReconvergeOutcome::Unfetched);
         fx.finish().await;
     }
@@ -2753,7 +2741,6 @@ mod signed_record_fast_path_tests {
             state: Arc::clone(&fx.state),
             net_pubkey: fx.key.public(),
             my_identity: fx.daemon.transport.endpoint.id(),
-            endpoint: fx.daemon.transport.endpoint.clone(),
             registry: Arc::clone(&fx.daemon.registry),
             invite_lock: Arc::new(AsyncMutex::new(())),
             reconverge_notify: Arc::new(tokio::sync::Notify::new()),

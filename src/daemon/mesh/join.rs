@@ -139,7 +139,6 @@ pub(crate) struct JoinParams {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn join_mesh_shared(
     initial_conn: Connection,
-    ep: &Endpoint,
     network_name: &str,
     registry: Arc<NetworkRegistry>,
     params: JoinParams,
@@ -173,11 +172,8 @@ pub(crate) async fn join_mesh_shared(
 
     let (mut admitted_blob, direct, mut record_ts) = match perform_join_handshake(
         &initial_conn,
-        ep,
-        &registry.transport.pkarr,
+        &registry,
         network_name,
-        &registry.transport.blob_store,
-        &registry.peers,
         net_pubkey,
         my_identity,
         initial,
@@ -203,16 +199,9 @@ pub(crate) async fn join_mesh_shared(
         .as_ref()
         .and_then(|admission| admission.key.map(SecretKey::from));
     let (exact_group_hash, exact_hash_published) = if let Some(Admission { record, .. }) = direct {
-        let data = fetch_verified_blob(
-            ep,
-            &registry.transport.blob_store,
-            &registry.peers,
-            record.hash,
-            network_name,
-            &record.seeds,
-        )
-        .await
-        .context("fetch signed admission roster")?;
+        let data = fetch_verified_blob(&registry, network_name, record.hash, &record.seeds)
+            .await
+            .context("fetch signed admission roster")?;
         anyhow::ensure!(
             data.members
                 .iter()
@@ -263,7 +252,6 @@ pub(crate) async fn join_mesh_shared(
         Arc::clone(&live_state),
         network_name.to_string(),
         registry.clone(),
-        ep.clone(),
         net_pubkey,
     );
 
@@ -278,7 +266,6 @@ pub(crate) async fn join_mesh_shared(
             state: Arc::clone(&live_state),
             net_pubkey,
             my_identity,
-            endpoint: ep.clone(),
             registry: Arc::clone(&registry),
             invite_lock: Arc::clone(&invite_lock),
             reconverge_notify: Arc::clone(&reconverge_notify),
@@ -586,11 +573,8 @@ fn refusal(network_name: &str, msg: ControlMsg, unexpected: &str) -> anyhow::Err
 #[allow(clippy::too_many_arguments)]
 async fn perform_join_handshake(
     initial_conn: &Connection,
-    ep: &Endpoint,
-    pkarr: &PkarrClient,
+    registry: &NetworkRegistry,
     network_name: &str,
-    blob_store: &FsStore,
-    peers: &PeerTable,
     net_pubkey: EndpointId,
     my_identity: EndpointId,
     initial: bool,
@@ -723,17 +707,9 @@ async fn perform_join_handshake(
         // second resolve/fetch fails, retain the complete blob already verified
         // by `join_network_inner`; the config roster is a lossy display cache and
         // must never become publishable after a later promotion.
-        let (blob, record_ts) = match resolve_signed(pkarr, net_pubkey).await {
+        let (blob, record_ts) = match resolve_signed(&registry.transport.pkarr, net_pubkey).await {
             Some(record) => {
-                match fetch_verified_blob(
-                    ep,
-                    blob_store,
-                    peers,
-                    record.hash,
-                    network_name,
-                    &record.seeds,
-                )
-                .await
+                match fetch_verified_blob(registry, network_name, record.hash, &record.seeds).await
                 {
                     Some(data) => (data, Some(record.timestamp)),
                     None => (fallback_blob.clone(), None),
@@ -768,7 +744,6 @@ pub(crate) fn spawn_reconverge_worker(
     live_state: SharedNetworkState,
     network_name: String,
     registry_w: Arc<NetworkRegistry>,
-    endpoint_w: Endpoint,
     net_pubkey_w: EndpointId,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -809,7 +784,6 @@ pub(crate) fn spawn_reconverge_worker(
             // paired or unpaired since this worker started.
             let device_cert = registry_w.current_device_cert();
             reconverge_and_apply(
-                &endpoint_w,
                 &registry_w,
                 net_pubkey_w,
                 &network_name,
@@ -954,7 +928,6 @@ mod mesh_hello_reply_tests {
         let token = daemon.registry.shutdown_token.child_token();
         let result = join_mesh_shared(
             outgoing,
-            &daemon.transport.endpoint,
             "test-network",
             Arc::clone(&daemon.registry),
             JoinParams {
@@ -1000,7 +973,6 @@ mod mesh_hello_reply_tests {
             .unwrap();
         assert_eq!(
             apply_group_record(
-                &daemon.transport.endpoint,
                 &daemon.registry,
                 "test-network",
                 &state,
@@ -1023,7 +995,6 @@ mod mesh_hello_reply_tests {
             state: Arc::clone(&state),
             net_pubkey: network_key,
             my_identity: me,
-            endpoint: daemon.transport.endpoint.clone(),
             registry: Arc::clone(&daemon.registry),
             invite_lock: Arc::new(AsyncMutex::new(())),
             reconverge_notify: Arc::new(tokio::sync::Notify::new()),

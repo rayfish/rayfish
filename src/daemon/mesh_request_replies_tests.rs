@@ -163,7 +163,6 @@ async fn member_replies_to_join_and_invalid_admin_grant() {
             state: Arc::clone(&state),
             net_pubkey: key,
             my_identity: server.id(),
-            endpoint: server.clone(),
             registry,
             invite_lock: Arc::new(AsyncMutex::new(())),
             reconverge_notify: Arc::new(tokio::sync::Notify::new()),
