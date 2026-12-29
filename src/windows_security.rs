@@ -19,6 +19,86 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SE_FILE_OBJECT,
     SetSecurityInfo,
 };
+
+pub(crate) struct RestorePrivilegeGuard;
+
+impl RestorePrivilegeGuard {
+    /// Enables `SeRestorePrivilege` on a private thread impersonation token so
+    /// an elevated Administrator can create objects with an `O:SY` owner without
+    /// altering process-wide privileges. Reverts automatically on drop.
+    pub(crate) fn acquire() -> Result<Self> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::Foundation::{GetLastError, LUID};
+        use windows_sys::Win32::Security::{
+            AdjustTokenPrivileges, ImpersonateSelf, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
+            SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME, SecurityImpersonation, TOKEN_ADJUST_PRIVILEGES,
+            TOKEN_PRIVILEGES, TOKEN_QUERY,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+
+        if unsafe { ImpersonateSelf(SecurityImpersonation) } == 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("ImpersonateSelf for SeRestorePrivilege");
+        }
+        let guard = Self;
+
+        let mut token = std::ptr::null_mut();
+        if unsafe {
+            OpenThreadToken(
+                GetCurrentThread(),
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                1,
+                &mut token,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error())
+                .context("OpenThreadToken for SeRestorePrivilege");
+        }
+        let token = unsafe { OwnedHandle::from_raw_handle(token) };
+
+        let mut luid = LUID::default();
+        if unsafe { LookupPrivilegeValueW(std::ptr::null(), SE_RESTORE_NAME, &mut luid) } == 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("LookupPrivilegeValueW(SeRestorePrivilege)");
+        }
+
+        let privileges = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+
+        let ok = unsafe {
+            AdjustTokenPrivileges(
+                token.as_raw_handle(),
+                0,
+                &privileges,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        let last_err = unsafe { GetLastError() };
+        if ok == 0 || last_err != 0 {
+            return Err(std::io::Error::from_raw_os_error(last_err as i32))
+                .context("AdjustTokenPrivileges(SeRestorePrivilege)");
+        }
+
+        Ok(guard)
+    }
+}
+
+impl Drop for RestorePrivilegeGuard {
+    fn drop(&mut self) {
+        if unsafe { windows_sys::Win32::Security::RevertToSelf() } == 0 {
+            std::process::abort();
+        }
+    }
+}
+
 #[cfg(test)]
 use windows_sys::Win32::Security::UNPROTECTED_DACL_SECURITY_INFORMATION;
 use windows_sys::Win32::Security::{
@@ -623,96 +703,6 @@ fn validate_config_file_attributes(attributes: u32, path: &Path) -> Result<()> {
         path.display()
     );
     Ok(())
-}
-
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LUID};
-use windows_sys::Win32::Security::{
-    AdjustTokenPrivileges, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES,
-    TOKEN_PRIVILEGES, TOKEN_QUERY,
-};
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-pub(crate) struct RestorePrivilegeGuard {
-    token: HANDLE,
-    previous: TOKEN_PRIVILEGES,
-    should_restore: bool,
-}
-
-impl RestorePrivilegeGuard {
-    pub(crate) fn acquire() -> Result<Self> {
-        let mut token: HANDLE = std::ptr::null_mut();
-        let ok = unsafe {
-            OpenProcessToken(
-                GetCurrentProcess(),
-                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
-                &mut token,
-            )
-        };
-        if ok == 0 {
-            return Err(std::io::Error::last_os_error()).context("OpenProcessToken");
-        }
-
-        let name = wide(OsStr::new("SeRestorePrivilege"));
-        let mut luid = LUID {
-            LowPart: 0,
-            HighPart: 0,
-        };
-        let ok = unsafe { LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut luid) };
-        if ok == 0 {
-            let err = std::io::Error::last_os_error();
-            unsafe { CloseHandle(token) };
-            return Err(err).context("LookupPrivilegeValueW(SeRestorePrivilege)");
-        }
-
-        let mut new_state: TOKEN_PRIVILEGES = unsafe { std::mem::zeroed() };
-        new_state.PrivilegeCount = 1;
-        new_state.Privileges[0].Luid = luid;
-        new_state.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-
-        let mut previous: TOKEN_PRIVILEGES = unsafe { std::mem::zeroed() };
-        let mut return_len: u32 = 0;
-
-        let ok = unsafe {
-            AdjustTokenPrivileges(
-                token,
-                0,
-                &new_state,
-                std::mem::size_of::<TOKEN_PRIVILEGES>() as u32,
-                &mut previous,
-                &mut return_len,
-            )
-        };
-        let last_err = unsafe { GetLastError() };
-        if ok == 0 || last_err != 0 {
-            unsafe { CloseHandle(token) };
-            return Err(std::io::Error::from_raw_os_error(last_err as i32))
-                .context("AdjustTokenPrivileges(SeRestorePrivilege)");
-        }
-
-        Ok(Self {
-            token,
-            previous,
-            should_restore: previous.PrivilegeCount > 0,
-        })
-    }
-}
-
-impl Drop for RestorePrivilegeGuard {
-    fn drop(&mut self) {
-        unsafe {
-            if self.should_restore {
-                AdjustTokenPrivileges(
-                    self.token,
-                    0,
-                    &self.previous,
-                    0,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                );
-            }
-            CloseHandle(self.token);
-        }
-    }
 }
 
 #[cfg(test)]
