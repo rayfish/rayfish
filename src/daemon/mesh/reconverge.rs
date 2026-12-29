@@ -285,15 +285,22 @@ fn current_group_hash(state: &NetworkState) -> blake3::Hash {
     group_blob_hash(&state.group)
 }
 
-/// Retain the timestamp of a verified renewal only while its hash still names
+/// Retain a verified renewal and its timestamp only while its hash still names
 /// the live roster. Different hashes advance the floor after successful apply.
-fn observe_current_record(state: &SharedNetworkState, hash: blake3::Hash, record_ts: u64) -> bool {
+fn observe_current_record(state: &SharedNetworkState, record: &SignedGroupRecord) -> bool {
     let mut live = state.write().unwrap();
-    if live.needs_reconverge(hash) {
+    if live.needs_reconverge(record.hash) {
         return false;
     }
-    if record_is_newer(record_ts, live.last_record_timestamp) {
-        live.last_record_timestamp = Some(record_ts);
+    if record_is_newer(record.timestamp, live.last_record_timestamp) {
+        live.last_record_timestamp = Some(record.timestamp);
+    }
+    // Also when the floor did not rise: one restored from config comes without
+    // the record that set it.
+    if live.last_record_timestamp == Some(record.timestamp)
+        && let Some(packet) = &record.packet
+    {
+        live.retain_record(packet);
     }
     true
 }
@@ -321,16 +328,20 @@ pub(crate) struct SignedGroupRecord {
     /// The record's author timestamp in microseconds, checked against
     /// `last_record_timestamp` so a stale copy cannot roll the roster back.
     pub(crate) timestamp: u64,
+    /// The record as signed, for a coordinator to hand on. `None` only in tests
+    /// that make up a timestamp.
+    pub(crate) packet: Option<SignedPacket>,
 }
 
 impl SignedGroupRecord {
     /// Decode a verified network record packet.
-    pub(crate) fn from_packet(packet: &iroh_dns::pkarr::SignedPacket) -> Result<Self> {
+    pub(crate) fn from_packet(packet: &SignedPacket) -> Result<Self> {
         let (hash, seeds) = dht::decode_network_record(packet)?;
         Ok(Self {
             hash,
             seeds,
             timestamp: packet.timestamp().as_micros(),
+            packet: Some(packet.clone()),
         })
     }
 }
@@ -457,7 +468,7 @@ pub(crate) async fn apply_group_record_from(
     // A renewal names the blob we already hold: no fetch, but its newer
     // timestamp still raises the replay floor, so an older record for a
     // different roster cannot roll the network back afterwards.
-    if observe_current_record(state, record.hash, record.timestamp) {
+    if observe_current_record(state, record) {
         if record_is_newer(record.timestamp, floor) {
             persist_record_floor(network_name, record.timestamp);
         }
@@ -645,6 +656,9 @@ async fn commit_group_blob(
         // Only now: a record we could not fetch must stay acceptable to the
         // next attempt.
         s.last_record_timestamp = Some(record.timestamp);
+        if let Some(packet) = &record.packet {
+            s.retain_record(packet);
+        }
         s.roster()
     };
     // Drop any live connection to a peer the signed roster no longer lists (it was

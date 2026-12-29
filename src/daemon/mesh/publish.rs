@@ -608,7 +608,7 @@ pub(crate) async fn publish_signed_record(
 }
 
 /// Refuse any record authored before `packet`, a record discovery accepted, and
-/// keep it as the last published unless a later one is already held.
+/// keep it as the latest unless a later one is already held.
 fn raise_record_floor(state: &SharedNetworkState, packet: &SignedPacket) {
     let published = packet.timestamp().as_micros();
     let mut state = state.write().unwrap();
@@ -616,13 +616,7 @@ fn raise_record_floor(state: &SharedNetworkState, packet: &SignedPacket) {
         .last_record_timestamp
         .map_or(published, |floor| floor.max(published));
     state.last_record_timestamp = Some(floor);
-    if state
-        .last_published_record
-        .as_ref()
-        .is_none_or(|held| held.timestamp() < packet.timestamp())
-    {
-        state.last_published_record = Some(packet.clone());
-    }
+    state.retain_record(packet);
 }
 
 /// Raise the saved replay floor, never lower it: a write carrying an older

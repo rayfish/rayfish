@@ -451,7 +451,7 @@ async fn build_member_state(
         // A reconnect whose roster came from config has no record of its own,
         // and even one that does may be older than the floor saved last run.
         last_record_timestamp: record_ts.max(saved_record_floor(network_name, net_pubkey)),
-        last_published_record: None,
+        latest_record: None,
     };
     ns.refresh_snapshot();
     if let Some(hash) = exact_group_hash {
@@ -1009,6 +1009,7 @@ mod mesh_hello_reply_tests {
                     hash: blake3::hash(&old_bytes),
                     seeds: vec![provider_id],
                     timestamp: admitted_timestamp.checked_sub(1).unwrap(),
+                    packet: None,
                 },
             )
             .await,

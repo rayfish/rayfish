@@ -35,6 +35,7 @@ fn rec(hash: blake3::Hash, timestamp: u64) -> SignedGroupRecord {
         hash,
         seeds: Vec::new(),
         timestamp,
+        packet: None,
     }
 }
 
@@ -179,6 +180,7 @@ impl MemberFixture {
             hash,
             seeds: Vec::new(),
             timestamp: floor.map_or(1, |f| f + 1),
+            packet: None,
         }
     }
 
@@ -282,6 +284,7 @@ async fn an_older_record_is_refused_on_every_path() {
         hash,
         seeds: Vec::new(),
         timestamp: 500,
+        packet: None,
     };
 
     let outcome = fx.apply(&record).await;
@@ -443,6 +446,7 @@ async fn an_older_removal_keeps_membership_and_the_saved_network() {
         hash,
         seeds: Vec::new(),
         timestamp: 19,
+        packet: None,
     };
 
     let outcome = fx.apply(&older).await;
@@ -523,6 +527,7 @@ async fn a_mesh_record_cannot_remove_us_before_any_floor() {
         hash: server.serve(&without_us).await,
         seeds: vec![server.id()],
         timestamp: 10,
+        packet: None,
     };
 
     let outcome = apply_group_record_from(
@@ -770,6 +775,7 @@ async fn a_coordinator_refuses_a_record_older_than_its_own_publish() {
         hash: edit,
         seeds: vec![fx.second.id()],
         timestamp: stale.timestamp().as_micros(),
+        packet: None,
     };
     let outcome = apply_group_record(
         &fx.daemon.transport.endpoint,
@@ -848,5 +854,79 @@ async fn a_coordinator_withholds_a_record_older_than_its_floor() {
 
     fx.state.write().unwrap().last_record_timestamp = Some(published_ts + 1);
     assert!(registry.current_signed_record(NETWORK).await.is_none());
+    fx.finish().await;
+}
+
+/// Two coordinators renew the same roster in turn. Once the other one renews
+/// last, its record is the one to hand out: with nothing to hand out, a direct
+/// link refused its own peer until this node's next renewal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)]
+async fn a_coordinator_hands_out_another_coordinators_later_renewal() {
+    let fx = CoordinatorFixture::start().await;
+    let registry = Arc::clone(&fx.daemon.registry);
+    let own = fx
+        .state
+        .read()
+        .unwrap()
+        .converged_hash
+        .expect("a created network has a converged hash");
+    let published = registry
+        .publish_group_hash(NETWORK, &fx.key, own, &fx.state)
+        .await
+        .expect("the coordinator publishes its roster");
+    let renewal = fx.signed_by_second(own);
+    let published = dht::verify_network_record(&published, fx.key.public())
+        .expect("the published record verifies");
+    assert!(renewal.timestamp() > published.timestamp());
+
+    let outcome = apply_group_record(
+        &fx.daemon.transport.endpoint,
+        &registry,
+        NETWORK,
+        &fx.state,
+        &None,
+        &SignedGroupRecord::from_packet(&renewal).expect("the renewal decodes"),
+    )
+    .await;
+
+    assert_eq!(outcome, ReconvergeOutcome::Current);
+    let handed = registry
+        .current_signed_record(NETWORK)
+        .await
+        .expect("a coordinator holds the latest record for its roster");
+    assert_eq!(handed.packet, renewal.as_bytes());
+    fx.finish().await;
+}
+
+/// An edit adopted from another coordinator comes with the record that signed
+/// it, so there is no gap until this node publishes the new roster itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)]
+async fn a_coordinator_hands_out_the_record_of_an_edit_it_adopted() {
+    let fx = CoordinatorFixture::start().await;
+    let registry = Arc::clone(&fx.daemon.registry);
+    let hash = fx.second_coordinators_edit().await;
+    let edit = fx.signed_by_second(hash);
+    let floor = fx.state.read().unwrap().last_record_timestamp;
+    assert!(record_is_newer(edit.timestamp().as_micros(), floor));
+
+    let outcome = apply_group_record(
+        &fx.daemon.transport.endpoint,
+        &registry,
+        NETWORK,
+        &fx.state,
+        &None,
+        &SignedGroupRecord::from_packet(&edit).expect("the edit decodes"),
+    )
+    .await;
+
+    assert_eq!(outcome, ReconvergeOutcome::Applied);
+    let handed = registry
+        .current_signed_record(NETWORK)
+        .await
+        .expect("a coordinator holds the record of the roster it adopted");
+    assert_eq!(handed.hash, hash);
+    assert_eq!(handed.packet, edit.as_bytes());
     fx.finish().await;
 }

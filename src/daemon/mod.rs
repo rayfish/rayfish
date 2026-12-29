@@ -477,12 +477,13 @@ pub(crate) struct NetworkState {
     /// (a config from an older build, a legacy join); there a mesh record cannot
     /// remove us, only a relay-resolved one can.
     last_record_timestamp: Option<u64>,
-    /// The record this node last had a relay take, as signed. A coordinator
-    /// hands it to a reconnecting member rather than signing a fresh one: a
-    /// fresh timestamp would outrank a newer edit another coordinator published
-    /// that this one has not applied yet, and the member would then refuse that
-    /// edit as stale.
-    last_published_record: Option<SignedPacket>,
+    /// The latest record this node published or applied, as signed, whichever
+    /// coordinator signed it. A coordinator hands it to a reconnecting member
+    /// rather than signing a fresh one: a fresh timestamp would outrank a newer
+    /// edit another coordinator published that this one has not applied yet, and
+    /// the member would then refuse that edit as stale. Set through
+    /// [`Self::retain_record`].
+    latest_record: Option<SignedPacket>,
     /// Materialized suggested rules awaiting manual `ray firewall accept` on a
     /// node that did not opt into `--auto-accept-firewall`. Empty when
     /// auto-accepting.
@@ -571,7 +572,7 @@ impl NetworkState {
             pending_suggestions: Vec::new(),
             pending: HashMap::new(),
             last_record_timestamp: None,
-            last_published_record: None,
+            latest_record: None,
         }
     }
 }
@@ -629,6 +630,18 @@ impl NetworkState {
     /// payload-free triggers, so no peer-supplied value is ever fetched or applied.
     pub(crate) fn needs_reconverge(&self, signed: blake3::Hash) -> bool {
         self.converged_hash != Some(signed)
+    }
+
+    /// Keep `packet`, a verified record this state published or applied, to hand
+    /// on, unless one at least as new is already held.
+    pub(crate) fn retain_record(&mut self, packet: &SignedPacket) {
+        if self
+            .latest_record
+            .as_ref()
+            .is_none_or(|held| held.timestamp() < packet.timestamp())
+        {
+            self.latest_record = Some(packet.clone());
+        }
     }
 }
 

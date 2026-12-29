@@ -2726,11 +2726,7 @@ mod signed_record_fast_path_tests {
         handler.apply_signed_record(packet.as_bytes()).await;
 
         assert_eq!(fx.state.read().unwrap().last_record_timestamp, floor);
-        let record = SignedGroupRecord {
-            hash,
-            seeds: Vec::new(),
-            timestamp: packet.timestamp().as_micros(),
-        };
+        let record = SignedGroupRecord::from_packet(&packet).unwrap();
         let retry = apply_group_record(
             &fx.daemon.transport.endpoint,
             &handler.registry,

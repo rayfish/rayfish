@@ -338,6 +338,7 @@ async fn renewal_scenario(scenario: Scenario) {
                         hash: old_hash,
                         seeds: vec![provider_id],
                         timestamp: packet.timestamp().as_micros().checked_sub(1).unwrap(),
+                        packet: None,
                     },
                 )
                 .await,

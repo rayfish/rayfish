@@ -1587,7 +1587,7 @@ impl NetworkRegistry {
             pending: HashMap::new(),
             // Raised by each record this node publishes.
             last_record_timestamp: None,
-            last_published_record: None,
+            latest_record: None,
         })
     }
 
@@ -1683,13 +1683,14 @@ impl NetworkRegistry {
         update_snapshot_and_publish(&state, &self.transport.blob_store, &notify).await
     }
 
-    /// The record this coordinator last published for its current roster, as
-    /// signed, for handing to a (re)connecting member over the mesh so it
-    /// converges without waiting on a fresh (possibly stale) DHT lookup. `None`
-    /// when we are not a coordinator of `network` (no secret key), or have not
-    /// published the current roster yet. Never signed afresh: its timestamp
-    /// would outrank a newer edit another coordinator published. The receiver
-    /// verifies it against the network key before trusting it.
+    /// The latest record for this coordinator's current roster, its own or
+    /// another coordinator's, as signed, for handing to a (re)connecting member
+    /// over the mesh so it converges without waiting on a fresh (possibly stale)
+    /// DHT lookup. `None` when we are not a coordinator of `network` (no secret
+    /// key), or no record of the current roster is published yet. Never signed
+    /// afresh: its timestamp would outrank a newer edit another coordinator
+    /// published. The receiver verifies it against the network key before
+    /// trusting it.
     pub(crate) async fn current_signed_record(
         &self,
         network: &str,
@@ -1709,13 +1710,13 @@ impl NetworkRegistry {
             return None;
         }
         let state = state.read().unwrap();
-        let packet = state.last_published_record.as_ref()?;
+        let packet = state.latest_record.as_ref()?;
         let (published_hash, _) = dht::decode_network_record(packet).ok()?;
         if published_hash != hash {
             return None;
         }
-        // Another coordinator published the same roster later, and our floor
-        // took its timestamp: a member that saw that record would refuse ours.
+        // The floor passed the record we hold: a member that saw the later one
+        // would refuse ours.
         let published_ts = packet.timestamp().as_micros();
         if state
             .last_record_timestamp
