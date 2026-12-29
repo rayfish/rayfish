@@ -142,22 +142,6 @@ async fn resume_pending_join<Check, Join, Attempt>(
     }
 }
 
-/// The saved-network fields a member restore works from, read off the config
-/// once when the restore is spawned. The retry loop and the warm-resume path
-/// both take the whole group, so neither call site has to keep seven values in
-/// the right order.
-pub(crate) struct SavedMemberNetwork {
-    pub(crate) name: String,
-    /// The network public key as it is stored: still a string, because a config
-    /// that fails to parse must still reach the signed-record restore.
-    pub(crate) net_pubkey: String,
-    pub(crate) persisted_hostname: Option<String>,
-    pub(crate) auto_accept_firewall: bool,
-    pub(crate) auto_accept_files: bool,
-    pub(crate) cached_hash: Option<blake3::Hash>,
-    pub(crate) cached_is_published: bool,
-}
-
 /// Turn a complete content-addressed blob into coordinator state, reconciling the
 /// one authority the blob cannot revoke: possession of the network secret key.
 /// Existing signed metadata is preserved; only the local key-holder role and its
@@ -656,61 +640,57 @@ impl NetworkRegistry {
     /// claimed.
     async fn restore_member_network(
         self: Arc<Self>,
-        saved: SavedMemberNetwork,
+        saved: config::NetworkConfig,
+        net_pubkey: EndpointId,
         claim: RegistrationClaim,
     ) {
         let name = saved.name.as_str();
-        let net_pubkey = saved.net_pubkey.as_str();
-        if let Ok(net_public_key) = net_pubkey.parse::<EndpointId>() {
-            match self
-                .warm_resume_member_network(&saved, net_public_key)
-                .await
-            {
-                Ok(true) => {
-                    drop(claim);
-                    self.restore_errors.remove(name);
-                    let Some(m) = self.warm_resume_mismatch(name, net_pubkey).await else {
-                        return;
-                    };
-                    // Marked like a cold restore of the same record: the loop
-                    // below holds it open until the coordinator republishes. A
-                    // path that claimed the name meanwhile (a rename) owns it.
-                    self.restore_errors.insert(
-                        name.to_string(),
-                        format!(
-                            "runs mesh protocol v{}, this build speaks v{}",
-                            m.network, m.ours
-                        ),
-                    );
-                    tracing::warn!(network = %name, network_version = m.network, our_version = m.ours, "warm-resumed member network runs an incompatible mesh protocol version; waiting for the coordinator to republish");
-                    let Some(claim) = self.claim_registration(name) else {
-                        return;
-                    };
-                    self.member_restore_loop(&saved).await;
-                    drop(claim);
+        match self.warm_resume_member_network(&saved, net_pubkey).await {
+            Ok(true) => {
+                drop(claim);
+                self.restore_errors.remove(name);
+                let Some(m) = self.warm_resume_mismatch(name, net_pubkey).await else {
                     return;
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    // The normal signed-record restore immediately below remains
-                    // the fallback: a bad or absent local cache must never make
-                    // a saved network unrecoverable.
-                    tracing::warn!(network = %name, error = %e, "warm resume failed; falling back to signed-record restore");
-                }
+                };
+                // Marked like a cold restore of the same record: the loop
+                // below holds it open until the coordinator republishes. A
+                // path that claimed the name meanwhile (a rename) owns it.
+                self.restore_errors.insert(
+                    name.to_string(),
+                    format!(
+                        "runs mesh protocol v{}, this build speaks v{}",
+                        m.network, m.ours
+                    ),
+                );
+                tracing::warn!(network = %name, network_version = m.network, our_version = m.ours, "warm-resumed member network runs an incompatible mesh protocol version; waiting for the coordinator to republish");
+                let Some(claim) = self.claim_registration(name) else {
+                    return;
+                };
+                self.member_restore_loop(&saved, net_pubkey).await;
+                drop(claim);
+                return;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                // The normal signed-record restore immediately below remains
+                // the fallback: a bad or absent local cache must never make
+                // a saved network unrecoverable.
+                tracing::warn!(network = %name, error = %e, "warm resume failed; falling back to signed-record restore");
             }
         }
-        self.member_restore_loop(&saved).await;
+        self.member_restore_loop(&saved, net_pubkey).await;
         drop(claim);
     }
 
     /// The signed-record restore loop of [`Self::restore_member_network`], run
     /// under the caller's claim on the name.
-    async fn member_restore_loop(self: &Arc<Self>, saved: &SavedMemberNetwork) {
+    async fn member_restore_loop(
+        self: &Arc<Self>,
+        saved: &config::NetworkConfig,
+        net_pubkey: EndpointId,
+    ) {
         let name = saved.name.as_str();
-        let net_pubkey = saved.net_pubkey.as_str();
-        let persisted_hostname = &saved.persisted_hostname;
-        let auto_accept_firewall = saved.auto_accept_firewall;
-        let auto_accept_files = saved.auto_accept_files;
+        let network_key = net_pubkey.to_string();
         let mut delay = RESTORE_RETRY_MIN;
         let mut attempt: u32 = 0;
         loop {
@@ -739,13 +719,13 @@ impl NetworkRegistry {
             }
             match self
                 .join_network_inner(
-                    net_pubkey,
+                    &network_key,
                     Some(name),
-                    persisted_hostname.clone(),
+                    saved.my_hostname.clone(),
                     None,
                     None,
-                    auto_accept_firewall,
-                    auto_accept_files,
+                    saved.auto_accept_firewall,
+                    saved.auto_accept_files,
                     false,
                 )
                 .await
@@ -810,7 +790,7 @@ impl NetworkRegistry {
     pub(in crate::daemon::mesh) async fn warm_resume_mismatch(
         &self,
         name: &str,
-        net_pubkey: &str,
+        net_pubkey: EndpointId,
     ) -> Option<MeshVersionMismatch> {
         let ours = transport::MESH_PROTOCOL_VERSION;
         let mut delay = RESTORE_RETRY_MIN;
@@ -877,8 +857,7 @@ impl NetworkRegistry {
     /// The mesh protocol version a network's signed record advertises. `Ok(None)`
     /// means the record predates the field; `Err` means it could not be read at
     /// all, which says nothing about the version.
-    async fn record_mesh_version(&self, net_pubkey: &str) -> Result<Option<u32>> {
-        let net_pubkey: EndpointId = net_pubkey.parse().context("invalid network key")?;
+    async fn record_mesh_version(&self, net_pubkey: EndpointId) -> Result<Option<u32>> {
         let client = &self.transport.pkarr;
         let record = dht::resolve_network_packet(client, net_pubkey).await?;
         Ok(dht::mesh_version_from_record(&record))
@@ -896,7 +875,7 @@ impl NetworkRegistry {
     async fn mesh_version_recovered(
         &self,
         name: &str,
-        net_pubkey: &str,
+        net_pubkey: EndpointId,
         mismatch: &MeshVersionMismatch,
     ) -> bool {
         let record_version = match self.record_mesh_version(net_pubkey).await {
@@ -927,23 +906,15 @@ impl NetworkRegistry {
         self: &Arc<Self>,
         net: &config::NetworkConfig,
     ) -> Option<tokio::task::JoinHandle<()>> {
-        let Some(net_pubkey) = net.network_public_key.map(|k| k.to_string()) else {
+        let Some(net_pubkey) = net.network_public_key else {
             tracing::warn!(network = %net.name, "no network public key in config, skipping restore");
             return None;
         };
         let claim = self.claim_registration(&net.name)?;
         let me = Arc::clone(self);
-        let saved = SavedMemberNetwork {
-            name: net.name.clone(),
-            net_pubkey,
-            persisted_hostname: net.my_hostname.clone(),
-            auto_accept_firewall: net.auto_accept_firewall,
-            auto_accept_files: net.auto_accept_files,
-            cached_hash: net.last_group_hash,
-            cached_is_published: net.last_group_hash_published,
-        };
+        let saved = net.clone();
         Some(tokio::spawn(async move {
-            Arc::clone(&me).restore_member_network(saved, claim).await;
+            me.restore_member_network(saved, net_pubkey, claim).await;
         }))
     }
 

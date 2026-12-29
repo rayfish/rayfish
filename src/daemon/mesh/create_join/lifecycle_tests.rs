@@ -400,7 +400,7 @@ async fn cache_member_network(
     name: &str,
     network_key: EndpointId,
     others: &[EndpointId],
-) -> SavedMemberNetwork {
+) -> config::NetworkConfig {
     let me = registry.transport.identity.local_identity();
     let mut members = MemberList::new();
     members.add(roster_row(me, false, None));
@@ -420,23 +420,15 @@ async fn cache_member_network(
         .add_slice(&bytes)
         .await
         .unwrap();
-    config::save_network(&config::NetworkConfig {
+    let saved = config::NetworkConfig {
         network_public_key: Some(network_key),
         last_group_hash: Some(hash),
         last_group_hash_published: true,
         my_hostname: Some("studio".into()),
         ..config::empty_network_config(name)
-    })
-    .unwrap();
-    SavedMemberNetwork {
-        name: name.to_string(),
-        net_pubkey: network_key.to_string(),
-        persisted_hostname: Some("studio".into()),
-        auto_accept_firewall: false,
-        auto_accept_files: false,
-        cached_hash: Some(hash),
-        cached_is_published: true,
-    }
+    };
+    config::save_network(&saved).unwrap();
+    saved
 }
 
 /// A fresh join claims its name the way create and restore do. Without the
@@ -579,7 +571,7 @@ async fn a_warm_resume_records_an_incompatible_mesh_version() {
     ));
     let record = dht::encode_network_record_at(
         &network_key,
-        &saved.cached_hash.unwrap(),
+        &saved.last_group_hash.unwrap(),
         &[SecretKey::generate().public()],
         old,
     )
@@ -597,7 +589,7 @@ async fn a_warm_resume_records_an_incompatible_mesh_version() {
     );
     let flagged = tokio::time::timeout(
         Duration::from_secs(10),
-        registry.warm_resume_mismatch("home", &network_key.public().to_string()),
+        registry.warm_resume_mismatch("home", network_key.public()),
     )
     .await
     .expect("the record is read")

@@ -1059,7 +1059,7 @@ impl NetworkRegistry {
     /// rather than a second source of authority.
     pub(crate) async fn warm_resume_member_network(
         self: &Arc<Self>,
-        saved: &SavedMemberNetwork,
+        saved: &config::NetworkConfig,
         net_pubkey: EndpointId,
     ) -> Result<bool> {
         let name = saved.name.as_str();
@@ -1073,7 +1073,10 @@ impl NetworkRegistry {
         // A locally authored-but-unpublished pointer belongs to coordinator
         // recovery. A member warm-resume only trusts a record it previously saw
         // published by the network key.
-        let Some(group_hash) = saved.cached_hash.filter(|_| saved.cached_is_published) else {
+        let Some(group_hash) = saved
+            .last_group_hash
+            .filter(|_| saved.last_group_hash_published)
+        else {
             return Ok(false);
         };
         let blob_hash = iroh_blobs::Hash::from_bytes(*group_hash.as_bytes());
@@ -1094,7 +1097,7 @@ impl NetworkRegistry {
         // fallback for older configs, and a generated name preserves the normal
         // restore behaviour for a very old partial config.
         let my_hostname = saved
-            .persisted_hostname
+            .my_hostname
             .clone()
             .or_else(|| {
                 data.members

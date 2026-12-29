@@ -65,23 +65,14 @@ impl MemberFixture {
             .add_slice(&bytes)
             .await
             .expect("store the member's blob");
-        config::save_network(&config::NetworkConfig {
+        let saved = config::NetworkConfig {
             network_public_key: Some(key.public()),
             last_group_hash: Some(hash),
             last_group_hash_published: true,
             my_hostname: Some("test-node".to_string()),
             ..config::empty_network_config(NETWORK)
-        })
-        .expect("save the member network");
-        let saved = SavedMemberNetwork {
-            name: NETWORK.to_string(),
-            net_pubkey: key.public().to_string(),
-            persisted_hostname: Some("test-node".to_string()),
-            auto_accept_firewall: false,
-            auto_accept_files: false,
-            cached_hash: Some(hash),
-            cached_is_published: true,
         };
+        config::save_network(&saved).expect("save the member network");
         assert!(
             daemon
                 .registry
@@ -185,18 +176,9 @@ impl MemberFixture {
     async fn restart(&mut self) {
         let registry = self.registry();
         assert!(registry.teardown_network_runtime(NETWORK).await);
-        let net = config::load_network(NETWORK)
+        let saved = config::load_network(NETWORK)
             .unwrap()
             .expect("stopping keeps the network saved");
-        let saved = SavedMemberNetwork {
-            name: NETWORK.to_string(),
-            net_pubkey: self.key.public().to_string(),
-            persisted_hostname: net.my_hostname,
-            auto_accept_firewall: net.auto_accept_firewall,
-            auto_accept_files: net.auto_accept_files,
-            cached_hash: net.last_group_hash,
-            cached_is_published: net.last_group_hash_published,
-        };
         assert!(
             registry
                 .warm_resume_member_network(&saved, self.key.public())
