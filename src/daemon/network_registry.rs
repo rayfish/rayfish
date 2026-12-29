@@ -1916,7 +1916,7 @@ impl NetworkRegistry {
     /// per-network key (via `AdminGrant`), so it can admit fresh joiners. Called
     /// directly by the granted member's control reader (was the `promote_tx`
     /// hand-off to the daemon loop). Idempotent: a network already coordinating is
-    /// left untouched ([`should_promote`]). No `refresh_alpns` is needed: the mesh
+    /// left untouched. No `refresh_alpns` is needed: the mesh
     /// ALPN is static and promotion adds no network, so the advertised set and the
     /// DNS search domains are unchanged.
     pub(crate) fn promote_to_coordinator(self: &Arc<Self>, network: &str, key: SecretKey) -> bool {
@@ -1928,7 +1928,7 @@ impl NetworkRegistry {
             let Some(mut handle) = self.networks.get_mut(network) else {
                 return false;
             };
-            if !should_promote(handle.role.clone()) {
+            if handle.role.is_coordinator() {
                 return false;
             }
             notify = Arc::new(Notify::new());

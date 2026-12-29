@@ -891,14 +891,6 @@ fn admin_grant_key_valid(secret_key: [u8; 32], net_pubkey: EndpointId) -> bool {
     SecretKey::from(secret_key).public() == net_pubkey
 }
 
-/// Whether a network in `current` role should be (re-)registered as coordinator.
-///
-/// A member promoted via `AdminGrant` must swap to the coordinator accept
-/// handler; a network already running as coordinator is a no-op.
-fn should_promote(current: NetworkRole) -> bool {
-    !current.is_coordinator()
-}
-
 impl Daemon {
     /// The device cert to present when joining, preferring the on-disk copy so a
     /// join issued right after pairing (same process, no restart) carries the

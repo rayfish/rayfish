@@ -957,8 +957,9 @@ async fn an_unreadable_tun_packet_does_not_stop_forwarding() {
 #[tokio::test]
 async fn denied_ssh_sends_reset_in_both_directions_without_general_reject() {
     for engine in ENGINES {
-        let mut h = Harness::new(engine, 1, policy(Action::Deny, vec![])).await;
-        assert!(!h.firewall.reject_enabled());
+        let config = policy(Action::Deny, vec![]);
+        assert!(!config.reject);
+        let mut h = Harness::new(engine, 1, config).await;
         let peer = h.peers[0].ipv6;
         let outbound = packet(6, h.local_ipv6, peer, 50000, SSH_PORT, 2, 60);
         h.inject(outbound).await;

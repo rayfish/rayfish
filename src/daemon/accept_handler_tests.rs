@@ -3214,10 +3214,3 @@ fn rename_satisfied_exact_and_collision_forms() {
 
 include!("mesh_request_replies_tests.rs");
 include!("protocol_replies_tests.rs");
-
-#[test]
-fn promote_is_idempotent_decision() {
-    // Re-registering an already-coordinator network is a no-op decision.
-    assert!(should_promote(NetworkRole::Member));
-    assert!(!should_promote(NetworkRole::Coordinator));
-}

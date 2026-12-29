@@ -442,7 +442,7 @@ impl CoordinatorAcceptState {
         // user-identity binding so paired devices resolve.
         if let Some(ref cert) = device_cert {
             if !cert.verify() || cert.device_key != remote_id {
-                self.deny(conn, send, "invalid device certificate".to_string())
+                self.deny(send, "invalid device certificate".to_string())
                     .await;
                 return None;
             }
@@ -451,12 +451,8 @@ impl CoordinatorAcceptState {
             // live-approved, and open. A nullified device key is refused; every
             // other device is admitted unchanged (no fleet rotation).
             if self.is_revoked(&cert.device_key) {
-                self.deny(
-                    conn,
-                    send,
-                    "device certificate has been revoked".to_string(),
-                )
-                .await;
+                self.deny(send, "device certificate has been revoked".to_string())
+                    .await;
                 return None;
             }
             self.registry
@@ -635,7 +631,6 @@ impl CoordinatorAcceptState {
             .await;
         if grant_direct && record.is_none() {
             self.deny(
-                conn,
                 send,
                 "direct coordinator grant is temporarily unavailable; retrying".to_string(),
             )
@@ -900,7 +895,6 @@ impl CoordinatorAcceptState {
                 } else {
                     tracing::warn!(peer = %remote_id.fmt_short(), error = %single_use_err, "invite rejected");
                     self.deny(
-                        conn,
                         send,
                         format!("{}: {single_use_err}", crate::invite::INVITE_REJECTED),
                     )
@@ -912,7 +906,7 @@ impl CoordinatorAcceptState {
     }
 
     /// Finish delivering the refusal before this network's next frame runs.
-    async fn deny(&self, _conn: &Connection, mut send: iroh::endpoint::SendStream, reason: String) {
+    async fn deny(&self, mut send: iroh::endpoint::SendStream, reason: String) {
         if let Err(error) = send_welcome(
             &mut send,
             self.net_pubkey(),
@@ -979,7 +973,7 @@ impl CoordinatorAcceptState {
                 direct_record_published,
             } => (hostname, direct_record, direct_record_published),
             AdmissionCommit::Denied { reason } => {
-                self.deny(conn, send, reason).await;
+                self.deny(send, reason).await;
                 return AdmissionResult::Denied;
             }
             AdmissionCommit::PendingDurability => {

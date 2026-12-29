@@ -840,13 +840,6 @@ impl SharedFirewall {
         .unwrap_or_else(|| Self::default_for(&config, direction))
     }
 
-    /// Whether "fail fast" REJECT mode is enabled (opt-in, default off). When on,
-    /// the data path answers a denied packet with a synthetic reply instead of
-    /// dropping it silently.
-    pub fn reject_enabled(&self) -> bool {
-        self.inner.load().reject
-    }
-
     /// Denied SSH always fails fast, including when general REJECT mode is off.
     pub(crate) fn rejects_denied(&self, info: &PacketInfo) -> bool {
         self.inner.load().rejects_denied(info)
