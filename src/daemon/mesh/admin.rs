@@ -2,24 +2,12 @@
 //! `admin_list`, and the background delivery loop for queued grants.
 //! Split out of `daemon/mod.rs`.
 
+use super::super::network_registry::Claim;
 use super::super::*;
 
 const ADMIN_PUBLICATION_TIMEOUT: Duration = Duration::from_secs(35);
 const ADMIN_RETRY_MIN: Duration = Duration::from_secs(30);
 const ADMIN_RETRY_MAX: Duration = Duration::from_secs(10 * 60);
-
-/// Holds an in-flight delivery claim for one `(network, identity)` pair and
-/// releases it on drop.
-struct AdminGrantClaim {
-    in_flight: Arc<DashSet<(String, EndpointId)>>,
-    key: (String, EndpointId),
-}
-
-impl Drop for AdminGrantClaim {
-    fn drop(&mut self) {
-        self.in_flight.remove(&self.key);
-    }
-}
 
 /// One admin grant waiting to be handed to `identity`.
 struct QueuedGrant {
@@ -78,14 +66,12 @@ fn format_ambiguous_devices(members: &[&Member]) -> String {
 }
 
 impl NetworkRegistry {
-    fn claim_admin_grant(&self, network: &str, identity: EndpointId) -> Option<AdminGrantClaim> {
-        let key = (network.to_string(), identity);
-        self.admin_grant_in_flight
-            .insert(key.clone())
-            .then(|| AdminGrantClaim {
-                in_flight: Arc::clone(&self.admin_grant_in_flight),
-                key,
-            })
+    fn claim_admin_grant(
+        &self,
+        network: &str,
+        identity: EndpointId,
+    ) -> Option<Claim<(String, EndpointId)>> {
+        Claim::take(&self.admin_grant_in_flight, (network.to_string(), identity))
     }
 
     fn live_conn_on(&self, network: &str, identity: EndpointId) -> Option<Connection> {

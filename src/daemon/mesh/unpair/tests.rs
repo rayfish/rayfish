@@ -913,7 +913,7 @@ async fn rejoined(device: &Node, home: EndpointId) {
 /// Stop the network `name` on `primary`, claimed as a restore in progress
 /// claims it, so that the restore supervisor leaves it stopped until the claim
 /// is dropped.
-async fn stopped(primary: &Node, name: &'static str) -> network_registry::RegistrationClaim {
+async fn stopped(primary: &Node, name: &'static str) -> network_registry::Claim {
     let registry = Arc::clone(&primary.daemon().registry);
     let claim = registry
         .claim_registration(name)

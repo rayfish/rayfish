@@ -256,7 +256,7 @@ pub(crate) struct NetworkRegistry {
     /// offer that `activate()` is about to re-advertise.
     pub(crate) exit_sync_enabled: AtomicBool,
     /// Networks that a create or restore is bringing up right now, each held by
-    /// a [`RegistrationClaim`]. A sweep skips them: a create saves the config
+    /// a [`Claim`]. A sweep skips them: a create saves the config
     /// before its handle is registered, and a restore started in that gap would
     /// run a second coordinator state for the same network. See
     /// [`NetworkRegistry::claim_registration`].
@@ -352,6 +352,34 @@ pub(crate) fn peer_selector_for_network<'a>(network: &str, selector: &'a str) ->
     }
 }
 
+/// One entry held in a set of work in progress, such as a network name in
+/// [`NetworkRegistry::restoring`] or a network key in `joining_keys`. Dropping
+/// it releases the entry, however the work ends.
+pub(crate) struct Claim<K: Eq + Hash = String> {
+    claims: Arc<DashSet<K>>,
+    held: K,
+}
+
+impl<K: Eq + Hash + Clone> Claim<K> {
+    /// Hold `key`, or `None` while another claim does.
+    pub(crate) fn take(claims: &Arc<DashSet<K>>, key: K) -> Option<Self> {
+        claims.insert(key.clone()).then(|| Self {
+            claims: Arc::clone(claims),
+            held: key,
+        })
+    }
+
+    pub(crate) fn held(&self) -> &K {
+        &self.held
+    }
+}
+
+impl<K: Eq + Hash> Drop for Claim<K> {
+    fn drop(&mut self) {
+        self.claims.remove(&self.held);
+    }
+}
+
 /// Decide which saved networks the supervisor should restore: everything in
 /// config that is neither live nor already being restored.
 ///
@@ -359,26 +387,6 @@ pub(crate) fn peer_selector_for_network<'a>(network: &str, selector: &'a str) ->
 /// testable without a running daemon, which is the part worth pinning down: the
 /// sweep runs on a timer and on peer traffic, so starting a duplicate restore
 /// (or skipping a genuinely dead network) is the failure mode that matters.
-/// A network name held in [`NetworkRegistry::restoring`], or a network key in
-/// `joining_keys`, while one path brings that network up. Dropping it releases
-/// the claim, however that path ends.
-pub(crate) struct RegistrationClaim<K: Eq + Hash = String> {
-    claims: Arc<DashSet<K>>,
-    held: K,
-}
-
-impl<K: Eq + Hash> RegistrationClaim<K> {
-    pub(crate) fn held(&self) -> &K {
-        &self.held
-    }
-}
-
-impl<K: Eq + Hash> Drop for RegistrationClaim<K> {
-    fn drop(&mut self) {
-        self.claims.remove(&self.held);
-    }
-}
-
 pub(crate) fn missing_networks(
     saved: &[config::NetworkConfig],
     is_live: impl Fn(&str) -> bool,
@@ -486,25 +494,14 @@ impl NetworkRegistry {
 
     /// Claim `name` for the one create or restore that may register it, or
     /// `None` while another holds it.
-    pub(crate) fn claim_registration(&self, name: &str) -> Option<RegistrationClaim> {
-        self.restoring
-            .insert(name.to_string())
-            .then(|| RegistrationClaim {
-                claims: Arc::clone(&self.restoring),
-                held: name.to_string(),
-            })
+    pub(crate) fn claim_registration(&self, name: &str) -> Option<Claim> {
+        Claim::take(&self.restoring, name.to_string())
     }
 
     /// Claim `key` for the one join, restore or warm resume that may bring it
     /// up, or `None` while another holds it.
-    pub(crate) fn claim_network_key(
-        &self,
-        key: EndpointId,
-    ) -> Option<RegistrationClaim<EndpointId>> {
-        self.joining_keys.insert(key).then(|| RegistrationClaim {
-            claims: Arc::clone(&self.joining_keys),
-            held: key,
-        })
+    pub(crate) fn claim_network_key(&self, key: EndpointId) -> Option<Claim<EndpointId>> {
+        Claim::take(&self.joining_keys, key)
     }
 
     /// Whether a network with this key is live, under whatever local name.

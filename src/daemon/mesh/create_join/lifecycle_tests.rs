@@ -612,7 +612,7 @@ async fn a_warm_resume_records_an_incompatible_mesh_version() {
 
 fn member_install<'a>(
     name: &'a str,
-    key_claim: &'a RegistrationClaim<EndpointId>,
+    key_claim: &'a Claim<EndpointId>,
     state: SharedNetworkState,
 ) -> NetworkInstall<'a> {
     let key = *key_claim.held();

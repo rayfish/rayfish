@@ -3,7 +3,7 @@
 //! handle, expose its accept handler, then publish its names and dial its
 //! members. [`NetworkRegistry::install_network`] is that one step.
 
-use super::super::network_registry::{RegistrationClaim, coordinator_tasks};
+use super::super::network_registry::{Claim, coordinator_tasks};
 use super::super::*;
 use dashmap::mapref::entry::Entry;
 
@@ -40,7 +40,7 @@ pub(crate) struct NetworkInstall<'a> {
     pub(crate) dial: Option<MemberDial>,
     /// This path's hold on `network_key`, so no other path installs the key
     /// under another name meanwhile.
-    pub(crate) key_claim: &'a RegistrationClaim<EndpointId>,
+    pub(crate) key_claim: &'a Claim<EndpointId>,
 }
 
 pub(crate) struct MemberDial {

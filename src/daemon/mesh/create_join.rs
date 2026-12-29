@@ -2,7 +2,7 @@
 //! handshake (`join_network*`, dial/fetch/restore-roster helpers). Split out of `daemon/mod.rs`.
 
 use super::super::diagnostics::short_network_key;
-use super::super::network_registry::RegistrationClaim;
+use super::super::network_registry::Claim;
 use super::super::*;
 use futures::StreamExt;
 
@@ -36,7 +36,7 @@ struct JoinContext<'a> {
     /// so it is always `None` on a fresh join.
     mismatch: Option<MeshVersionMismatch>,
     /// This join's hold on `net_pubkey`, kept until the network is installed.
-    key_claim: &'a RegistrationClaim<EndpointId>,
+    key_claim: &'a Claim<EndpointId>,
 }
 
 /// What a mesh-protocol version mismatch means for the path that hit it.
@@ -253,19 +253,6 @@ struct PendingJoinRetry {
     transport: Option<config::TransportMode>,
 }
 
-/// A network key held in [`NetworkRegistry::pending_join_retries`] while its
-/// retry loop runs. Dropping it releases the key, however the loop ends.
-struct PendingJoinRetryClaim {
-    claims: Arc<DashSet<EndpointId>>,
-    key: EndpointId,
-}
-
-impl Drop for PendingJoinRetryClaim {
-    fn drop(&mut self) {
-        self.claims.remove(&self.key);
-    }
-}
-
 /// A live mesh connection produced by the dial phase: the per-network state cell
 /// plus the cancellation token that `finalize_join` folds into the
 /// `NetworkHandle`.
@@ -466,13 +453,7 @@ impl NetworkRegistry {
         self: &Arc<Self>,
         retry: PendingJoinRetry,
     ) -> Option<tokio::task::JoinHandle<()>> {
-        if !self.pending_join_retries.insert(retry.key) {
-            return None;
-        }
-        let claim = PendingJoinRetryClaim {
-            claims: Arc::clone(&self.pending_join_retries),
-            key: retry.key,
-        };
+        let claim = Claim::take(&self.pending_join_retries, retry.key)?;
         let me = Arc::clone(self);
         Some(tokio::spawn(async move {
             me.retry_pending_join(retry).await;
@@ -750,7 +731,7 @@ impl NetworkRegistry {
 
     /// Claim `name` for a fresh join, or refuse while a create, restore or
     /// another join is bringing it up.
-    fn claim_join_registration(&self, name: &str) -> Result<RegistrationClaim> {
+    fn claim_join_registration(&self, name: &str) -> Result<Claim> {
         self.claim_registration(name).with_context(|| {
             format!("network '{name}' is already being joined or restored; try again shortly")
         })

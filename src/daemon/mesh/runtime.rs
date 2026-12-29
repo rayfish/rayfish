@@ -16,7 +16,7 @@ use tokio::sync::{MutexGuard as AsyncMutexGuard, Semaphore};
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 use tokio::time::MissedTickBehavior;
 
-use super::super::network_registry::RegistrationClaim;
+use super::super::network_registry::Claim;
 use super::create_join::{RestoredGroupBlob, mesh_version_is_speakable};
 
 /// How long `ray exit-node use` waits for the exit peer to answer through the
@@ -632,7 +632,7 @@ impl NetworkRegistry {
         self: Arc<Self>,
         saved: config::NetworkConfig,
         net_pubkey: EndpointId,
-        claim: RegistrationClaim,
+        claim: Claim,
     ) {
         let name = saved.name.as_str();
         match self.warm_resume_member_network(&saved, net_pubkey).await {
