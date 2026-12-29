@@ -412,19 +412,6 @@ impl CoordinatorAcceptState {
                 send_admin_grant_result(send, self.net_pubkey(), result).await;
                 None
             }
-            ControlMsg::InviteShare {
-                id,
-                secret_hash,
-                expires,
-            } => {
-                self.handle_invite_share(peer_id, id, secret_hash, expires)
-                    .await;
-                None
-            }
-            ControlMsg::InviteUsed { secret_hash } => {
-                self.handle_invite_used(peer_id, secret_hash).await;
-                None
-            }
             // A member left this one network in-band (`ray leave`). Prune it here
             // (roster + republish) without disturbing the networks it still shares
             // with us over the same connection.
@@ -817,45 +804,6 @@ impl CoordinatorAcceptState {
                 .await;
         }
         Some(peer_ip)
-    }
-
-    /// Handle an `InviteShare` gossiped by another coordinator: record its hash so
-    /// this coordinator can redeem the cross-minted single-use invite too. Honored
-    /// only from a coordinator peer in our verified roster.
-    async fn handle_invite_share(
-        &self,
-        peer_id: EndpointId,
-        id: String,
-        secret_hash: Vec<u8>,
-        expires: u64,
-    ) {
-        if !sender_is_coordinator(&self.state, peer_id) {
-            tracing::warn!(peer = %peer_id.fmt_short(), "ignoring InviteShare from non-coordinator");
-            return;
-        }
-        let Ok(hash) = String::from_utf8(secret_hash) else {
-            return;
-        };
-        let _guard = self.invite_lock.lock().await;
-        if let Ok(mut store) = crate::invite::InviteStore::load(&self.network_name) {
-            let _ = store.record_shared(id, hash, expires);
-        }
-    }
-
-    /// Handle an `InviteUsed` gossiped by another coordinator: burn the single-use
-    /// invite locally so it can't be reused here. Coordinator-only.
-    async fn handle_invite_used(&self, peer_id: EndpointId, secret_hash: Vec<u8>) {
-        if !sender_is_coordinator(&self.state, peer_id) {
-            tracing::warn!(peer = %peer_id.fmt_short(), "ignoring InviteUsed from non-coordinator");
-            return;
-        }
-        let Ok(hash) = String::from_utf8(secret_hash) else {
-            return;
-        };
-        let _guard = self.invite_lock.lock().await;
-        if let Ok(mut store) = crate::invite::InviteStore::load(&self.network_name) {
-            let _ = store.burn_by_hash(&hash);
-        }
     }
 
     /// Admit (or reject) an unknown peer that presented an invite `secret`.
@@ -1427,32 +1375,6 @@ impl MemberAcceptState {
                 send_admin_grant_result(send, self.net_pubkey, result).await;
                 None
             }
-            ControlMsg::InviteShare {
-                id,
-                secret_hash,
-                expires,
-            } => {
-                if sender_is_coordinator(&self.state, peer_id)
-                    && let Ok(hash) = String::from_utf8(secret_hash)
-                {
-                    let _guard = self.invite_lock.lock().await;
-                    if let Ok(mut store) = crate::invite::InviteStore::load(&self.network_name) {
-                        let _ = store.record_shared(id, hash, expires);
-                    }
-                }
-                None
-            }
-            ControlMsg::InviteUsed { secret_hash } => {
-                if sender_is_coordinator(&self.state, peer_id)
-                    && let Ok(hash) = String::from_utf8(secret_hash)
-                {
-                    let _guard = self.invite_lock.lock().await;
-                    if let Ok(mut store) = crate::invite::InviteStore::load(&self.network_name) {
-                        let _ = store.burn_by_hash(&hash);
-                    }
-                }
-                None
-            }
             // Our coordinator says we have been removed from this network (`ray
             // kick`). Act only on a kick from a coordinator (a stranger is ignored),
             // and treat it as a trigger, not authority: confirm against the signed
@@ -1964,9 +1886,61 @@ impl AcceptHandler {
             }
             return None;
         }
-        match self {
-            AcceptHandler::Coordinator(s) => s.handle_frame(conn, send, peer_id, msg).await,
-            AcceptHandler::Member(s) => s.handle_frame(conn, send, peer_id, msg).await,
+        match (msg, self) {
+            // Another coordinator minted a single-use invite: record its hash so
+            // it can be redeemed here too.
+            (
+                ControlMsg::InviteShare {
+                    id,
+                    secret_hash,
+                    expires,
+                },
+                _,
+            ) => {
+                self.update_invites(peer_id, "InviteShare", secret_hash, |store, hash| {
+                    store.record_shared(id, hash, expires).map(drop)
+                })
+                .await;
+                None
+            }
+            // Another coordinator redeemed one: burn it so it can't be reused here.
+            (ControlMsg::InviteUsed { secret_hash }, _) => {
+                self.update_invites(peer_id, "InviteUsed", secret_hash, |store, hash| {
+                    store.burn_by_hash(&hash).map(drop)
+                })
+                .await;
+                None
+            }
+            (msg, Self::Coordinator(s)) => s.handle_frame(conn, send, peer_id, msg).await,
+            (msg, Self::Member(s)) => s.handle_frame(conn, send, peer_id, msg).await,
+        }
+    }
+
+    /// Apply invite gossip to this network's ledger. Honored only from a
+    /// coordinator peer in our verified roster.
+    async fn update_invites(
+        &self,
+        peer_id: EndpointId,
+        message: &str,
+        secret_hash: Vec<u8>,
+        update: impl FnOnce(&mut crate::invite::InviteStore, String) -> Result<()>,
+    ) {
+        let (state, invite_lock) = match self {
+            Self::Coordinator(s) => (&s.state, &s.invite_lock),
+            Self::Member(s) => (&s.state, &s.invite_lock),
+        };
+        if !sender_is_coordinator(state, peer_id) {
+            if matches!(self, Self::Coordinator(_)) {
+                tracing::warn!(peer = %peer_id.fmt_short(), "ignoring {message} from non-coordinator");
+            }
+            return;
+        }
+        let Ok(hash) = String::from_utf8(secret_hash) else {
+            return;
+        };
+        let _guard = invite_lock.lock().await;
+        if let Ok(mut store) = crate::invite::InviteStore::load(self.network_name()) {
+            let _ = update(&mut store, hash);
         }
     }
 }
