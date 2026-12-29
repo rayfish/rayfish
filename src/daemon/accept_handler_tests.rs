@@ -5,7 +5,7 @@ use std::sync::Arc;
 pub(crate) fn make_network_state() -> SharedNetworkState {
     let net_secret = SecretKey::from_bytes(&[1u8; 32]);
     let net_pub = net_secret.public();
-    Arc::new(RwLock::new(NetworkState::for_test(
+    Arc::new(RwLock::new(NetworkState::new(
         GroupBlob {
             name: Some("test-net".to_string()),
             ..Default::default()

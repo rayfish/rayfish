@@ -2422,7 +2422,7 @@ mod direct_grant_tests {
                 ..Member::for_test(*id)
             });
         }
-        Arc::new(RwLock::new(NetworkState::for_test(
+        Arc::new(RwLock::new(NetworkState::new(
             GroupBlob {
                 members: list,
                 name: Some("team-alex".to_string()),

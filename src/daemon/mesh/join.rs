@@ -423,22 +423,11 @@ async fn build_member_state(
     exact_group_hash: Option<blake3::Hash>,
 ) -> SharedNetworkState {
     let mut ns = NetworkState {
-        group,
-        snapshot: None,
-        snapshot_commit: Arc::new(AsyncMutex::new(())),
-        destroyed: false,
-        converged_hash: None,
-        unconfirmed_durable_hash: None,
         network_secret_key: direct_key.cloned(),
-        network_public_key: net_pubkey,
-        network_name: Some(network_name.to_string()),
-        mode: GroupMode::Restricted,
-        pending_suggestions: Vec::new(),
-        pending: HashMap::new(),
         // A reconnect whose roster came from config has no record of its own,
         // and even one that does may be older than the floor saved last run.
         last_record_timestamp: record_ts.max(saved_record_floor(network_name, net_pubkey)),
-        latest_record: None,
+        ..NetworkState::new(group, net_pubkey, network_name)
     };
     ns.refresh_snapshot();
     if let Some(hash) = exact_group_hash {

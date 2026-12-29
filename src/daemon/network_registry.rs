@@ -1565,29 +1565,18 @@ impl NetworkRegistry {
             });
         }
 
+        let group = GroupBlob {
+            members: member_list,
+            approved,
+            suggested_firewall: SuggestedFirewall::default(),
+            name: Some(name.to_string()),
+            reusable_keys: BTreeMap::new(),
+            nullifiers: BTreeSet::new(),
+        };
         Ok(NetworkState {
-            group: GroupBlob {
-                members: member_list,
-                approved,
-                suggested_firewall: SuggestedFirewall::default(),
-                name: Some(name.to_string()),
-                reusable_keys: BTreeMap::new(),
-                nullifiers: BTreeSet::new(),
-            },
-            snapshot: None,
-            snapshot_commit: Arc::new(AsyncMutex::new(())),
-            destroyed: false,
-            converged_hash: None,
-            unconfirmed_durable_hash: None,
             network_secret_key: Some(net_secret_key.clone()),
-            network_public_key: net_secret_key.public(),
-            network_name: Some(name.to_string()),
             mode,
-            pending_suggestions: Vec::new(),
-            pending: HashMap::new(),
-            // Raised by each record this node publishes.
-            last_record_timestamp: None,
-            latest_record: None,
+            ..NetworkState::new(group, net_secret_key.public(), name)
         })
     }
 

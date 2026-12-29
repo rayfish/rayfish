@@ -191,7 +191,7 @@ fn saved_hash() -> Option<blake3::Hash> {
 fn network_state(key: &SecretKey, members: Vec<Member>) -> SharedNetworkState {
     let mut state = NetworkState {
         network_secret_key: Some(key.clone()),
-        ..NetworkState::for_test(
+        ..NetworkState::new(
             GroupBlob {
                 members: MemberList::from(members),
                 name: Some("test".into()),

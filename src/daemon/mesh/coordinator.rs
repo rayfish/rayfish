@@ -956,7 +956,7 @@ mod sender_authority_tests {
         for m in members {
             list.add(m);
         }
-        Arc::new(RwLock::new(NetworkState::for_test(
+        Arc::new(RwLock::new(NetworkState::new(
             GroupBlob {
                 members: list,
                 name: Some("test-net".to_string()),

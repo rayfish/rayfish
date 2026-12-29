@@ -1001,7 +1001,7 @@ mod reconverge_tests {
     }
 
     fn state_with_members(members: Vec<Member>) -> SharedNetworkState {
-        Arc::new(RwLock::new(NetworkState::for_test(
+        Arc::new(RwLock::new(NetworkState::new(
             GroupBlob {
                 members: MemberList::from(members),
                 name: Some("test-network".to_string()),

@@ -879,7 +879,7 @@ mod tests {
                 hash,
                 msgpack_bytes: Vec::new(),
             }),
-            ..NetworkState::for_test(
+            ..NetworkState::new(
                 GroupBlob {
                     name: Some("test".to_string()),
                     ..Default::default()

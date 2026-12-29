@@ -11,7 +11,7 @@ use super::*;
 /// Install a live network on the machine whose signed roster holds `members`.
 fn hold_network(daemon: &Daemon, name: &str, members: &[(EndpointId, bool)]) {
     let network_key = SecretKey::generate().public();
-    let mut state = NetworkState::for_test(
+    let mut state = NetworkState::new(
         GroupBlob {
             members: roster(members),
             name: Some(name.to_string()),

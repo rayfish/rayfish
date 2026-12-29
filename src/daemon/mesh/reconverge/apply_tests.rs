@@ -364,7 +364,7 @@ async fn the_reconverge_worker_follows_a_later_pairing() {
         ..laptop(primary.public())
     });
     group.nullifiers.insert(device);
-    let mut held = NetworkState::for_test(group, key.public(), NETWORK);
+    let mut held = NetworkState::new(group, key.public(), NETWORK);
     held.refresh_snapshot();
     let hash = held.converged_hash.expect("a refreshed state has a hash");
     let record = dht::encode_network_record(&key, &hash, &[]).expect("sign the record");

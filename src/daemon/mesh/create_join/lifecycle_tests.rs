@@ -4,7 +4,7 @@
 use super::*;
 
 fn empty_state(net_pubkey: EndpointId, name: &str) -> SharedNetworkState {
-    let mut state = NetworkState::for_test(
+    let mut state = NetworkState::new(
         GroupBlob {
             name: Some(name.to_string()),
             ..Default::default()

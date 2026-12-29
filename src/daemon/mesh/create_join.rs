@@ -910,22 +910,10 @@ impl NetworkRegistry {
         data: &crate::membership::GroupBlob,
     ) -> SharedNetworkState {
         let mut state = NetworkState {
-            group: data.clone(),
-            snapshot: None,
-            snapshot_commit: Arc::new(AsyncMutex::new(())),
-            destroyed: false,
-            converged_hash: None,
-            unconfirmed_durable_hash: None,
-            network_secret_key: None,
-            network_public_key: ctx.net_pubkey,
-            network_name: Some(ctx.display_name.to_string()),
-            mode: GroupMode::Restricted,
-            pending_suggestions: Vec::new(),
-            pending: HashMap::new(),
             // Cold restore and warm resume: the floor saved when it last rose,
             // so a record from before then is still refused.
             last_record_timestamp: saved_record_floor(ctx.display_name, ctx.net_pubkey),
-            latest_record: None,
+            ..NetworkState::new(data.clone(), ctx.net_pubkey, ctx.display_name)
         };
         state.refresh_snapshot();
         Arc::new(std::sync::RwLock::new(state))

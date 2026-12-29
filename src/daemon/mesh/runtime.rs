@@ -275,21 +275,11 @@ impl NetworkRegistry {
             .await?;
 
         let mut net_state = NetworkState {
-            group,
-            snapshot: None,
-            snapshot_commit: Arc::new(AsyncMutex::new(())),
-            destroyed: false,
-            converged_hash: None,
-            unconfirmed_durable_hash: None,
             network_secret_key: Some(net_secret_key.clone()),
-            network_public_key: net_public_key,
-            network_name: Some(name.to_string()),
             mode,
-            pending_suggestions: Vec::new(),
-            pending: HashMap::new(),
             // Raised by each record this node publishes, from where it was.
             last_record_timestamp: net_config.last_record_timestamp,
-            latest_record: None,
+            ..NetworkState::new(group, net_public_key, name)
         };
 
         let last_group_hash = self.seal_group_snapshot(&mut net_state).await?;
