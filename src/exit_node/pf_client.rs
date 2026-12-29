@@ -25,6 +25,7 @@ use super::{NON_INTERNET_V4, NON_INTERNET_V6};
 use super::{ipv4, pf};
 
 const CLIENT_ANCHOR: &str = "com.apple/rayfish_exit_client";
+const CLIENT_SNAPSHOT: &str = "exit-client.snapshot";
 
 /// A resolver the endpoint's own DNS client may reach directly, as root.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -58,7 +59,7 @@ pub(crate) fn allow_control_dns(server: ControlDnsServer) -> Result<()> {
 }
 
 fn client_snapshot_path() -> Result<PathBuf> {
-    Ok(crate::config::config_dir()?.join("exit-client.snapshot"))
+    Ok(crate::config::config_dir()?.join(CLIENT_SNAPSHOT))
 }
 
 pub(crate) fn install_client_filter(tun: &str) -> Result<()> {
@@ -160,7 +161,9 @@ pub(super) fn refresh_client_filter() -> Result<()> {
     let _guard = FILTER_UPDATE
         .lock()
         .map_err(|_| anyhow::anyhow!("exit filter lock poisoned"))?;
-    let path = client_snapshot_path()?;
+    // Runs for every new DNS server, also in a process that may not create the
+    // root-only config directory: only look for the snapshot.
+    let path = crate::config::config_dir_for_read()?.join(CLIENT_SNAPSHOT);
     if path.exists()
         && let Some(tun) = Snapshot::load(&path).tun_name
     {
