@@ -30,22 +30,7 @@ tmp_dir=$(mktemp -d)
 trap 'rm -rf "$tmp_dir"' EXIT
 archive="$tmp_dir/$asset"
 
-for attempt in 1 2 3 4 5; do
-    rm -f "$archive"
-    if curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 15 --max-time 120 "$url" -o "$archive"; then
-        actual_hash=$(sha256sum "$archive" | cut -d ' ' -f 1)
-        if [[ "$actual_hash" == "$expected_hash" ]]; then
-            tar -xzf "$archive" -C "$tmp_dir" nfpm
-            install -m 0755 "$tmp_dir/nfpm" "$bin_dir/nfpm"
-            "$bin_dir/nfpm" --version
-            exit 0
-        fi
-        echo "Attempt $attempt: nfpm checksum mismatch ($actual_hash != $expected_hash)" >&2
-    else
-        echo "Attempt $attempt: nfpm download failed" >&2
-    fi
-    if [[ "$attempt" -eq 5 ]]; then
-        exit 1
-    fi
-    sleep $((attempt * 3))
-done
+bash "$(dirname "$0")/fetch-verified.sh" nfpm "$url" "$expected_hash" "$archive"
+tar -xzf "$archive" -C "$tmp_dir" nfpm
+install -m 0755 "$tmp_dir/nfpm" "$bin_dir/nfpm"
+"$bin_dir/nfpm" --version

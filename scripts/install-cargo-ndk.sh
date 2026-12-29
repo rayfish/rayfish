@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Install a pinned prebuilt cargo-ndk with SHA-256 verification and fresh-URL
-# retries. GitHub's release CDN intermittently answers signed redirects with
-# status 618 (jwt:expired), which cargo-binstall does not retry from github.com.
+# Install a pinned prebuilt cargo-ndk with SHA-256 verification. cargo-binstall
+# does not retry the expired github.com redirects that fetch-verified.sh does.
 set -euo pipefail
 
 version=4.1.2
@@ -41,29 +40,6 @@ tmp_dir=$(mktemp -d)
 trap 'rm -rf "$tmp_dir"' EXIT
 archive="$tmp_dir/$asset"
 
-sha256_file() {
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$1" | cut -d ' ' -f 1
-    else
-        shasum -a 256 "$1" | cut -d ' ' -f 1
-    fi
-}
-
-for attempt in 1 2 3 4 5; do
-    rm -f "$archive"
-    if curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 15 --max-time 120 "$url" -o "$archive"; then
-        actual_hash=$(sha256_file "$archive")
-        if [[ "$actual_hash" == "$expected_hash" ]]; then
-            tar -xzf "$archive" --strip-components=1 -C "$bin_dir"
-            PATH="$bin_dir:$PATH" cargo ndk --version
-            exit 0
-        fi
-        echo "Attempt $attempt: cargo-ndk checksum mismatch ($actual_hash != $expected_hash)" >&2
-    else
-        echo "Attempt $attempt: cargo-ndk download failed" >&2
-    fi
-    if [[ "$attempt" -eq 5 ]]; then
-        exit 1
-    fi
-    sleep $((attempt * 3))
-done
+bash "$(dirname "$0")/fetch-verified.sh" cargo-ndk "$url" "$expected_hash" "$archive"
+tar -xzf "$archive" --strip-components=1 -C "$bin_dir"
+PATH="$bin_dir:$PATH" cargo ndk --version
