@@ -28,7 +28,7 @@ mod receive_dest;
 #[cfg(unix)]
 pub(crate) use receive_dest::configured_dir_owner;
 #[cfg(windows)]
-#[path = "file_service/receive_dest_windows.rs"]
+#[path = "receive_dest_windows.rs"]
 mod receive_dest;
 
 /// Who an accepted file is for, and how far the directory it lands in is
