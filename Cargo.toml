@@ -182,6 +182,8 @@ tempfile = "3"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
+iroh = { version = "1.6", features = ["test-utils"] }
+iroh-relay = { version = "1.6", features = ["server"] }
 proptest = "1"
 
 # The `tun` crate wraps the OS TUN device and is inherently desktop: on Android

@@ -80,7 +80,7 @@ setting_keys! {
     /// Keys backed by `settings.toml`.
     GlobalKey {
         Mdns = "mdns", "LAN peer discovery over mDNS (on|off)";
-        Relay = "relay", "iroh relay servers (preset or URL, comma-separated)";
+        Relay = "relay", "iroh relay servers, tried before the defaults (preset or URL, comma-separated)";
         DiscoveryDns = "discovery-dns", "pkarr discovery server (preset or URL)";
         Dns = "dns", "Magic DNS mode (on|partial|off)";
         QuicEngine = "quic-engine", "QUIC forwarding engine, applies on restart (standalone|fq-codel)";

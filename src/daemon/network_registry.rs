@@ -531,7 +531,7 @@ impl NetworkRegistry {
         }
         if self.transport.mark_awake() {
             tracing::info!("resuming idle mesh links");
-            self.transport.sync_relays().await;
+            self.transport.relay_pool.sync().await;
             self.transport.endpoint.network_change().await;
             self.poll_nudge.notify_waiters();
             tracing::info!("mesh links resumed after idle");
@@ -553,7 +553,7 @@ impl NetworkRegistry {
             conn.close(VarInt::from_u32(forward::IDLE_CODE), b"idle");
             self.peers.remove(&ip);
         }
-        self.transport.sync_relays().await;
+        self.transport.relay_pool.sync().await;
         tracing::info!("mesh links and relay suspended after idle timeout");
     }
 

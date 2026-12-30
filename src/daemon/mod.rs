@@ -120,6 +120,7 @@ mod network_state;
 mod operation_result;
 mod pairing_connection;
 mod peer_identity;
+mod relay_pool;
 mod report;
 mod setting_messages;
 #[cfg(test)]

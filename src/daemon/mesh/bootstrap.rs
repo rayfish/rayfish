@@ -34,6 +34,7 @@ use windows_sys::Win32::Foundation::HANDLE;
 
 use super::super::*;
 use super::diagnostics::Hangup;
+use crate::daemon::relay_pool::RelayPool;
 #[cfg(unix)]
 use crate::listener::AcceptBackoff;
 #[cfg(windows)]
@@ -574,6 +575,15 @@ async fn build_daemon_inner(
         tracing::info!("mDNS discovery disabled");
     }
 
+    let relay_pool = Arc::new(RelayPool::new(
+        ep.clone(),
+        transport::preferred_relays(&app_config.relay)?,
+        transport::fallback_relays(&app_config.relay),
+        Arc::clone(&suspended),
+    ));
+    // Spawned here, so the mobile embedder gets it too.
+    tokio::spawn(Arc::clone(&relay_pool).run(token.clone()));
+
     // --- Protocol router + the shared Daemon ---
     // Group the foundation handles so extracted services can depend on
     // `Arc<Transport>`. Clones here are cheap (all fields are `Arc`-backed).
@@ -590,7 +600,7 @@ async fn build_daemon_inner(
             #[cfg(any(target_os = "android", target_os = "ios"))]
             suspended,
             #[cfg(any(target_os = "android", target_os = "ios"))]
-            relay_map: transport::configured_relay_map(&app_config.relay)?,
+            relay_pool,
         },
     )?);
     // The per-peer connection driver is built once here and shared by the

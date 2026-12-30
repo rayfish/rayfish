@@ -13,11 +13,11 @@
 //! `foundation` module rather than `daemon::transport` to avoid clashing with
 //! the crate-level `transport` module that owns iroh endpoint setup.
 
+#[cfg(any(target_os = "android", target_os = "ios"))]
+use super::relay_pool::RelayPool;
 use super::*;
 use crate::dht::mainline::Mainline;
 use crate::endpoint_hints::WarmLookup;
-#[cfg(any(target_os = "android", target_os = "ios"))]
-use iroh::{RelayMap, RelayUrl};
 #[cfg(any(target_os = "android", target_os = "ios"))]
 use std::sync::atomic;
 use url::Url;
@@ -46,14 +46,9 @@ pub(crate) struct Transport {
     pub(crate) suspended: Arc<AtomicBool>,
     #[cfg(any(target_os = "android", target_os = "ios"))]
     pub(crate) activity_seq: Arc<AtomicU64>,
-    /// The configured relays, removed from the endpoint while suspended and
-    /// restored on wake.
+    /// Drops the endpoint's relays while suspended and restores them on wake.
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    pub(crate) relay_map: RelayMap,
-    /// Serializes relay removal and restore so a wake racing a suspend cannot
-    /// leave the relays in the wrong state.
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    pub(crate) relay_toggle: Arc<AsyncMutex<()>>,
+    pub(crate) relay_pool: Arc<RelayPool>,
 }
 
 /// Startup-only values bundled to keep [`Transport::new`] focused on its core
@@ -66,7 +61,7 @@ pub(crate) struct TransportBootstrap {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     pub(crate) suspended: Arc<AtomicBool>,
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    pub(crate) relay_map: RelayMap,
+    pub(crate) relay_pool: Arc<RelayPool>,
 }
 
 impl Transport {
@@ -92,9 +87,7 @@ impl Transport {
             #[cfg(any(target_os = "android", target_os = "ios"))]
             activity_seq: Arc::new(AtomicU64::new(0)),
             #[cfg(any(target_os = "android", target_os = "ios"))]
-            relay_map: bootstrap.relay_map,
-            #[cfg(any(target_os = "android", target_os = "ios"))]
-            relay_toggle: Arc::new(AsyncMutex::new(())),
+            relay_pool: bootstrap.relay_pool,
         })
     }
 
@@ -122,21 +115,5 @@ impl Transport {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     pub(crate) fn record_outgoing_activity(&self) {
         self.activity_seq.fetch_add(1, atomic::Ordering::Relaxed);
-    }
-
-    /// Bring the endpoint's relays in line with the suspended flag: none while
-    /// suspended, the configured set otherwise. Reading the flag under the lock
-    /// makes the last caller win, whichever order a suspend and a wake land in.
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    pub(crate) async fn sync_relays(&self) {
-        let _guard = self.relay_toggle.lock().await;
-        let suspended = self.is_suspended();
-        for url in self.relay_map.urls::<Vec<RelayUrl>>() {
-            if suspended {
-                self.endpoint.remove_relay(&url).await;
-            } else if let Some(config) = self.relay_map.get(&url) {
-                self.endpoint.insert_relay(url, config).await;
-            }
-        }
     }
 }

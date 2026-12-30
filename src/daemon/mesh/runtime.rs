@@ -2101,14 +2101,14 @@ impl Daemon {
     /// while DNS is still split (before the tunnel's DNS catch-all goes in).
     #[cfg(target_os = "macos")]
     async fn relay_underlay_ips(&self) -> Vec<IpAddr> {
-        // The configured relay set (custom override + n0 default fallback), the
-        // same the endpoint dials. Excluding the whole set (a handful of host
-        // routes) covers whichever relay it is actually homed on.
-        let relay_mode = config::load()
+        // The configured relays and the default ones the endpoint can fall back
+        // to. Excluding the whole set (a handful of host routes) covers whichever
+        // relay it is actually homed on.
+        let relays = config::load()
             .ok()
-            .and_then(|c| crate::transport::build_relay_mode(&c.relay).ok().flatten())
-            .unwrap_or(iroh::RelayMode::Default);
-        let urls = relay_mode.relay_map().urls::<Vec<iroh::RelayUrl>>();
+            .and_then(|c| crate::transport::every_relay(&c.relay).ok())
+            .unwrap_or_else(|| iroh::endpoint::default_relay_mode().relay_map());
+        let urls = relays.urls::<Vec<iroh::RelayUrl>>();
         let mut ips = Vec::new();
         for url in urls {
             let Some(host) = url.host_str() else { continue };

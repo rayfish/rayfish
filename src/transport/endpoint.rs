@@ -200,9 +200,7 @@ pub(super) async fn bind_endpoint(cfg: &BindConfig<'_>, port: u16) -> Result<End
     builder = builder.configure_socket(LoopPrevention::hook());
 
     // Override the N0 preset's relay / discovery defaults when configured.
-    if let Some(mode) = build_relay_mode(relay)? {
-        builder = builder.relay_mode(mode);
-    }
+    builder = builder.relay_mode(RelayMode::Custom(preferred_relays(relay)?));
     builder = apply_discovery(builder, discovery)?;
     if let Some(mainline) = mainline {
         builder = builder.address_lookup(EndpointLookup::new(mainline.clone(), secret_key.clone()));
@@ -234,31 +232,36 @@ pub(super) async fn bind_endpoint(cfg: &BindConfig<'_>, port: u16) -> Result<End
     builder.bind().await.context("failed to bind iroh endpoint")
 }
 
-/// Build a custom [`RelayMode`] from a relay override, or `None` when unset (in
-/// which case the N0 preset's default relays are kept). Replace mode uses only
-/// the configured relays; augment mode appends n0's default relay URLs so the
-/// node keeps the n0 fallback.
-pub fn build_relay_mode(o: &ServerOverride) -> Result<Option<RelayMode>> {
+/// The relays an endpoint is bound with: the configured ones, or iroh's defaults
+/// when none are configured. Each call returns its own map, because a bound
+/// endpoint edits the one it was given.
+pub(crate) fn preferred_relays(o: &ServerOverride) -> Result<RelayMap> {
     let urls = crate::config::relay_urls(o)?;
     if urls.is_empty() {
-        return Ok(None);
+        return Ok(iroh::endpoint::default_relay_mode().relay_map());
     }
-    let mut parsed: Vec<RelayUrl> = urls
+    let relays: Vec<RelayUrl> = urls
         .iter()
         .map(|u| u.parse().with_context(|| format!("invalid relay URL: {u}")))
         .collect::<Result<_>>()?;
-    if !o.replace {
-        parsed.extend(RelayMode::Default.relay_map().urls::<Vec<RelayUrl>>());
-    }
-    Ok(Some(RelayMode::custom(parsed)))
+    Ok(RelayMode::custom(relays).relay_map())
 }
 
-/// The relays an endpoint built from `o` starts with: the override, or the N0
-/// preset's default when unset. Phones drop these while idle and restore them
-/// on wake.
-pub fn configured_relay_map(o: &ServerOverride) -> Result<RelayMap> {
-    let mode = build_relay_mode(o)?.unwrap_or_else(iroh::endpoint::default_relay_mode);
-    Ok(mode.relay_map())
+/// The relays to use while no preferred one connects: iroh's defaults, unless
+/// they are already preferred or the override replaces them.
+pub(crate) fn fallback_relays(o: &ServerOverride) -> Option<RelayMap> {
+    (!o.is_unset() && !o.replace).then(|| iroh::endpoint::default_relay_mode().relay_map())
+}
+
+/// Every relay this node can move to by itself, for routing them all around a
+/// full tunnel.
+#[cfg(target_os = "macos")]
+pub(crate) fn every_relay(o: &ServerOverride) -> Result<RelayMap> {
+    let relays = preferred_relays(o)?;
+    if let Some(fallback) = fallback_relays(o) {
+        relays.extend(&fallback);
+    }
+    Ok(relays)
 }
 
 /// Apply a discovery-DNS override to the endpoint builder. Each configured URL
@@ -345,32 +348,26 @@ mod tests {
     use iroh::RelayUrl;
 
     #[test]
-    fn relay_mode_augment_vs_replace() {
-        // Unset: keep the preset default (None).
-        assert!(
-            build_relay_mode(&ServerOverride::default())
-                .unwrap()
-                .is_none()
-        );
-
-        // A parseable relay URL (iroh RelayUrl requires a host).
-        let custom = "https://relay.example.com".to_string();
-
-        // Replace: only the custom relay.
-        let rep = ServerOverride {
-            servers: vec![custom.clone()],
-            replace: true,
+    fn default_relays_are_a_fallback_unless_replaced() {
+        let custom: RelayUrl = "https://relay.example.com".parse().unwrap();
+        let defaults = iroh::endpoint::default_relay_mode().relay_map();
+        let configured = |replace| ServerOverride {
+            servers: vec![custom.to_string()],
+            replace,
         };
-        let mode = build_relay_mode(&rep).unwrap().expect("some mode");
-        assert_eq!(mode.relay_map().urls::<Vec<RelayUrl>>().len(), 1);
 
-        // Augment: custom + n0 defaults (more than one).
-        let aug = ServerOverride {
-            servers: vec![custom],
-            replace: false,
-        };
-        let mode = build_relay_mode(&aug).unwrap().expect("some mode");
-        assert!(mode.relay_map().urls::<Vec<RelayUrl>>().len() > 1);
+        let unset = ServerOverride::default();
+        assert_eq!(preferred_relays(&unset).unwrap(), defaults);
+        assert_eq!(fallback_relays(&unset), None);
+
+        for (replace, fallback) in [(false, Some(defaults)), (true, None)] {
+            let relays = preferred_relays(&configured(replace)).unwrap();
+            assert_eq!(
+                relays.urls::<Vec<RelayUrl>>(),
+                std::slice::from_ref(&custom)
+            );
+            assert_eq!(fallback_relays(&configured(replace)), fallback);
+        }
     }
 
     #[test]
