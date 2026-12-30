@@ -1869,11 +1869,7 @@ fn create_named_pipe(name: &str, first: bool) -> Result<NamedPipeServer> {
     let mut attributes = descriptor.attributes();
     let mut options = ServerOptions::new();
     options.first_pipe_instance(first);
-    let _priv_guard = if crate::windows_identity::is_current_process_elevated_admin() {
-        crate::windows_security::RestorePrivilegeGuard::acquire().ok()
-    } else {
-        None
-    };
+    let _priv_guard = crate::windows_security::RestorePrivilegeGuard::acquire_if_needed()?;
     unsafe {
         options.create_with_security_attributes_raw(
             name,
@@ -2368,6 +2364,56 @@ mod windows_ipc_tests {
         );
         assert_eq!(is_local_system, expected_sid == "S-1-5-18");
         assert_eq!(is_elevated_admin, expected_admin);
+    }
+
+    #[tokio::test]
+    async fn creates_protected_named_pipe_owned_by_local_system() {
+        if !windows_identity::is_current_process_elevated_admin()
+            && windows_identity::current_user_sid().as_deref() != Some("S-1-5-18")
+        {
+            return;
+        }
+        let name = format!(r"\\.\pipe\rayfish-test-osy-owner-{}", process::id());
+        let _server = super::create_named_pipe(&name, true).unwrap();
+        let client = ClientOptions::new().open(&name).unwrap();
+        use std::os::windows::io::AsRawHandle;
+        let mut owner_sid: windows_sys::Win32::Security::PSID = std::ptr::null_mut();
+        let mut sd: windows_sys::Win32::Security::PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: `client` is an open named pipe handle; `owner_sid` and `sd` are valid out-pointers.
+        let status = unsafe {
+            windows_sys::Win32::Security::Authorization::GetSecurityInfo(
+                client.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE,
+                windows_sys::Win32::Security::Authorization::SE_KERNEL_OBJECT,
+                windows_sys::Win32::Security::OWNER_SECURITY_INFORMATION,
+                &mut owner_sid,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        assert_eq!(status, 0, "GetSecurityInfo failed with error {status}");
+        let mut sid_ptr: windows_sys::core::PWSTR = std::ptr::null_mut();
+        // SAFETY: `owner_sid` was populated by `GetSecurityInfo`; `sid_ptr` receives a LocalAlloc string.
+        let ok = unsafe {
+            windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW(
+                owner_sid,
+                &mut sid_ptr,
+            )
+        };
+        assert_ne!(ok, 0, "ConvertSidToStringSidW failed");
+        // SAFETY: `sid_ptr` is a valid null-terminated wide string allocated by `ConvertSidToStringSidW`.
+        let owner = unsafe {
+            let mut len = 0;
+            while *sid_ptr.add(len) != 0 {
+                len += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(sid_ptr, len));
+            windows_sys::Win32::Foundation::LocalFree(sid_ptr.cast());
+            windows_sys::Win32::Foundation::LocalFree(sd.cast());
+            s
+        };
+        assert_eq!(owner, "S-1-5-18");
     }
 }
 
