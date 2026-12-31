@@ -1279,7 +1279,6 @@ dependencies = [
  "iana-time-zone",
  "js-sys",
  "num-traits",
- "serde",
  "wasm-bindgen",
  "windows-link 0.2.1",
 ]
@@ -4867,13 +4866,11 @@ dependencies = [
 [[package]]
 name = "netwatch"
 version = "0.20.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3e277344dc7e07c1e91ed254bf5cbc944feb2ab523caa9a7067de21ac6a0c18"
+source = "git+https://github.com/rayfish/net-tools?rev=2ae4084b752be1ad2ecb0e112814c78ad4e89829#2ae4084b752be1ad2ecb0e112814c78ad4e89829"
 dependencies = [
  "atomic-waker",
  "bytes",
  "cfg_aliases",
- "chrono",
  "derive_more 2.1.1",
  "ipnet",
  "js-sys",
@@ -5946,8 +5943,7 @@ dependencies = [
 [[package]]
 name = "portmapper"
 version = "0.20.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22ed50a148a024a1a11b0e3162ac9ddb5fd540fa43f6cc67ec21fb698dbb154a"
+source = "git+https://github.com/rayfish/net-tools?rev=2ae4084b752be1ad2ecb0e112814c78ad4e89829#2ae4084b752be1ad2ecb0e112814c78ad4e89829"
 dependencies = [
  "bytes",
  "derive_more 2.1.1",
@@ -9896,7 +9892,6 @@ version = "0.18.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c81b85c57a57500e56669586496bf2abd5cf082b9d32995251185d105208b64"
 dependencies = [
- "chrono",
  "futures",
  "log",
  "serde",

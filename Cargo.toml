@@ -259,3 +259,8 @@ iroh = { git = "https://github.com/rayfish/iroh", rev = "671b080b03f0658d35d6e24
 iroh-base = { git = "https://github.com/rayfish/iroh", rev = "671b080b03f0658d35d6e24854477138c7439c01" }
 iroh-dns = { git = "https://github.com/rayfish/iroh", rev = "671b080b03f0658d35d6e24854477138c7439c01" }
 iroh-relay = { git = "https://github.com/rayfish/iroh", rev = "671b080b03f0658d35d6e24854477138c7439c01" }
+# The fork's `fix/upnp-slow-gateway` branch: a UPnP search gets 15 seconds instead of 1,
+# a retry does not restart it, and the first failure is logged. netwatch is patched too
+# because portmapper depends on it by path.
+portmapper = { git = "https://github.com/rayfish/net-tools", rev = "2ae4084b752be1ad2ecb0e112814c78ad4e89829" }
+netwatch = { git = "https://github.com/rayfish/net-tools", rev = "2ae4084b752be1ad2ecb0e112814c78ad4e89829" }
