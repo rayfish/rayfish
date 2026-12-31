@@ -4,6 +4,21 @@ All notable changes to Rayfish are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.25] - 2026-12-31
+
+### Changed
+
+- Relays you set with `ray config set relay` are now used on their own. The default relays take over only while none of yours accepts a connection, and Rayfish keeps trying yours again. Before, both were in one pool and the one with the lowest latency won. `--replace` still turns the default relays off completely.
+- `ray requests`, the `ray connect` lists, paired devices and managed networks now appear in a fixed order.
+
+### Fixed
+
+- A device you linked with `ray connect` no longer becomes unreachable for up to a few minutes at a time when it reconnects.
+- A disk error while the daemon reads its identity key, a saved network, its invites or its SSH host key no longer makes it replace the file with a new one. It now reports the error and keeps the file.
+- When you have set a relay of your own, your device no longer stays on a default relay that is blocked on your network. Set your relay on every device: a device without it is still reached through the default relays.
+- The `ray kick` table lines up when a member name has non-ASCII characters.
+- Rayfish now opens a port on home routers that answer UPnP requests slowly, which lets more peers connect directly instead of through a relay.
+
 ## [0.5.24] - 2026-12-26
 
 ### Added
@@ -3627,6 +3642,7 @@ First public release.
 - **Optional transports / export**: `--features tor` (Tor transport) and
   `--features otel` (OTLP span export).
 
+[0.5.25]: https://github.com/rayfish/rayfish/releases/tag/v0.5.25
 [0.5.24]: https://github.com/rayfish/rayfish/releases/tag/v0.5.24
 [0.5.23]: https://github.com/rayfish/rayfish/releases/tag/v0.5.23
 [0.5.22]: https://github.com/rayfish/rayfish/releases/tag/v0.5.22
