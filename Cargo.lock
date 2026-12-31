@@ -3733,7 +3733,7 @@ dependencies = [
 [[package]]
 name = "iroh"
 version = "1.6.0"
-source = "git+https://github.com/rayfish/iroh?rev=671b080b03f0658d35d6e24854477138c7439c01#671b080b03f0658d35d6e24854477138c7439c01"
+source = "git+https://github.com/rayfish/iroh?rev=2ca961248fc25d133b69c2c08f8f5a982d3cef7f#2ca961248fc25d133b69c2c08f8f5a982d3cef7f"
 dependencies = [
  "axum",
  "backon",
@@ -3784,7 +3784,7 @@ dependencies = [
 [[package]]
 name = "iroh-base"
 version = "1.6.0"
-source = "git+https://github.com/rayfish/iroh?rev=671b080b03f0658d35d6e24854477138c7439c01#671b080b03f0658d35d6e24854477138c7439c01"
+source = "git+https://github.com/rayfish/iroh?rev=2ca961248fc25d133b69c2c08f8f5a982d3cef7f#2ca961248fc25d133b69c2c08f8f5a982d3cef7f"
 dependencies = [
  "curve25519-dalek 5.1.0",
  "data-encoding",
@@ -3844,7 +3844,7 @@ dependencies = [
 [[package]]
 name = "iroh-dns"
 version = "1.6.0"
-source = "git+https://github.com/rayfish/iroh?rev=671b080b03f0658d35d6e24854477138c7439c01#671b080b03f0658d35d6e24854477138c7439c01"
+source = "git+https://github.com/rayfish/iroh?rev=2ca961248fc25d133b69c2c08f8f5a982d3cef7f#2ca961248fc25d133b69c2c08f8f5a982d3cef7f"
 dependencies = [
  "arc-swap",
  "cfg_aliases",
@@ -3934,7 +3934,7 @@ dependencies = [
 [[package]]
 name = "iroh-relay"
 version = "1.6.0"
-source = "git+https://github.com/rayfish/iroh?rev=671b080b03f0658d35d6e24854477138c7439c01#671b080b03f0658d35d6e24854477138c7439c01"
+source = "git+https://github.com/rayfish/iroh?rev=2ca961248fc25d133b69c2c08f8f5a982d3cef7f#2ca961248fc25d133b69c2c08f8f5a982d3cef7f"
 dependencies = [
  "blake3",
  "bytes",
@@ -4866,7 +4866,7 @@ dependencies = [
 [[package]]
 name = "netwatch"
 version = "0.20.3"
-source = "git+https://github.com/rayfish/net-tools?rev=2ae4084b752be1ad2ecb0e112814c78ad4e89829#2ae4084b752be1ad2ecb0e112814c78ad4e89829"
+source = "git+https://github.com/rayfish/net-tools?rev=2c2328504a6ddb5be22026bf5ea7fc61d8144693#2c2328504a6ddb5be22026bf5ea7fc61d8144693"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -5943,7 +5943,7 @@ dependencies = [
 [[package]]
 name = "portmapper"
 version = "0.20.3"
-source = "git+https://github.com/rayfish/net-tools?rev=2ae4084b752be1ad2ecb0e112814c78ad4e89829#2ae4084b752be1ad2ecb0e112814c78ad4e89829"
+source = "git+https://github.com/rayfish/net-tools?rev=2c2328504a6ddb5be22026bf5ea7fc61d8144693#2c2328504a6ddb5be22026bf5ea7fc61d8144693"
 dependencies = [
  "bytes",
  "derive_more 2.1.1",

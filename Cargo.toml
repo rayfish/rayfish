@@ -254,13 +254,14 @@ noq-udp = { git = "https://github.com/rayfish/noq", rev = "a63b289f2bfb7dcdc00f6
 # iroh 1.6 from the fork's `rayfish-1.6` branch, which adds:
 # https://github.com/n0-computer/iroh/pull/4406 (socket configuration hook)
 # the fork's network monitor branch (replaces PR 4397, the direct address filter)
+# a configurable UPnP search timeout
 # iroh-base/-dns/-relay are patched too so the fork and registry copies don't clash.
-iroh = { git = "https://github.com/rayfish/iroh", rev = "671b080b03f0658d35d6e24854477138c7439c01" }
-iroh-base = { git = "https://github.com/rayfish/iroh", rev = "671b080b03f0658d35d6e24854477138c7439c01" }
-iroh-dns = { git = "https://github.com/rayfish/iroh", rev = "671b080b03f0658d35d6e24854477138c7439c01" }
-iroh-relay = { git = "https://github.com/rayfish/iroh", rev = "671b080b03f0658d35d6e24854477138c7439c01" }
-# The fork's `fix/upnp-slow-gateway` branch: a UPnP search gets 15 seconds instead of 1,
-# a retry does not restart it, and the first failure is logged. netwatch is patched too
-# because portmapper depends on it by path.
-portmapper = { git = "https://github.com/rayfish/net-tools", rev = "2ae4084b752be1ad2ecb0e112814c78ad4e89829" }
-netwatch = { git = "https://github.com/rayfish/net-tools", rev = "2ae4084b752be1ad2ecb0e112814c78ad4e89829" }
+iroh = { git = "https://github.com/rayfish/iroh", rev = "2ca961248fc25d133b69c2c08f8f5a982d3cef7f" }
+iroh-base = { git = "https://github.com/rayfish/iroh", rev = "2ca961248fc25d133b69c2c08f8f5a982d3cef7f" }
+iroh-dns = { git = "https://github.com/rayfish/iroh", rev = "2ca961248fc25d133b69c2c08f8f5a982d3cef7f" }
+iroh-relay = { git = "https://github.com/rayfish/iroh", rev = "2ca961248fc25d133b69c2c08f8f5a982d3cef7f" }
+# The fork's `fix/upnp-slow-gateway` branch: a configurable UPnP search timeout, and a
+# retry does not restart a running search. netwatch is patched too because portmapper
+# depends on it by path.
+portmapper = { git = "https://github.com/rayfish/net-tools", rev = "2c2328504a6ddb5be22026bf5ea7fc61d8144693" }
+netwatch = { git = "https://github.com/rayfish/net-tools", rev = "2c2328504a6ddb5be22026bf5ea7fc61d8144693" }

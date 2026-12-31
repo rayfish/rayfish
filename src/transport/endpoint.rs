@@ -4,10 +4,11 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(feature = "tor")]
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use iroh::address_lookup::{PkarrPublisher, PkarrResolver};
-use iroh::endpoint::{BindOpts, Builder, Connection, presets};
+use iroh::endpoint::{BindOpts, Builder, Connection, PortmapperConfig, presets};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey};
 
 use super::control_plane_dns::{
@@ -29,6 +30,11 @@ use crate::exit_node::LoopPrevention;
 /// top of this. If the port is already taken, the endpoint falls back to an
 /// ephemeral port (see `create_endpoint_with_alpns`).
 pub const RAYFISH_LISTEN_PORT: u16 = 41383;
+
+/// Some home routers take 1 to 4 seconds to answer a UPnP search and about 2 more
+/// for each of the two documents it downloads. The portmapper's default of 1
+/// second never finds them, and they then get no port mapping.
+const UPNP_SEARCH_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Creates an iroh endpoint with the N0 preset (NAT traversal + relay fallback).
 /// When `tor` is true and the `tor` feature is enabled, adds the Tor custom transport
@@ -185,7 +191,10 @@ pub(super) async fn bind_endpoint(cfg: &BindConfig<'_>, port: u16) -> Result<End
         // never dialed by a peer, which would loop the underlay back through the
         // tunnel). Stays bound to `0.0.0.0`, so multi-homing / roaming is
         // unaffected.
-        .network_monitor(UnderlayMonitor::new().await?);
+        .network_monitor(UnderlayMonitor::new().await?)
+        .portmapper_config(PortmapperConfig::with_upnp_search_timeout(
+            UPNP_SEARCH_TIMEOUT,
+        ));
 
     builder = builder.dns_resolver(control_plane_resolver(
         nameservers,
