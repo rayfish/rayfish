@@ -10,6 +10,8 @@ use rayfish::config::settings::{apply_firewall, apply_global};
 use rayfish::firewall::FirewallConfig;
 #[cfg(target_os = "linux")]
 use rayfish::init_system::InitSystem;
+#[cfg(target_os = "linux")]
+use rayfish::service::appimage;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
@@ -131,9 +133,19 @@ pub(crate) fn sudo_ray_program_for(
     }
 }
 
+/// The file to run to get this binary again: the AppImage when there is one,
+/// since the binary inside it has a path only while it runs.
+fn runnable_exe() -> std::io::Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    if let Some(appimage) = appimage::running_from() {
+        return Ok(appimage);
+    }
+    std::env::current_exe()
+}
+
 /// Format `sudo <ray> <subcommand>` using a runnable path to this binary.
 pub(crate) fn sudo_ray(subcommand: &str) -> String {
-    let program = match std::env::current_exe() {
+    let program = match runnable_exe() {
         Ok(exe) => {
             let safe: Vec<&Path> = SUDO_SAFE_DIRS.iter().map(Path::new).collect();
             let env_path = std::env::var_os("PATH");
@@ -218,7 +230,8 @@ pub(crate) fn strip_deleted_suffix(path: &str) -> &str {
 /// Write the system service unit/plist, substituting the path of the binary
 /// currently running so the service execs the same `ray` the user invoked
 /// (rather than a hardcoded /usr/local/bin/ray). Idempotent, safe to call on
-/// every `ray up`, keeping the exec path fresh if the binary moves.
+/// every `ray up`, keeping the exec path fresh if the binary moves. An AppImage
+/// installs its binary first and the service runs that copy.
 pub(crate) fn ensure_service_installed() -> Result<()> {
     ensure_service_managed()?;
     let exe = std::env::current_exe()
@@ -229,14 +242,21 @@ pub(crate) fn ensure_service_installed() -> Result<()> {
 
     #[cfg(target_os = "linux")]
     {
+        // Before anything is written: an unsupported host gets no binary.
+        let init = InitSystem::require()?;
+        let exe = if appimage::running_from().is_some() {
+            appimage::install_running_binary(Path::new(appimage::INSTALLED_EXE))?;
+            println!("installed {}", appimage::INSTALLED_EXE);
+            appimage::INSTALLED_EXE.to_owned()
+        } else {
+            exe
+        };
         // Ensure the `rayfish` system group exists before the daemon writes its
         // config tree under /etc/rayfish (owned root:rayfish). Idempotent;
         // best-effort: the daemon falls back to root:root if the group is
         // absent (see config::set_owner).
         ensure_rayfish_group();
-        // systemd, OpenRC and SysV each get their own template; `require` fails
-        // with a "run `sudo ray daemon`" hint when the host runs none of them.
-        InitSystem::require()?.install_unit(&exe)?;
+        init.install_unit(&exe)?;
         Ok(())
     }
 

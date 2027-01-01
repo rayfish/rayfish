@@ -1,7 +1,7 @@
 name: Release
 
 # Continuous releases: pushing a tag like `v0.1.0` cuts a release with
-# Linux (binaries, .deb, .rpm), macOS, Android, and Windows assets. Can also be run manually from the
+# Linux (binaries, .deb, .rpm, AppImage), macOS, Android, and Windows assets. Can also be run manually from the
 # Actions tab.
 on:
   push:

@@ -10,7 +10,7 @@ on:
         required: true
         type: string
       linux_packages:
-        description: Also build and attach the .deb and .rpm
+        description: Also build and attach the .deb, .rpm and AppImage
         required: false
         default: false
         type: boolean
@@ -105,8 +105,8 @@ jobs:
             ${{ matrix.name }}
             ${{ matrix.name }}.sha256
 
-      # The .deb and .rpm wrap the static musl binary, so one package runs on
-      # every glibc, old RHEL and Debian included.
+      # The .deb, .rpm and AppImage wrap the static musl binary, so one package
+      # runs on every glibc, old RHEL and Debian included.
       - name: Build Linux packages
         if: inputs.linux_packages && contains(matrix.target, 'musl')
         env:
@@ -116,6 +116,9 @@ jobs:
           bash scripts/install-nfpm.sh
           PATH="$HOME/.local/bin:$PATH" scripts/build-linux-packages.sh \
             "target/$TARGET/release/ray" "$RELEASE_TAG" "${TARGET%%-*}" linux-packages
+          sudo apt-get -o Acquire::Retries=5 install -y squashfs-tools
+          scripts/build-linux-appimage.sh \
+            "target/$TARGET/release/ray" "${TARGET%%-*}" linux-packages
 
       - name: Upload Linux packages
         if: inputs.linux_packages && contains(matrix.target, 'musl')
